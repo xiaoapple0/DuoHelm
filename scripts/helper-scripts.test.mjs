@@ -49,24 +49,19 @@ const POWERSHELL = findPowerShell();
 // 选定 shell（会读 DUOHELM_BASH）之后，本进程及其全部子进程都使用隔离环境，见 test-support.mjs
 isolateProcessEnv();
 
-/** 每种 shell 的调用方式；hostName 取脚本自己会写入 owner.txt 的那个值。 */
+/** 每种 shell 的调用方式。 */
 const SHELLS = [
   {
     kind: 'bash',
     exe: BASH,
     ext: 'sh',
     argv: (script, args) => [script, ...args],
-    hostName: () => spawnSync(BASH, ['-c', 'hostname'], { encoding: 'utf8' }).stdout.trim(),
   },
   {
     kind: 'powershell',
     exe: POWERSHELL,
     ext: 'ps1',
     argv: (script, args) => ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...args],
-    hostName: () =>
-      spawnSync(POWERSHELL, ['-NoProfile', '-Command', '[Environment]::MachineName'], {
-        encoding: 'utf8',
-      }).stdout.trim(),
   },
 ];
 
@@ -90,14 +85,6 @@ function runScript(shell, name, args, { cwd, env } = {}) {
   });
 }
 
-function writeOwner(lockDir, fields) {
-  fs.mkdirSync(lockDir, { recursive: true });
-  const text = Object.entries(fields)
-    .map(([k, v]) => `${k}=${v}`)
-    .join('\n');
-  fs.writeFileSync(path.join(lockDir, 'owner.txt'), `${text}\n`);
-}
-
 async function waitFor(predicate, timeoutMs, what) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -107,29 +94,96 @@ async function waitFor(predicate, timeoutMs, what) {
   throw new Error(`timed out waiting for ${what}`);
 }
 
-// 一个永远不存在的 pid：Windows 的 pid 是 4 的倍数，999999 不是；Linux/MSYS 默认 pid_max 也远小于它。
-const DEAD_PID = 999999;
+const IS_WINDOWS = process.platform === 'win32';
+
+/**
+ * 在锁内运行的“套件”：把自己的 pid 写进 pidFile，然后一直运行到 releaseFile 出现。
+ * 用文件而不是 -e 代码传路径：Git Bash 会改写 -e 字符串里的反斜杠。
+ */
+function writeSuiteJs(dir) {
+  const js = path.join(dir, 'suite.js');
+  fs.writeFileSync(
+    js,
+    "const fs = require('fs');\n" +
+      'const [pidFile, release] = process.argv.slice(2);\n' +
+      'fs.writeFileSync(pidFile, String(process.pid));\n' +
+      'const t = setInterval(() => { if (fs.existsSync(release)) { clearInterval(t); } }, 50);\n'
+  );
+  return js;
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+/** 强制结束整棵进程树（模拟崩溃 / 被外部杀掉），不给任何清理机会。 */
+function killTree(child) {
+  if (IS_WINDOWS) spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore' });
+  else process.kill(-child.pid, 'SIGKILL');
+}
+
+/**
+ * 启动一个持锁的包装脚本，等到锁内的套件进程真正开始运行。
+ * 返回 { wrapper, suitePid, release() }；release 会放行套件并等它与包装脚本退出。
+ */
+async function startHolder(t, shell, lockFile) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-holder-'));
+  const pidFile = path.join(dir, 'suite.pid');
+  const releaseFile = path.join(dir, 'release');
+  const script = path.join(SCRIPTS_DIR, `with-suite-lock.${shell.ext}`);
+  const wrapper = spawn(shell.exe, shell.argv(script, ['--', NODE, writeSuiteJs(dir), pidFile, releaseFile]), {
+    env: scriptEnv({ DUOHELM_SUITE_LOCK: lockFile }),
+    stdio: 'ignore',
+    // Linux：独立进程组，killTree 才能一次杀掉整组
+    detached: !IS_WINDOWS,
+  });
+  const wrapperExit = new Promise((resolve) => wrapper.on('exit', (code) => resolve(code)));
+  await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').length > 0, 30_000, 'the suite to start inside the lock');
+  const suitePid = Number(fs.readFileSync(pidFile, 'utf8'));
+  const release = async () => {
+    fs.writeFileSync(releaseFile, '');
+    await waitFor(() => !isAlive(suitePid), 15_000, 'the suite to exit').catch(() => process.kill(suitePid, 'SIGKILL'));
+  };
+  t.after(async () => {
+    await release();
+    if (wrapper.exitCode === null && wrapper.signalCode === null) killTree(wrapper);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { wrapper, wrapperExit, suitePid, release };
+}
+
+function runWaiter(shell, lockFile, wait) {
+  return runScript(shell, 'with-suite-lock', ['--', NODE, '-e', 'process.exit(0)'], {
+    env: { DUOHELM_SUITE_LOCK: lockFile, DUOHELM_SUITE_LOCK_WAIT: String(wait) },
+  });
+}
 
 for (const shell of SHELLS) {
   const skip = shell.exe ? false : `${shell.kind} not available`;
 
-  test(`[${shell.kind}] with-suite-lock passes through the wrapped command's exit code and removes the lock`, { skip }, (t) => {
-    const lockDir = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+  test(`[${shell.kind}] with-suite-lock passes through the wrapped command's exit code and releases the lock`, { skip }, (t) => {
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
     const res = runScript(shell, 'with-suite-lock', ['--', NODE, '-e', 'process.exit(3)'], {
-      env: { DUOHELM_SUITE_LOCK: lockDir },
+      env: { DUOHELM_SUITE_LOCK: lockFile },
     });
     assert.equal(res.status, 3, res.stderr);
-    assert.equal(fs.existsSync(lockDir), false, 'lock directory must be removed after the command exits');
+    const again = runWaiter(shell, lockFile, 0);
+    assert.equal(again.status, 0, `the lock must be free after the command exits: ${again.stderr}`);
   });
 
   test(`[${shell.kind}] with-suite-lock exits 2 with usage when no command is given`, { skip }, (t) => {
-    const lockDir = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
     for (const args of [[], ['--']]) {
-      const res = runScript(shell, 'with-suite-lock', args, { env: { DUOHELM_SUITE_LOCK: lockDir } });
+      const res = runScript(shell, 'with-suite-lock', args, { env: { DUOHELM_SUITE_LOCK: lockFile } });
       assert.equal(res.status, 2, `args=${JSON.stringify(args)} stderr=${res.stderr}`);
       assert.match(res.stderr, /Usage:/);
     }
-    assert.equal(fs.existsSync(lockDir), false);
+    assert.equal(fs.existsSync(lockFile), false);
   });
 
   test(`[${shell.kind}] with-suite-lock falls back to a lock in the current directory outside a git repository`, { skip }, (t) => {
@@ -142,122 +196,94 @@ for (const shell of SHELLS) {
       env: { DUOHELM_SUITE_LOCK: undefined, GIT_CEILING_DIRECTORIES: path.dirname(outside) },
     });
     assert.equal(res.status, 0, `expected the lock at ${expected}; stderr=${res.stderr}`);
-    assert.equal(fs.existsSync(expected), false, 'lock directory must be removed after the command exits');
+  });
+
+  test(`[${shell.kind}] with-suite-lock fails fast when the lock file cannot be created`, { skip }, (t) => {
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'missing-dir', 'suite.lock');
+    const started = Date.now();
+    const res = runWaiter(shell, lockFile, 30);
+    assert.equal(res.status, 1, res.stderr);
+    assert.match(res.stderr, /Cannot open suite lock file/);
+    assert.ok(Date.now() - started < 20_000, 'must not wait for the timeout');
   });
 
   test(`[${shell.kind}] with-suite-lock runs a command that takes no arguments`, { skip }, (t) => {
-    const lockDir = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
     // PowerShell 走 cmdlet 分支（不会设置 $LASTEXITCODE），bash 走内建命令
     const command = shell.kind === 'powershell' ? 'Get-Date' : 'true';
-    const res = runScript(shell, 'with-suite-lock', ['--', command], { env: { DUOHELM_SUITE_LOCK: lockDir } });
+    const res = runScript(shell, 'with-suite-lock', ['--', command], { env: { DUOHELM_SUITE_LOCK: lockFile } });
     assert.equal(res.status, 0, res.stderr);
-    assert.equal(fs.existsSync(lockDir), false);
   });
 
-  test(`[${shell.kind}] with-suite-lock passes a single argument intact and does not leak git's exit code`, { skip }, (t) => {
+  test(`[${shell.kind}] with-suite-lock passes arguments intact and does not leak git's exit code`, { skip }, (t) => {
     // 仓库外运行：查找 git 公共目录会失败（git 退出 128），被包装的命令本身成功
     const outside = makeTempDir(t, 'duohelm-nogit-');
     const command = shell.kind === 'powershell' ? 'Write-Output' : 'echo';
-    const res = runScript(shell, 'with-suite-lock', ['--', command, 'hello'], {
-      cwd: outside,
-      env: { DUOHELM_SUITE_LOCK: undefined, GIT_CEILING_DIRECTORIES: path.dirname(outside) },
-    });
-    assert.equal(res.status, 0, res.stderr);
-    assert.equal(res.stdout.trim(), 'hello');
+    for (const args of [['hello'], ['two words', 'a"b']]) {
+      const res = runScript(shell, 'with-suite-lock', ['--', command, ...args], {
+        cwd: outside,
+        env: { DUOHELM_SUITE_LOCK: undefined, GIT_CEILING_DIRECTORIES: path.dirname(outside) },
+      });
+      assert.equal(res.status, 0, res.stderr);
+      const expected = shell.kind === 'powershell' ? args.join('\n') : args.join(' ');
+      assert.equal(res.stdout.replace(/\r\n/g, '\n').trim(), expected);
+    }
   });
 
   test(`[${shell.kind}] with-suite-lock serializes runs and a waiter times out with the owner printed`, { skip }, async (t) => {
-    // 不用 makeTempDir：清理必须在放行并等待持锁进程退出之后再删目录
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-lock-'));
-    const lockDir = path.join(tmp, 'suite.lock');
-    const release = path.join(tmp, 'release');
-    const holderJs = path.join(tmp, 'holder.js');
-    fs.writeFileSync(
-      holderJs,
-      "const fs = require('fs');\n" +
-        'const f = process.argv[2];\n' +
-        'const t = setInterval(() => { if (fs.existsSync(f)) { clearInterval(t); } }, 50);\n'
-    );
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    const holder = await startHolder(t, shell, lockFile);
 
-    const script = path.join(SCRIPTS_DIR, `with-suite-lock.${shell.ext}`);
-    const holder = spawn(shell.exe, shell.argv(script, ['--', NODE, holderJs, release]), {
-      env: scriptEnv({ DUOHELM_SUITE_LOCK: lockDir }),
-      stdio: 'ignore',
-    });
-    const holderExit = new Promise((resolve) => holder.on('exit', (code) => resolve(code)));
-    t.after(async () => {
-      fs.writeFileSync(release, '');
-      const timer = setTimeout(() => holder.kill(), 10_000);
-      await holderExit;
-      clearTimeout(timer);
-      fs.rmSync(tmp, { recursive: true, force: true });
-    });
-
-    await waitFor(() => fs.existsSync(path.join(lockDir, 'owner.txt')), 30_000, 'holder to acquire the lock');
-
-    const waiter = runScript(shell, 'with-suite-lock', ['--', NODE, '-e', 'process.exit(0)'], {
-      env: { DUOHELM_SUITE_LOCK: lockDir, DUOHELM_SUITE_LOCK_WAIT: '1' },
-    });
+    const waiter = runWaiter(shell, lockFile, 1);
     assert.equal(waiter.status, 1, waiter.stderr);
     assert.match(waiter.stderr, /Timed out/);
     assert.match(waiter.stderr, /Current lock owner:/);
     assert.match(waiter.stderr, new RegExp(`kind=${shell.kind}`));
-    assert.ok(fs.existsSync(lockDir), 'a timed-out waiter must not remove the holder lock');
+    assert.match(waiter.stderr, /cmd=.*suite\.js/);
 
-    fs.writeFileSync(release, '');
-    assert.equal(await holderExit, 0);
-    assert.equal(fs.existsSync(lockDir), false);
+    await holder.release();
+    assert.equal(await holder.wrapperExit, 0);
+    assert.equal(runWaiter(shell, lockFile, 0).status, 0);
   });
 
-  test(`[${shell.kind}] with-suite-lock reclaims a stale lock left by a dead ${shell.kind} process on this host`, { skip }, (t) => {
-    const lockDir = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
-    writeOwner(lockDir, {
-      kind: shell.kind,
-      pid: DEAD_PID,
-      host: shell.hostName().toUpperCase(),
-      started: '2000-01-01T00:00:00Z',
-      cmd: 'crashed run',
-    });
-    const res = runScript(shell, 'with-suite-lock', ['--', NODE, '-e', 'process.exit(0)'], {
-      env: { DUOHELM_SUITE_LOCK: lockDir, DUOHELM_SUITE_LOCK_WAIT: '5' },
-    });
+  test(`[${shell.kind}] with-suite-lock ignores what a crashed run left in the lock file`, { skip }, (t) => {
+    const dir = makeTempDir(t, 'duohelm-lock-');
+    // 崩溃可能发生在写诊断信息之前（空文件）或之后（另一种 shell、仍“存在”的 pid、另一台主机）
+    for (const content of ['', `kind=other\npid=${process.pid}\nhost=elsewhere\nstarted=2000-01-01T00:00:00Z\n`]) {
+      const lockFile = path.join(dir, `suite-${content.length}.lock`);
+      fs.writeFileSync(lockFile, content);
+      const res = runWaiter(shell, lockFile, 0);
+      assert.equal(res.status, 0, `content=${JSON.stringify(content)} stderr=${res.stderr}`);
+    }
+  });
+
+  test(`[${shell.kind}] with-suite-lock is free again after the holder's whole process tree is killed`, { skip }, async (t) => {
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    const holder = await startHolder(t, shell, lockFile);
+    assert.equal(runWaiter(shell, lockFile, 0).status, 1, 'held while the suite runs');
+
+    killTree(holder.wrapper);
+    await waitFor(() => !isAlive(holder.suitePid), 15_000, 'the suite to be killed');
+    const res = runWaiter(shell, lockFile, 10);
+    assert.equal(res.status, 0, `no manual cleanup may be needed after a crash: ${res.stderr}`);
+  });
+
+  test(`[${shell.kind}] killing only the wrapper keeps the lock held until the suite itself exits`, { skip }, async (t) => {
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    const holder = await startHolder(t, shell, lockFile);
+
+    process.kill(holder.wrapper.pid, 'SIGKILL');
+    await holder.wrapperExit;
+    assert.ok(isAlive(holder.suitePid), 'the suite keeps running after its wrapper is killed');
+
+    const blocked = runWaiter(shell, lockFile, 1);
+    assert.equal(blocked.status, 1, `a second suite must not start while the first still runs: ${blocked.stderr}`);
+    assert.match(blocked.stderr, /Timed out/);
+
+    await holder.release();
+    const res = runWaiter(shell, lockFile, 10);
     assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stderr, /Reclaimed stale suite lock/);
-    assert.equal(fs.existsSync(lockDir), false);
-    const leftovers = fs.readdirSync(path.dirname(lockDir)).filter((n) => n.includes('.stale.'));
-    assert.deepEqual(leftovers, []);
   });
-
-  const NOT_RECLAIMED = [
-    ['another host', { kind: shell.kind, pid: DEAD_PID, host: 'some-other-host', started: '2000-01-01T00:00:00Z' }],
-    ['the other shell kind', { kind: shell.kind === 'bash' ? 'powershell' : 'bash', pid: DEAD_PID, host: '<self>', started: '2000-01-01T00:00:00Z' }],
-    ['an owner file without kind', { pid: DEAD_PID, host: '<self>', started: '2000-01-01T00:00:00Z' }],
-    ['no owner file', null],
-  ];
-
-  for (const [label, owner] of NOT_RECLAIMED) {
-    test(`[${shell.kind}] with-suite-lock does not reclaim a lock held by ${label}`, { skip }, (t) => {
-      const lockDir = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
-      if (owner) {
-        writeOwner(lockDir, { ...owner, host: owner.host === '<self>' ? shell.hostName() : owner.host });
-      } else {
-        fs.mkdirSync(lockDir, { recursive: true });
-      }
-      const before = owner ? fs.readFileSync(path.join(lockDir, 'owner.txt'), 'utf8') : null;
-
-      const res = runScript(shell, 'with-suite-lock', ['--', NODE, '-e', 'process.exit(0)'], {
-        env: { DUOHELM_SUITE_LOCK: lockDir, DUOHELM_SUITE_LOCK_WAIT: '1' },
-      });
-      assert.equal(res.status, 1, res.stderr);
-      assert.doesNotMatch(res.stderr, /Reclaimed/);
-      assert.ok(fs.existsSync(lockDir));
-      if (owner) {
-        assert.equal(fs.readFileSync(path.join(lockDir, 'owner.txt'), 'utf8'), before);
-      } else {
-        assert.match(res.stderr, /no owner\.txt/);
-      }
-    });
-  }
 
   test(`[${shell.kind}] new-worktree names the worktree after the main repo even when run from a linked worktree`, { skip }, (t) => {
     const root = makeTempDir(t, 'duohelm-wt-');
@@ -298,3 +324,23 @@ for (const shell of SHELLS) {
     }
   });
 }
+
+test('bash and PowerShell entry points share one lock', { skip: BASH && POWERSHELL ? false : 'needs both shells' }, async (t) => {
+  const [bash, powershell] = SHELLS;
+  for (const [holderShell, waiterShell] of [[bash, powershell], [powershell, bash]]) {
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    const holder = await startHolder(t, holderShell, lockFile);
+    const waiter = runWaiter(waiterShell, lockFile, 1);
+    assert.equal(waiter.status, 1, `${waiterShell.kind} must wait while ${holderShell.kind} holds the lock: ${waiter.stderr}`);
+    assert.match(waiter.stderr, new RegExp(`kind=${holderShell.kind}`));
+    await holder.release();
+    assert.equal(runWaiter(waiterShell, lockFile, 10).status, 0);
+
+    // 一种入口崩溃留下的锁，另一种入口无需人工清理即可接手
+    const crashed = await startHolder(t, holderShell, lockFile);
+    killTree(crashed.wrapper);
+    await waitFor(() => !isAlive(crashed.suitePid), 15_000, 'the crashed suite to be gone');
+    const res = runWaiter(waiterShell, lockFile, 10);
+    assert.equal(res.status, 0, `${waiterShell.kind} must take over after ${holderShell.kind} crashed: ${res.stderr}`);
+  }
+});
