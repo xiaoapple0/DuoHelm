@@ -13,6 +13,7 @@ import {
   checkRequiredFiles,
   checkSubsystemsIndex,
   checkWorkflowMainConcurrency,
+  parseWatermark,
 } from './check-repo-guards.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -101,6 +102,35 @@ test('fails when LESSONS.md lacks a reviewed-through watermark on line 1', (t) =
   const errors = checkLessonsWatermark(dir);
   assert.equal(errors.length, 1);
   assert.match(errors[0], /reviewed-through/);
+});
+
+test('parseWatermark accepts only a hex commit id, which the nightly audit can resolve', () => {
+  const ok = {
+    '<!-- reviewed-through: 054667b (initial baseline) -->': '054667b',
+    '<!-- reviewed-through: 054667b -->': '054667b',
+    '<!--reviewed-through: 0123456789abcdef0123456789abcdef01234567 (2026-12-03 02:30 +0800)-->':
+      '0123456789abcdef0123456789abcdef01234567',
+    '  <!-- reviewed-through: abcdef1 (x) -->\r': 'abcdef1',
+  };
+  for (const [line, sha] of Object.entries(ok)) assert.equal(parseWatermark(line), sha, line);
+  for (const line of [
+    '<!-- reviewed-through: pending -->',
+    '<!-- reviewed-through: 054667 (6 chars) -->',
+    '<!-- reviewed-through: 054667B (uppercase) -->',
+    '<!-- reviewed-through: 054667bx -->',
+    '<!-- reviewed-through: -->',
+    '# Lessons',
+  ]) {
+    assert.equal(parseWatermark(line), null, line);
+  }
+});
+
+test('fails when the LESSONS.md watermark is not a commit id', (t) => {
+  const dir = makeValidSandboxRepo(t);
+  writeFixtureFile(dir, 'LESSONS.md', '<!-- reviewed-through: pending (first audit) -->\n# Lessons\n');
+  const errors = checkLessonsWatermark(dir);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /hex commit id/);
 });
 
 test('detects broken relative markdown links and ignores fenced/inline code examples', (t) => {
