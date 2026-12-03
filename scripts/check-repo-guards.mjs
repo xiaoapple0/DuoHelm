@@ -5,10 +5,11 @@
  * 将核心 Agent 自动化开发约束固化为可离线、零依赖的自动检查：
  * 1. 必需治理文档完整性；
  * 2. CLAUDE.md 同时注入 @AGENTS.md 与 @LESSONS.md；
- * 3. LESSONS.md 具备有效的 reviewed-through 审计水位线；
+ * 3. LESSONS.md 第 1 行是 reviewed-through 审计水位线，且其中是 7–40 位十六进制提交 SHA（与夜间复盘共用 parseWatermark）；
  * 4. 治理与设计文档中的相对 Markdown 链接不得断链；
  * 5. docs/subsystems/ 下每份子系统设计参考均已登记至 docs/subsystems/README.md；
- * 6. 会在 push 到 main 时运行的 CI 工作流，cancel-in-progress 只能是 false 或引用 ref/事件的条件表达式。
+ * 6. 会在 push 到 main 时运行的 CI 工作流，cancel-in-progress 必须是 false，或在 push 到 main 的上下文中
+ *    求值为假的表达式（evaluateExpression；无法求值的表达式按不安全处理）。
  */
 
 import fs from 'node:fs';
