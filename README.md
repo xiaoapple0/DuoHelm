@@ -1,6 +1,17 @@
 # DuoHelm
 
-项目说明待补充。
+DuoHelm 的业务功能尚未开始实现。目前仓库里是**开发基础设施**：让多个 Coding Agent 能在同一仓库里各自独立工作，并让维护者凭证据决定是否合入。
+
+- **开箱可用**（只需 Node.js 与 Git，见下文环境要求）：
+  - Agent 入口与规范：`CLAUDE.md` → `AGENTS.md`、`LESSONS.md`。
+  - 仓库守卫与提交信息守卫：`scripts/check-*.mjs`，PR CI 会运行。
+  - 每个任务一个独立 worktree：`scripts/new-worktree.*`。
+  - 仓库级测试套件锁：`scripts/with-suite-lock.*`，bash 与 PowerShell 两种入口共用同一把锁。
+  - 在隔离环境中运行的脚本测试：`scripts/*.test.mjs`。
+- **需要额外配置**：夜间复盘审计（`.github/workflows/nightly-audit.yml`）。
+  - 需要在仓库 Secrets 中配置 `ANTHROPIC_API_KEY`，并在仓库设置中允许 GitHub Actions 创建 pull request。
+  - 首次启用时，请从 `main` 手动触发一次，确认能开出复盘 PR。
+  - 未配置时，它只输出提示并成功退出。
 
 ## 开发与 Agent 自动化协作
 
