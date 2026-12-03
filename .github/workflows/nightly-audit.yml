@@ -2,7 +2,7 @@ name: Nightly Audit
 
 # 夜间复盘审计（流程见 docs/agent-operations.md 第四节）。
 # 启用条件：仓库 Secrets 中配置 ANTHROPIC_API_KEY；未配置时本工作流只输出提示并成功退出。
-# 自上次水位线以来没有新提交（复盘 PR 自身只改 LESSONS.md，不计入）或已有未合入的复盘分支时同样跳过。
+# 自上次水位线以来没有新提交（复盘 PR 自身只改 LESSONS.md，不计入）或仍有未关闭的复盘 PR 时同样跳过。
 on:
   schedule:
     - cron: '30 18 * * *' # 每日 02:30 (+0800)
@@ -38,6 +38,7 @@ jobs:
         id: gate
         env:
           HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$HAS_KEY" != "true" ]; then
             echo "::notice::ANTHROPIC_API_KEY is not configured; nightly audit skipped."
@@ -49,8 +50,11 @@ jobs:
             echo "::error::LESSONS.md line 1 has no resolvable reviewed-through sha"
             exit 1
           fi
-          if git ls-remote --exit-code --heads origin 'nightly-audit/*' >/dev/null; then
-            echo "::notice::An unmerged nightly-audit branch exists; skipping until it is merged or deleted."
+          # 以未关闭的复盘 PR 为准，而不是分支是否存在：合入后分支若未自动删除，也不应永久阻塞
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 200 --json headRefName \
+            --jq '[.[] | select(.headRefName | startswith("nightly-audit/"))] | length')
+          if [ "$open" -gt 0 ]; then
+            echo "::notice::${open} nightly-audit pull request(s) still open; skipping until they are merged or closed."
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
