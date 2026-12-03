@@ -196,9 +196,18 @@ try {
     [System.IO.File]::WriteAllText($ownerFile, "$ownerText`n")
 
     $exe = $cmdArgs[0]
-    $exeArgs = if ($cmdArgs.Count -gt 1) { @($cmdArgs[1..($cmdArgs.Count - 1)]) } else { @() }
-    & $exe @exeArgs
-    $exitCode = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
+    # 不要写成 $x = if (...) { @(...) } else { @() }：数组经语句输出会被展开，空数组变成 $null
+    # （cmdlet 收到一个 $null 位置参数，如 Get-Date 报 "Cannot convert null"），单元素数组变成
+    # 字符串（splat 字符串会按字符拆开，Write-Output hello 输出 h e l l o）。
+    # 先清零 LASTEXITCODE：被包装的是 cmdlet/函数时它不会更新，否则会读到前面 git 调用留下的值。
+    $global:LASTEXITCODE = 0
+    if ($cmdArgs.Count -gt 1) {
+        $exeArgs = @($cmdArgs[1..($cmdArgs.Count - 1)])
+        & $exe @exeArgs
+    } else {
+        & $exe
+    }
+    $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { 0 }
     exit $exitCode
 } finally {
     if ($acquired) {
