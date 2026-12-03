@@ -1,0 +1,107 @@
+# Agent 自动化运维与协作操作手册（Agent Operations Runbook）
+
+本手册将 [AGENTS.md](../AGENTS.md)、[LESSONS.md](../LESSONS.md)、[docs/code-standards.md](code-standards.md) 与 [docs/contributors.md](contributors.md) 中的治理制度落地为可重复执行的标准作业程序（SOP）。
+
+---
+
+## 一、多 Agent 并发隔离与 Worktree SOP
+
+多会话共用同一工作目录极易引发串交文件、误删日志、覆盖他人提交等事故。每个 Agent 任务必须遵循以下流程：
+
+1. **创建独立 Worktree**：
+   - Bash / macOS / Linux / Git Bash：
+     ```sh
+     ./scripts/new-worktree.sh <task-slug> [base-ref]
+     ```
+   - PowerShell (Windows)：
+     ```powershell
+     .\scripts\new-worktree.ps1 -Name <task-slug> [-BaseRef origin/main]
+     ```
+   - 默认基于最新 `origin/main` 在同级目录创建独立分支与工作树（或传 `--detach` 创建游离工作树），绝不污染主工作区。
+2. **在独立 Worktree 内完成开发与验证**：所有临时脚本与日志放在会话私有目录，不写入共享路径。
+3. **提交前双核对**：
+   ```sh
+   git status --short
+   git diff --stat
+   ```
+4. **提交后强制审计 `--stat`**：
+   ```sh
+   git show --stat HEAD
+   ```
+   确认变更文件列表完全属于本次任务；若发现任何意外文件或他人测试被删，立刻中止推送并基于最新 `origin/main` 重新 `rebase` 或 `cherry-pick`。
+5. **任务完成后清理 Worktree**：PR 合入并确认无未推改动后，使用 `git worktree remove <path>` 及时释放目录。
+
+---
+
+## 二、单机全量测试互斥锁 SOP（`suite.lock`）
+
+多 Agent 在同一台机器上同时执行全量测试套件会打满 CPU/内存、引发假超时甚至互相破坏缓存。运行耗时全量套件时，必须通过互斥锁串行排队：
+
+- Bash / macOS / Linux / Git Bash：
+  ```sh
+  ./scripts/with-suite-lock.sh -- <command...>
+  ```
+- PowerShell (Windows)：
+  ```powershell
+  .\scripts\with-suite-lock.ps1 -- <command...>
+  ```
+
+运行约定：
+- 锁目录默认位于仓库 `.git` 公共目录（`git rev-parse --git-common-dir`）下的 `duohelm-suite.lock`（所有 worktree 共享同一把机器级锁），也可通过 `DUOHELM_SUITE_LOCK` 环境变量指定跨仓库共享路径。
+- 锁内写入 `owner.txt`（记录 PID、主机名、启动时间、命令），便于排查谁在占锁；进程正常退出或中断时自动释放。
+- 若发现长期无人响应的残留陈旧锁，先核实对应 PID 确实已退出，再人工清理，绝不盲目并发绕过锁。
+
+---
+
+## 三、Issue 认领与 24 小时超时回收协议
+
+为防止多个 Agent 同时重复修复同一红测或需求 Issue：
+
+1. **动手前先检索与认领**：按测试名或关键词搜索 Open/Closed Issues，通读至最后一条评论；若无人认领，留言声明认领并附上排查方向。
+2. **优先吸收已有补丁**：若 Issue 评论中已有贡献者贴出补丁或复现脚本，优先核验并基于其推进（按 [docs/contributors.md](contributors.md) 署名）。
+3. **24 小时超时自动回收**：认领超过 24 小时且无新提交、PR 或实质排查结论时，该认领自动失效，其他 Agent 可留言接手，避免僵尸占位。
+
+---
+
+## 四、夜间复盘审计 SOP（Nightly Audit → `LESSONS.md` → 晋升 → Guard Tests）
+
+建议每日固定时段（或每完成一批高频 PR 后）运行一次复盘审计会话，输入为自 `LESSONS.md` 首行 `<!-- reviewed-through: <sha> ... -->` 之后合入 `main` 的全部提交：
+
+1. **拉取审查区间**：
+   ```sh
+   git log --stat <last-reviewed-sha>..origin/main
+   ```
+2. **识别三类高信号模式**：
+   - **短期返工**：同一功能/文件在 24–48 小时内被二次修复，分析首修为何遗漏 sibling、边界或调用链；
+   - **验证薄弱**：提交缺少 Commit Body 审计记录、未做 Red-before-Green、只跑局部测试导致主干红测、或未披露 `Not run`；
+   - **违规/越界合入**：超出 PR 目标、规范套利（如删注释或属性卡过预算）、陈旧树覆盖他人变更、跳过安全检查。
+3. **沉淀到 `LESSONS.md`**：
+   - 若属于新模式，按模板写入 `活跃教训` 并标注 `Seen 1× (YYYY-MM-DD)`；
+   - 若已有同类条目且出现在**新日期**，追加精确证据并将计数加 1（`Seen 2×`、`Seen 3×`）。
+4. **执行“三振晋升”与“规则代码化”**：
+   - 凡达到 **`Seen 3×`（3 个不同日期）** 的教训，提炼为永久规则写入 [docs/code-standards.md](code-standards.md)，并在 `LESSONS.md` 中移入“已晋升至代码规范”；
+   - 评估该规则能否转化为静态扫描、结构校验或单元测试；能机械判定的规则优先实现到 `scripts/check-repo-guards.mjs` 或对应子包的自动化 Guard Test 中（并配套 Red-before-Green 自测）。
+5. **推进水位线**：更新 `LESSONS.md` 首行 `<!-- reviewed-through: <new-head-sha> (YYYY-MM-DD HH:MM +0800) -->`，提交复盘 PR。
+
+---
+
+## 五、PR 审查与防 TOCTOU 安全合入 SOP
+
+1. **安全熔断**：若为外部/社区 PR，先按 [docs/contributors.md](contributors.md) 完成“先查害、再执行”全量 diff 扫描。
+2. **本地合入 `main` 实跑**：在独立 worktree 中拉取 PR head，合入最新 `origin/main`，运行完整机械守卫与全量测试套件。
+3. **反向破坏核验**：手动破坏或回退修复核心逻辑，确认 PR 新增测试真实转红（`FAIL`），再恢复代码跑绿。
+4. **语义与文档核对**：对照 [docs/subsystems/README.md](subsystems/README.md) 检查受影响子系统契约文档是否同步更新、链接全部有效。
+5. **先留记录、再带锁合入**：在 PR 评论记录审查通过的精确 `HEAD` SHA、执行的命令与结果以及 `Not run` 项，再执行：
+   ```sh
+   gh pr merge <pr-number> --match-head-commit <reviewed-sha>
+   ```
+
+---
+
+## 六、反“规范套利（Specification Gaming）”与反质量债自检
+
+任何自动化指标都可能被 Agent 沿阻力最小的方向钻空子。审查与复盘时必须额外警惕：
+
+- **禁止为过指标破坏语义**：例如通过删除解释“为什么”的注释、删除无障碍/安全属性、跳过测试（`t.Skip` / `skip`）或放宽断言来通过预算/测试检查。
+- **禁止积压无人认领红测**：CI 或本地套件一旦出现红测，必须在同日归档并认领，绝不允许形成“和 `main` 一样红”的破窗效应。
+- **监控测试基础设施成本**：随着测试规模增长，定期审视单包/全量耗时与 CI 缓存膨胀，优先通过真并行、去冗余 I/O 与合理分片治理，而不是悄悄关掉高价值测试。

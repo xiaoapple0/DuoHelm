@@ -1,0 +1,34 @@
+name: Bug Report
+description: 报告功能缺陷、异常行为或 CI/测试红测
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先搜索是否已有相同测试名或症状的 Issue，并读完最后一条评论。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 现象与期望行为
+      description: 描述在什么触发条件下看到了什么实际结果，以及期望结果是什么。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 最小复现步骤 / 原始报文或日志
+      description: 请尽量贴出原始命令、配置片段或错误输出（不要改写关键报错文本）。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境（OS / 版本 / Commit SHA）
+      placeholder: 例如 Windows 11 / Node v26 / main@054667b
+    validations:
+      required: true
+  - type: textarea
+    id: claim
+    attributes:
+      label: 关联子系统与认领说明（可选）
+      description: 若你或某个 Agent 准备认领修复，请注明排查方向（超过 24 小时无实质进展将自动释放认领）。

@@ -1,0 +1,65 @@
+# Agent 自动化开发与守卫体系（Agent Workflow & Repository Guards）
+
+本参考文档描述 DuoHelm 的 Agent 自动化开发治理框架、四级记忆演进闭环与仓库级机械守卫子系统的当前实现契约。
+
+## 职责与边界
+
+- **负责**：
+  - 为所有 Coding Agent 提供统一的上下文入口与强制行为边界；
+  - 维护“夜间复盘审计 → 教训沉淀 → 规范晋升 → 机械守卫”的自适应工程演进闭环；
+  - 提供社区 PR 静态危害熔断规则与人类在环（Human-on-the-loop）声誉治理框架；
+  - 通过零依赖自动化守卫脚本与 CI 工作流，把关键治理不变量固化为必过检查；
+  - 提供多 Agent 并发所需的本地 Worktree 隔离与全量测试互斥锁辅助脚本。
+- **不负责**：
+  - 具体业务代码的技术栈构建、语言级测试框架与部署流水线（随后续子系统引入时按 [代码与验证规范](../code-standards.md) 扩展）；
+  - 自动拉黑贡献者或绕过人类 Maintainer 执行高风险权限操作。
+
+## 单一真相源（Source of Truth）
+
+| 领域 | 真相源路径 |
+| --- | --- |
+| Agent 统一上下文注入入口 | [CLAUDE.md](../../CLAUDE.md) |
+| Agent 路由索引与核心硬纪律 | [AGENTS.md](../../AGENTS.md) |
+| 夜间复盘教训库与晋升台账 | [LESSONS.md](../../LESSONS.md) |
+| 代码、测试、提交与合入规范 | [docs/code-standards.md](../code-standards.md) |
+| 子系统架构契约总索引 | [docs/subsystems/README.md](README.md) |
+| 社区 PR 安全熔断与贡献者治理 | [docs/contributors.md](../contributors.md) |
+| Agent 运维与并发协作 SOP | [docs/agent-operations.md](../agent-operations.md) |
+| 仓库级机械守卫实现与自测 | [scripts/check-repo-guards.mjs](../../scripts/check-repo-guards.mjs)、[scripts/check-repo-guards.test.mjs](../../scripts/check-repo-guards.test.mjs) |
+| 多 Agent Worktree 与测试锁脚本 | [scripts/new-worktree.sh](../../scripts/new-worktree.sh)、[scripts/new-worktree.ps1](../../scripts/new-worktree.ps1)、[scripts/with-suite-lock.sh](../../scripts/with-suite-lock.sh)、[scripts/with-suite-lock.ps1](../../scripts/with-suite-lock.ps1) |
+| GitHub 协作模板与守卫 CI | [.github/pull_request_template.md](../../.github/pull_request_template.md)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+
+## 主运行时路径
+
+1. **Agent 会话启动路径**：Coding Agent 加载 `CLAUDE.md` → 注入 `AGENTS.md` 与 `LESSONS.md` → 按任务定位 `docs/subsystems/` 与 `docs/code-standards.md`。
+2. **本地隔离开发路径**：执行 `scripts/new-worktree.sh` / `.ps1` 创建独立 worktree → 完成实现与手破复现测试 → 必要时通过 `scripts/with-suite-lock.sh` / `.ps1` 串行运行全量测试 → 执行 `node scripts/check-repo-guards.mjs` 与 `node --test scripts/check-repo-guards.test.mjs` → 核对 `git show --stat HEAD` 并写入含验证账本的 commit body。
+3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 运行 `check-repo-guards.mjs` 与其自测套件。`main` 分支采用 `cancel-in-progress: false`，确保主干持续产出完整绿构建。
+
+## 状态转换（规则演进生命周期）
+
+```text
+返工/缺陷发现（Nightly Audit / PR 审查）
+  -> 记录到 LESSONS.md（活跃教训，Seen 1×）
+  -> 在 3 个不同日期再次出现（Seen 3×）
+  -> 晋升写入 docs/code-standards.md（移入 LESSONS.md 已晋升区）
+  -> 若规则仍易被漏掉且可机械判定
+  -> 固化为 scripts/check-repo-guards.mjs 或语言级 Guard Test（移入已固化区）
+```
+
+## 重要约束
+
+- **零外部依赖**：仓库级守卫脚本仅使用 Node.js 内置模块（`node:fs`、`node:path`、`node:test`、`node:assert`），避免引入脆弱的前端/脚本依赖链。
+- **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线或 `main` 分支误配 `cancel-in-progress: true` 时，必须输出明确错误路径并以非零状态码退出。
+- **沙箱与并发安全**：守卫自测在操作系统临时目录创建隔离夹具并清理，不修改工作区文件、不访问网络。`with-suite-lock` 使用原子锁目录记录持有者 PID/主机/命令，并在退出时清理；遇到陈旧锁时拒绝静默覆盖，需显式确认或清理。
+
+## 失败与兼容行为
+
+- 当某文档链接指向不存在的相对路径时，`check-repo-guards.mjs` 报告具体文件、行号与目标路径并失败退出；外部 `http(s)://` 链接不在离线守卫中发起网络请求（遵循测试零外网规则）。
+- 当 `docs/subsystems/` 新增 `.md` 文件却未写入 `docs/subsystems/README.md` 表格时，守卫直接失败并指出漏登记的文件名。
+
+## 验证命令
+
+```sh
+node scripts/check-repo-guards.mjs
+node --test scripts/check-repo-guards.test.mjs
+```
