@@ -69,8 +69,34 @@ const SHELLS = [
 
 function makeTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(t, () => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/**
+ * 每个测试一个清理栈，后注册的先执行，单步出错不影响其余步骤。
+ * 直接用多个 t.after 不行：断言失败时，先注册的“删临时目录”会因锁文件仍被套件独占而抛错，
+ * 后面“放行套件”的清理就不再执行，持锁进程一直不退出，整个测试进程挂到 CI 超时。
+ */
+const cleanupStacks = new WeakMap();
+function defer(t, fn) {
+  let stack = cleanupStacks.get(t);
+  if (!stack) {
+    stack = [];
+    cleanupStacks.set(t, stack);
+    t.after(async () => {
+      const errors = [];
+      while (stack.length) {
+        try {
+          await stack.pop()();
+        } catch (err) {
+          errors.push(err);
+        }
+      }
+      if (errors.length) throw errors[0];
+    });
+  }
+  stack.push(fn);
 }
 
 function scriptEnv(extra) {
@@ -145,17 +171,26 @@ async function startHolder(t, shell, lockFile) {
     detached: !IS_WINDOWS,
   });
   const wrapperExit = new Promise((resolve) => wrapper.on('exit', (code) => resolve(code)));
-  await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').length > 0, 30_000, 'the suite to start inside the lock');
-  const suitePid = Number(fs.readFileSync(pidFile, 'utf8'));
+  let suitePid = null;
   const release = async () => {
     fs.writeFileSync(releaseFile, '');
-    await waitFor(() => !isAlive(suitePid), 15_000, 'the suite to exit').catch(() => process.kill(suitePid, 'SIGKILL'));
+    if (suitePid === null) return;
+    await waitFor(() => !isAlive(suitePid), 15_000, 'the suite to exit').catch(() => {
+      try {
+        process.kill(suitePid, 'SIGKILL');
+      } catch {
+        // 已退出
+      }
+    });
   };
-  t.after(async () => {
+  // 先登记清理再等待：套件没能启动时也要结束包装脚本，否则它会一直挂着
+  defer(t, () => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(t, async () => {
     await release();
     if (wrapper.exitCode === null && wrapper.signalCode === null) killTree(wrapper);
-    fs.rmSync(dir, { recursive: true, force: true });
   });
+  await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').length > 0, 30_000, 'the suite to start inside the lock');
+  suitePid = Number(fs.readFileSync(pidFile, 'utf8'));
   return { wrapper, wrapperExit, suitePid, release };
 }
 
