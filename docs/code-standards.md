@@ -31,7 +31,7 @@
 | **测试使用真实输入夹具** | 夹具尽量还原真实请求、真实序列化输出与真实磁盘文件形态，覆盖缺失字段、空值、截断报文与默认值。 |
 | **测试断言行为，而非内部实现** | 验证调用方或用户真正依赖的契约；非字节级要求下，纯内部重构或格式调整不应导致测试大面积脆弱失败。 |
 | **主干上的红测是立刻要修的 Bug** | 严禁以 `fails the same on origin/main`、`fails under the full run, passes alone`、`under load` 作为放行理由。遇到主干红测，先排查根因修复或在独立提交/Issue 中明确根因，严禁在红测之上盲目堆叠提交。怀疑抖动前须多次重复（含竞态检测）实证。 |
-| **处理红测前通读其 Issue 至最后一条评论** | 提交新 Issue、评论或绕过红测前，先按测试名检索已有 Issue 并读完所有评论。只留一句 “seen again” 不算处理：要么认领修复，要么写明当前负责人；若 Issue 中已有他人补丁，优先评审并吸收，不要重复造轮子。 |
+| **处理红测前通读其 Issue 至最后一条评论**（启用条件：仓库使用 GitHub Issues 跟踪红测） | 提交新 Issue、评论或绕过红测前，先按测试名检索已有 Issue 并读完所有评论。只留一句 “seen again” 不算处理：要么认领修复，要么写明当前负责人；若 Issue 中已有他人补丁，优先评审并吸收，不要重复造轮子。 |
 | **检查“某值已消失”时必须避开占位符与随机串** | 做“输出不包含敏感词/旧值”断言时，先剔除占位符/替身文本，或使用不可能被端口、ID、时间戳、哈希、随机名拼出的特征值，防止偶发假红。 |
 | **测试彻底隔离宿主机环境（零污染沙箱）** | 所有测试运行在独立临时目录（重定向 `HOME`、`USERPROFILE`、`XDG_*`、`APPDATA`、`LOCALAPPDATA` 等），清理外部代理与第三方工具环境变量，必要时在 `PATH` 前置失败替身（Stand-ins），绝不读取或改写开发者本机真实配置与钥匙串。 |
 | **测试启动的一切资源必须在测试结束前退出** | 假进程、后台任务、定时器、文件监听或异步刷新必须在测试返回前停止并等待回收，避免写入下一个测试的目录、触发清理报错或成为长期僵尸进程。 |
@@ -53,7 +53,7 @@
    - 在 shell 管道命令链中必须启用 `set -o pipefail`（或 PowerShell `$ErrorActionPreference = 'Stop'` + 检查 `$LASTEXITCODE`），防止 `test | tail && git push` 吞掉失败退出码。
 4. **跨平台与 UI 变更验证（如适用）**：
    - 涉及平台相关路径、进程或系统调用时，必须在对应目标平台或明确标注的环境中实测；仅交叉编译通过不等于测试通过。
-   - 涉及前端/UI 变更时，需覆盖核心视口宽度、多语言/暗色主题（若项目启用）与关键交互断言；改动文案或共享选择器时，全仓检索相关测试并全量验证。
+   - 涉及前端/UI 变更时（启用条件：仓库引入前端/UI 代码），需覆盖核心视口宽度、多语言/暗色主题（各自在项目启用后才适用）与关键交互断言；改动文案或共享选择器时，全仓检索相关测试并全量验证。
 5. **真实环境核验与诚实披露**：涉及外部接口、协议、配置格式或真实运行态的变更，尽可能在沙箱环境中用真实样例核验；无法实测的部分必须明确写入 `Not tried` / `Not covered`，且**不得在未经真实核验的假设上继续叠加功能或对外宣称已支持**。
 
 ### PR 合入硬门槛
@@ -62,14 +62,17 @@
 - 先在 PR 评论中写明**审查的提交 SHA（reviewed head）以及实跑命令与结果**，再执行合入，严禁留下无验证记录的合并。
 - 合入时必须强制携带防 TOCTOU 校验锁：
   ```sh
-  gh pr merge <pr-number> --match-head-commit <reviewed-sha>
+  gh pr merge <pr-number> --rebase --match-head-commit <reviewed-sha>   # 或 --merge
   ```
   如果在审查期间作者推送了新提交，该命令会自动中止合入，必须针对新 SHA 重新审查并重新记录。
+- **合入方式保留审计账本**：使用 `--rebase` 或 `--merge`，让 PR 中每个提交（及其 body）原样进入 `main`。CI 的提交信息守卫只检查 PR 内的提交，不检查 squash 生成的新提交与直接推送到 `main` 的提交；确需 squash 时，squash 提交的 subject 仍须为 `<area>: ...`，body 必须完整保留各提交的账本与 `Not run` 披露，合入后可用 `node scripts/check-commit-messages.mjs <merged-sha>~1..<merged-sha>` 自查。
 - Draft PR 在转为 Ready for review 前不可合入。
 
 ### 发布门槛（Release Gate）
 
-当项目进入版本发布阶段时，一次有效发布必须同时满足：
+**启用条件**：项目开始对外发布带版本号的产物（tag / release / 包）。此前 Agent 可跳过本节。
+
+一次有效发布必须同时满足：
 
 - 目标提交（或包含它的更新提交）在 `main` 上有**完整跑绿**的 CI 记录（被后续 push 取消的 CI 不算通过）；
 - 标签 `vX.Y.Z` 位于 `origin/main` 历史中，且打 tag 前先 `git fetch --tags` 检查版本号未被并发占用；
@@ -114,7 +117,7 @@
 - **会话私有 Worktree**：checkout、worktree 和临时日志目录归创建它的会话独占。每个任务使用独立 worktree（`git worktree add` 或 `scripts/new-worktree.*`），**绝不在其他会话的目录中 checkout、commit 或 clean**。
 - **提交后必查 `--stat`**：每次 commit 后立刻运行 `git show --stat HEAD`，确认变更文件列表与本次目标完全一致，没有混入无关或他人文件。
 - **严禁陈旧树覆盖他人提交**：每个提交的树必须是 `origin/main` 加上本次自身改动。如果 `--stat` 出现本次无意修改的文件或意外删掉他人的测试文件，立刻停止并基于最新 `origin/main` 重新 rebase/cherry-pick，严禁直接从旧 checkout 拷贝文件覆盖提交。
-- **Issue 认领与超时回收**：处理红测或任务 Issue 前先在评论认领，防止多 Agent 重复撞车；认领后超过 **24 小时**无提交或实质进展即自动视为放弃，其他 Agent 可接手。
+- **Issue 认领与超时回收**（启用条件同 [Agent 运维操作手册](agent-operations.md) 第三节）：处理红测或任务 Issue 前先在评论认领，防止多 Agent 重复撞车；认领后超过 **24 小时**无提交或实质进展即自动视为放弃，其他 Agent 可接手。
 
 ---
 
@@ -123,7 +126,7 @@
 遵循“**规则反复被遗漏就下沉为自动检查**”的原则：
 
 1. **仓库级通用守卫**（当前已启用）：由 [scripts/check-repo-guards.mjs](../scripts/check-repo-guards.mjs) 统一检查治理文档完整性、`CLAUDE.md` 注入、`LESSONS.md` 审计水位线、Markdown 断链、子系统索引一致性及主干 CI 并发策略；[scripts/check-commit-messages.mjs](../scripts/check-commit-messages.mjs) 在 PR CI 中检查本 PR 每个非合并提交的 `<area>: ` subject 与 `Not run` / `Not tried` / `Not covered` 披露行（也可作为本地 `commit-msg` 钩子：`--message-file <path>`）。
-2. **未来语言栈接入约定**：当 DuoHelm 确定后端/前端/CLI 技术栈后，应在引入第一批业务代码的同时建立：
+2. **未来语言栈接入约定**（启用条件：引入第一批业务代码）：当 DuoHelm 确定后端/前端/CLI 技术栈后，应在引入第一批业务代码的同时建立：
    - 统一零污染测试沙箱入口（重定向 HOME/配置目录、禁止非 loopback 外网访问、清理环境变量与提供外部 CLI 假替身）；
    - 针对高频架构约束的静态/动态 Guard Tests（如禁止绕过统一进程封装、路由与 CLI 登记一致性、资源预算校验）；
    - 孪生守卫（Twin Guards）：若跨包约束经常因局部测试漏跑而在主干爆红，将该检查同步挂入改动源包必跑的测试入口。

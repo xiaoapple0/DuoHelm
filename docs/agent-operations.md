@@ -57,6 +57,8 @@
 
 ## 三、Issue 认领与 24 小时超时回收协议
 
+> **启用条件**：仓库使用 GitHub Issues 跟踪红测或任务，且有两个及以上 Agent 会话并行领取任务。此前 Agent 可跳过本节。
+
 为防止多个 Agent 同时重复修复同一红测或需求 Issue：
 
 1. **动手前先检索与认领**：按测试名或关键词搜索 Open/Closed Issues，通读至最后一条评论；若无人认领，留言声明认领并附上排查方向。
@@ -95,8 +97,9 @@
 4. **语义与文档核对**：对照 [docs/subsystems/README.md](subsystems/README.md) 检查受影响子系统契约文档是否同步更新、链接全部有效。
 5. **先留记录、再带锁合入**：在 PR 评论记录审查通过的精确 `HEAD` SHA、执行的命令与结果以及 `Not run` 项，再执行：
    ```sh
-   gh pr merge <pr-number> --match-head-commit <reviewed-sha>
+   gh pr merge <pr-number> --rebase --match-head-commit <reviewed-sha>   # 或 --merge
    ```
+   合入方式使用 rebase 或 merge commit，以便每个提交的审计账本 body 原样进入 `main`；规则与 squash 例外见 [docs/code-standards.md](code-standards.md) “PR 合入硬门槛”。
 
 ---
 
