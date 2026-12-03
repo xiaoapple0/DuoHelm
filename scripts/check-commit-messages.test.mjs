@@ -6,6 +6,10 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { checkCommitMessage, checkCommitRange } from './check-commit-messages.mjs';
+import { isolateProcessEnv } from './test-support.mjs';
+
+// checkCommitRange 在进程内直接 spawn git，继承 process.env：先换成隔离环境（见 test-support.mjs）
+isolateProcessEnv();
 
 const GOOD = [
   'guards: workflow guard now catches "on: push"',
