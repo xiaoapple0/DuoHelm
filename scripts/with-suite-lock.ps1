@@ -35,18 +35,41 @@ if ($cmdArgs.Count -eq 0) {
     exit 2
 }
 
+# 仓库外（或未安装 git）时返回 $null。git 写 stderr 时，'Stop' 偏好下 2>$null 也会抛
+# NativeCommandError，所以这里临时改为 'Continue'。
+function Get-GitCommonDir {
+    $savedPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        foreach ($gitArgs in @(
+                @('rev-parse', '--path-format=absolute', '--git-common-dir'),
+                @('rev-parse', '--git-common-dir'))) {
+            $out = @(& git @gitArgs 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0 -and "$($out[0])".Trim()) {
+                return "$($out[0])".Trim()
+            }
+        }
+    } catch {
+        # 未安装 git：按仓库外处理
+    } finally {
+        $ErrorActionPreference = $savedPreference
+    }
+    return $null
+}
+
 if ($env:DUOHELM_SUITE_LOCK) {
     $lockDir = $env:DUOHELM_SUITE_LOCK
 } else {
-    $commonDir = (git rev-parse --path-format=absolute --git-common-dir 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $commonDir) {
-        $commonDir = (git rev-parse --git-common-dir 2>$null)
-    }
-    if ($LASTEXITCODE -eq 0 -and $commonDir) {
-        $lockDir = Join-Path $commonDir.Trim() 'duohelm-suite.lock'
+    $commonDir = Get-GitCommonDir
+    if ($commonDir) {
+        $lockDir = Join-Path $commonDir 'duohelm-suite.lock'
     } else {
         $lockDir = Join-Path (Get-Location).Path 'duohelm-suite.lock'
     }
+}
+# 相对路径按 PowerShell 当前位置解析（.NET 的当前目录不一定与之相同）
+if (-not [System.IO.Path]::IsPathRooted($lockDir)) {
+    $lockDir = Join-Path (Get-Location).Path $lockDir
 }
 $lockDir = [System.IO.Path]::GetFullPath($lockDir)
 
