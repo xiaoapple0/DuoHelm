@@ -21,9 +21,10 @@
 
 ## 本地必跑守卫检查
 
-在提交或推送前，至少运行仓库级机械守卫及其自测（随项目技术栈扩展，需一并运行对应语言的全量测试与静态检查）：
+在提交或推送前，至少运行仓库级机械守卫、全部守卫与助手脚本测试，并检查本分支提交信息（随项目技术栈扩展，需一并运行对应语言的全量测试与静态检查）：
 
 ```sh
 node scripts/check-repo-guards.mjs
-node --test scripts/check-repo-guards.test.mjs
+node --test "scripts/*.test.mjs"
+node scripts/check-commit-messages.mjs origin/main..HEAD
 ```

@@ -26,14 +26,16 @@
 | 社区 PR 安全熔断与贡献者治理 | [docs/contributors.md](../contributors.md) |
 | Agent 运维与并发协作 SOP | [docs/agent-operations.md](../agent-operations.md) |
 | 仓库级机械守卫实现与自测 | [scripts/check-repo-guards.mjs](../../scripts/check-repo-guards.mjs)、[scripts/check-repo-guards.test.mjs](../../scripts/check-repo-guards.test.mjs) |
+| 提交信息审计账本守卫 | [scripts/check-commit-messages.mjs](../../scripts/check-commit-messages.mjs)、[scripts/check-commit-messages.test.mjs](../../scripts/check-commit-messages.test.mjs) |
+| 助手脚本行为测试 | [scripts/helper-scripts.test.mjs](../../scripts/helper-scripts.test.mjs) |
 | 多 Agent Worktree 与测试锁脚本 | [scripts/new-worktree.sh](../../scripts/new-worktree.sh)、[scripts/new-worktree.ps1](../../scripts/new-worktree.ps1)、[scripts/with-suite-lock.sh](../../scripts/with-suite-lock.sh)、[scripts/with-suite-lock.ps1](../../scripts/with-suite-lock.ps1) |
 | GitHub 协作模板与守卫 CI | [.github/pull_request_template.md](../../.github/pull_request_template.md)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
 
 ## 主运行时路径
 
 1. **Agent 会话启动路径**：Coding Agent 加载 `CLAUDE.md` → 注入 `AGENTS.md` 与 `LESSONS.md` → 按任务定位 `docs/subsystems/` 与 `docs/code-standards.md`。
-2. **本地隔离开发路径**：执行 `scripts/new-worktree.sh` / `.ps1` 创建独立 worktree → 完成实现与手破复现测试 → 必要时通过 `scripts/with-suite-lock.sh` / `.ps1` 串行运行全量测试 → 执行 `node scripts/check-repo-guards.mjs` 与 `node --test scripts/check-repo-guards.test.mjs` → 核对 `git show --stat HEAD` 并写入含验证账本的 commit body。
-3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 运行 `check-repo-guards.mjs` 与其自测套件。`main` 分支采用 `cancel-in-progress: false`，确保主干持续产出完整绿构建。
+2. **本地隔离开发路径**：执行 `scripts/new-worktree.sh` / `.ps1` 创建独立 worktree → 完成实现与手破复现测试 → 必要时通过 `scripts/with-suite-lock.sh` / `.ps1` 串行运行全量测试 → 执行 `node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"` 与 `node scripts/check-commit-messages.mjs origin/main..HEAD` → 核对 `git show --stat HEAD` 并写入含验证账本的 commit body。
+3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 在 ubuntu-latest 与 windows-latest 上运行 `check-repo-guards.mjs`、全部 `scripts/*.test.mjs`（含 bash / PowerShell 助手脚本行为测试）与 `bash -n`；PR 另运行 `check-commit-messages.mjs <base>..<head>`，只检查本 PR 引入的提交。并发组表达式使 `main` 上 `cancel-in-progress` 求值为 false，确保主干持续产出完整绿构建。
 
 ## 状态转换（规则演进生命周期）
 
@@ -49,7 +51,7 @@
 ## 重要约束
 
 - **零外部依赖**：仓库级守卫脚本仅使用 Node.js 内置模块（`node:fs`、`node:path`、`node:test`、`node:assert`），避免引入脆弱的前端/脚本依赖链。
-- **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线或 `main` 分支误配 `cancel-in-progress: true` 时，必须输出明确错误路径并以非零状态码退出。
+- **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线、`main` 分支误配 `cancel-in-progress`，或 PR 中提交信息缺少 `<area>: ` subject / `Not run` 披露时，必须输出明确错误路径并以非零状态码退出。
 - **沙箱与并发安全**：守卫自测在操作系统临时目录创建隔离夹具并清理，不修改工作区文件、不访问网络。`with-suite-lock` 使用原子锁目录记录持有者 PID/主机/命令，并在退出时清理；遇到陈旧锁时拒绝静默覆盖，需显式确认或清理。
 
 ## 失败与兼容行为
@@ -61,5 +63,6 @@
 
 ```sh
 node scripts/check-repo-guards.mjs
-node --test scripts/check-repo-guards.test.mjs
+node --test "scripts/*.test.mjs"
+node scripts/check-commit-messages.mjs origin/main..HEAD
 ```

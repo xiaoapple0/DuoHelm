@@ -17,5 +17,6 @@
 
 ```sh
 node scripts/check-repo-guards.mjs
-node --test scripts/check-repo-guards.test.mjs
+node --test "scripts/*.test.mjs"
+node scripts/check-commit-messages.mjs origin/main..HEAD
 ```

@@ -52,11 +52,12 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 
 ## 已固化为机械守卫（Promoted to Guard Tests）
 
-以下规则已由 [scripts/check-repo-guards.mjs](scripts/check-repo-guards.mjs) 机械强制执行（CI 与本地必跑）：
+以下规则已由 [scripts/check-repo-guards.mjs](scripts/check-repo-guards.mjs) 与 [scripts/check-commit-messages.mjs](scripts/check-commit-messages.mjs) 机械强制执行（CI 与本地必跑）：
 
 - 必需治理文档（`CLAUDE.md`、`AGENTS.md`、`LESSONS.md`、`docs/code-standards.md`、`docs/subsystems/README.md`、`docs/contributors.md`、`docs/agent-operations.md`、`.github/pull_request_template.md`）不得缺失；
 - `CLAUDE.md` 必须同时注入 `@AGENTS.md` 与 `@LESSONS.md`；
 - `LESSONS.md` 必须维护有效的 `<!-- reviewed-through: ... -->` 审计水位线标记；
 - 治理与设计文档中的相对 Markdown 链接不得断链；
 - `docs/subsystems/` 下的每份子系统设计文档必须在 `docs/subsystems/README.md` 登记索引；
-- CI 工作流对 `main` 分支不得配置无条件 `cancel-in-progress: true`，确保主干能产出完整绿构建作为发布锚点。
+- 会在 push 到 `main` 时运行的 CI 工作流，`cancel-in-progress` 只能是 `false` 或引用 ref / 事件类型的条件表达式，确保主干能产出完整绿构建作为发布锚点；
+- PR 中每个非合并提交的 subject 必须是 `<area>: <行为变化>`，body 必须包含 `Not run` / `Not tried` / `Not covered` 披露行。

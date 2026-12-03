@@ -45,3 +45,23 @@ jobs:
       - name: Check shell script syntax
         run: bash -n scripts/*.sh
 
+  commit-messages:
+    name: Commit message ledger
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # 只检查本 PR 引入的提交；main 上早于本规范的历史提交不追溯
+      - name: Check commit messages in this PR
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/check-commit-messages.mjs "$BASE_SHA..$HEAD_SHA"
