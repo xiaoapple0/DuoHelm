@@ -371,12 +371,200 @@ export function workflowRunsOnMainPush(text) {
   return pushFiltersReachMain(directKeys(push.children));
 }
 
-/** cancel-in-progress 只允许 false，或引用 ref / 事件类型的条件表达式。 */
+/**
+ * 推送到 main 时 GitHub 表达式可见的上下文。表达式引用这里以外的任何值都无法静态判断，
+ * 守卫按不安全处理（fail closed）。
+ */
+const MAIN_PUSH_CONTEXT = new Map([
+  ['github.ref', 'refs/heads/main'],
+  ['github.ref_name', 'main'],
+  ['github.ref_type', 'branch'],
+  ['github.event_name', 'push'],
+  ['github.head_ref', ''],
+  ['github.base_ref', ''],
+]);
+
+class UnsupportedExpression extends Error {}
+
+function tokenizeExpression(src) {
+  const tokens = [];
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+    } else if (ch === "'") {
+      let value = '';
+      i += 1;
+      for (;;) {
+        if (i >= src.length) throw new UnsupportedExpression('unterminated string');
+        if (src[i] === "'") {
+          if (src[i + 1] === "'") {
+            value += "'";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        value += src[i];
+        i += 1;
+      }
+      tokens.push({ type: 'str', value });
+    } else if (/[0-9]/.test(ch) || (ch === '-' && /[0-9]/.test(src[i + 1] ?? ''))) {
+      const m = src.slice(i).match(/^-?(0x[0-9a-f]+|[0-9]+(\.[0-9]+)?(e[+-]?[0-9]+)?)/i);
+      tokens.push({ type: 'num', value: Number(m[0]) });
+      i += m[0].length;
+    } else if (/[A-Za-z_]/.test(ch)) {
+      const m = src.slice(i).match(/^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*/);
+      tokens.push({ type: 'ident', value: m[0] });
+      i += m[0].length;
+    } else {
+      const op = ['==', '!=', '&&', '||', '!', '(', ')', ','].find((o) => src.startsWith(o, i));
+      if (!op) throw new UnsupportedExpression(`unsupported token "${ch}"`);
+      tokens.push({ type: 'op', value: op });
+      i += op.length;
+    }
+  }
+  return tokens;
+}
+
+function toNumber(value) {
+  if (value === null) return 0;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'number') return value;
+  if (value.trim() === '') return 0;
+  const n = Number(value.trim());
+  return Number.isNaN(n) ? NaN : n;
+}
+
+/** GitHub 表达式的 == 语义：同类型直接比较（字符串忽略大小写），不同类型先转成数字。 */
+function looseEquals(a, b) {
+  if (typeof a === 'string' && typeof b === 'string') return a.toLowerCase() === b.toLowerCase();
+  if (typeof a === typeof b && a !== null && b !== null) return a === b;
+  if (a === null && b === null) return true;
+  return toNumber(a) === toNumber(b);
+}
+
+function toStr(value) {
+  if (value === null) return '';
+  return String(value);
+}
+
+function isTruthy(value) {
+  return !(value === false || value === null || value === '' || value === 0 || Number.isNaN(value));
+}
+
+const EXPRESSION_FUNCTIONS = {
+  startswith: (a, b) => toStr(a).toLowerCase().startsWith(toStr(b).toLowerCase()),
+  endswith: (a, b) => toStr(a).toLowerCase().endsWith(toStr(b).toLowerCase()),
+  contains: (a, b) => toStr(a).toLowerCase().includes(toStr(b).toLowerCase()),
+};
+
+/** 极简 GitHub 表达式求值器：字面量、MAIN_PUSH_CONTEXT、== != && || !、括号、startsWith/endsWith/contains。 */
+export function evaluateExpression(src, context = MAIN_PUSH_CONTEXT) {
+  const tokens = tokenizeExpression(src);
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const isOp = (value) => peek()?.type === 'op' && peek().value === value;
+  const expectOp = (value) => {
+    if (!isOp(value)) throw new UnsupportedExpression(`expected "${value}"`);
+    pos += 1;
+  };
+
+  function parseOr() {
+    let left = parseAnd();
+    while (isOp('||')) {
+      pos += 1;
+      const right = parseAnd();
+      left = isTruthy(left) ? left : right;
+    }
+    return left;
+  }
+  function parseAnd() {
+    let left = parseEquality();
+    while (isOp('&&')) {
+      pos += 1;
+      const right = parseEquality();
+      left = isTruthy(left) ? right : left;
+    }
+    return left;
+  }
+  function parseEquality() {
+    let left = parseUnary();
+    while (isOp('==') || isOp('!=')) {
+      const op = peek().value;
+      pos += 1;
+      const right = parseUnary();
+      const eq = looseEquals(left, right);
+      left = op === '==' ? eq : !eq;
+    }
+    return left;
+  }
+  function parseUnary() {
+    if (isOp('!')) {
+      pos += 1;
+      return !isTruthy(parseUnary());
+    }
+    return parsePrimary();
+  }
+  function parsePrimary() {
+    const tok = peek();
+    if (!tok) throw new UnsupportedExpression('unexpected end of expression');
+    pos += 1;
+    if (tok.type === 'str' || tok.type === 'num') return tok.value;
+    if (tok.type === 'op' && tok.value === '(') {
+      const value = parseOr();
+      expectOp(')');
+      return value;
+    }
+    if (tok.type === 'ident') {
+      const name = tok.value.toLowerCase();
+      if (isOp('(')) {
+        const fn = EXPRESSION_FUNCTIONS[name];
+        if (!fn) throw new UnsupportedExpression(`unsupported function ${tok.value}`);
+        pos += 1;
+        const args = [];
+        if (!isOp(')')) {
+          args.push(parseOr());
+          while (isOp(',')) {
+            pos += 1;
+            args.push(parseOr());
+          }
+        }
+        expectOp(')');
+        if (args.length !== fn.length) throw new UnsupportedExpression(`${tok.value} expects ${fn.length} arguments`);
+        return fn(...args);
+      }
+      if (name === 'true') return true;
+      if (name === 'false') return false;
+      if (name === 'null') return null;
+      if (context.has(name)) return context.get(name);
+      throw new UnsupportedExpression(`unknown context value ${tok.value}`);
+    }
+    throw new UnsupportedExpression(`unexpected "${tok.value}"`);
+  }
+
+  const result = parseOr();
+  if (pos !== tokens.length) throw new UnsupportedExpression(`unexpected "${peek().value}"`);
+  return result;
+}
+
+/**
+ * cancel-in-progress 只允许 false，或在“推送到 main”上下文中求值为假的表达式。
+ * 无法求值（未知上下文、不支持的语法）一律视为不安全。
+ */
 function isSafeCancelValue(raw) {
   const value = unquoteYaml(raw);
   if (value === 'false') return true;
   const expr = value.match(/^\$\{\{([\s\S]*)\}\}$/);
-  return Boolean(expr && /github\.(ref|head_ref|base_ref|ref_name|event_name)\b/.test(expr[1]));
+  if (!expr) return false;
+  try {
+    return !isTruthy(evaluateExpression(expr[1]));
+  } catch (err) {
+    if (err instanceof UnsupportedExpression) return false;
+    throw err;
+  }
 }
 
 export function checkWorkflowMainConcurrency(rootDir) {
@@ -397,7 +585,8 @@ export function checkWorkflowMainConcurrency(rootDir) {
       if (m && !isSafeCancelValue(m[1])) {
         errors.push(
           `${rel}: workflows running on push to main must not set "cancel-in-progress: ${m[1].trim()}" ` +
-            `(use false or "\${{ github.ref != 'refs/heads/main' }}")`
+            `(use false, or an expression that evaluates to false for a push to main such as ` +
+            `"\${{ github.ref != 'refs/heads/main' }}")`
         );
       }
     }
