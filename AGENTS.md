@@ -32,3 +32,5 @@ node scripts/check-repo-guards.mjs
 node --test "scripts/*.test.mjs"
 node scripts/check-commit-messages.mjs origin/main..HEAD
 ```
+
+以上命令需要 Node.js ≥ 22、Git ≥ 2.31（详见 [README.md](README.md)）。

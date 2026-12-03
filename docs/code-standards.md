@@ -48,7 +48,7 @@
 1. **手破复现证据（Red-before-Green）**：写明测试名、回退或破坏了哪处逻辑、以及失败时的真实错误输出，随后恢复代码确认转绿。
 2. **沙箱运行证明**：确认测试未触碰宿主机真实目录、钥匙串、运行中的服务或外部网络。
 3. **全量静态检查、构建与测试套件**：
-   - 运行仓库级机械守卫与脚本测试：`node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"`，并用 `node scripts/check-commit-messages.mjs origin/main..HEAD` 检查本分支提交信息。
+   - 运行仓库级机械守卫与脚本测试：`node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"`，并用 `node scripts/check-commit-messages.mjs origin/main..HEAD` 检查本分支提交信息（需要 Node.js ≥ 22、Git ≥ 2.31）。
    - 随着项目引入具体语言栈，运行对应的全量格式化检查、静态检查、跨平台构建/检查与全量测试套件——**禁止只跑自己以为改到的局部模块**，因为跨模块 Guard Tests 往往位于未直接改动的目录中。
    - 在 shell 管道命令链中必须启用 `set -o pipefail`（或 PowerShell `$ErrorActionPreference = 'Stop'` + 检查 `$LASTEXITCODE`），防止 `test | tail && git push` 吞掉失败退出码。
 4. **跨平台与 UI 变更验证（如适用）**：
@@ -102,6 +102,7 @@
 ### 提交信息格式与审计账本
 
 - **Subject**：`<area>: <用户或调用方可观察的行为变化>`，直白描述行为本身，附带关联 Issue 编号（如 `(#12)`）。
+- **回滚提交**：`git revert` 默认生成的 `Revert "..."` subject 与 `This reverts commit ...` body 不满足本格式，会被提交信息守卫拒绝。回滚时先 `git revert --no-commit <sha>`，再以 `<area>: revert <被回滚的行为>` 为 subject 提交，body 写明回滚原因、被回滚的完整 SHA 及下述审计账本。
 - **Body（强制审计账本）**：验证记录必须随代码永久保存在 Git 历史中，不得只写在对话或临时备注里。建议包含：
   1. **原因与改动摘要**：触发条件、根因、before/after 行为及排查过的 sibling 位置；
   2. **手破复现记录**：明确写出回退/破坏哪项改动导致哪个测试以何种错误 `FAIL`，以及恢复后转绿；
