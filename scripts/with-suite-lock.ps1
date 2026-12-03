@@ -1,11 +1,25 @@
 ﻿<#
 .SYNOPSIS
-机器级全量测试互斥锁（suite.lock）：确保同一台机器同一时刻只运行一套全量测试。
+仓库级全量测试互斥锁（suite.lock）：同一仓库的所有 worktree 共享一把锁，确保同一时刻只运行一套全量测试。
+
+.DESCRIPTION
+可选环境变量：
+  DUOHELM_SUITE_LOCK        自定义锁目录路径（默认 <git-common-dir>/duohelm-suite.lock）
+  DUOHELM_SUITE_LOCK_WAIT   等待秒数上限（默认 1800）
+退出码：被包装命令的退出码；用法错误 2；等锁超时 1。
+
+陈旧锁回收：只有 owner.txt 中 kind=powershell、host 与本机相同，且 pid 已不存在
+（或该 pid 已被晚于 started 启动的新进程复用）时，才把锁目录原子改名移走并重新抢锁。
+其他情况（缺 owner.txt、bash 持有、其他主机持有、进程仍在）一律等待，绝不静默覆盖。
 
 .EXAMPLE
 .\scripts\with-suite-lock.ps1 -- node --test scripts/check-repo-guards.test.mjs
 #>
 $ErrorActionPreference = 'Stop'
+
+function Write-Stderr([string]$Message) {
+    [Console]::Error.WriteLine($Message)
+}
 
 $cmdArgs = @($args)
 if ($cmdArgs.Count -gt 0 -and $cmdArgs[0] -eq '--') {
@@ -17,60 +31,146 @@ if ($cmdArgs.Count -gt 0 -and $cmdArgs[0] -eq '--') {
 }
 
 if ($cmdArgs.Count -eq 0) {
-    Write-Error 'Usage: .\scripts\with-suite-lock.ps1 -- <command...>'
+    Write-Stderr 'Usage: .\scripts\with-suite-lock.ps1 -- <command...>'
     exit 2
 }
 
 if ($env:DUOHELM_SUITE_LOCK) {
     $lockDir = $env:DUOHELM_SUITE_LOCK
 } else {
-    $commonDir = (git rev-parse --git-common-dir 2>$null)
+    $commonDir = (git rev-parse --path-format=absolute --git-common-dir 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $commonDir) {
+        $commonDir = (git rev-parse --git-common-dir 2>$null)
+    }
     if ($LASTEXITCODE -eq 0 -and $commonDir) {
         $lockDir = Join-Path $commonDir.Trim() 'duohelm-suite.lock'
     } else {
         $lockDir = Join-Path (Get-Location).Path 'duohelm-suite.lock'
     }
 }
+$lockDir = [System.IO.Path]::GetFullPath($lockDir)
 
 $maxWait = 1800
 if ($env:DUOHELM_SUITE_LOCK_WAIT) {
     $maxWait = [int]$env:DUOHELM_SUITE_LOCK_WAIT
 }
 
+$hostName = [Environment]::MachineName
 $acquired = $false
 $ownerFile = Join-Path $lockDir 'owner.txt'
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $lastNoticeSec = -15
 
+function Get-OwnerField([string]$Text, [string]$Name) {
+    foreach ($line in ($Text -split "`r?`n")) {
+        if ($line.StartsWith("$Name=")) {
+            return $line.Substring($Name.Length + 1).Trim()
+        }
+    }
+    return ''
+}
+
+# 陈旧时返回读到的 owner.txt 原文，否则返回 $null。
+function Get-StaleOwnerSnapshot {
+    if (-not (Test-Path -LiteralPath $ownerFile)) { return $null }
+    try {
+        $snapshot = [System.IO.File]::ReadAllText($ownerFile)
+    } catch {
+        return $null
+    }
+    if ((Get-OwnerField $snapshot 'kind') -ne 'powershell') { return $null }
+    $ownerHost = Get-OwnerField $snapshot 'host'
+    if (-not $ownerHost -or $ownerHost -ine $hostName) { return $null }
+    $ownerPid = 0
+    if (-not [int]::TryParse((Get-OwnerField $snapshot 'pid'), [ref]$ownerPid)) { return $null }
+
+    $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+    if (-not $proc) { return $snapshot }
+
+    # pid 被复用：现存进程启动时间晚于锁记录的 started，说明原持有者已退出
+    $started = [DateTime]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    if ([DateTime]::TryParse((Get-OwnerField $snapshot 'started'), [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$started)) {
+        try {
+            if ($proc.StartTime.ToUniversalTime() -gt $started) { return $snapshot }
+        } catch {
+            # 无权读取 StartTime 时按存活处理
+        }
+    }
+    return $null
+}
+
+# 把陈旧锁原子改名移走；若改名后内容已不是读到的那份（别人抢先回收并重新持有），放回原处。
+function Invoke-ReclaimStaleLock([string]$Snapshot) {
+    $grave = "$lockDir.stale.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+    try {
+        [System.IO.Directory]::Move($lockDir, $grave)
+    } catch {
+        return $false
+    }
+    $movedOwner = Join-Path $grave 'owner.txt'
+    $movedText = $null
+    if (Test-Path -LiteralPath $movedOwner) {
+        $movedText = [System.IO.File]::ReadAllText($movedOwner)
+    }
+    if ($movedText -eq $Snapshot) {
+        Remove-Item -LiteralPath $grave -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Stderr "Reclaimed stale suite lock $lockDir (owner process is gone):"
+        Write-Stderr $Snapshot.TrimEnd()
+        return $true
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $lockDir)) {
+            [System.IO.Directory]::Move($grave, $lockDir)
+            return $false
+        }
+    } catch {
+    }
+    Write-Stderr "Warning: moved a live suite lock to $grave and could not restore it; check it manually."
+    return $false
+}
+
 try {
     while (-not $acquired) {
         try {
+            # New-Item 在目录已存在时抛错，起到原子 mkdir 的作用
             New-Item -ItemType Directory -Path $lockDir -ErrorAction Stop | Out-Null
             $acquired = $true
+            break
         } catch {
-            $elapsed = [int]$sw.Elapsed.TotalSeconds
-            if ($elapsed -ge $maxWait) {
-                Write-Error "Timed out after ${maxWait}s waiting for suite lock: $lockDir"
-                if (Test-Path -LiteralPath $ownerFile) {
-                    Write-Host 'Current lock owner:'
-                    Get-Content -LiteralPath $ownerFile | Write-Host
-                }
-                exit 1
-            }
-            if (($elapsed - $lastNoticeSec) -ge 15) {
-                $lastNoticeSec = $elapsed
-                Write-Host "Waiting for suite lock ($lockDir, ${elapsed}s elapsed)..."
-            }
-            Start-Sleep -Seconds 1
         }
+
+        $snapshot = Get-StaleOwnerSnapshot
+        if ($null -ne $snapshot -and (Invoke-ReclaimStaleLock $snapshot)) {
+            continue
+        }
+
+        $elapsed = [int]$sw.Elapsed.TotalSeconds
+        if ($elapsed -ge $maxWait) {
+            Write-Stderr "Timed out after ${maxWait}s waiting for suite lock: $lockDir"
+            if (Test-Path -LiteralPath $ownerFile) {
+                Write-Stderr 'Current lock owner:'
+                Write-Stderr ([System.IO.File]::ReadAllText($ownerFile).TrimEnd())
+            } else {
+                Write-Stderr "Lock has no owner.txt; if no suite is running, remove $lockDir manually."
+            }
+            exit 1
+        }
+        if (($elapsed - $lastNoticeSec) -ge 15) {
+            $lastNoticeSec = $elapsed
+            Write-Stderr "Waiting for suite lock ($lockDir, ${elapsed}s elapsed)..."
+        }
+        Start-Sleep -Seconds 1
     }
 
-    @(
+    $ownerText = @(
+        'kind=powershell'
         "pid=$PID"
-        "host=$env:COMPUTERNAME"
-        "started=$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+        "host=$hostName"
+        "started=$([DateTime]::UtcNow.ToString('o'))"
         "cmd=$($cmdArgs -join ' ')"
-    ) | Set-Content -LiteralPath $ownerFile -Encoding UTF8
+    ) -join "`n"
+    [System.IO.File]::WriteAllText($ownerFile, "$ownerText`n")
 
     $exe = $cmdArgs[0]
     $exeArgs = if ($cmdArgs.Count -gt 1) { @($cmdArgs[1..($cmdArgs.Count - 1)]) } else { @() }
