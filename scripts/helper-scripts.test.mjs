@@ -46,6 +46,8 @@ function findPowerShell() {
 
 const BASH = findGitBash();
 const POWERSHELL = findPowerShell();
+// CI 设置 DUOHELM_REQUIRE_SHELLS=bash,powershell：承诺覆盖的 shell 缺失时报错，而不是整组 skip
+const REQUIRED_SHELLS = (process.env.DUOHELM_REQUIRE_SHELLS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 // 选定 shell（会读 DUOHELM_BASH）之后，本进程及其全部子进程都使用隔离环境，见 test-support.mjs
 isolateProcessEnv();
 
@@ -162,6 +164,11 @@ function runWaiter(shell, lockFile, wait) {
     env: { DUOHELM_SUITE_LOCK: lockFile, DUOHELM_SUITE_LOCK_WAIT: String(wait) },
   });
 }
+
+test('shells required by DUOHELM_REQUIRE_SHELLS are available', () => {
+  const missing = REQUIRED_SHELLS.filter((kind) => !SHELLS.find((s) => s.kind === kind)?.exe);
+  assert.deepEqual(missing, [], `required shells not runnable: ${missing.join(', ')}`);
+});
 
 for (const shell of SHELLS) {
   const skip = shell.exe ? false : `${shell.kind} not available`;
