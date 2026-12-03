@@ -15,6 +15,12 @@
 
 **环境要求**：Node.js ≥ 22（与 CI 一致；`node --test "scripts/*.test.mjs"` 的 glob 参数需要 Node 21+）、Git ≥ 2.31（`with-suite-lock` 依赖 `git rev-parse --path-format=absolute`）；PowerShell 脚本兼容 Windows PowerShell 5.1 与 PowerShell 7+。`with-suite-lock` 在 Windows 上由 PowerShell 持锁（Git Bash 入口也需要 `powershell.exe` 或 `pwsh.exe`），在 Linux 等系统上需要 util-linux 的 `flock`。
 
+**无人值守边界**：
+
+- **自动恢复，无需人工**：测试锁的持有者崩溃或被杀后，下一个等待者直接接手（无论它用的是 Bash 还是 PowerShell 入口）；夜间复盘的结果分支已推送、但开 PR 失败时，下次运行只补开 PR，不再调用模型。
+- **保留原状态，下次自动重试**：夜间复盘没有写出审计摘要、补丁越出 `LESSONS.md` / `docs/code-standards.md` 或改动了水位线、守卫或提交信息检查失败时，不发布、不推进水位线；没有新提交或仍有未关闭的复盘 PR 时直接跳过。
+- **必须等人决定**：合入任何 PR（包括复盘 PR 与其中的规则晋升）；水位线格式错误或不在 `main` 历史上时修正 `LESSONS.md` 第 1 行；外部/社区 PR 触发“先查害、再执行”熔断时的裁决；等锁超时时排查仍在占锁的进程。
+
 本地校验仓库级机械守卫：
 
 ```sh
