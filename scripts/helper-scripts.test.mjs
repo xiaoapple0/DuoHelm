@@ -127,6 +127,20 @@ for (const shell of SHELLS) {
     assert.equal(fs.existsSync(lockDir), false);
   });
 
+  test(`[${shell.kind}] with-suite-lock falls back to a lock in the current directory outside a git repository`, { skip }, (t) => {
+    const outside = makeTempDir(t, 'duohelm-nogit-');
+    const expected = path.join(outside, 'duohelm-suite.lock');
+    // 用相对路径探测：被包装命令继承 cwd；Git Bash 会改写参数中的反斜杠
+    const probe = "process.exit(require('fs').existsSync('duohelm-suite.lock') ? 0 : 9)";
+    const res = runScript(shell, 'with-suite-lock', ['--', NODE, '-e', probe], {
+      cwd: outside,
+      env: { DUOHELM_SUITE_LOCK: undefined, GIT_CEILING_DIRECTORIES: path.dirname(outside) },
+    });
+    assert.equal(res.status, 0, `expected the lock at ${expected}; stderr=${res.stderr}`);
+    assert.equal(fs.existsSync(expected), false, 'lock directory must be removed after the command exits');
+  });
+
+
   test(`[${shell.kind}] with-suite-lock serializes runs and a waiter times out with the owner printed`, { skip }, async (t) => {
     // 不用 makeTempDir：清理必须在放行并等待持锁进程退出之后再删目录
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-lock-'));
