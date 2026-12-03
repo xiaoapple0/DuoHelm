@@ -1,0 +1,37 @@
+name: CI Guards
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# main 分支不自动取消进行中的运行：确保每次主干推进都能产出完整绿构建作为发布锚点；
+# PR 分支的新 push 自动取消旧运行以节省 CI 资源。
+concurrency:
+  group: ci-guards-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  repo-guards:
+    name: Repository guards
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run repository governance guards
+        run: node scripts/check-repo-guards.mjs
+
+      - name: Run repository guard self-tests
+        run: node --test scripts/check-repo-guards.test.mjs
+
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
