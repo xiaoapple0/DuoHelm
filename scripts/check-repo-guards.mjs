@@ -146,15 +146,25 @@ export function checkClaudeEntrypoint(rootDir) {
   return errors;
 }
 
+/**
+ * 解析 LESSONS.md 第 1 行的审计水位线，返回其中的提交 SHA（7–40 位十六进制）；格式不对返回 null。
+ * PR 守卫与夜间复盘（scripts/nightly-audit.mjs）共用这一份解析，避免守卫放行而夜间任务无法使用。
+ */
+export function parseWatermark(firstLine) {
+  const m = /^<!--\s*reviewed-through:\s*([0-9a-f]{7,40})(?:\s[^>]*)?\s*-->$/.exec(String(firstLine ?? '').trim());
+  return m ? m[1] : null;
+}
+
 export function checkLessonsWatermark(rootDir) {
   const errors = [];
   const lessonsPath = path.join(rootDir, 'LESSONS.md');
   if (!fs.existsSync(lessonsPath)) return errors;
 
-  const firstLine = readUtf8(lessonsPath).split(/\r?\n/, 1)[0]?.trim() ?? '';
-  if (!/^<!--\s*reviewed-through:\s*\S+.*-->$/.test(firstLine)) {
+  const firstLine = readUtf8(lessonsPath).split(/\r?\n/, 1)[0] ?? '';
+  if (!parseWatermark(firstLine)) {
     errors.push(
-      'LESSONS.md line 1 must declare an audit watermark like "<!-- reviewed-through: <sha> (...) -->"'
+      'LESSONS.md line 1 must declare an audit watermark like "<!-- reviewed-through: <sha> (...) -->" ' +
+        'where <sha> is a 7-40 character lowercase hex commit id'
     );
   }
   return errors;
