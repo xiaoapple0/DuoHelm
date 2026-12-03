@@ -33,9 +33,9 @@
 
 ---
 
-## 二、单机全量测试互斥锁 SOP（`suite.lock`）
+## 二、全量测试互斥锁 SOP（`suite.lock`）
 
-多 Agent 在同一台机器上同时执行全量测试套件会打满 CPU/内存、引发假超时甚至互相破坏缓存。运行耗时全量套件时，必须通过互斥锁串行排队：
+多 Agent 在同一仓库（含其全部 worktree）上同时执行全量测试套件会打满 CPU/内存、引发假超时甚至互相破坏缓存。运行耗时全量套件时，必须通过互斥锁串行排队：
 
 - Bash / macOS / Linux / Git Bash：
   ```sh
@@ -47,9 +47,11 @@
   ```
 
 运行约定：
-- 锁目录默认位于仓库 `.git` 公共目录（`git rev-parse --git-common-dir`）下的 `duohelm-suite.lock`（所有 worktree 共享同一把机器级锁），也可通过 `DUOHELM_SUITE_LOCK` 环境变量指定跨仓库共享路径。
-- 锁内写入 `owner.txt`（记录 PID、主机名、启动时间、命令），便于排查谁在占锁；进程正常退出或中断时自动释放。
-- 若发现长期无人响应的残留陈旧锁，先核实对应 PID 确实已退出，再人工清理，绝不盲目并发绕过锁。
+- **作用域是仓库级**：锁目录默认位于仓库 git 公共目录（`git rev-parse --path-format=absolute --git-common-dir`）下的 `duohelm-suite.lock`，同一仓库的所有 worktree 共享这一把锁；不同仓库（或同一仓库的不同 clone）互不阻塞。需要整机或跨仓库互斥时，所有参与方把 `DUOHELM_SUITE_LOCK` 设为同一路径。
+- 锁内写入 `owner.txt`（`kind=bash|powershell`、`pid`、`host`、`started`、`cmd`），便于排查谁在占锁；进程正常退出或被 Ctrl-C / TERM 中断时自动释放。
+- 等锁上限由环境变量 `DUOHELM_SUITE_LOCK_WAIT`（秒，bash 与 PowerShell 版通用）控制，默认 1800 秒；超时以退出码 1 结束并打印当前持有者，用法错误退出码为 2。
+- **陈旧锁自动回收**：仅当 `owner.txt` 的 `kind` 与当前脚本相同、`host` 与本机相同（不区分大小写）、且该 PID 已不存在（PowerShell 版还会比较进程启动时间以识别 PID 复用）时，脚本才把锁目录原子改名移走并重新抢锁；改名后会复核 `owner.txt` 与改名前读取的快照一致，不一致则还原。`kind` 必须相同，是因为 Git Bash（MSYS）与 Windows 的 PID 不是同一编号空间。
+- 其他情况（缺少 `owner.txt`、另一种脚本持有、其他主机持有、进程仍存活）一律继续等待，绝不静默覆盖；超时后按打印出的持有者信息人工核实，确认进程已退出再删除锁目录。
 
 ---
 

@@ -46,7 +46,7 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - 强制手破复现（Red-before-Green），禁止写出在旧代码上也能通过的空壳测试；
 - 主干红测即刻止血，禁止以 `fails the same on origin/main`、`passes alone`、`under load` 作为放行借口；
 - Commit Body 作为不可抵赖的审计账本，且合入强制 `--match-head-commit`；
-- 多 Agent 必须通过独立 `git worktree` 与单机 `suite.lock` 隔离并发冲突。
+- 多 Agent 必须通过独立 `git worktree` 与仓库级 `suite.lock`（所有 worktree 共享）隔离并发冲突。
 
 ---
 
