@@ -24,9 +24,18 @@ if [[ ! "$NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
   exit 2
 fi
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-REPO_NAME="$(basename "$REPO_ROOT")"
-PARENT_DIR="$(dirname "$REPO_ROOT")"
+# 以主仓库（git-common-dir 所在位置）命名，而不是当前 worktree：
+# 在 DuoHelm-first-pr 里运行也应创建 DuoHelm-<slug>，而不是 DuoHelm-first-pr-<slug>。
+COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
+if [[ "$(basename "$COMMON_DIR")" == ".git" ]]; then
+  MAIN_ROOT="$(dirname "$COMMON_DIR")"
+  REPO_NAME="$(basename "$MAIN_ROOT")"
+else
+  # 裸仓库：foo.git -> foo
+  MAIN_ROOT="$COMMON_DIR"
+  REPO_NAME="$(basename "$MAIN_ROOT" .git)"
+fi
+PARENT_DIR="$(dirname "$MAIN_ROOT")"
 TARGET_DIR="${PARENT_DIR}/${REPO_NAME}-${NAME}"
 
 if [[ -e "$TARGET_DIR" ]]; then

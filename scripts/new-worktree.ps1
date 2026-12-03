@@ -19,13 +19,23 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$repoRoot = (git rev-parse --show-toplevel).Trim()
-if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
-    throw 'Failed to determine git repository root.'
+# 以主仓库（git-common-dir 所在位置）命名，而不是当前 worktree：
+# 在 DuoHelm-first-pr 里运行也应创建 DuoHelm-<slug>，而不是 DuoHelm-first-pr-<slug>。
+$commonDir = (git rev-parse --path-format=absolute --git-common-dir)
+if ($LASTEXITCODE -ne 0 -or -not $commonDir) {
+    throw 'Failed to determine git common directory (requires git >= 2.31).'
 }
+$commonDir = [System.IO.Path]::GetFullPath($commonDir.Trim())
 
-$repoName = Split-Path -Leaf $repoRoot
-$parentDir = Split-Path -Parent $repoRoot
+if ((Split-Path -Leaf $commonDir) -eq '.git') {
+    $mainRoot = Split-Path -Parent $commonDir
+    $repoName = Split-Path -Leaf $mainRoot
+} else {
+    # 裸仓库：foo.git -> foo
+    $mainRoot = $commonDir
+    $repoName = (Split-Path -Leaf $mainRoot) -replace '\.git$', ''
+}
+$parentDir = Split-Path -Parent $mainRoot
 $targetDir = Join-Path $parentDir "$repoName-$Name"
 
 if (Test-Path -LiteralPath $targetDir) {
