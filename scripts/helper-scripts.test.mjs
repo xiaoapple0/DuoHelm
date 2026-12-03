@@ -281,11 +281,25 @@ for (const shell of SHELLS) {
     assert.match(waiter.stderr, /Timed out/);
     assert.match(waiter.stderr, /Current lock owner:/);
     assert.match(waiter.stderr, new RegExp(`kind=${shell.kind}`));
-    assert.match(waiter.stderr, /cmd=.*suite\.js/);
+    assert.match(waiter.stderr, /exe=node(\.exe)?\b/);
+    assert.doesNotMatch(waiter.stderr, /suite\.js|release/, 'command arguments must not be recorded');
 
     await holder.release();
     assert.equal(await holder.wrapperExit, 0);
     assert.equal(runWaiter(shell, lockFile, 0).status, 0);
+  });
+
+  test(`[${shell.kind}] with-suite-lock records only the executable name and an optional label, never the arguments`, { skip }, (t) => {
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    const res = runScript(shell, 'with-suite-lock', ['--', NODE, '-e', 'process.exit(0)', 'token=s3cr3t-value'], {
+      env: { DUOHELM_SUITE_LOCK: lockFile, DUOHELM_SUITE_LOCK_LABEL: 'unit suite' },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const text = fs.readFileSync(lockFile, 'utf8');
+    assert.doesNotMatch(text, /s3cr3t|process\.exit/, text);
+    assert.match(text, /^exe=node(\.exe)?$/m, text);
+    assert.match(text, /^label=unit suite$/m, text);
+    assert.match(text, new RegExp(`^kind=${shell.kind}$`, 'm'), text);
   });
 
   test(`[${shell.kind}] with-suite-lock ignores what a crashed run left in the lock file`, { skip }, (t) => {

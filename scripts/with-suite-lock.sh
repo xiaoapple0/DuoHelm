@@ -6,6 +6,7 @@
 # 可选环境变量：
 #   DUOHELM_SUITE_LOCK        自定义锁文件路径（默认 <git-common-dir>/duohelm-suite.lock）
 #   DUOHELM_SUITE_LOCK_WAIT   等待秒数上限（默认 1800）
+#   DUOHELM_SUITE_LOCK_LABEL  写入诊断信息的任务标签（可选，不要放敏感信息）
 # 退出码：被包装命令的退出码；用法错误 2；等锁超时或无法打开锁文件 1；Ctrl-C 130；TERM 143。
 #
 # 锁由操作系统持有，而不是由文件是否存在、或 owner 记录里的 PID 判断：
@@ -13,7 +14,8 @@
 #   测试仍在运行时锁仍被持有；持有它的进程全部退出（包括崩溃）后，系统自动释放锁。需要 util-linux 的 flock。
 # - Windows（Git Bash）：转交 with-suite-lock.ps1 以可继承的独占句柄加锁，与 PowerShell 入口互斥；
 #   锁内再回到 bash 执行原命令，保留 bash 语义。
-# 锁文件内容只是诊断信息（最后一个持有者的 kind/pid/host/started/cmd），不参与是否持有的判断；
+# 锁文件内容只是诊断信息（最后一个持有者的 kind/pid/host/started/exe 与可选 label；不记命令参数），
+# 不参与是否持有的判断；
 # 锁文件在运行结束后保留，无需也不应手动删除。
 set -euo pipefail
 
@@ -115,21 +117,23 @@ until flock -n 9; do
 done
 
 KIND="${DUOHELM_SUITE_LOCK_KIND:-bash}"
-SHOWN="$*"
+# 锁文件在释放后保留，超时时还会打印到日志：只记可执行文件名，绝不记参数（可能含令牌或连接串）。
+# 需要区分是哪套测试时，用不含敏感信息的 DUOHELM_SUITE_LOCK_LABEL。
+EXE_NAME="$1"
 if [[ "$KIND" == "powershell" ]]; then
-  SHOWN=""
-  for ((i = 0; i < ${DUOHELM_SUITE_LOCK_ARGC:-0}; i++)); do
-    var="DUOHELM_SUITE_LOCK_ARG_$i"
-    SHOWN+="${SHOWN:+ }${!var}"
-  done
+  EXE_NAME="${DUOHELM_SUITE_LOCK_ARG_0:-}"
 fi
+EXE_NAME="${EXE_NAME##*[\\/]}"
 # 持锁后覆盖诊断信息（flock 是建议锁，不妨碍写文件内容）
 {
   echo "kind=${KIND}"
   echo "pid=$$"
   echo "host=$(hostname)"
   echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "cmd=${SHOWN}"
+  echo "exe=${EXE_NAME}"
+  if [[ -n "${DUOHELM_SUITE_LOCK_LABEL:-}" ]]; then
+    echo "label=${DUOHELM_SUITE_LOCK_LABEL//[$'\r\n']/ }"
+  fi
 } >"$LOCK_FILE"
 
 "$@"
