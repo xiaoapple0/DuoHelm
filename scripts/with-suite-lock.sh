@@ -4,14 +4,34 @@
 # 用法：
 #   ./scripts/with-suite-lock.sh -- <command...>
 # 可选环境变量：
-#   DUOHELM_SUITE_LOCK        自定义锁目录路径（默认 <git-common-dir>/duohelm-suite.lock）
+#   DUOHELM_SUITE_LOCK        自定义锁文件路径（默认 <git-common-dir>/duohelm-suite.lock）
 #   DUOHELM_SUITE_LOCK_WAIT   等待秒数上限（默认 1800）
-# 退出码：被包装命令的退出码；用法错误 2；等锁超时 1；Ctrl-C 130；TERM 143。
+# 退出码：被包装命令的退出码；用法错误 2；等锁超时或无法打开锁文件 1；Ctrl-C 130；TERM 143。
 #
-# 陈旧锁回收：只有 owner.txt 中 kind=bash、host 与本机相同、且 pid 已不存在时，
-# 才把锁目录原子改名移走并重新抢锁。其他情况（缺 owner.txt、PowerShell 持有、
-# 其他主机持有、进程仍在）一律等待，绝不静默覆盖。
+# 锁由操作系统持有，而不是由文件是否存在、或 owner 记录里的 PID 判断：
+# - Linux 等：对锁文件的 fd 9 加 flock。被包装的命令及其子进程继承 fd 9，所以只杀掉本脚本、
+#   测试仍在运行时锁仍被持有；持有它的进程全部退出（包括崩溃）后，系统自动释放锁。需要 util-linux 的 flock。
+# - Windows（Git Bash）：转交 with-suite-lock.ps1 以可继承的独占句柄加锁，与 PowerShell 入口互斥；
+#   锁内再回到 bash 执行原命令，保留 bash 语义。
+# 锁文件内容只是诊断信息（最后一个持有者的 kind/pid/host/started/cmd），不参与是否持有的判断；
+# 锁文件在运行结束后保留，无需也不应手动删除。
 set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+SELF_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+
+# 另一种 shell 的入口拿到锁之后，经由环境变量把原始参数交回给本脚本执行（避免命令行转义问题）
+if [[ "${1:-}" == "--exec-from-env" ]]; then
+  ARGS=()
+  for ((i = 0; i < ${DUOHELM_SUITE_LOCK_ARGC:-0}; i++)); do
+    var="DUOHELM_SUITE_LOCK_ARG_$i"
+    ARGS+=("${!var}")
+    unset "$var"
+  done
+  unset DUOHELM_SUITE_LOCK_ARGC DUOHELM_SUITE_LOCK_KIND
+  "${ARGS[@]}"
+  exit $?
+fi
 
 if [[ "${1:-}" == "--" ]]; then
   shift
@@ -22,112 +42,94 @@ if [[ "$#" -eq 0 ]]; then
   exit 2
 fi
 
+export_args() {
+  export DUOHELM_SUITE_LOCK_ARGC="$#"
+  local i=0 a
+  for a in "$@"; do
+    export "DUOHELM_SUITE_LOCK_ARG_$i=$a"
+    i=$((i + 1))
+  done
+}
+
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    PS_EXE="$(command -v powershell.exe || command -v pwsh.exe || true)"
+    if [[ -z "$PS_EXE" ]]; then
+      echo "with-suite-lock.sh on Windows needs powershell.exe or pwsh.exe to hold the lock." >&2
+      exit 1
+    fi
+    export_args "$@"
+    export DUOHELM_SUITE_LOCK_KIND=bash
+    if [[ -n "${DUOHELM_SUITE_LOCK:-}" ]]; then
+      DUOHELM_SUITE_LOCK="$(cygpath -w "$DUOHELM_SUITE_LOCK")"
+      export DUOHELM_SUITE_LOCK
+    fi
+    exec "$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$SELF_DIR/with-suite-lock.ps1")" \
+      -- "$(cygpath -w "$BASH")" "$(cygpath -w "$SELF_DIR/with-suite-lock.sh")" --exec-from-env
+    ;;
+esac
+
+if ! command -v flock >/dev/null 2>&1; then
+  echo "with-suite-lock.sh needs flock (util-linux) to hold the lock." >&2
+  exit 1
+fi
+
 if [[ -n "${DUOHELM_SUITE_LOCK:-}" ]]; then
-  LOCK_DIR="$DUOHELM_SUITE_LOCK"
+  LOCK_FILE="$DUOHELM_SUITE_LOCK"
 else
   COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null ||
     git rev-parse --git-common-dir 2>/dev/null || pwd)"
-  LOCK_DIR="${COMMON_DIR}/duohelm-suite.lock"
+  LOCK_FILE="${COMMON_DIR}/duohelm-suite.lock"
 fi
 
 MAX_WAIT="${DUOHELM_SUITE_LOCK_WAIT:-1800}"
-HOST_NAME="$(hostname)"
-ACQUIRED=0
-START_TS="$(date +%s)"
 
-cleanup() {
-  if [[ "$ACQUIRED" -eq 1 ]]; then
-    rm -f "${LOCK_DIR}/owner.txt" 2>/dev/null || true
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-  fi
-}
-# INT/TERM 必须真正退出：只挂 cleanup 的话，bash 执行完处理函数会继续等锁循环，Ctrl-C 无法中止等待。
-trap cleanup EXIT
+# INT/TERM 必须真正退出，否则 Ctrl-C 无法中止等待
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-lower() {
-  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
-}
+if [[ ! -d "$(dirname "$LOCK_FILE")" ]]; then
+  echo "Cannot open suite lock file $LOCK_FILE: its directory does not exist." >&2
+  exit 1
+fi
+# fd 9 不设 close-on-exec：被包装的命令及其子进程都持有它，锁随最后一个持有者退出而释放
+exec 9<>"$LOCK_FILE"
 
-owner_field() {
-  # $1 = owner.txt 内容，$2 = 字段名
-  printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1 | tr -d '\r'
-}
-
-pid_is_alive() {
-  local err
-  if err="$(kill -0 "$1" 2>&1)"; then
-    return 0
-  fi
-  # EPERM：进程存在但属于其他用户
-  [[ "$err" == *"ermitted"* ]]
-}
-
-# 判断当前锁是否陈旧；陈旧时把读到的 owner.txt 内容写到 stdout。
-stale_owner_snapshot() {
-  local owner_file="${LOCK_DIR}/owner.txt" snapshot kind host pid
-  [[ -f "$owner_file" ]] || return 1
-  snapshot="$(cat "$owner_file" 2>/dev/null)" || return 1
-  kind="$(owner_field "$snapshot" kind)"
-  host="$(owner_field "$snapshot" host)"
-  pid="$(owner_field "$snapshot" pid)"
-  [[ "$kind" == "bash" ]] || return 1
-  [[ -n "$host" && "$(lower "$host")" == "$(lower "$HOST_NAME")" ]] || return 1
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  pid_is_alive "$pid" && return 1
-  printf '%s' "$snapshot"
-}
-
-# 把陈旧锁原子改名移走；若改名后发现内容已不是读到的那份（别人抢先回收并重新持有），放回原处。
-reclaim_stale_lock() {
-  local snapshot="$1" grave
-  grave="${LOCK_DIR}.stale.$$.${RANDOM}"
-  mv "$LOCK_DIR" "$grave" 2>/dev/null || return 1
-  if [[ "$(cat "${grave}/owner.txt" 2>/dev/null)" == "$snapshot" ]]; then
-    rm -rf "$grave"
-    echo "Reclaimed stale suite lock $LOCK_DIR (owner process is gone):" >&2
-    printf '%s\n' "$snapshot" >&2
-    return 0
-  fi
-  if [[ ! -e "$LOCK_DIR" ]] && mv "$grave" "$LOCK_DIR" 2>/dev/null; then
-    return 1
-  fi
-  echo "Warning: moved a live suite lock to $grave and could not restore it; check it manually." >&2
-  return 1
-}
-
-while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-  if SNAPSHOT="$(stale_owner_snapshot)"; then
-    if reclaim_stale_lock "$SNAPSHOT"; then
-      continue
-    fi
-  fi
-  NOW="$(date +%s)"
-  ELAPSED=$((NOW - START_TS))
+START_TS="$(date +%s)"
+LAST_NOTICE=-15
+until flock -n 9; do
+  ELAPSED=$(($(date +%s) - START_TS))
   if [[ "$ELAPSED" -ge "$MAX_WAIT" ]]; then
-    echo "Timed out after ${MAX_WAIT}s waiting for suite lock: $LOCK_DIR" >&2
-    if [[ -f "${LOCK_DIR}/owner.txt" ]]; then
+    echo "Timed out after ${MAX_WAIT}s waiting for suite lock: $LOCK_FILE" >&2
+    if [[ -s "$LOCK_FILE" ]]; then
       echo "Current lock owner:" >&2
-      cat "${LOCK_DIR}/owner.txt" >&2
-    else
-      echo "Lock has no owner.txt; if no suite is running, remove $LOCK_DIR manually." >&2
+      cat "$LOCK_FILE" >&2
     fi
     exit 1
   fi
-  if [[ $((ELAPSED % 15)) -eq 0 ]]; then
-    echo "Waiting for suite lock ($LOCK_DIR, ${ELAPSED}s elapsed)..." >&2
+  if [[ $((ELAPSED - LAST_NOTICE)) -ge 15 ]]; then
+    LAST_NOTICE="$ELAPSED"
+    echo "Waiting for suite lock ($LOCK_FILE, ${ELAPSED}s elapsed)..." >&2
   fi
-  sleep 1
+  sleep 0.5
 done
 
-ACQUIRED=1
+KIND="${DUOHELM_SUITE_LOCK_KIND:-bash}"
+SHOWN="$*"
+if [[ "$KIND" == "powershell" ]]; then
+  SHOWN=""
+  for ((i = 0; i < ${DUOHELM_SUITE_LOCK_ARGC:-0}; i++)); do
+    var="DUOHELM_SUITE_LOCK_ARG_$i"
+    SHOWN+="${SHOWN:+ }${!var}"
+  done
+fi
+# 持锁后覆盖诊断信息（flock 是建议锁，不妨碍写文件内容）
 {
-  echo "kind=bash"
+  echo "kind=${KIND}"
   echo "pid=$$"
-  echo "host=${HOST_NAME}"
+  echo "host=$(hostname)"
   echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "cmd=$*"
-} > "${LOCK_DIR}/owner.txt"
+  echo "cmd=${SHOWN}"
+} >"$LOCK_FILE"
 
 "$@"

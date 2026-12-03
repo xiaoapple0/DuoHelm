@@ -4,13 +4,17 @@
 
 .DESCRIPTION
 可选环境变量：
-  DUOHELM_SUITE_LOCK        自定义锁目录路径（默认 <git-common-dir>/duohelm-suite.lock）
+  DUOHELM_SUITE_LOCK        自定义锁文件路径（默认 <git-common-dir>/duohelm-suite.lock）
   DUOHELM_SUITE_LOCK_WAIT   等待秒数上限（默认 1800）
-退出码：被包装命令的退出码；用法错误 2；等锁超时 1。
+退出码：被包装命令的退出码；用法错误 2；等锁超时或无法打开锁文件 1。
 
-陈旧锁回收：只有 owner.txt 中 kind=powershell、host 与本机相同，且 pid 已不存在
-（或该 pid 已被晚于 started 启动的新进程复用）时，才把锁目录原子改名移走并重新抢锁。
-其他情况（缺 owner.txt、bash 持有、其他主机持有、进程仍在）一律等待，绝不静默覆盖。
+锁由操作系统持有，而不是由文件是否存在、或 owner 记录里的 PID 判断：
+- Windows：以独占写（只共享读）、可继承的句柄打开锁文件。被包装的命令及其全部子进程继承这个句柄，
+  所以只杀掉本脚本、测试仍在运行时锁仍被持有；持有它的进程全部退出（包括崩溃）后，系统自动释放锁。
+  Git Bash 版 with-suite-lock.sh 在 Windows 上也经由本脚本加锁，两种入口互斥。
+- 其他系统：转交 with-suite-lock.sh（flock），命令仍由 PowerShell 执行。
+锁文件内容只是诊断信息（最后一个持有者的 kind/pid/host/started/cmd），不参与是否持有的判断；
+锁文件在运行结束后保留，无需也不应手动删除。
 
 .EXAMPLE
 .\scripts\with-suite-lock.ps1 -- node --test scripts/check-repo-guards.test.mjs
@@ -21,7 +25,52 @@ function Write-Stderr([string]$Message) {
     [Console]::Error.WriteLine($Message)
 }
 
+# 不要写成 $x = if (...) { @(...) } else { @() }：数组经语句输出会被展开，空数组变成 $null
+# （cmdlet 收到一个 $null 位置参数，如 Get-Date 报 "Cannot convert null"），单元素数组变成
+# 字符串（splat 字符串会按字符拆开，Write-Output hello 输出 h e l l o）。
+# 先清零 LASTEXITCODE：被包装的是 cmdlet/函数时它不会更新，否则会读到前面 git 调用留下的值。
+# 返回值经 $script:wrappedExit 传出：函数里命令自身的输出也会进入返回值，不能用 return。
+function Invoke-Wrapped([object[]]$Command) {
+    $global:LASTEXITCODE = 0
+    $exe = $Command[0]
+    if ($Command.Count -gt 1) {
+        $exeArgs = @($Command[1..($Command.Count - 1)])
+        & $exe @exeArgs
+    } else {
+        & $exe
+    }
+    $script:wrappedExit = 0
+    if ($null -ne $global:LASTEXITCODE) { $script:wrappedExit = [int]$global:LASTEXITCODE }
+}
+
+# 另一种 shell 的入口拿到锁之后，经由环境变量把原始参数交回给本脚本执行（避免命令行转义问题）
+function Get-ArgsFromEnv {
+    $count = [int][Environment]::GetEnvironmentVariable('DUOHELM_SUITE_LOCK_ARGC')
+    $list = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $count; $i++) {
+        $list.Add([Environment]::GetEnvironmentVariable("DUOHELM_SUITE_LOCK_ARG_$i"))
+        [Environment]::SetEnvironmentVariable("DUOHELM_SUITE_LOCK_ARG_$i", $null)
+    }
+    [Environment]::SetEnvironmentVariable('DUOHELM_SUITE_LOCK_ARGC', $null)
+    [Environment]::SetEnvironmentVariable('DUOHELM_SUITE_LOCK_KIND', $null)
+    return , $list.ToArray()
+}
+
+function Set-ArgsInEnv([object[]]$Command) {
+    [Environment]::SetEnvironmentVariable('DUOHELM_SUITE_LOCK_ARGC', [string]$Command.Count)
+    for ($i = 0; $i -lt $Command.Count; $i++) {
+        [Environment]::SetEnvironmentVariable("DUOHELM_SUITE_LOCK_ARG_$i", [string]$Command[$i])
+    }
+}
+
 $cmdArgs = @($args)
+
+if ($cmdArgs.Count -gt 0 -and $cmdArgs[0] -eq '--exec-from-env') {
+    $fromEnv = Get-ArgsFromEnv
+    Invoke-Wrapped $fromEnv
+    exit $script:wrappedExit
+}
+
 if ($cmdArgs.Count -gt 0 -and $cmdArgs[0] -eq '--') {
     if ($cmdArgs.Count -gt 1) {
         $cmdArgs = @($cmdArgs[1..($cmdArgs.Count - 1)])
@@ -33,6 +82,17 @@ if ($cmdArgs.Count -gt 0 -and $cmdArgs[0] -eq '--') {
 if ($cmdArgs.Count -eq 0) {
     Write-Stderr 'Usage: .\scripts\with-suite-lock.ps1 -- <command...>'
     exit 2
+}
+
+$onWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or $IsWindows
+if (-not $onWindows) {
+    # 非 Windows：flock 由 bash 版持有；锁内再回到 PowerShell 执行原命令，保留 cmdlet 语义
+    Set-ArgsInEnv $cmdArgs
+    $env:DUOHELM_SUITE_LOCK_KIND = 'powershell'
+    $pwshPath = (Get-Process -Id $PID).Path
+    $global:LASTEXITCODE = 0
+    & bash (Join-Path $PSScriptRoot 'with-suite-lock.sh') -- $pwshPath -NoProfile -File $PSCommandPath --exec-from-env
+    exit $global:LASTEXITCODE
 }
 
 # 仓库外（或未安装 git）时返回 $null。git 写 stderr 时，'Stop' 偏好下 2>$null 也会抛
@@ -58,164 +118,106 @@ function Get-GitCommonDir {
 }
 
 if ($env:DUOHELM_SUITE_LOCK) {
-    $lockDir = $env:DUOHELM_SUITE_LOCK
+    $lockFile = $env:DUOHELM_SUITE_LOCK
 } else {
     $commonDir = Get-GitCommonDir
     if ($commonDir) {
-        $lockDir = Join-Path $commonDir 'duohelm-suite.lock'
+        $lockFile = Join-Path $commonDir 'duohelm-suite.lock'
     } else {
-        $lockDir = Join-Path (Get-Location).Path 'duohelm-suite.lock'
+        $lockFile = Join-Path (Get-Location).Path 'duohelm-suite.lock'
     }
 }
 # 相对路径按 PowerShell 当前位置解析（.NET 的当前目录不一定与之相同）
-if (-not [System.IO.Path]::IsPathRooted($lockDir)) {
-    $lockDir = Join-Path (Get-Location).Path $lockDir
+if (-not [System.IO.Path]::IsPathRooted($lockFile)) {
+    $lockFile = Join-Path (Get-Location).Path $lockFile
 }
-$lockDir = [System.IO.Path]::GetFullPath($lockDir)
+$lockFile = [System.IO.Path]::GetFullPath($lockFile)
 
 $maxWait = 1800
 if ($env:DUOHELM_SUITE_LOCK_WAIT) {
     $maxWait = [int]$env:DUOHELM_SUITE_LOCK_WAIT
 }
 
-$hostName = [Environment]::MachineName
-$acquired = $false
-$ownerFile = Join-Path $lockDir 'owner.txt'
+# 0x80070020 ERROR_SHARING_VIOLATION / 0x80070021 ERROR_LOCK_VIOLATION：别人持有锁
+function Test-LockedByOther([System.Exception]$Err) {
+    $code = $Err.HResult -band 0xFFFF
+    return ($Err -is [System.IO.IOException]) -and ($code -eq 32 -or $code -eq 33)
+}
+
+# 拿到锁时把句柄放进 $script:lock 并返回 $true；别人持有时返回 $false；其他错误直接退出 1
+function Open-SuiteLock {
+    # 只共享读：等待者能读诊断信息，但谁也不能再以写方式打开；Inheritable 让子进程继承句柄
+    $share = [System.IO.FileShare]::Read -bor [System.IO.FileShare]::Inheritable
+    try {
+        $script:lock = New-Object System.IO.FileStream($lockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, $share)
+        return $true
+    } catch {
+        $err = $_.Exception
+        while ($err.InnerException -and -not ($err -is [System.IO.IOException])) { $err = $err.InnerException }
+        if (Test-LockedByOther $err) { return $false }
+        Write-Stderr "Cannot open suite lock file ${lockFile}: $($err.Message)"
+        exit 1
+    }
+}
+
+function Read-LockOwner {
+    try {
+        $fs = New-Object System.IO.FileStream($lockFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $reader = New-Object System.IO.StreamReader($fs)
+            return $reader.ReadToEnd().TrimEnd()
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {
+        return ''
+    }
+}
+
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $lastNoticeSec = -15
-
-function Get-OwnerField([string]$Text, [string]$Name) {
-    foreach ($line in ($Text -split "`r?`n")) {
-        if ($line.StartsWith("$Name=")) {
-            return $line.Substring($Name.Length + 1).Trim()
+$script:lock = $null
+while (-not (Open-SuiteLock)) {
+    $elapsed = [int]$sw.Elapsed.TotalSeconds
+    if ($elapsed -ge $maxWait) {
+        Write-Stderr "Timed out after ${maxWait}s waiting for suite lock: $lockFile"
+        $owner = Read-LockOwner
+        if ($owner) {
+            Write-Stderr 'Current lock owner:'
+            Write-Stderr $owner
         }
+        exit 1
     }
-    return ''
-}
-
-# 陈旧时返回读到的 owner.txt 原文，否则返回 $null。
-function Get-StaleOwnerSnapshot {
-    if (-not (Test-Path -LiteralPath $ownerFile)) { return $null }
-    try {
-        $snapshot = [System.IO.File]::ReadAllText($ownerFile)
-    } catch {
-        return $null
+    if (($elapsed - $lastNoticeSec) -ge 15) {
+        $lastNoticeSec = $elapsed
+        Write-Stderr "Waiting for suite lock ($lockFile, ${elapsed}s elapsed)..."
     }
-    if ((Get-OwnerField $snapshot 'kind') -ne 'powershell') { return $null }
-    $ownerHost = Get-OwnerField $snapshot 'host'
-    if (-not $ownerHost -or $ownerHost -ine $hostName) { return $null }
-    $ownerPid = 0
-    if (-not [int]::TryParse((Get-OwnerField $snapshot 'pid'), [ref]$ownerPid)) { return $null }
-
-    $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-    if (-not $proc) { return $snapshot }
-
-    # pid 被复用：现存进程启动时间晚于锁记录的 started，说明原持有者已退出
-    $started = [DateTime]::MinValue
-    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
-    if ([DateTime]::TryParse((Get-OwnerField $snapshot 'started'), [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$started)) {
-        try {
-            if ($proc.StartTime.ToUniversalTime() -gt $started) { return $snapshot }
-        } catch {
-            # 无权读取 StartTime 时按存活处理
-        }
-    }
-    return $null
-}
-
-# 把陈旧锁原子改名移走；若改名后内容已不是读到的那份（别人抢先回收并重新持有），放回原处。
-function Invoke-ReclaimStaleLock([string]$Snapshot) {
-    $grave = "$lockDir.stale.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
-    try {
-        [System.IO.Directory]::Move($lockDir, $grave)
-    } catch {
-        return $false
-    }
-    $movedOwner = Join-Path $grave 'owner.txt'
-    $movedText = $null
-    if (Test-Path -LiteralPath $movedOwner) {
-        $movedText = [System.IO.File]::ReadAllText($movedOwner)
-    }
-    if ($movedText -eq $Snapshot) {
-        Remove-Item -LiteralPath $grave -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Stderr "Reclaimed stale suite lock $lockDir (owner process is gone):"
-        Write-Stderr $Snapshot.TrimEnd()
-        return $true
-    }
-    try {
-        if (-not (Test-Path -LiteralPath $lockDir)) {
-            [System.IO.Directory]::Move($grave, $lockDir)
-            return $false
-        }
-    } catch {
-    }
-    Write-Stderr "Warning: moved a live suite lock to $grave and could not restore it; check it manually."
-    return $false
+    Start-Sleep -Milliseconds 500
 }
 
 try {
-    while (-not $acquired) {
-        try {
-            # New-Item 在目录已存在时抛错，起到原子 mkdir 的作用
-            New-Item -ItemType Directory -Path $lockDir -ErrorAction Stop | Out-Null
-            $acquired = $true
-            break
-        } catch {
-        }
-
-        $snapshot = Get-StaleOwnerSnapshot
-        if ($null -ne $snapshot -and (Invoke-ReclaimStaleLock $snapshot)) {
-            continue
-        }
-
-        $elapsed = [int]$sw.Elapsed.TotalSeconds
-        if ($elapsed -ge $maxWait) {
-            Write-Stderr "Timed out after ${maxWait}s waiting for suite lock: $lockDir"
-            if (Test-Path -LiteralPath $ownerFile) {
-                Write-Stderr 'Current lock owner:'
-                Write-Stderr ([System.IO.File]::ReadAllText($ownerFile).TrimEnd())
-            } else {
-                Write-Stderr "Lock has no owner.txt; if no suite is running, remove $lockDir manually."
-            }
-            exit 1
-        }
-        if (($elapsed - $lastNoticeSec) -ge 15) {
-            $lastNoticeSec = $elapsed
-            Write-Stderr "Waiting for suite lock ($lockDir, ${elapsed}s elapsed)..."
-        }
-        Start-Sleep -Seconds 1
+    # Git Bash 入口经由本脚本加锁时，诊断信息记 kind=bash 与原始命令
+    $kind = 'powershell'
+    $shown = $cmdArgs -join ' '
+    if ($env:DUOHELM_SUITE_LOCK_KIND -eq 'bash') {
+        $kind = 'bash'
+        $count = [int]$env:DUOHELM_SUITE_LOCK_ARGC
+        $shown = (@(for ($i = 0; $i -lt $count; $i++) { [Environment]::GetEnvironmentVariable("DUOHELM_SUITE_LOCK_ARG_$i") }) -join ' ')
     }
-
     $ownerText = @(
-        'kind=powershell'
+        "kind=$kind"
         "pid=$PID"
-        "host=$hostName"
+        "host=$([Environment]::MachineName)"
         "started=$([DateTime]::UtcNow.ToString('o'))"
-        "cmd=$($cmdArgs -join ' ')"
+        "cmd=$shown"
     ) -join "`n"
-    [System.IO.File]::WriteAllText($ownerFile, "$ownerText`n")
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes("$ownerText`n")
+    $script:lock.SetLength(0)
+    $script:lock.Write($bytes, 0, $bytes.Length)
+    $script:lock.Flush()
 
-    $exe = $cmdArgs[0]
-    # 不要写成 $x = if (...) { @(...) } else { @() }：数组经语句输出会被展开，空数组变成 $null
-    # （cmdlet 收到一个 $null 位置参数，如 Get-Date 报 "Cannot convert null"），单元素数组变成
-    # 字符串（splat 字符串会按字符拆开，Write-Output hello 输出 h e l l o）。
-    # 先清零 LASTEXITCODE：被包装的是 cmdlet/函数时它不会更新，否则会读到前面 git 调用留下的值。
-    $global:LASTEXITCODE = 0
-    if ($cmdArgs.Count -gt 1) {
-        $exeArgs = @($cmdArgs[1..($cmdArgs.Count - 1)])
-        & $exe @exeArgs
-    } else {
-        & $exe
-    }
-    $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { 0 }
-    exit $exitCode
+    Invoke-Wrapped $cmdArgs
+    exit $script:wrappedExit
 } finally {
-    if ($acquired) {
-        if (Test-Path -LiteralPath $ownerFile) {
-            Remove-Item -LiteralPath $ownerFile -Force -ErrorAction SilentlyContinue
-        }
-        if (Test-Path -LiteralPath $lockDir) {
-            Remove-Item -LiteralPath $lockDir -Force -ErrorAction SilentlyContinue
-        }
-    }
+    $script:lock.Dispose()
 }

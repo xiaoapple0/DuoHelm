@@ -47,12 +47,12 @@
   ```
 
 运行约定：
-- **作用域是仓库级**：锁目录默认位于仓库 git 公共目录（`git rev-parse --path-format=absolute --git-common-dir`）下的 `duohelm-suite.lock`，同一仓库的所有 worktree 共享这一把锁；不同仓库（或同一仓库的不同 clone）互不阻塞。需要整机或跨仓库互斥时，所有参与方把 `DUOHELM_SUITE_LOCK` 设为同一路径。
-- 锁内写入 `owner.txt`（`kind=bash|powershell`、`pid`、`host`、`started`、`cmd`），便于排查谁在占锁；进程正常退出或被 Ctrl-C / TERM 中断时自动释放。
-- 等锁上限由环境变量 `DUOHELM_SUITE_LOCK_WAIT`（秒，bash 与 PowerShell 版通用）控制，默认 1800 秒；超时以退出码 1 结束并打印当前持有者，用法错误退出码为 2。
-- **陈旧锁自动回收**：仅当 `owner.txt` 的 `kind` 与当前脚本相同、`host` 与本机相同（不区分大小写）、且该 PID 已不存在（PowerShell 版还会比较进程启动时间以识别 PID 复用）时，脚本才把锁目录原子改名移走并重新抢锁；改名后会复核 `owner.txt` 与改名前读取的快照一致，不一致则还原。`kind` 必须相同，是因为 Git Bash（MSYS）与 Windows 的 PID 不是同一编号空间。
-- 其他情况（缺少 `owner.txt`、另一种脚本持有、其他主机持有、进程仍存活）一律继续等待，绝不静默覆盖；超时后按打印出的持有者信息人工核实，确认进程已退出再删除锁目录。
-
+- **作用域是仓库级**：锁文件默认位于仓库 git 公共目录（`git rev-parse --path-format=absolute --git-common-dir`）下的 `duohelm-suite.lock`，同一仓库的所有 worktree 共享这一把锁；不同仓库（或同一仓库的不同 clone）互不阻塞。仓库外运行时退回当前目录。需要整机或跨仓库互斥时，所有参与方把 `DUOHELM_SUITE_LOCK` 设为同一路径。
+- **锁由操作系统持有，两种入口是同一把锁**：Windows 上由 PowerShell 以独占写、可继承的句柄打开锁文件（Git Bash 入口也经由它加锁，锁内再回到 bash 执行命令）；Linux 等系统上由 bash 对锁文件加 `flock`（需要 util-linux 的 `flock`；PowerShell 入口经由它加锁，锁内再回到 PowerShell 执行命令）。是否持有只看这把系统锁，不看文件是否存在，也不看记录里的 PID。
+- **持有者全部退出即释放，无需人工删锁**：正常结束、Ctrl-C、被 kill、崩溃（包括在写诊断信息之前崩溃）后，系统随最后一个持有句柄的进程退出而释放锁，下一个等待者直接接手；Bash 与 PowerShell 混用时同样如此。锁文件本身会保留，不需要也不应手动删除。
+- **只杀掉包装脚本不会让两套测试重叠**：被包装的命令及其子进程继承锁句柄，包装脚本先死、测试仍在跑时，锁仍被持有，直到这些进程全部退出。因此测试遗留的常驻子进程也会一直占锁；等锁超时时按打印出的持有者信息排查并结束它们。
+- 锁文件内容只是诊断信息（最后一个持有者的 `kind=bash|powershell`、`pid`、`host`、`started`、`cmd`），不参与是否持有的判断。
+- 等锁上限由环境变量 `DUOHELM_SUITE_LOCK_WAIT`（秒，bash 与 PowerShell 版通用）控制，默认 1800 秒；超时以退出码 1 结束并打印当前持有者；锁文件无法创建（如目录不存在）时立即以退出码 1 结束；用法错误退出码为 2。
 ---
 
 ## 三、Issue 认领与 24 小时超时回收协议
