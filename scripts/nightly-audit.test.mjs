@@ -41,16 +41,25 @@ function setLine1(file, line) {
  * 夹具：origin 上的 main 有三个提交——全部仓库文件（mark）、只改 LESSONS.md 的水位线提交、
  * 一个普通提交（head）。水位线指向 mark，所以待审提交数为 1。
  */
+/**
+ * 只复制受版本控制的文件（取工作区内容，未提交的修改也能被测到）。未跟踪的文件——可能是 .env、
+ * 调试输出或大文件——与测试无关，不读取也不进入夹具。新文件需先 git add 才会进入夹具。
+ */
+function copyTrackedFiles(src, dest) {
+  const files = git(src, 'ls-files', '-z', '--cached').split('\0').filter(Boolean);
+  for (const f of files) {
+    if (!fs.existsSync(path.join(src, f))) continue;
+    fs.mkdirSync(path.dirname(path.join(dest, f)), { recursive: true });
+    fs.copyFileSync(path.join(src, f), path.join(dest, f));
+  }
+  return files;
+}
+
 function makeOrigin(t) {
   const root = makeTempDir(t, 'duohelm-audit-');
   const seed = path.join(root, 'seed');
   fs.mkdirSync(seed);
-  const files = git(REPO_ROOT, 'ls-files', '--cached', '--others', '--exclude-standard').split('\n').filter(Boolean);
-  for (const f of files) {
-    if (!fs.existsSync(path.join(REPO_ROOT, f))) continue;
-    fs.mkdirSync(path.dirname(path.join(seed, f)), { recursive: true });
-    fs.copyFileSync(path.join(REPO_ROOT, f), path.join(seed, f));
-  }
+  copyTrackedFiles(REPO_ROOT, seed);
   git(seed, 'init', '-q', '-b', 'main');
   git(seed, 'add', '-A');
   git(seed, 'commit', '-q', '-m', 'base');
@@ -418,4 +427,21 @@ test('publish refuses an audit result whose patch is missing, but publishes an e
   fs.writeFileSync(path.join(resultDir, 'summary.md'), 'Reviewed 1 commit; no findings.\n');
   const out = publish(publishArgs(fx, g, { gh: state.gh }));
   assert.deepEqual(git(fx.origin, 'diff', '--name-only', fx.head, `refs/heads/${out.branch}`).split('\n'), ['LESSONS.md']);
+});
+
+test('the fixture copies tracked files only, never untracked files from the working tree', (t) => {
+  const src = makeTempDir(t, 'duohelm-src-');
+  const dest = makeTempDir(t, 'duohelm-dest-');
+  git(src, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(src, 'tracked.txt'), 'committed\n');
+  git(src, 'add', 'tracked.txt');
+  git(src, 'commit', '-q', '-m', 'x');
+  fs.writeFileSync(path.join(src, 'tracked.txt'), 'edited, not committed\n');
+  fs.writeFileSync(path.join(src, '.env'), 'TOKEN=secret\n');
+  fs.mkdirSync(path.join(src, 'debug'));
+  fs.writeFileSync(path.join(src, 'debug', 'out.log'), 'noise\n');
+
+  assert.deepEqual(copyTrackedFiles(src, dest), ['tracked.txt']);
+  assert.deepEqual(fs.readdirSync(dest), ['tracked.txt']);
+  assert.equal(fs.readFileSync(path.join(dest, 'tracked.txt'), 'utf8'), 'edited, not committed\n');
 });
