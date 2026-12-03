@@ -55,6 +55,43 @@ export function branchFor(mark, head) {
   return `${BRANCH_PREFIX}${mark.slice(0, SHORT_LEN)}-${head.slice(0, SHORT_LEN)}`;
 }
 
+const BRANCH_RE = /^nightly-audit\/([0-9a-f]{12})-([0-9a-f]{12})$/;
+const PR_FIELDS = 'number,headRefName,baseRefName,isCrossRepository';
+
+/**
+ * 只有本仓库发起、目标为 main、分支名符合审查区间格式的 PR 才是复盘 PR。
+ * 外部 fork 用同样前缀的分支开 PR，不能让夜间复盘一直跳过。
+ */
+export function isOwnAuditPr(pr) {
+  return !pr.isCrossRepository && pr.baseRefName === 'main' && BRANCH_RE.test(pr.headRefName);
+}
+
+/**
+ * resume 前复核已推送的结果分支：PR 展示的是整条分支相对 main 的差异，所以只看最后一个提交不够。
+ * 必须恰好是所审 main 提交上的一个结果提交、只改两个允许的文件、水位线从 mark 推进到该 main 提交。
+ */
+function verifyResultBranch(cwd, branch, tip, mark) {
+  const refuse = (why) => {
+    throw new AuditError(`Existing branch ${branch} ${why}; refusing to open a PR. Inspect or delete the branch by hand.`);
+  };
+  const parsed = BRANCH_RE.exec(branch);
+  if (!parsed) refuse('is not named nightly-audit/<mark12>-<head12>');
+  const parents = git(cwd, 'rev-list', '--parents', '-n', '1', tip).split(' ').slice(1);
+  if (parents.length !== 1) refuse('does not end in a single-parent result commit');
+  const base = parents[0];
+  if (!base.startsWith(parsed[2])) refuse(`is not exactly one commit on the audited main commit ${parsed[2]}`);
+  if (run('git', ['merge-base', '--is-ancestor', base, 'HEAD'], { cwd, allowFail: true }).status !== 0) {
+    refuse(`is based on ${base}, which is not on main`);
+  }
+  const outside = git(cwd, 'diff', '--name-only', base, tip).split('\n').filter(Boolean).filter((p) => !ALLOWED_FILES.includes(p));
+  if (outside.length) refuse(`touches ${outside.join(', ')}`);
+  const newMark = parseWatermark(firstLine(git(cwd, 'show', `${tip}:LESSONS.md`)));
+  if (newMark !== base.slice(0, SHORT_LEN)) refuse(`sets the watermark to ${newMark}, not to the audited commit ${base.slice(0, SHORT_LEN)}`);
+  const oldMark = parseWatermark(firstLine(git(cwd, 'show', `${base}:LESSONS.md`)));
+  const oldFull = oldMark && run('git', ['rev-parse', '--verify', '--quiet', `${oldMark}^{commit}`], { cwd, allowFail: true }).stdout.trim();
+  if (oldFull !== mark) refuse(`was audited from ${oldMark}, not from the current watermark ${mark.slice(0, SHORT_LEN)}`);
+}
+
 function firstLine(text) {
   return text.split(/\r?\n/, 1)[0];
 }
@@ -76,20 +113,22 @@ export function gate({ cwd, ref, hasKey, repo, gh = defaultGh }) {
     throw new AuditError(`Watermark ${markSha} is not an ancestor of main ${head}; fix LESSONS.md line 1 by hand.`);
   }
 
-  const open = ghJson(gh, ['pr', 'list', '--repo', repo, '--state', 'open', '--limit', '200', '--json', 'number,headRefName'])
-    .filter((pr) => pr.headRefName.startsWith(BRANCH_PREFIX));
+  const open = ghJson(gh, ['pr', 'list', '--repo', repo, '--state', 'open', '--limit', '200', '--json', PR_FIELDS]).filter(isOwnAuditPr);
   if (open.length > 0) {
     const list = open.map((pr) => `#${pr.number}`).join(', ');
     return { run: false, notice: `Nightly audit pull request(s) still open (${list}); skipping until they are merged or closed.` };
   }
 
-  // 上次已推送结果分支、但开 PR 失败：补开 PR，不重复审查。开过 PR（被关闭）的分支不算。
+  // 上次已推送结果分支、但开 PR 失败：补开 PR，不重复审查。开过 PR（被关闭）的分支不算；
+  // fork 里同名分支开的 PR 与本仓库的结果分支无关，不算。
   const refs = ghJson(gh, ['api', `repos/${repo}/git/matching-refs/heads/${BRANCH_PREFIX}`]) ?? [];
-  const markPrefix = `${BRANCH_PREFIX}${mark.slice(0, SHORT_LEN)}-`;
   for (const r of refs) {
     const branch = r.ref.replace(/^refs\/heads\//, '');
-    if (!branch.startsWith(markPrefix)) continue;
-    const prs = ghJson(gh, ['pr', 'list', '--repo', repo, '--state', 'all', '--head', branch, '--json', 'number']);
+    const parsed = BRANCH_RE.exec(branch);
+    if (!parsed || parsed[1] !== mark.slice(0, SHORT_LEN)) continue;
+    const prs = ghJson(gh, ['pr', 'list', '--repo', repo, '--state', 'all', '--head', branch, '--json', PR_FIELDS]).filter(
+      (pr) => !pr.isCrossRepository
+    );
     if (prs.length === 0) {
       return { run: true, mode: 'resume', mark, head, short: head.slice(0, SHORT_LEN), count: 0, branch };
     }
@@ -188,9 +227,7 @@ export function publish({
       label: `git fetch origin ${branch}`,
     });
     const tip = `refs/remotes/origin/${branch}`;
-    const touched = git(cwd, 'diff', '--name-only', `${tip}~1`, tip).split('\n').filter(Boolean);
-    const outside = touched.filter((p) => !ALLOWED_FILES.includes(p));
-    if (outside.length) throw new AuditError(`Existing branch ${branch} touches ${outside.join(', ')}; refusing to open a PR.`);
+    verifyResultBranch(cwd, branch, tip, mark);
     const bodyFile = path.join(tmp, 'body.md');
     fs.writeFileSync(bodyFile, git(cwd, 'log', '-1', '--format=%b', tip));
     const url = createPr({ gh, repo, branch, title: git(cwd, 'log', '-1', '--format=%s', tip), bodyFile });
@@ -201,8 +238,12 @@ export function publish({
   const summary = readSummary(path.join(resultDir, 'summary.md'));
 
   // 补丁来自运行 Claude 的 job：在有写权限的 job 中再校验一次，只允许触及两个文件
+  // 打包步骤总会写出补丁：零字节表示“审完、无改动”，文件缺失说明产物不完整，不能当成无发现
   const patch = path.join(resultDir, 'changes.patch');
-  if (fs.existsSync(patch) && fs.statSync(patch).size > 0) {
+  if (!fs.existsSync(patch)) {
+    throw new AuditError('The audit result has no changes.patch (an empty file means "no changes"); refusing to publish.');
+  }
+  if (fs.statSync(patch).size > 0) {
     const touched = run('git', ['apply', '--numstat', patch], { cwd })
       .stdout.split('\n')
       .filter(Boolean)
