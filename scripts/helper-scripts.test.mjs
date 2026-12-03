@@ -14,6 +14,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { isolatedEnv, isolateProcessEnv } from './test-support.mjs';
+
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const NODE = process.execPath;
 
@@ -44,6 +46,8 @@ function findPowerShell() {
 
 const BASH = findGitBash();
 const POWERSHELL = findPowerShell();
+// 选定 shell（会读 DUOHELM_BASH）之后，本进程及其全部子进程都使用隔离环境，见 test-support.mjs
+isolateProcessEnv();
 
 /** 每种 shell 的调用方式；hostName 取脚本自己会写入 owner.txt 的那个值。 */
 const SHELLS = [
@@ -73,11 +77,7 @@ function makeTempDir(t, prefix) {
 }
 
 function scriptEnv(extra) {
-  const env = { ...process.env, ...extra };
-  for (const [k, v] of Object.entries(env)) {
-    if (v === undefined) delete env[k];
-  }
-  return env;
+  return isolatedEnv(extra);
 }
 
 function runScript(shell, name, args, { cwd, env } = {}) {

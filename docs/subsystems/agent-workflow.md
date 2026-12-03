@@ -54,7 +54,7 @@
 
 - **零外部依赖**：仓库级守卫脚本仅使用 Node.js 内置模块（`node:fs`、`node:path`、`node:test`、`node:assert`），避免引入脆弱的前端/脚本依赖链。
 - **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线、`main` 分支误配 `cancel-in-progress`，或 PR 中提交信息缺少 `<area>: ` subject / `Not run` 披露时，必须输出明确错误路径并以非零状态码退出。
-- **沙箱与并发安全**：守卫自测在操作系统临时目录创建隔离夹具并清理，不修改工作区文件、不访问网络。`with-suite-lock` 使用原子锁目录（仓库级，所有 worktree 共享）记录持有者类型/PID/主机/命令，并在退出时清理；只有同类型脚本、同主机且 PID 已退出的陈旧锁才会被原子改名回收，其余情况一律等待并在超时时打印持有者，绝不静默覆盖（细则见 [Agent 运维操作手册](../agent-operations.md) 第二节）。
+- **沙箱与并发安全**：守卫自测在操作系统临时目录创建隔离夹具并清理，不修改工作区文件、不访问网络。测试启动的子进程统一使用 `scripts/test-support.mjs` 构造的环境：清除全部 `GIT_*` / `DUOHELM_*` 变量，`HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`XDG_*` 与 git 全局/系统配置指向夹具；`scripts/test-isolation.test.mjs` 以指向另一座仓库的 `GIT_DIR` 运行这些测试并断言该仓库不变。`with-suite-lock` 使用原子锁目录（仓库级，所有 worktree 共享）记录持有者类型/PID/主机/命令，并在退出时清理；只有同类型脚本、同主机且 PID 已退出的陈旧锁才会被原子改名回收，其余情况一律等待并在超时时打印持有者，绝不静默覆盖（细则见 [Agent 运维操作手册](../agent-operations.md) 第二节）。
 
 ## 失败与兼容行为
 
