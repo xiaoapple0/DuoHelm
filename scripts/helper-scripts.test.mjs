@@ -1,5 +1,5 @@
 /**
- * scripts/with-suite-lock.* 的行为测试。
+ * scripts/with-suite-lock.* 与 scripts/new-worktree.* 的行为测试。
  *
  * 每个用例都在系统临时目录的沙箱中运行（自定义锁路径 / 临时 git 仓库），不触碰本仓库的
  * .git 或真实锁。bash 在 Windows 上取 Git for Windows 自带的 bash.exe（避开 System32 下的
@@ -219,4 +219,32 @@ for (const shell of SHELLS) {
       }
     });
   }
+
+  test(`[${shell.kind}] new-worktree names the worktree after the main repo even when run from a linked worktree`, { skip }, (t) => {
+    const root = makeTempDir(t, 'duohelm-wt-');
+    const main = path.join(root, 'Proj');
+    const git = (cwd, ...args) => {
+      const res = spawnSync('git', args, { cwd, encoding: 'utf8' });
+      assert.equal(res.status, 0, `git ${args.join(' ')}: ${res.stderr}`);
+      return res.stdout.trim();
+    };
+    fs.mkdirSync(main);
+    git(main, 'init', '-q', '-b', 'main');
+    git(main, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init');
+    git(main, 'worktree', 'add', '-q', '-b', 'feature', path.join(root, 'Proj-feature'));
+
+    const slug = `task-${shell.kind}`;
+    const args = shell.kind === 'bash' ? [slug, 'HEAD'] : ['-Name', slug, '-BaseRef', 'HEAD'];
+    const res = runScript(shell, 'new-worktree', args, { cwd: path.join(root, 'Proj-feature') });
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(fs.existsSync(path.join(root, `Proj-${slug}`)), `expected ${root}/Proj-${slug}`);
+    assert.equal(fs.existsSync(path.join(root, `Proj-feature-${slug}`)), false);
+    assert.equal(git(path.join(root, `Proj-${slug}`), 'branch', '--show-current'), slug);
+  });
+
+  test(`[${shell.kind}] new-worktree rejects an invalid slug`, { skip }, () => {
+    const args = shell.kind === 'bash' ? ['bad/slug'] : ['-Name', 'bad/slug'];
+    const res = runScript(shell, 'new-worktree', args);
+    assert.notEqual(res.status, 0);
+  });
 }
