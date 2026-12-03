@@ -6,6 +6,7 @@
 可选环境变量：
   DUOHELM_SUITE_LOCK        自定义锁文件路径（默认 <git-common-dir>/duohelm-suite.lock）
   DUOHELM_SUITE_LOCK_WAIT   等待秒数上限（默认 1800）
+  DUOHELM_SUITE_LOCK_LABEL  写入诊断信息的任务标签（可选，不要放敏感信息）
 退出码：被包装命令的退出码；用法错误 2；等锁超时或无法打开锁文件 1。
 
 锁由操作系统持有，而不是由文件是否存在、或 owner 记录里的 PID 判断：
@@ -13,7 +14,8 @@
   所以只杀掉本脚本、测试仍在运行时锁仍被持有；持有它的进程全部退出（包括崩溃）后，系统自动释放锁。
   Git Bash 版 with-suite-lock.sh 在 Windows 上也经由本脚本加锁，两种入口互斥。
 - 其他系统：转交 with-suite-lock.sh（flock），命令仍由 PowerShell 执行。
-锁文件内容只是诊断信息（最后一个持有者的 kind/pid/host/started/cmd），不参与是否持有的判断；
+锁文件内容只是诊断信息（最后一个持有者的 kind/pid/host/started/exe 与可选 label；不记命令参数），
+不参与是否持有的判断；
 锁文件在运行结束后保留，无需也不应手动删除。
 
 .EXAMPLE
@@ -196,21 +198,27 @@ while (-not (Open-SuiteLock)) {
 }
 
 try {
-    # Git Bash 入口经由本脚本加锁时，诊断信息记 kind=bash 与原始命令
+    # 锁文件在释放后保留，超时时还会打印到日志：只记可执行文件名，绝不记参数（可能含令牌或连接串）。
+    # 需要区分是哪套测试时，用不含敏感信息的 DUOHELM_SUITE_LOCK_LABEL。
+    # Git Bash 入口经由本脚本加锁时，诊断信息记 kind=bash 与它的原始命令名。
     $kind = 'powershell'
-    $shown = $cmdArgs -join ' '
+    $exeName = [string]$cmdArgs[0]
     if ($env:DUOHELM_SUITE_LOCK_KIND -eq 'bash') {
         $kind = 'bash'
-        $count = [int]$env:DUOHELM_SUITE_LOCK_ARGC
-        $shown = (@(for ($i = 0; $i -lt $count; $i++) { [Environment]::GetEnvironmentVariable("DUOHELM_SUITE_LOCK_ARG_$i") }) -join ' ')
+        $exeName = [string]$env:DUOHELM_SUITE_LOCK_ARG_0
     }
-    $ownerText = @(
+    $exeName = ($exeName -split '[\\/]')[-1]
+    $ownerLines = @(
         "kind=$kind"
         "pid=$PID"
         "host=$([Environment]::MachineName)"
         "started=$([DateTime]::UtcNow.ToString('o'))"
-        "cmd=$shown"
-    ) -join "`n"
+        "exe=$exeName"
+    )
+    if ($env:DUOHELM_SUITE_LOCK_LABEL) {
+        $ownerLines += "label=$($env:DUOHELM_SUITE_LOCK_LABEL -replace '[\r\n]', ' ')"
+    }
+    $ownerText = $ownerLines -join "`n"
     $bytes = [System.Text.Encoding]::UTF8.GetBytes("$ownerText`n")
     $script:lock.SetLength(0)
     $script:lock.Write($bytes, 0, $bytes.Length)
