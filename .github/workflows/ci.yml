@@ -15,23 +15,33 @@ concurrency:
 permissions:
   contents: read
 
+# 第三方 action 固定到完整 commit SHA（注释为对应 tag），升级时同时更新两者。
 jobs:
   repo-guards:
-    name: Repository guards
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: Repository guards (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # 助手脚本同时有 bash 与 PowerShell 版本：Linux 覆盖 bash + pwsh，Windows 覆盖 Git Bash + Windows PowerShell 5.1
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
       - name: Run repository governance guards
         run: node scripts/check-repo-guards.mjs
 
-      - name: Run repository guard self-tests
-        run: node --test scripts/check-repo-guards.test.mjs
+      - name: Run guard and helper script tests
+        run: node --test "scripts/*.test.mjs"
 
       - name: Check shell script syntax
         run: bash -n scripts/*.sh
+
