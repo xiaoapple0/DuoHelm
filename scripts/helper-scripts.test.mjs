@@ -4,7 +4,7 @@
  * 每个用例都在系统临时目录的沙箱中运行（自定义锁路径 / 临时 git 仓库），不触碰本仓库的
  * .git 或真实锁。bash 在 Windows 上取 Git for Windows 自带的 bash.exe（避开 System32 下的
  * WSL bash），可用 DUOHELM_BASH 覆盖；PowerShell 在 Windows 用 powershell.exe，其他平台用 pwsh。
- * 找不到对应 shell 时该组用例标记为 skip，而不是静默通过。
+ * 找不到对应 shell 或它无法运行（试跑 exit 0 失败）时该组用例标记为 skip，而不是静默通过或成片报错。
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -17,15 +17,20 @@ import { fileURLToPath } from 'node:url';
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const NODE = process.execPath;
 
+/** 与 findPowerShell 对称：文件存在不够，必须真的能跑起来，否则整组用例 skip。 */
+function runsBash(exe) {
+  return spawnSync(exe, ['-c', 'exit 0'], { encoding: 'utf8' }).status === 0;
+}
+
 function findGitBash() {
-  if (process.env.DUOHELM_BASH) return process.env.DUOHELM_BASH;
-  if (process.platform !== 'win32') return 'bash';
+  if (process.env.DUOHELM_BASH) return runsBash(process.env.DUOHELM_BASH) ? process.env.DUOHELM_BASH : null;
+  if (process.platform !== 'win32') return runsBash('bash') ? 'bash' : null;
   const res = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
   if (res.status !== 0) return null;
   let dir = path.resolve(res.stdout.trim());
   for (let i = 0; i < 5; i++) {
     const candidate = path.join(dir, 'bin', 'bash.exe');
-    if (fs.existsSync(candidate)) return candidate;
+    if (fs.existsSync(candidate)) return runsBash(candidate) ? candidate : null;
     dir = path.dirname(dir);
   }
   return null;
@@ -279,6 +284,17 @@ for (const shell of SHELLS) {
   test(`[${shell.kind}] new-worktree rejects an invalid slug`, { skip }, () => {
     const args = shell.kind === 'bash' ? ['bad/slug'] : ['-Name', 'bad/slug'];
     const res = runScript(shell, 'new-worktree', args);
-    assert.notEqual(res.status, 0);
+    // 只断言"非 0"会假绿：shell 起不来（status 为 null）或脚本语法错误也算通过。必须认出是 slug 校验拒绝的。
+    assert.equal(res.error, undefined, String(res.error));
+    if (shell.kind === 'bash') {
+      assert.equal(res.status, 2, res.stderr);
+      assert.match(res.stderr, /Invalid task slug 'bad\/slug'/);
+    } else {
+      assert.equal(typeof res.status, 'number');
+      assert.notEqual(res.status, 0);
+      // ValidatePattern 报错文案随系统语言变化，且 5.1 会按控制台宽度折行；被拒的值与正则本身原样出现在报错中
+      const stderr = res.stderr.replace(/\r?\n/g, '');
+      assert.ok(stderr.includes('bad/slug') && stderr.includes('^[A-Za-z0-9._-]+$'), res.stderr);
+    }
   });
 }
