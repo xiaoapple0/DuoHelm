@@ -60,6 +60,8 @@ test('git-using tests leave a repository named by the parent GIT_DIR / GIT_WORK_
     process.execPath,
     [
       '--test',
+      // 显式指定 reporter：默认 reporter 随 Node 版本与是否 TTY 变化（CI 上的 Node 22 输出 TAP）
+      '--test-reporter=tap',
       '--test-name-pattern=non-merge|new-worktree|outside a git repository',
       path.join(SCRIPTS_DIR, 'check-commit-messages.test.mjs'),
       path.join(SCRIPTS_DIR, 'helper-scripts.test.mjs'),
@@ -67,7 +69,30 @@ test('git-using tests leave a repository named by the parent GIT_DIR / GIT_WORK_
     { cwd: os.tmpdir(), env, encoding: 'utf8', timeout: 300_000 }
   );
   assert.equal(res.status, 0, `inner test run failed:\n${res.stdout}\n${res.stderr}`);
-  assert.match(res.stdout, /ℹ pass [1-9]/, 'the inner run must actually execute git-using tests');
+
+  // 先确认内层真的跑了会调用 git 的用例（而不是全被过滤或跳过），快照比较才有意义
+  const results = parseTap(res.stdout);
+  const passed = results.filter((r) => r.ok && !r.skip).map((r) => r.name);
+  const skipped = results.filter((r) => r.skip).map((r) => r.name);
+  assert.deepEqual(results.filter((r) => !r.ok).map((r) => r.name), [], res.stdout);
+  assert.ok(
+    passed.includes('checks every non-merge commit in a range and skips merge commits'),
+    `the commit-range test must run and pass; passed=${JSON.stringify(passed)}`
+  );
+  assert.ok(passed.some((n) => n.includes('new-worktree')) || !process.env.DUOHELM_REQUIRE_SHELLS, `passed=${JSON.stringify(passed)}`);
+  if (process.env.DUOHELM_REQUIRE_SHELLS) assert.deepEqual(skipped, [], 'CI requires both shells, so nothing may be skipped');
 
   assert.deepEqual(snapshot(victim), before);
 });
+
+/** 解析 TAP 测试点（含缩进的子测试），只保留真正的用例行。 */
+function parseTap(text) {
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*(not ok|ok) \d+ - (.*?)(?: # (SKIP|TODO)\b.*)?$/.exec(line);
+    if (!m) continue;
+    if (/\.test\.mjs$/.test(m[2])) continue; // 文件级汇总行
+    out.push({ ok: m[1] === 'ok', name: m[2].replace(/\\#/g, '#'), skip: m[3] === 'SKIP' });
+  }
+  return out;
+}
