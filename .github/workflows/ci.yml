@@ -1,0 +1,75 @@
+name: CI Guards
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 每次主干推进都要产出完整构建作为发布锚点：main 上每个提交单独成组。同组里等待中的运行会被
+# 后来的运行替换（cancel-in-progress: false 只保护进行中的那一个），所以不能让 main 的推送共用一组。
+# PR 分支按 ref 分组，新 push 取消旧运行以节省 CI 资源。
+concurrency:
+  group: ci-guards-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+# 第三方 action 固定到完整 commit SHA（注释为对应 tag），升级时同时更新两者。
+jobs:
+  repo-guards:
+    name: Repository guards (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # 助手脚本同时有 bash 与 PowerShell 版本：Linux 覆盖 bash + pwsh，Windows 覆盖 Git Bash + Windows PowerShell 5.1
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Run repository governance guards
+        run: node scripts/check-repo-guards.mjs
+
+      # CI 承诺覆盖两种 shell：缺少任何一种时测试失败，而不是像本地那样跳过
+      - name: Run guard and helper script tests
+        env:
+          DUOHELM_REQUIRE_SHELLS: bash,powershell
+        run: node --test "scripts/*.test.mjs"
+
+      # bash -n a.sh b.sh 只检查 a.sh（其余成为位置参数），必须逐个文件检查
+      - name: Check shell script syntax
+        run: |
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
+
+  commit-messages:
+    name: Commit message ledger
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # 只检查本 PR 引入的提交；main 上早于本规范的历史提交不追溯
+      - name: Check commit messages in this PR
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/check-commit-messages.mjs "$BASE_SHA..$HEAD_SHA"

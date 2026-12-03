@@ -1,0 +1,70 @@
+# Agent 自动化开发与守卫体系（Agent Workflow & Repository Guards）
+
+本参考文档描述 DuoHelm 的 Agent 自动化开发治理框架、四级记忆演进闭环与仓库级机械守卫子系统的当前实现契约。
+
+## 职责与边界
+
+- **负责**：
+  - 为所有 Coding Agent 提供统一的上下文入口与强制行为边界；
+  - 维护“夜间复盘审计 → 教训沉淀 → 规范晋升 → 机械守卫”的自适应工程演进闭环；
+  - 提供社区 PR 静态危害熔断规则与人类在环（Human-on-the-loop）声誉治理框架；
+  - 通过零依赖自动化守卫脚本与 CI 工作流，把关键治理不变量固化为必过检查；
+  - 提供多 Agent 并发所需的本地 Worktree 隔离与全量测试互斥锁辅助脚本。
+- **不负责**：
+  - 具体业务代码的技术栈构建、语言级测试框架与部署流水线（随后续子系统引入时按 [代码与验证规范](../code-standards.md) 扩展）；
+  - 自动拉黑贡献者或绕过人类 Maintainer 执行高风险权限操作。
+
+## 单一真相源（Source of Truth）
+
+| 领域 | 真相源路径 |
+| --- | --- |
+| Agent 统一上下文注入入口 | [CLAUDE.md](../../CLAUDE.md) |
+| Agent 路由索引与核心硬纪律 | [AGENTS.md](../../AGENTS.md) |
+| 夜间复盘教训库与晋升台账 | [LESSONS.md](../../LESSONS.md) |
+| 代码、测试、提交与合入规范 | [docs/code-standards.md](../code-standards.md) |
+| 子系统架构契约总索引 | [docs/subsystems/README.md](README.md) |
+| 社区 PR 安全熔断与贡献者治理 | [docs/contributors.md](../contributors.md) |
+| Agent 运维与并发协作 SOP | [docs/agent-operations.md](../agent-operations.md) |
+| 仓库级机械守卫实现与自测 | [scripts/check-repo-guards.mjs](../../scripts/check-repo-guards.mjs)、[scripts/check-repo-guards.test.mjs](../../scripts/check-repo-guards.test.mjs) |
+| 提交信息审计账本守卫 | [scripts/check-commit-messages.mjs](../../scripts/check-commit-messages.mjs)、[scripts/check-commit-messages.test.mjs](../../scripts/check-commit-messages.test.mjs) |
+| 助手脚本行为测试 | [scripts/helper-scripts.test.mjs](../../scripts/helper-scripts.test.mjs) |
+| 多 Agent Worktree 与测试锁脚本 | [scripts/new-worktree.sh](../../scripts/new-worktree.sh)、[scripts/new-worktree.ps1](../../scripts/new-worktree.ps1)、[scripts/with-suite-lock.sh](../../scripts/with-suite-lock.sh)、[scripts/with-suite-lock.ps1](../../scripts/with-suite-lock.ps1) |
+| GitHub 协作模板与守卫 CI | [.github/pull_request_template.md](../../.github/pull_request_template.md)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+| 夜间复盘审计自动化 | [.github/workflows/nightly-audit.yml](../../.github/workflows/nightly-audit.yml)、[scripts/nightly-audit.mjs](../../scripts/nightly-audit.mjs)、[scripts/nightly-audit.test.mjs](../../scripts/nightly-audit.test.mjs) |
+
+## 主运行时路径
+
+1. **Agent 会话启动路径**：Coding Agent 加载 `CLAUDE.md` → 注入 `AGENTS.md` 与 `LESSONS.md` → 按任务定位 `docs/subsystems/` 与 `docs/code-standards.md`。
+2. **本地隔离开发路径**：执行 `scripts/new-worktree.sh` / `.ps1` 创建独立 worktree → 完成实现与手破复现测试 → 必要时通过 `scripts/with-suite-lock.sh` / `.ps1` 串行运行全量测试 → 执行 `node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"` 与 `node scripts/check-commit-messages.mjs origin/main..HEAD` → 核对 `git show --stat HEAD` 并写入含验证账本的 commit body。
+3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 在 ubuntu-latest 与 windows-latest 上运行 `check-repo-guards.mjs`、全部 `scripts/*.test.mjs`（含 bash / PowerShell 助手脚本行为测试；CI 设置 `DUOHELM_REQUIRE_SHELLS=bash,powershell`，缺少任一 shell 即失败而不是跳过）与逐个文件的 `bash -n`；PR 另运行 `check-commit-messages.mjs <base>..<head>`，只检查本 PR 引入的提交。`main` 上每个提交单独成并发组且 `cancel-in-progress` 求值为 false，每次主干推进都产出完整构建；PR 按分支成组，新 push 取消旧运行。
+4. **夜间复盘路径**：`.github/workflows/nightly-audit.yml` 在 `main` 上定时触发 → `scripts/nightly-audit.mjs gate` 校验水位线（可解析、是 `main` HEAD 的祖先）并判断是否有新提交、是否只需补开 PR → Claude 审查区间提交并更新 `LESSONS.md` / `docs/code-standards.md`，写出审计摘要 → `package` 拒绝越界修改与缺失摘要 → 不运行 Claude 的 publish job 复核补丁、推进水位线、运行守卫，推送按区间命名的分支并开复盘 PR → Maintainer 审查合入。未配置 `ANTHROPIC_API_KEY` 时整条路径空转成功。
+
+## 状态转换（规则演进生命周期）
+
+```text
+返工/缺陷发现（Nightly Audit / PR 审查）
+  -> 记录到 LESSONS.md（活跃教训，Seen 1×）
+  -> 在 3 个不同日期再次出现（Seen 3×）
+  -> 晋升写入 docs/code-standards.md（移入 LESSONS.md 已晋升区）
+  -> 若规则仍易被漏掉且可机械判定
+  -> 固化为 scripts/check-repo-guards.mjs 或语言级 Guard Test（移入已固化区）
+```
+
+## 重要约束
+
+- **零外部依赖**：仓库级守卫脚本仅使用 Node.js 内置模块（`node:fs`、`node:path`、`node:test`、`node:assert`），避免引入脆弱的前端/脚本依赖链。
+- **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线、`main` 分支误配 `cancel-in-progress`，或 PR 中提交信息缺少 `<area>: ` subject / `Not run` 披露时，必须输出明确错误路径并以非零状态码退出。
+- **沙箱与并发安全**：守卫自测在操作系统临时目录创建隔离夹具并清理，不修改工作区文件、不访问网络。测试启动的子进程统一使用 `scripts/test-support.mjs` 构造的环境：清除全部 `GIT_*` / `DUOHELM_*` 变量，`HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`XDG_*` 与 git 全局/系统配置指向夹具；`scripts/test-isolation.test.mjs` 以指向另一座仓库的 `GIT_DIR` 运行这些测试并断言该仓库不变。`with-suite-lock` 的锁由操作系统持有（Windows 为可继承的独占文件句柄，其他系统为 `flock`；bash 与 PowerShell 两种入口使用同一把锁），被包装的命令及其子进程继承它：持有者全部退出（包括崩溃）即自动释放，只杀包装脚本不会让两套测试重叠；锁文件内容只是诊断信息，超时时打印（细则见 [Agent 运维操作手册](../agent-operations.md) 第二节）。
+
+## 失败与兼容行为
+
+- 当某文档链接指向不存在的相对路径时，`check-repo-guards.mjs` 报告具体文件、行号与目标路径并失败退出；外部 `http(s)://` 链接不在离线守卫中发起网络请求（遵循测试零外网规则）。
+- 当 `docs/subsystems/` 新增 `.md` 文件却未写入 `docs/subsystems/README.md` 表格时，守卫直接失败并指出漏登记的文件名。
+
+## 验证命令
+
+```sh
+node scripts/check-repo-guards.mjs
+node --test "scripts/*.test.mjs"
+node scripts/check-commit-messages.mjs origin/main..HEAD
+```

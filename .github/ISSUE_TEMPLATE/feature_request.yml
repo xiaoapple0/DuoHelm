@@ -1,0 +1,21 @@
+name: Feature Request
+description: 提出新能力、子系统设计或工程守卫改进建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与场景
+      description: 描述要解决的实际问题、使用场景及预期可观察行为。
+    validations:
+      required: true
+  - type: textarea
+    id: contract
+    attributes:
+      label: 涉及的子系统契约与边界
+      description: 是否新增或修改 docs/subsystems/ 下的契约？有哪些兼容性或失败语义需要明确？
+  - type: textarea
+    id: verification
+    attributes:
+      label: 验收与自动化验证思路
+      description: 预期如何通过可离线复现的自动化测试（Red-before-Green）验证该能力？

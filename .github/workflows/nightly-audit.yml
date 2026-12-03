@@ -1,0 +1,155 @@
+name: Nightly Audit
+
+# 夜间复盘审计（流程见 docs/agent-operations.md 第四节）。
+# 启用条件：仓库 Secrets 中配置 ANTHROPIC_API_KEY；未配置时本工作流只输出提示并成功退出。
+# 判断与发布逻辑都在 scripts/nightly-audit.mjs（由 scripts/nightly-audit.test.mjs 离线回归），这里只准备环境：
+# - 只在 main 上运行；水位线必须是 main HEAD 祖先的提交；
+# - 没有新提交（复盘 PR 自身只改 LESSONS.md，不计入）或仍有未关闭的复盘 PR 时跳过；
+# - Claude 没写摘要即视为没审完，不发布、不推进水位线，下次重试；
+# - 结果分支按审查区间命名；上次已推送但没开成 PR 时，只补开 PR，不再调用模型。
+#
+# 权限隔离：claude-code-action 会把传给它的 token 写进 origin 的 remote URL，Claude 运行期间能读到。
+# 因此运行 Claude 的 audit job 只拿只读 token；有写权限的 publish job 不运行 Claude，
+# 只应用 audit job 产出的补丁（限定两个文件）、推进水位线、跑守卫并开 PR。
+on:
+  schedule:
+    - cron: '30 18 * * *' # 每日 02:30 (+0800)
+  workflow_dispatch:
+
+# 同一时刻只运行一次复盘；排队而不取消，避免半途中断的运行留下分支
+concurrency:
+  group: nightly-audit
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  audit:
+    name: Review merged work into LESSONS.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      mode: ${{ steps.gate.outputs.mode }}
+      mark: ${{ steps.gate.outputs.mark }}
+      head: ${{ steps.gate.outputs.head }}
+      short: ${{ steps.gate.outputs.short }}
+      count: ${{ steps.gate.outputs.count }}
+      branch: ${{ steps.gate.outputs.branch }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Decide whether there is anything to review
+        id: gate
+        env:
+          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/nightly-audit.mjs gate
+
+      # Claude 能改工作区；打包步骤改用运行 Claude 之前复制到其可写目录之外的脚本
+      - name: Snapshot the audit tooling
+        if: steps.gate.outputs.mode == 'audit'
+        run: cp -R scripts "$HOME/nightly-audit-tooling"
+
+      - name: Run the audit with Claude
+        if: steps.gate.outputs.mode == 'audit'
+        uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6 # v1.0.293
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # 不传 github_token 时 action 会改走 OIDC 换取 App token，需要 id-token: write 与已安装的 Claude GitHub App。
+          # 这里是本 job 的只读 token（见文件顶部“权限隔离”）。
+          github_token: ${{ github.token }}
+          claude_args: >-
+            --max-turns 60
+            --add-dir ${{ runner.temp }}
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(git diff:*)"
+          prompt: |
+            你在执行 DuoHelm 仓库的夜间复盘审计。严格按 docs/agent-operations.md 第四节执行，
+            并遵守 AGENTS.md 与 LESSONS.md 顶部说明。
+
+            审查区间：${{ steps.gate.outputs.mark }}..${{ steps.gate.outputs.head }}
+            （共 ${{ steps.gate.outputs.count }} 个提交）。先运行
+            `git log --stat ${{ steps.gate.outputs.mark }}..${{ steps.gate.outputs.head }}`
+            并按需 `git show` 具体提交，识别三类高信号模式：短期返工、验证薄弱、违规/越界合入。
+
+            规则：
+            - 只修改 LESSONS.md 与 docs/code-standards.md 两个文件；不要提交、不要推送、不要建分支。
+            - 不要修改 LESSONS.md 第 1 行的 reviewed-through 水位线，工作流会在你结束后更新它。
+            - 新模式写入“活跃教训”并标注 Seen 1×（日期用提交日期）；已有条目在新日期再次出现时追加证据并计数加 1；
+              达到 Seen 3×（3 个不同日期）的条目按第四节第 4 步晋升到 docs/code-standards.md 并移入“已晋升至代码规范”。
+            - 每条教训必须引用具体提交 SHA 作为证据；没有证据就不要写。没有发现问题时不修改任何文件。
+            - 最后（审查全部完成后）把一段中文摘要写到 ${{ runner.temp }}/audit-summary.md：审查了哪些提交、
+              新增/更新了哪些教训、有哪些晋升，以及你没有检查到的内容（Not covered）。没有发现问题也要写摘要；
+              没有摘要的运行会被视为未完成，不会推进水位线。
+
+      - name: Package the audit result
+        if: steps.gate.outputs.mode == 'audit'
+        env:
+          SUMMARY_FILE: ${{ runner.temp }}/audit-summary.md
+          RESULT_DIR: ${{ runner.temp }}/audit-result
+        run: node "$HOME/nightly-audit-tooling/nightly-audit.mjs" package
+
+      - name: Upload the audit result
+        if: steps.gate.outputs.mode == 'audit'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-audit-result
+          path: ${{ runner.temp }}/audit-result/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Open the audit pull request
+    needs: audit
+    if: needs.audit.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # 与 audit job 审查的是同一个 main 提交；脚本也取自这个提交，而不是 Claude 动过的工作区。
+      # 完整历史：resume 时要确认已推送的结果分支建立在 main 的历史上
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.audit.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.audit.outputs.mode == 'audit'
+        with:
+          name: nightly-audit-result
+          path: ${{ runner.temp }}/audit-result
+
+      - name: Apply, verify and open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.audit.outputs.mode }}
+          MARK: ${{ needs.audit.outputs.mark }}
+          HEAD_SHA: ${{ needs.audit.outputs.head }}
+          SHORT: ${{ needs.audit.outputs.short }}
+          COUNT: ${{ needs.audit.outputs.count }}
+          BRANCH: ${{ needs.audit.outputs.branch }}
+          RESULT_DIR: ${{ runner.temp }}/audit-result
+        run: node scripts/nightly-audit.mjs publish
