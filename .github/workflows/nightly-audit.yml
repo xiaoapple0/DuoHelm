@@ -3,6 +3,10 @@ name: Nightly Audit
 # 夜间复盘审计（流程见 docs/agent-operations.md 第四节）。
 # 启用条件：仓库 Secrets 中配置 ANTHROPIC_API_KEY；未配置时本工作流只输出提示并成功退出。
 # 自上次水位线以来没有新提交（复盘 PR 自身只改 LESSONS.md，不计入）或仍有未关闭的复盘 PR 时同样跳过。
+#
+# 权限隔离：claude-code-action 会把传给它的 token 写进 origin 的 remote URL，Claude 运行期间能读到。
+# 因此运行 Claude 的 audit job 只拿只读 token；有写权限的 publish job 不运行 Claude，
+# 只应用 audit job 产出的补丁（限定两个文件）、推进水位线、跑守卫并开 PR。
 on:
   schedule:
     - cron: '30 18 * * *' # 每日 02:30 (+0800)
@@ -13,15 +17,22 @@ concurrency:
   group: nightly-audit
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   audit:
     name: Review merged work into LESSONS.md
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      mark: ${{ steps.gate.outputs.mark }}
+      head: ${{ steps.gate.outputs.head }}
+      short: ${{ steps.gate.outputs.short }}
+      count: ${{ steps.gate.outputs.count }}
     defaults:
       run:
         shell: bash
@@ -29,6 +40,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -78,7 +90,8 @@ jobs:
         uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6 # v1.0.293
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          # 不传 github_token 时 action 会改走 OIDC 换取 App token，需要 id-token: write 与已安装的 Claude GitHub App
+          # 不传 github_token 时 action 会改走 OIDC 换取 App token，需要 id-token: write 与已安装的 Claude GitHub App。
+          # 这里是本 job 的只读 token（见文件顶部“权限隔离”）。
           github_token: ${{ github.token }}
           claude_args: >-
             --max-turns 60
@@ -102,15 +115,11 @@ jobs:
             - 最后把一段中文摘要写到 ${{ runner.temp }}/audit-summary.md：审查了哪些提交、新增/更新了哪些教训、
               有哪些晋升，以及你没有检查到的内容（Not covered）。
 
-      - name: Open the audit pull request
+      - name: Package the audit result
         if: steps.gate.outputs.run == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          MARK: ${{ steps.gate.outputs.mark }}
-          HEAD_SHA: ${{ steps.gate.outputs.head }}
-          SHORT: ${{ steps.gate.outputs.short }}
-          COUNT: ${{ steps.gate.outputs.count }}
           SUMMARY_FILE: ${{ runner.temp }}/audit-summary.md
+          RESULT_DIR: ${{ runner.temp }}/audit-result
         run: |
           unexpected=$(git status --porcelain | grep -vE '^.. (LESSONS\.md|docs/code-standards\.md)$' || true)
           if [ -n "$unexpected" ]; then
@@ -118,14 +127,76 @@ jobs:
             echo "$unexpected"
             exit 1
           fi
+          mkdir -p "$RESULT_DIR"
+          git diff --binary -- LESSONS.md docs/code-standards.md > "$RESULT_DIR/changes.patch"
+          if [ -s "$SUMMARY_FILE" ]; then
+            cp "$SUMMARY_FILE" "$RESULT_DIR/summary.md"
+          else
+            echo "Claude did not write a summary." > "$RESULT_DIR/summary.md"
+          fi
+
+      - name: Upload the audit result
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-audit-result
+          path: ${{ runner.temp }}/audit-result/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Open the audit pull request
+    needs: audit
+    if: needs.audit.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.audit.outputs.head }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nightly-audit-result
+          path: ${{ runner.temp }}/audit-result
+
+      - name: Apply, verify and open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARK: ${{ needs.audit.outputs.mark }}
+          HEAD_SHA: ${{ needs.audit.outputs.head }}
+          SHORT: ${{ needs.audit.outputs.short }}
+          COUNT: ${{ needs.audit.outputs.count }}
+          RESULT_DIR: ${{ runner.temp }}/audit-result
+        run: |
+          patch="$RESULT_DIR/changes.patch"
+          summary="$RESULT_DIR/summary.md"
+          # 补丁来自运行 Claude 的 job：在有写权限的 job 中再校验一次，只允许触及两个文件
+          if [ -s "$patch" ]; then
+            unexpected=$(git apply --numstat "$patch" | cut -f3 | grep -vxE 'LESSONS\.md|docs/code-standards\.md' || true)
+            if [ -n "$unexpected" ]; then
+              echo "::error::Audit patch touches files outside LESSONS.md and docs/code-standards.md:"
+              echo "$unexpected"
+              exit 1
+            fi
+            git apply --index "$patch"
+          fi
 
           stamp=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M +0800')
           sed -i "1s|.*|<!-- reviewed-through: ${SHORT} (${stamp}) -->|" LESSONS.md
           node scripts/check-repo-guards.mjs
 
-          if [ ! -s "$SUMMARY_FILE" ]; then
-            echo "Claude did not write a summary." > "$SUMMARY_FILE"
-          fi
           changed=$(git status --porcelain | wc -l)
           branch="nightly-audit/$(date -u '+%Y%m%d-%H%M')"
           msg_file="$RUNNER_TEMP/commit-msg.txt"
@@ -135,7 +206,7 @@ jobs:
             echo "Automated nightly audit of ${MARK}..${HEAD_SHA} (docs/agent-operations.md section 4)."
             echo "Files changed by the audit: ${changed} (watermark update included)."
             echo
-            cat "$SUMMARY_FILE"
+            cat "$summary"
             echo
             echo "Verified: node scripts/check-repo-guards.mjs -> passed"
             echo
@@ -150,7 +221,11 @@ jobs:
           git switch -c "$branch"
           git add LESSONS.md docs/code-standards.md
           git commit -q -F "$msg_file"
-          git push -u origin "$branch"
-          gh pr create --base main --head "$branch" \
+          # 凭据只在这一条命令里提供（checkout 未持久化凭据），不写入 .git/config
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::${auth}"
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth}" \
+            push origin "HEAD:refs/heads/${branch}"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
             --title "lessons: nightly audit through ${SHORT}" \
-            --body-file "$SUMMARY_FILE"
+            --body-file "$summary"
