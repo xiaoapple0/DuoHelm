@@ -74,8 +74,11 @@ jobs:
         uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6 # v1.0.293
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # 不传 github_token 时 action 会改走 OIDC 换取 App token，需要 id-token: write 与已安装的 Claude GitHub App
+          github_token: ${{ github.token }}
           claude_args: >-
             --max-turns 60
+            --add-dir ${{ runner.temp }}
             --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(git diff:*)"
           prompt: |
             你在执行 DuoHelm 仓库的夜间复盘审计。严格按 docs/agent-operations.md 第四节执行，
