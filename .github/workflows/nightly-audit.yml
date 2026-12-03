@@ -124,10 +124,12 @@ jobs:
       run:
         shell: bash
     steps:
-      # 与 audit job 审查的是同一个 main 提交；脚本也取自这个提交，而不是 Claude 动过的工作区
+      # 与 audit job 审查的是同一个 main 提交；脚本也取自这个提交，而不是 Claude 动过的工作区。
+      # 完整历史：resume 时要确认已推送的结果分支建立在 main 的历史上
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.audit.outputs.head }}
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

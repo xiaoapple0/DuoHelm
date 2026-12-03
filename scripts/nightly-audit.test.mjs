@@ -83,7 +83,9 @@ function fakeGh(fx, { failCreate = false } = {}) {
       let prs = state.prs;
       if (opt('--state') === 'open') prs = prs.filter((p) => p.state === 'OPEN');
       if (args.includes('--head')) prs = prs.filter((p) => p.headRefName === opt('--head'));
-      return ok(prs.map(({ number, headRefName }) => ({ number, headRefName })));
+      return ok(
+        prs.map(({ number, headRefName, baseRefName = 'main', isCrossRepository = false }) => ({ number, headRefName, baseRefName, isCrossRepository }))
+      );
     }
     if (args[0] === 'api') {
       const prefix = args[1].replace(/^repos\/[^/]+\/[^/]+\/git\/matching-refs\//, 'refs/');
@@ -96,7 +98,15 @@ function fakeGh(fx, { failCreate = false } = {}) {
     if (args[0] === 'pr' && args[1] === 'create') {
       if (failCreate) return { status: 1, stdout: '', stderr: 'HTTP 502' };
       const number = state.prs.length + 1;
-      state.prs.push({ number, headRefName: opt('--head'), state: 'OPEN', title: opt('--title'), body: fs.readFileSync(opt('--body-file'), 'utf8') });
+      state.prs.push({
+        number,
+        headRefName: opt('--head'),
+        baseRefName: opt('--base'),
+        isCrossRepository: false,
+        state: 'OPEN',
+        title: opt('--title'),
+        body: fs.readFileSync(opt('--body-file'), 'utf8'),
+      });
       return { status: 0, stdout: `https://github.com/${REPO}/pull/${number}\n`, stderr: '' };
     }
     throw new Error(`unexpected gh call: ${args.join(' ')}`);
@@ -167,7 +177,7 @@ test('gate skips while a nightly-audit pull request is open, and when there is n
   const fx = makeOrigin(t);
   const dir = cloneAt(fx, 'gate');
   const state = fakeGh(fx);
-  state.prs.push({ number: 7, headRefName: 'nightly-audit/old', state: 'OPEN' });
+  state.prs.push({ number: 7, headRefName: `nightly-audit/${'a'.repeat(12)}-${'b'.repeat(12)}`, state: 'OPEN' });
   let out = gate({ cwd: dir, ref: 'refs/heads/main', hasKey: true, repo: REPO, gh: state.gh });
   assert.equal(out.run, false);
   assert.match(out.notice, /#7/);
@@ -177,6 +187,20 @@ test('gate skips while a nightly-audit pull request is open, and when there is n
   out = gate({ cwd: dir, ref: 'refs/heads/main', hasKey: true, repo: REPO, gh: state.gh });
   assert.equal(out.run, false);
   assert.match(out.notice, /No new commits/);
+});
+
+test('gate is not blocked by look-alike pull requests from forks, to other branches or with other names', (t) => {
+  const fx = makeOrigin(t);
+  const state = fakeGh(fx);
+  const name = `nightly-audit/${'a'.repeat(12)}-${'b'.repeat(12)}`;
+  state.prs.push(
+    { number: 1, headRefName: name, state: 'OPEN', isCrossRepository: true },
+    { number: 2, headRefName: name, state: 'OPEN', baseRefName: 'release' },
+    { number: 3, headRefName: 'nightly-audit/please-merge', state: 'OPEN' }
+  );
+  const out = gate({ cwd: cloneAt(fx, 'gate'), ref: 'refs/heads/main', hasKey: true, repo: REPO, gh: state.gh });
+  assert.equal(out.run, true, out.notice);
+  assert.equal(out.mode, 'audit');
 });
 
 test('gate audits new main commits into a branch named after the reviewed range', (t) => {
@@ -293,6 +317,8 @@ test('a run whose PR creation failed is resumed by the next run without auditing
   const pushed = git(fx.origin, 'rev-parse', `refs/heads/${branch}`);
 
   const working = fakeGh(fx);
+  // fork 里同名分支开过（并关闭）的 PR 与本仓库的结果分支无关
+  working.prs.push({ number: 99, headRefName: branch, state: 'CLOSED', isCrossRepository: true });
   const g2 = gate({ cwd: cloneAt(fx, 'gate2'), ref: 'refs/heads/main', hasKey: true, repo: REPO, gh: working.gh });
   assert.equal(g2.mode, 'resume', 'Claude must not run again for the same range');
   assert.equal(g2.branch, branch);
@@ -302,10 +328,11 @@ test('a run whose PR creation failed is resumed by the next run without auditing
   publish(publishArgs(fx, g2, { gh: working.gh }));
   assert.deepEqual(originBranches(fx), [branch]);
   assert.equal(git(fx.origin, 'rev-parse', `refs/heads/${branch}`), pushed);
-  assert.equal(working.prs.length, 1);
-  assert.equal(working.prs[0].headRefName, branch);
-  assert.match(working.prs[0].title, /^lessons: nightly audit reviewed 1 commit/);
-  assert.match(working.prs[0].body, /Reviewed 1 commit; added one lesson\./);
+  const opened = working.prs.filter((p) => !p.isCrossRepository);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].headRefName, branch);
+  assert.match(opened[0].title, /^lessons: nightly audit reviewed 1 commit/);
+  assert.match(opened[0].body, /Reviewed 1 commit; added one lesson\./);
 });
 
 test('a range whose audit PR was closed by the Maintainer is audited again, not resumed', (t) => {
@@ -322,4 +349,73 @@ test('a range whose audit PR was closed by the Maintainer is audited again, not 
   publish(publishArgs(fx, g2, { gh: state.gh, now: new Date('2026-12-03T18:30:00Z') }));
   assert.equal(state.prs.length, 2);
   assert.match(git(fx.origin, 'show', `refs/heads/${g2.branch}:LESSONS.md`).split('\n')[0], /2026-12-04 02:30/);
+});
+
+/** 在 origin 的结果分支上做手脚（模拟首次推送后有人追加或改写提交）。 */
+function rewriteBranch(fx, branch, edit) {
+  const dir = cloneAt(fx, `tamper-${Math.random().toString(36).slice(2)}`, branch);
+  edit(dir);
+  git(dir, 'push', '-q', '--force', 'origin', `HEAD:refs/heads/${branch}`);
+}
+
+function pushedButNoPr(fx) {
+  auditAndPackage(fx);
+  const failing = fakeGh(fx, { failCreate: true });
+  const g = gate({ cwd: cloneAt(fx, 'gate1'), ref: 'refs/heads/main', hasKey: true, repo: REPO, gh: failing.gh });
+  assert.throws(() => publish(publishArgs(fx, g, { gh: failing.gh })), /is pushed/);
+  return g.branch;
+}
+
+test('resume refuses a result branch that is no longer exactly one result commit on the audited head', (t) => {
+  const fx = makeOrigin(t);
+  const branch = pushedButNoPr(fx);
+  // 追加两个提交：先改 README，最后一个只改 LESSONS.md——只看最后一个提交会放行
+  rewriteBranch(fx, branch, (dir) => {
+    fs.appendFileSync(path.join(dir, 'README.md'), 'appended\n');
+    git(dir, 'commit', '-q', '-am', 'docs: appended');
+    fs.appendFileSync(path.join(dir, 'LESSONS.md'), 'appended\n');
+    git(dir, 'commit', '-q', '-am', 'lessons: appended');
+  });
+  const state = fakeGh(fx);
+  const g = gate({ cwd: cloneAt(fx, 'gate2'), ref: 'refs/heads/main', hasKey: true, repo: REPO, gh: state.gh });
+  assert.equal(g.mode, 'resume');
+  assert.throws(() => publish(publishArgs(fx, g, { gh: state.gh })), /is not exactly one commit on the audited main commit/);
+  assert.equal(state.prs.length, 0);
+});
+
+test('resume refuses a result commit that touches other files or does not advance the watermark to the audited head', (t) => {
+  const cases = [
+    [(dir) => fs.appendFileSync(path.join(dir, 'README.md'), 'x\n'), /touches README\.md/],
+    [(dir, fx) => setLine1(path.join(dir, 'LESSONS.md'), `<!-- reviewed-through: ${fx.mark.slice(0, 12)} (x) -->`), /sets the watermark to/],
+  ];
+  for (const [edit, re] of cases) {
+    // 每种篡改各用一份新夹具，互不叠加
+    const fx = makeOrigin(t);
+    const branch = pushedButNoPr(fx);
+    rewriteBranch(fx, branch, (dir) => {
+      edit(dir, fx);
+      git(dir, 'commit', '-q', '-a', '--amend', '--no-edit');
+    });
+    const state = fakeGh(fx);
+    const g = gate({ cwd: cloneAt(fx, `gate-${Math.random().toString(36).slice(2)}`), ref: 'refs/heads/main', hasKey: true, repo: REPO, gh: state.gh });
+    assert.equal(g.mode, 'resume');
+    assert.throws(() => publish(publishArgs(fx, g, { gh: state.gh })), re);
+    assert.equal(state.prs.length, 0);
+  }
+});
+
+test('publish refuses an audit result whose patch is missing, but publishes an empty patch as "no changes"', (t) => {
+  const fx = makeOrigin(t);
+  const state = fakeGh(fx);
+  const g = gate({ cwd: cloneAt(fx, 'gate'), ref: 'refs/heads/main', hasKey: true, repo: REPO, gh: state.gh });
+  const resultDir = path.join(fx.root, 'result');
+  fs.mkdirSync(resultDir, { recursive: true });
+  fs.writeFileSync(path.join(resultDir, 'summary.md'), 'Reviewed 1 commit; added one lesson.\n');
+  assert.throws(() => publish(publishArgs(fx, g, { gh: state.gh })), /has no changes\.patch/);
+  assert.deepEqual(originBranches(fx), []);
+
+  fs.writeFileSync(path.join(resultDir, 'changes.patch'), '');
+  fs.writeFileSync(path.join(resultDir, 'summary.md'), 'Reviewed 1 commit; no findings.\n');
+  const out = publish(publishArgs(fx, g, { gh: state.gh }));
+  assert.deepEqual(git(fx.origin, 'diff', '--name-only', fx.head, `refs/heads/${out.branch}`).split('\n'), ['LESSONS.md']);
 });
