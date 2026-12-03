@@ -69,7 +69,9 @@
 
 ## 四、夜间复盘审计 SOP（Nightly Audit → `LESSONS.md` → 晋升 → Guard Tests）
 
-建议每日固定时段（或每完成一批高频 PR 后）运行一次复盘审计会话，输入为自 `LESSONS.md` 首行 `<!-- reviewed-through: <sha> ... -->` 之后合入 `main` 的全部提交：
+**自动触发**：[.github/workflows/nightly-audit.yml](../.github/workflows/nightly-audit.yml) 每日 02:30（+0800）运行，也可手动 `workflow_dispatch`。**启用条件**：仓库 Secrets 配置 `ANTHROPIC_API_KEY`；未配置时工作流只输出提示并成功退出，此时按下文手动执行。工作流在以下情况跳过：水位线之后没有新提交（只改 `LESSONS.md` 的复盘提交不计入）、或仍有未合入的 `nightly-audit/*` 分支。运行时由 Claude 按本节第 2–4 步只修改 `LESSONS.md` 与 `docs/code-standards.md`，工作流随后推进水位线、跑仓库守卫与提交信息守卫，推送 `nightly-audit/<时间>` 分支并开 PR，由 Maintainer 审查合入。
+
+手动执行时，建议每日固定时段（或每完成一批高频 PR 后）运行一次复盘审计会话，输入为自 `LESSONS.md` 首行 `<!-- reviewed-through: <sha> ... -->` 之后合入 `main` 的全部提交：
 
 1. **拉取审查区间**：
    ```sh

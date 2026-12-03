@@ -30,12 +30,14 @@
 | 助手脚本行为测试 | [scripts/helper-scripts.test.mjs](../../scripts/helper-scripts.test.mjs) |
 | 多 Agent Worktree 与测试锁脚本 | [scripts/new-worktree.sh](../../scripts/new-worktree.sh)、[scripts/new-worktree.ps1](../../scripts/new-worktree.ps1)、[scripts/with-suite-lock.sh](../../scripts/with-suite-lock.sh)、[scripts/with-suite-lock.ps1](../../scripts/with-suite-lock.ps1) |
 | GitHub 协作模板与守卫 CI | [.github/pull_request_template.md](../../.github/pull_request_template.md)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+| 夜间复盘审计自动化 | [.github/workflows/nightly-audit.yml](../../.github/workflows/nightly-audit.yml) |
 
 ## 主运行时路径
 
 1. **Agent 会话启动路径**：Coding Agent 加载 `CLAUDE.md` → 注入 `AGENTS.md` 与 `LESSONS.md` → 按任务定位 `docs/subsystems/` 与 `docs/code-standards.md`。
 2. **本地隔离开发路径**：执行 `scripts/new-worktree.sh` / `.ps1` 创建独立 worktree → 完成实现与手破复现测试 → 必要时通过 `scripts/with-suite-lock.sh` / `.ps1` 串行运行全量测试 → 执行 `node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"` 与 `node scripts/check-commit-messages.mjs origin/main..HEAD` → 核对 `git show --stat HEAD` 并写入含验证账本的 commit body。
 3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 在 ubuntu-latest 与 windows-latest 上运行 `check-repo-guards.mjs`、全部 `scripts/*.test.mjs`（含 bash / PowerShell 助手脚本行为测试）与 `bash -n`；PR 另运行 `check-commit-messages.mjs <base>..<head>`，只检查本 PR 引入的提交。并发组表达式使 `main` 上 `cancel-in-progress` 求值为 false，确保主干持续产出完整绿构建。
+4. **夜间复盘路径**：`.github/workflows/nightly-audit.yml` 定时触发 → 读取 `LESSONS.md` 水位线并判断是否有新提交 → Claude 审查区间提交并更新 `LESSONS.md` / `docs/code-standards.md` → 工作流推进水位线、运行守卫并开复盘 PR → Maintainer 审查合入。未配置 `ANTHROPIC_API_KEY` 时整条路径空转成功。
 
 ## 状态转换（规则演进生命周期）
 
