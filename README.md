@@ -13,6 +13,8 @@
 - [docs/contributors.md](docs/contributors.md)：社区 PR“先查害、再执行”安全防线与声誉治理
 - [docs/agent-operations.md](docs/agent-operations.md)：多 Agent Worktree 隔离、`suite.lock` 测试互斥锁与夜间审计 SOP
 
+**环境要求**：Node.js ≥ 22（与 CI 一致；`node --test "scripts/*.test.mjs"` 的 glob 参数需要 Node 21+）、Git ≥ 2.31（`with-suite-lock` 依赖 `git rev-parse --path-format=absolute`）；PowerShell 脚本兼容 Windows PowerShell 5.1 与 PowerShell 7+。
+
 本地校验仓库级机械守卫：
 
 ```sh
