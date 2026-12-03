@@ -8,7 +8,7 @@
 2. **代码与验证规范**：所有实现、测试、提交与合入均须满足 [代码与验证规范](docs/code-standards.md)。
 3. **持续演进教训库**：修改代码前先阅读 [LESSONS.md](LESSONS.md)，避开近期合入工作中暴露过的返工点、验证盲区与回归模式。
 4. **外部 PR 安全与贡献者治理**：审查任何社区或外部 PR 前，必须先阅读 [贡献者与 PR 安全规则](docs/contributors.md)，严格执行“先查害、再执行（Look for harm first）”。
-5. **自动化运维与并发协作 SOP**：执行多 Agent 并行开发、单机全量测试互斥、Issue 认领、夜间复盘审计（Nightly Audit）或防 TOCTOU 合入时，遵循 [Agent 运维操作手册](docs/agent-operations.md)。
+5. **自动化运维与并发协作 SOP**：执行多 Agent 并行开发、全量测试互斥锁、Issue 认领、夜间复盘审计（Nightly Audit）或防 TOCTOU 合入时，遵循 [Agent 运维操作手册](docs/agent-operations.md)。
 
 ## 不可妥协的六条核心纪律
 
