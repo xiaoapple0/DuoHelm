@@ -176,7 +176,20 @@ const UNSAFE_CANCEL_CASES = [
   ['branches glob matching main', ['on:', '  push:', "    branches: ['**']", 'concurrency:', '  group: g', '  cancel-in-progress: true']],
   ['block branch list containing main', ['on:', '  push:', '    branches:', '      - release/*', '      - main', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
   ['branches-ignore without main', ['on:', '  push:', '    branches-ignore: [develop]', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['inverted ref check', cancelExpr("github.ref == 'refs/heads/main'")],
+  ['inverted ref check, different case', cancelExpr("github.ref == 'REFS/HEADS/MAIN'")],
+  ['ref is merely non-empty', cancelExpr("github.ref != ''")],
+  ['inverted event check', cancelExpr("github.event_name != 'pull_request'")],
+  ['startsWith that matches main', cancelExpr("startsWith(github.ref, 'refs/heads/')")],
+  ['ref_name equals main', cancelExpr("github.ref_name == 'main' || github.event_name == 'pull_request'")],
+  ['unknown context value', cancelExpr('inputs.cancel')],
+  ['unsupported operator', cancelExpr("github.ref > 'a'")],
+  ['malformed expression', cancelExpr("github.ref != 'refs/heads/main")],
 ];
+
+function cancelExpr(expr) {
+  return ['on: push', 'concurrency:', '  group: g', `  cancel-in-progress: \${{ ${expr} }}`];
+}
 
 for (const [name, lines] of UNSAFE_CANCEL_CASES) {
   test(`workflow guard rejects unsafe cancel-in-progress: ${name}`, (t) => {
@@ -195,6 +208,11 @@ const SAFE_CANCEL_CASES = [
   ['ref-aware expression', ['on: push', 'concurrency:', '  group: g', "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}"]],
   ['event-aware expression', ['on: [push, pull_request]', 'concurrency:', '  group: g', "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"]],
   ['commented-out true', ['on: push', 'concurrency:', '  group: g', '  # cancel-in-progress: true', '  cancel-in-progress: false']],
+  ['negated startsWith', cancelExpr("!startsWith(github.ref, 'refs/heads/main')")],
+  ['head_ref only set on pull requests', cancelExpr("github.head_ref != ''")],
+  ['event or ref combination', cancelExpr("github.event_name == 'pull_request' || github.ref != 'refs/heads/main'")],
+  ['parenthesised conjunction', cancelExpr("(github.ref_name != 'main') && github.event_name == 'push'")],
+  ['quoted expression', ['on: push', 'concurrency:', '  group: g', `  cancel-in-progress: "\${{ github.ref != 'refs/heads/main' }}"`]],
 ];
 
 for (const [name, lines] of SAFE_CANCEL_CASES) {
