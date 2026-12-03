@@ -6,10 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
 
-# main 分支不自动取消进行中的运行：确保每次主干推进都能产出完整绿构建作为发布锚点；
-# PR 分支的新 push 自动取消旧运行以节省 CI 资源。
+# 每次主干推进都要产出完整构建作为发布锚点：main 上每个提交单独成组。同组里等待中的运行会被
+# 后来的运行替换（cancel-in-progress: false 只保护进行中的那一个），所以不能让 main 的推送共用一组。
+# PR 分支按 ref 分组，新 push 取消旧运行以节省 CI 资源。
 concurrency:
-  group: ci-guards-${{ github.ref }}
+  group: ci-guards-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -39,11 +40,18 @@ jobs:
       - name: Run repository governance guards
         run: node scripts/check-repo-guards.mjs
 
+      # CI 承诺覆盖两种 shell：缺少任何一种时测试失败，而不是像本地那样跳过
       - name: Run guard and helper script tests
+        env:
+          DUOHELM_REQUIRE_SHELLS: bash,powershell
         run: node --test "scripts/*.test.mjs"
 
+      # bash -n a.sh b.sh 只检查 a.sh（其余成为位置参数），必须逐个文件检查
       - name: Check shell script syntax
-        run: bash -n scripts/*.sh
+        run: |
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
 
   commit-messages:
     name: Commit message ledger

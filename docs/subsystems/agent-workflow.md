@@ -36,7 +36,7 @@
 
 1. **Agent 会话启动路径**：Coding Agent 加载 `CLAUDE.md` → 注入 `AGENTS.md` 与 `LESSONS.md` → 按任务定位 `docs/subsystems/` 与 `docs/code-standards.md`。
 2. **本地隔离开发路径**：执行 `scripts/new-worktree.sh` / `.ps1` 创建独立 worktree → 完成实现与手破复现测试 → 必要时通过 `scripts/with-suite-lock.sh` / `.ps1` 串行运行全量测试 → 执行 `node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"` 与 `node scripts/check-commit-messages.mjs origin/main..HEAD` → 核对 `git show --stat HEAD` 并写入含验证账本的 commit body。
-3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 在 ubuntu-latest 与 windows-latest 上运行 `check-repo-guards.mjs`、全部 `scripts/*.test.mjs`（含 bash / PowerShell 助手脚本行为测试）与 `bash -n`；PR 另运行 `check-commit-messages.mjs <base>..<head>`，只检查本 PR 引入的提交。并发组表达式使 `main` 上 `cancel-in-progress` 求值为 false，确保主干持续产出完整绿构建。
+3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 在 ubuntu-latest 与 windows-latest 上运行 `check-repo-guards.mjs`、全部 `scripts/*.test.mjs`（含 bash / PowerShell 助手脚本行为测试；CI 设置 `DUOHELM_REQUIRE_SHELLS=bash,powershell`，缺少任一 shell 即失败而不是跳过）与逐个文件的 `bash -n`；PR 另运行 `check-commit-messages.mjs <base>..<head>`，只检查本 PR 引入的提交。`main` 上每个提交单独成并发组且 `cancel-in-progress` 求值为 false，每次主干推进都产出完整构建；PR 按分支成组，新 push 取消旧运行。
 4. **夜间复盘路径**：`.github/workflows/nightly-audit.yml` 在 `main` 上定时触发 → `scripts/nightly-audit.mjs gate` 校验水位线（可解析、是 `main` HEAD 的祖先）并判断是否有新提交、是否只需补开 PR → Claude 审查区间提交并更新 `LESSONS.md` / `docs/code-standards.md`，写出审计摘要 → `package` 拒绝越界修改与缺失摘要 → 不运行 Claude 的 publish job 复核补丁、推进水位线、运行守卫，推送按区间命名的分支并开复盘 PR → Maintainer 审查合入。未配置 `ANTHROPIC_API_KEY` 时整条路径空转成功。
 
 ## 状态转换（规则演进生命周期）
