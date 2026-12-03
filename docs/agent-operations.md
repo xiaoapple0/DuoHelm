@@ -69,7 +69,7 @@
 
 ## 四、夜间复盘审计 SOP（Nightly Audit → `LESSONS.md` → 晋升 → Guard Tests）
 
-**自动触发**：[.github/workflows/nightly-audit.yml](../.github/workflows/nightly-audit.yml) 每日 02:30（+0800）运行，也可手动 `workflow_dispatch`。**启用条件**：仓库 Secrets 配置 `ANTHROPIC_API_KEY`；未配置时工作流只输出提示并成功退出，此时按下文手动执行。工作流在以下情况跳过：水位线之后没有新提交（只改 `LESSONS.md` 的复盘提交不计入）、或仍有未关闭的 `nightly-audit/*` 复盘 PR（已合入或已关闭的 PR 不阻塞，无论分支是否删除）。运行时由 Claude 按本节第 2–4 步只修改 `LESSONS.md` 与 `docs/code-standards.md`，工作流随后推进水位线、跑仓库守卫与提交信息守卫，推送 `nightly-audit/<时间>` 分支并开 PR，由 Maintainer 审查合入。运行 Claude 的 job 只持有只读 token（claude-code-action 会把 token 写进 remote URL，Claude 可读到）；推送与开 PR 在不运行 Claude 的独立 job 中完成，该 job 会再次校验补丁只触及上述两个文件，且凭据只在 `git push` 那一条命令中提供。
+**自动触发**：[.github/workflows/nightly-audit.yml](../.github/workflows/nightly-audit.yml) 每日 02:30（+0800）运行，也可手动 `workflow_dispatch`。**启用条件**：仓库 Secrets 配置 `ANTHROPIC_API_KEY`；未配置时工作流只输出提示并成功退出，此时按下文手动执行。工作流在以下情况跳过：水位线之后没有新提交（只改 `LESSONS.md` 的复盘提交不计入）、或仍有未关闭的 `nightly-audit/*` 复盘 PR（已合入或已关闭的 PR 不阻塞，无论分支是否删除）。运行时由 Claude 按本节第 2–4 步只修改 `LESSONS.md` 与 `docs/code-standards.md`，工作流随后推进水位线、跑仓库守卫与提交信息守卫，推送 `nightly-audit/<时间>` 分支并开 PR，由 Maintainer 审查合入。运行 Claude 的 job 只持有只读 token（claude-code-action 会把 token 写进 remote URL，Claude 可读到）；推送与开 PR 在不运行 Claude 的独立 job 中完成，该 job 会再次校验补丁只触及上述两个文件、且未改动 `LESSONS.md` 第 1 行水位线，且凭据只在 `git push` 那一条命令中提供。
 
 手动执行时，建议每日固定时段（或每完成一批高频 PR 后）运行一次复盘审计会话，输入为自 `LESSONS.md` 首行 `<!-- reviewed-through: <sha> ... -->` 之后合入 `main` 的全部提交：
 
