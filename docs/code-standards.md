@@ -48,7 +48,7 @@
 1. **手破复现证据（Red-before-Green）**：写明测试名、回退或破坏了哪处逻辑、以及失败时的真实错误输出，随后恢复代码确认转绿。
 2. **沙箱运行证明**：确认测试未触碰宿主机真实目录、钥匙串、运行中的服务或外部网络。
 3. **全量静态检查、构建与测试套件**：
-   - 运行仓库级机械守卫：`node scripts/check-repo-guards.mjs` 与 `node --test scripts/check-repo-guards.test.mjs`。
+   - 运行仓库级机械守卫与脚本测试：`node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"`，并用 `node scripts/check-commit-messages.mjs origin/main..HEAD` 检查本分支提交信息。
    - 随着项目引入具体语言栈，运行对应的全量格式化检查、静态检查、跨平台构建/检查与全量测试套件——**禁止只跑自己以为改到的局部模块**，因为跨模块 Guard Tests 往往位于未直接改动的目录中。
    - 在 shell 管道命令链中必须启用 `set -o pipefail`（或 PowerShell `$ErrorActionPreference = 'Stop'` + 检查 `$LASTEXITCODE`），防止 `test | tail && git push` 吞掉失败退出码。
 4. **跨平台与 UI 变更验证（如适用）**：
@@ -122,7 +122,7 @@
 
 遵循“**规则反复被遗漏就下沉为自动检查**”的原则：
 
-1. **仓库级通用守卫**（当前已启用）：由 [scripts/check-repo-guards.mjs](../scripts/check-repo-guards.mjs) 统一检查治理文档完整性、`CLAUDE.md` 注入、`LESSONS.md` 审计水位线、Markdown 断链、子系统索引一致性及主干 CI 并发策略。
+1. **仓库级通用守卫**（当前已启用）：由 [scripts/check-repo-guards.mjs](../scripts/check-repo-guards.mjs) 统一检查治理文档完整性、`CLAUDE.md` 注入、`LESSONS.md` 审计水位线、Markdown 断链、子系统索引一致性及主干 CI 并发策略；[scripts/check-commit-messages.mjs](../scripts/check-commit-messages.mjs) 在 PR CI 中检查本 PR 每个非合并提交的 `<area>: ` subject 与 `Not run` / `Not tried` / `Not covered` 披露行（也可作为本地 `commit-msg` 钩子：`--message-file <path>`）。
 2. **未来语言栈接入约定**：当 DuoHelm 确定后端/前端/CLI 技术栈后，应在引入第一批业务代码的同时建立：
    - 统一零污染测试沙箱入口（重定向 HOME/配置目录、禁止非 loopback 外网访问、清理环境变量与提供外部 CLI 假替身）；
    - 针对高频架构约束的静态/动态 Guard Tests（如禁止绕过统一进程封装、路由与 CLI 登记一致性、资源预算校验）；
