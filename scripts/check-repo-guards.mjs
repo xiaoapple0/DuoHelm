@@ -8,7 +8,7 @@
  * 3. LESSONS.md 具备有效的 reviewed-through 审计水位线；
  * 4. 治理与设计文档中的相对 Markdown 链接不得断链；
  * 5. docs/subsystems/ 下每份子系统设计参考均已登记至 docs/subsystems/README.md；
- * 6. 触发 main 分支 push 的 CI 工作流不得设置无条件 cancel-in-progress: true。
+ * 6. 会在 push 到 main 时运行的 CI 工作流，cancel-in-progress 只能是 false 或引用 ref/事件的条件表达式。
  */
 
 import fs from 'node:fs';
@@ -225,6 +225,160 @@ export function checkSubsystemsIndex(rootDir) {
   return errors;
 }
 
+function stripYamlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line.trimEnd();
+}
+
+function unquoteYaml(value) {
+  const v = value.trim();
+  if (v.length >= 2 && (v[0] === '"' || v[0] === "'") && v[v.length - 1] === v[0]) {
+    return v.slice(1, -1);
+  }
+  return v;
+}
+
+function parseFlowList(value) {
+  return value
+    .trim()
+    .replace(/^\[/, '')
+    .replace(/\]$/, '')
+    .split(',')
+    .map(unquoteYaml)
+    .filter(Boolean);
+}
+
+function yamlLines(text) {
+  return text
+    .split(/\r?\n/)
+    .map(stripYamlComment)
+    .filter((l) => l.trim() !== '')
+    .map((l) => ({ indent: l.length - l.trimStart().length, text: l.trim() }));
+}
+
+/** 返回 lines[idx] 之后、缩进大于 parentIndent 的连续子行。 */
+function childBlock(lines, idx, parentIndent) {
+  const out = [];
+  for (let i = idx + 1; i < lines.length && lines[i].indent > parentIndent; i++) {
+    out.push(lines[i]);
+  }
+  return out;
+}
+
+/** 解析列表值：内联 flow list、内联标量，或子块中的 "- item"。 */
+function readList(inline, children) {
+  if (inline.startsWith('[')) return parseFlowList(inline);
+  if (inline) return [unquoteYaml(inline)];
+  return children.filter((l) => l.text.startsWith('-')).map((l) => unquoteYaml(l.text.slice(1)));
+}
+
+/** 读取 mapping 子块的直接子键（与第一子行同缩进）。 */
+function directKeys(children) {
+  const keys = new Map();
+  if (children.length === 0) return keys;
+  const indent = children[0].indent;
+  children.forEach((line, i) => {
+    if (line.indent !== indent) return;
+    const m = line.text.match(/^(['"]?)([\w-]+)\1\s*:(.*)$/);
+    if (!m) return;
+    const nested = [];
+    for (let j = i + 1; j < children.length && children[j].indent > indent; j++) nested.push(children[j]);
+    keys.set(m[2], { inline: m[3].trim(), children: nested });
+  });
+  return keys;
+}
+
+function globToRegExp(pattern) {
+  let re = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === '*') {
+      if (pattern[i + 1] === '*') {
+        re += '.*';
+        i++;
+      } else {
+        re += '[^/]*';
+      }
+    } else {
+      re += c.replace(/[.+?^$|()[\]{}\\]/g, '\\$&');
+    }
+  }
+  return new RegExp('^' + re + '$');
+}
+
+/** GitHub 分支过滤：按顺序求值，"!" 前缀的模式撤销此前的匹配。 */
+function branchPatternsMatch(patterns, branch) {
+  let matched = false;
+  for (const p of patterns) {
+    if (p.startsWith('!')) {
+      if (globToRegExp(p.slice(1)).test(branch)) matched = false;
+    } else if (globToRegExp(p).test(branch)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+function pushFiltersReachMain(filters) {
+  if (filters.has('branches')) {
+    const f = filters.get('branches');
+    return branchPatternsMatch(readList(f.inline, f.children), 'main');
+  }
+  if (filters.has('branches-ignore')) {
+    const f = filters.get('branches-ignore');
+    return !branchPatternsMatch(readList(f.inline, f.children), 'main');
+  }
+  // 只声明 tags / tags-ignore 时，分支推送不会触发
+  if (filters.has('tags') || filters.has('tags-ignore')) return false;
+  return true;
+}
+
+/** 工作流是否会在 push 到 main 时运行（支持标量、flow list、block list、mapping 四种 on: 写法）。 */
+export function workflowRunsOnMainPush(text) {
+  const lines = yamlLines(text);
+  const onKey = /^(['"]?)(on|true)\1\s*:/;
+  const onIdx = lines.findIndex((l) => l.indent === 0 && onKey.test(l.text));
+  if (onIdx === -1) return false;
+  const inline = lines[onIdx].text.replace(onKey, '').trim();
+  const children = childBlock(lines, onIdx, 0);
+
+  if (inline.startsWith('[')) return parseFlowList(inline).includes('push');
+  if (inline.startsWith('{')) return /(?:^|[{,\s])push\s*:/.test(inline);
+  if (inline) return unquoteYaml(inline) === 'push';
+  if (children.length > 0 && children[0].text.startsWith('-')) {
+    return readList('', children).includes('push');
+  }
+
+  const events = directKeys(children);
+  if (!events.has('push')) return false;
+  const push = events.get('push');
+  if (push.inline && !/^(\{\s*\}|null|~)$/.test(push.inline)) {
+    // flow mapping 形式的过滤器无法可靠解析，保守地视为会触发 main
+    return true;
+  }
+  return pushFiltersReachMain(directKeys(push.children));
+}
+
+/** cancel-in-progress 只允许 false，或引用 ref / 事件类型的条件表达式。 */
+function isSafeCancelValue(raw) {
+  const value = unquoteYaml(raw);
+  if (value === 'false') return true;
+  const expr = value.match(/^\$\{\{([\s\S]*)\}\}$/);
+  return Boolean(expr && /github\.(ref|head_ref|base_ref|ref_name|event_name)\b/.test(expr[1]));
+}
+
 export function checkWorkflowMainConcurrency(rootDir) {
   const errors = [];
   const wfDir = path.join(rootDir, '.github', 'workflows');
@@ -236,21 +390,16 @@ export function checkWorkflowMainConcurrency(rootDir) {
     const full = path.join(wfDir, entry.name);
     const rel = toPosix(path.relative(rootDir, full));
     const text = readUtf8(full);
-    const uncommented = text
-      .split(/\r?\n/)
-      .filter((l) => !/^\s*#/.test(l))
-      .join('\n');
+    if (!workflowRunsOnMainPush(text)) continue;
 
-    const triggersMainPush =
-      /(?:^|\n)\s*push\s*:/m.test(uncommented) &&
-      (/(?:branches\s*:\s*\[[^\]]*\bmain\b[^\]]*\])/m.test(uncommented) ||
-        /(?:branches\s*:\s*\n(?:\s*-\s*[^\n]+\n)*\s*-\s*['"]?main['"]?\b)/m.test(uncommented) ||
-        !/(?:^|\n)\s*branches(?:-ignore)?\s*:/m.test(uncommented));
-
-    if (triggersMainPush && /(?:^|\n)\s*cancel-in-progress\s*:\s*true(?:\s|$)/m.test(uncommented)) {
-      errors.push(
-        `${rel}: workflows running on push to main must not set unconditional "cancel-in-progress: true" (use "\${{ github.ref != 'refs/heads/main' }}" or false)`
-      );
+    for (const line of yamlLines(text)) {
+      const m = line.text.match(/^cancel-in-progress\s*:(.*)$/);
+      if (m && !isSafeCancelValue(m[1])) {
+        errors.push(
+          `${rel}: workflows running on push to main must not set "cancel-in-progress: ${m[1].trim()}" ` +
+            `(use false or "\${{ github.ref != 'refs/heads/main' }}")`
+        );
+      }
     }
   }
 

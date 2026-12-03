@@ -156,3 +156,49 @@ test('rejects unconditional cancel-in-progress: true on workflows triggered by p
   assert.equal(errors.length, 1);
   assert.match(errors[0], /\.github\/workflows\/ci\.yml/);
 });
+
+function workflowErrors(t, lines) {
+  const dir = makeValidSandboxRepo(t);
+  writeFixtureFile(dir, '.github/workflows/ci.yml', [...lines, ''].join('\n'));
+  return checkWorkflowMainConcurrency(dir);
+}
+
+const UNSAFE_CANCEL_CASES = [
+  ['scalar "on: push"', ['on: push', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['flow list "on: [push, pull_request]"', ['on: [push, pull_request]', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['block list "on: - push"', ['on:', '  - push', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['bare "push:" mapping', ['on:', '  push:', '  pull_request:', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['quoted \'true\'', ['on: push', 'concurrency:', '  group: g', "  cancel-in-progress: 'true'"]],
+  ['double-quoted "true"', ['on: push', 'concurrency:', '  group: g', '  cancel-in-progress: "true"']],
+  ['constant expression ${{ true }}', ['on: push', 'concurrency:', '  group: g', '  cancel-in-progress: ${{ true }}']],
+  ['trailing comment', ['on: push', 'concurrency:', '  group: g', '  cancel-in-progress: true # fast']],
+  ['job-level concurrency', ['on: push', 'jobs:', '  a:', '    concurrency:', '      group: g', '      cancel-in-progress: true', '    runs-on: ubuntu-latest']],
+  ['branches glob matching main', ['on:', '  push:', "    branches: ['**']", 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['block branch list containing main', ['on:', '  push:', '    branches:', '      - release/*', '      - main', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['branches-ignore without main', ['on:', '  push:', '    branches-ignore: [develop]', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+];
+
+for (const [name, lines] of UNSAFE_CANCEL_CASES) {
+  test(`workflow guard rejects unsafe cancel-in-progress: ${name}`, (t) => {
+    const errors = workflowErrors(t, lines);
+    assert.equal(errors.length, 1, `expected 1 error, got ${JSON.stringify(errors)}`);
+  });
+}
+
+const SAFE_CANCEL_CASES = [
+  ['pull_request only', ['on: pull_request', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['push to other branches only', ['on:', '  push:', '    branches: [develop]', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['branches-ignore main', ['on:', '  push:', '    branches-ignore:', '      - main', 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['negated main pattern', ['on:', '  push:', "    branches: ['**', '!main']", 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['tags-only push', ['on:', '  push:', "    tags: ['v*']", 'concurrency:', '  group: g', '  cancel-in-progress: true']],
+  ['explicit false', ['on: push', 'concurrency:', '  group: g', '  cancel-in-progress: false']],
+  ['ref-aware expression', ['on: push', 'concurrency:', '  group: g', "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}"]],
+  ['event-aware expression', ['on: [push, pull_request]', 'concurrency:', '  group: g', "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"]],
+  ['commented-out true', ['on: push', 'concurrency:', '  group: g', '  # cancel-in-progress: true', '  cancel-in-progress: false']],
+];
+
+for (const [name, lines] of SAFE_CANCEL_CASES) {
+  test(`workflow guard accepts safe concurrency: ${name}`, (t) => {
+    assert.deepEqual(workflowErrors(t, lines), []);
+  });
+}
