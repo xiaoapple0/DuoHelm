@@ -192,6 +192,11 @@ jobs:
             fi
             git apply --index "$patch"
           fi
+          # 下面的 sed 无条件覆盖第 1 行：补丁若在水位线上方插行或删掉水位线，会吞掉一行正文或留下旧水位线
+          if [ "$(head -n 1 LESSONS.md)" != "$(git show HEAD:LESSONS.md | head -n 1)" ]; then
+            echo "::error::The audit patch changed line 1 of LESSONS.md (the reviewed-through watermark); refusing to overwrite it."
+            exit 1
+          fi
 
           stamp=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M +0800')
           sed -i "1s|.*|<!-- reviewed-through: ${SHORT} (${stamp}) -->|" LESSONS.md
