@@ -140,6 +140,26 @@ for (const shell of SHELLS) {
     assert.equal(fs.existsSync(expected), false, 'lock directory must be removed after the command exits');
   });
 
+  test(`[${shell.kind}] with-suite-lock runs a command that takes no arguments`, { skip }, (t) => {
+    const lockDir = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    // PowerShell 走 cmdlet 分支（不会设置 $LASTEXITCODE），bash 走内建命令
+    const command = shell.kind === 'powershell' ? 'Get-Date' : 'true';
+    const res = runScript(shell, 'with-suite-lock', ['--', command], { env: { DUOHELM_SUITE_LOCK: lockDir } });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.existsSync(lockDir), false);
+  });
+
+  test(`[${shell.kind}] with-suite-lock passes a single argument intact and does not leak git's exit code`, { skip }, (t) => {
+    // 仓库外运行：查找 git 公共目录会失败（git 退出 128），被包装的命令本身成功
+    const outside = makeTempDir(t, 'duohelm-nogit-');
+    const command = shell.kind === 'powershell' ? 'Write-Output' : 'echo';
+    const res = runScript(shell, 'with-suite-lock', ['--', command, 'hello'], {
+      cwd: outside,
+      env: { DUOHELM_SUITE_LOCK: undefined, GIT_CEILING_DIRECTORIES: path.dirname(outside) },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), 'hello');
+  });
 
   test(`[${shell.kind}] with-suite-lock serializes runs and a waiter times out with the owner printed`, { skip }, async (t) => {
     // 不用 makeTempDir：清理必须在放行并等待持锁进程退出之后再删目录
