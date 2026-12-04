@@ -59,7 +59,7 @@
 ## 失败与兼容行为
 
 - 当某文档链接指向不存在的相对路径时，`check-repo-guards.mjs` 报告具体文件、行号与目标路径并失败退出；外部 `http(s)://` 链接不在离线守卫中发起网络请求（遵循测试零外网规则）。
-- 当 `docs/subsystems/` 新增 `.md` 文件却未写入 `docs/subsystems/README.md` 表格时，守卫直接失败并指出漏登记的文件名。
+- 当 `docs/subsystems/` 下（含任意层级子目录）新增 `.md` 文件却未写入 `docs/subsystems/README.md` 表格时，守卫直接失败并指出漏登记文件相对 `docs/subsystems/` 的路径；登记链接按相对索引页的规范化路径比对（`nested/a.md` 与 `./nested/a.md` 等价），不同目录下的同名文件需各自登记，只有顶层 `README.md` 本身免登记。
 
 ## 验证命令
 
