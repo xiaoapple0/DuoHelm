@@ -60,4 +60,5 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - 治理与设计文档中的相对 Markdown 链接不得断链；
 - `docs/subsystems/` 下的每份子系统设计文档必须在 `docs/subsystems/README.md` 登记索引；
 - 会在 push 到 `main` 时运行的 CI 工作流，`cancel-in-progress` 只能是 `false` 或引用 ref / 事件类型的条件表达式，确保主干能产出完整绿构建作为发布锚点；
-- PR 中每个非合并提交的 subject 必须是 `<area>: <行为变化>`，body 必须包含 `Not run` / `Not tried` / `Not covered` 披露行。
+- PR 中每个非合并提交的 subject 必须是 `<area>: <行为变化>`（描述部分用中文书写，至少含一个汉字），body 必须包含 `Not run` / `Not tried` / `Not covered` 披露行；
+- PR 标题须满足与 subject 相同的格式与中文要求（[.github/workflows/pr-title.yml](.github/workflows/pr-title.yml)，标题被编辑时重跑）。

@@ -269,7 +269,7 @@ export function publish({
   run('git', ['add', '--', ...ALLOWED_FILES], { cwd });
   const changed = git(cwd, 'diff', '--cached', '--name-only').split('\n').filter(Boolean).length;
   const message = [
-    `lessons: nightly audit reviewed ${count} commit(s) through ${short}`,
+    `lessons: 夜间复盘审计了 ${count} 个提交，水位线推进到 ${short}`,
     '',
     `Automated nightly audit of ${mark}..${head} (docs/agent-operations.md section 4).`,
     `Files changed by the audit: ${changed} (watermark update included).`,
@@ -296,7 +296,7 @@ export function publish({
 
   const bodyFile = path.join(tmp, 'body.md');
   fs.writeFileSync(bodyFile, summary);
-  const url = createPr({ gh, repo, branch, title: `lessons: nightly audit through ${short}`, bodyFile });
+  const url = createPr({ gh, repo, branch, title: `lessons: 夜间复盘审计至 ${short}`, bodyFile });
   return { mode, branch, url };
 }
 

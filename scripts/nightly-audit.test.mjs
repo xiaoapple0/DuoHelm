@@ -10,6 +10,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { checkCommitMessage, checkPrTitle } from './check-commit-messages.mjs';
 import { branchFor, gate, packageResult, publish } from './nightly-audit.mjs';
 import { isolateProcessEnv } from './test-support.mjs';
 
@@ -279,7 +280,10 @@ test('publish applies the audit, advances the watermark to the audited head and 
   const lessons = git(fx.origin, 'show', `${tip}:LESSONS.md`).split('\n');
   assert.equal(lessons[0], `<!-- reviewed-through: ${fx.head.slice(0, 12)} (2026-12-03 02:30 +0800) -->`);
   assert.equal(lessons[1], '# 合并工作教训库（Lessons from Merged Work）');
-  assert.match(git(fx.origin, 'log', '-1', '--format=%B', tip), /^lessons: nightly audit reviewed 1 commit\(s\) through /);
+  assert.match(git(fx.origin, 'log', '-1', '--format=%B', tip), /^lessons: 夜间复盘审计了 1 个提交，水位线推进到 /);
+  assert.deepEqual(checkCommitMessage(git(fx.origin, 'log', '-1', '--format=%B', tip)), [], 'the generated commit passes the commit guard');
+  assert.deepEqual(checkPrTitle(state.prs[0].title), [], 'the opened PR title passes the PR title guard');
+  assert.match(state.prs[0].title, /^lessons: 夜间复盘审计至 /);
   assert.equal(state.prs.length, 1);
   assert.equal(state.prs[0].headRefName, out.branch);
   assert.doesNotMatch(fs.readFileSync(path.join(args.cwd, '.git', 'config'), 'utf8'), /extraheader|dummy/);
@@ -340,7 +344,8 @@ test('a run whose PR creation failed is resumed by the next run without auditing
   const opened = working.prs.filter((p) => !p.isCrossRepository);
   assert.equal(opened.length, 1);
   assert.equal(opened[0].headRefName, branch);
-  assert.match(opened[0].title, /^lessons: nightly audit reviewed 1 commit/);
+  assert.match(opened[0].title, /^lessons: 夜间复盘审计了 1 个提交/);
+  assert.deepEqual(checkPrTitle(opened[0].title), []);
   assert.match(opened[0].body, /Reviewed 1 commit; added one lesson\./);
 });
 

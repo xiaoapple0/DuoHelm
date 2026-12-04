@@ -101,8 +101,10 @@
 
 ### 提交信息格式与审计账本
 
-- **Subject**：`<area>: <用户或调用方可观察的行为变化>`，直白描述行为本身，附带关联 Issue 编号（如 `(#12)`）。
-- **回滚提交**：`git revert` 默认生成的 `Revert "..."` subject 与 `This reverts commit ...` body 不满足本格式，会被提交信息守卫拒绝。回滚时先 `git revert --no-commit <sha>`，再以 `<area>: revert <被回滚的行为>` 为 subject 提交，body 写明回滚原因、被回滚的完整 SHA 及下述审计账本。
+- **Subject**：`<area>: <用户或调用方可观察的行为变化>`，直白描述行为本身，附带关联 Issue 编号（如 `(#12)`）。`<area>` 保持小写 ASCII（`docs`、`ci`、`tooling` 等），冒号为半角 `: `；**冒号之后的行为描述必须用中文书写**（至少含一个汉字，可夹杂文件名、命令、标识符与 Issue 编号，如 `docs: README 说明当前交付内容 (#12)`）。
+- **PR 标题**：与 Subject 同一套规则——`<area>: <中文行为描述>`。单提交 PR 的标题默认取自该提交的 subject，多提交 PR 或在 GitHub 上手改标题时同样必须满足；改标题用 `gh pr edit <n> --title "..."`。机械检查见 `node scripts/check-commit-messages.mjs --pr-title "<标题>"` 与 `.github/workflows/pr-title.yml`（标题被编辑时会重跑）。该规则只约束此后新建的提交与 PR，已合入的英文历史提交不追溯。
+- **回滚提交**：`git revert` 默认生成的 `Revert "..."` subject 与 `This reverts commit ...` body 不满足本格式，会被提交信息守卫拒绝。回滚时先 `git revert --no-commit <sha>`，再以 `<area>: 回滚 <被回滚的行为>` 为 subject 提交，body 写明回滚原因、被回滚的完整 SHA 及下述审计账本。
+- **Body 语言**：Body 的审计账本语言不限（既有提交多为英文）；`Not run` / `Not tried` / `Not covered` 披露行的关键字保持英文，以便守卫匹配。
 - **Body（强制审计账本）**：验证记录必须随代码永久保存在 Git 历史中，不得只写在对话或临时备注里。建议包含：
   1. **原因与改动摘要**：触发条件、根因、before/after 行为及排查过的 sibling 位置；
   2. **手破复现记录**：明确写出回退/破坏哪项改动导致哪个测试以何种错误 `FAIL`，以及恢复后转绿；
@@ -126,7 +128,7 @@
 
 遵循“**规则反复被遗漏就下沉为自动检查**”的原则：
 
-1. **仓库级通用守卫**（当前已启用）：由 [scripts/check-repo-guards.mjs](../scripts/check-repo-guards.mjs) 统一检查治理文档完整性、`CLAUDE.md` 注入、`LESSONS.md` 审计水位线、Markdown 断链、子系统索引一致性及主干 CI 并发策略；[scripts/check-commit-messages.mjs](../scripts/check-commit-messages.mjs) 在 PR CI 中检查本 PR 每个非合并提交的 `<area>: ` subject 与 `Not run` / `Not tried` / `Not covered` 披露行（也可作为本地 `commit-msg` 钩子：`--message-file <path>`）。
+1. **仓库级通用守卫**（当前已启用）：由 [scripts/check-repo-guards.mjs](../scripts/check-repo-guards.mjs) 统一检查治理文档完整性、`CLAUDE.md` 注入、`LESSONS.md` 审计水位线、Markdown 断链、子系统索引一致性及主干 CI 并发策略；[scripts/check-commit-messages.mjs](../scripts/check-commit-messages.mjs) 在 PR CI 中检查本 PR 每个非合并提交的 `<area>: ` subject（描述部分须含中文）与 `Not run` / `Not tried` / `Not covered` 披露行（也可作为本地 `commit-msg` 钩子：`--message-file <path>`）；同一脚本的 `--pr-title` 检查 PR 标题，由 [.github/workflows/pr-title.yml](../.github/workflows/pr-title.yml) 在标题创建与编辑时运行。
 2. **未来语言栈接入约定**（启用条件：引入第一批业务代码）：当 DuoHelm 确定后端/前端/CLI 技术栈后，应在引入第一批业务代码的同时建立：
    - 统一零污染测试沙箱入口（重定向 HOME/配置目录、禁止非 loopback 外网访问、清理环境变量与提供外部 CLI 假替身）；
    - 针对高频架构约束的静态/动态 Guard Tests（如禁止绕过统一进程封装、路由与 CLI 登记一致性、资源预算校验）；
