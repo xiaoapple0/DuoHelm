@@ -165,6 +165,50 @@ test('detects subsystem doc missing from docs/subsystems/README.md', (t) => {
   assert.match(errors[0], /docs\/subsystems\/orphan\.md/);
 });
 
+test('detects subsystem doc in a nested directory missing from docs/subsystems/README.md', (t) => {
+  const dir = makeValidSandboxRepo(t);
+  writeFixtureFile(dir, 'docs/subsystems/nested/deeper/orphan.md', '# Nested Orphan\n');
+  // 嵌套目录里的 README.md 也是一份需要登记的文档，只有索引页自己的 README.md 被豁免
+  writeFixtureFile(dir, 'docs/subsystems/nested/README.md', '# Nested Readme\n');
+
+  const errors = checkSubsystemsIndex(dir);
+  assert.equal(errors.length, 2);
+  assert.match(errors.join('\n'), /docs\/subsystems\/nested\/deeper\/orphan\.md is not indexed/);
+  assert.match(errors.join('\n'), /docs\/subsystems\/nested\/README\.md is not indexed/);
+});
+
+test('accepts nested subsystem docs registered by relative path (with or without ./ prefix)', (t) => {
+  const dir = makeValidSandboxRepo(t);
+  writeFixtureFile(
+    dir,
+    'docs/subsystems/README.md',
+    [
+      '# Subsystems',
+      '',
+      '| Name | Ref |',
+      '| --- | --- |',
+      '| Demo | [Demo](demo.md) |',
+      '| A | [A](nested/a.md) |',
+      '| B | [B](./nested/deeper/b.md#section) |',
+      '',
+    ].join('\n')
+  );
+  writeFixtureFile(dir, 'docs/subsystems/nested/a.md', '# A\n');
+  writeFixtureFile(dir, 'docs/subsystems/nested/deeper/b.md', '# B\n');
+
+  assert.deepEqual(checkSubsystemsIndex(dir), []);
+});
+
+test('a same-named doc in another directory does not count as the nested doc being indexed', (t) => {
+  const dir = makeValidSandboxRepo(t);
+  // 索引页只登记了顶层 demo.md；嵌套目录里的同名文件是另一份文档，必须单独登记
+  writeFixtureFile(dir, 'docs/subsystems/nested/demo.md', '# Other Demo\n');
+
+  const errors = checkSubsystemsIndex(dir);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /docs\/subsystems\/nested\/demo\.md is not indexed/);
+});
+
 test('rejects unconditional cancel-in-progress: true on workflows triggered by push to main', (t) => {
   const dir = makeValidSandboxRepo(t);
   writeFixtureFile(

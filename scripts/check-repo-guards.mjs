@@ -7,7 +7,7 @@
  * 2. CLAUDE.md 同时注入 @AGENTS.md 与 @LESSONS.md；
  * 3. LESSONS.md 第 1 行是 reviewed-through 审计水位线，且其中是 7–40 位十六进制提交 SHA（与夜间复盘共用 parseWatermark）；
  * 4. 治理与设计文档中的相对 Markdown 链接不得断链；
- * 5. docs/subsystems/ 下每份子系统设计参考均已登记至 docs/subsystems/README.md；
+ * 5. docs/subsystems/ 下（含子目录）每份子系统设计参考均已登记至 docs/subsystems/README.md；
  * 6. 会在 push 到 main 时运行的 CI 工作流，cancel-in-progress 必须是 false，或在 push 到 main 的上下文中
  *    求值为假的表达式（evaluateExpression；无法求值的表达式按不安全处理）。
  */
@@ -221,19 +221,30 @@ export function checkSubsystemsIndex(rootDir) {
     readmeLinks.add(toPosix(path.relative(subDir, resolved)));
   }
 
-  const entries = fs.readdirSync(subDir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.md') || entry.name === 'README.md') {
-      continue;
-    }
-    if (!readmeLinks.has(entry.name)) {
-      errors.push(
-        `docs/subsystems/${entry.name} is not indexed in docs/subsystems/README.md`
-      );
+  // 递归收集子目录里的设计文档；只有索引页自己（顶层 README.md）免于登记
+  const docs = [];
+  collectSubsystemDocs(subDir, '', docs);
+  for (const rel of docs) {
+    if (rel === 'README.md') continue;
+    if (!readmeLinks.has(rel)) {
+      errors.push(`docs/subsystems/${rel} is not indexed in docs/subsystems/README.md`);
     }
   }
 
   return errors;
+}
+
+/** 返回 baseDir 下所有 .md 文件相对 baseDir 的 POSIX 路径；读不到目录时抛出（unknown 不等于 empty）。 */
+function collectSubsystemDocs(baseDir, relDir, out) {
+  const entries = fs.readdirSync(path.join(baseDir, relDir), { withFileTypes: true });
+  for (const entry of entries) {
+    const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      collectSubsystemDocs(baseDir, rel, out);
+    } else if (entry.isFile() && entry.name.endsWith('.md')) {
+      out.push(rel);
+    }
+  }
 }
 
 function stripYamlComment(line) {
