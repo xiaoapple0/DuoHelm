@@ -29,14 +29,14 @@
 | 提交信息审计账本守卫 | [scripts/check-commit-messages.mjs](../../scripts/check-commit-messages.mjs)、[scripts/check-commit-messages.test.mjs](../../scripts/check-commit-messages.test.mjs) |
 | 助手脚本行为测试 | [scripts/helper-scripts.test.mjs](../../scripts/helper-scripts.test.mjs) |
 | 多 Agent Worktree 与测试锁脚本 | [scripts/new-worktree.sh](../../scripts/new-worktree.sh)、[scripts/new-worktree.ps1](../../scripts/new-worktree.ps1)、[scripts/with-suite-lock.sh](../../scripts/with-suite-lock.sh)、[scripts/with-suite-lock.ps1](../../scripts/with-suite-lock.ps1) |
-| GitHub 协作模板与守卫 CI | [.github/pull_request_template.md](../../.github/pull_request_template.md)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+| GitHub 协作模板与守卫 CI | [.github/pull_request_template.md](../../.github/pull_request_template.md)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml)、[.github/workflows/pr-title.yml](../../.github/workflows/pr-title.yml) |
 | 夜间复盘审计自动化 | [.github/workflows/nightly-audit.yml](../../.github/workflows/nightly-audit.yml)、[scripts/nightly-audit.mjs](../../scripts/nightly-audit.mjs)、[scripts/nightly-audit.test.mjs](../../scripts/nightly-audit.test.mjs) |
 
 ## 主运行时路径
 
 1. **Agent 会话启动路径**：Coding Agent 加载 `CLAUDE.md` → 注入 `AGENTS.md` 与 `LESSONS.md` → 按任务定位 `docs/subsystems/` 与 `docs/code-standards.md`。
 2. **本地隔离开发路径**：执行 `scripts/new-worktree.sh` / `.ps1` 创建独立 worktree → 完成实现与手破复现测试 → 必要时通过 `scripts/with-suite-lock.sh` / `.ps1` 串行运行全量测试 → 执行 `node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"` 与 `node scripts/check-commit-messages.mjs origin/main..HEAD` → 核对 `git show --stat HEAD` 并写入含验证账本的 commit body。
-3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 在 ubuntu-latest 与 windows-latest 上运行 `check-repo-guards.mjs`、全部 `scripts/*.test.mjs`（含 bash / PowerShell 助手脚本行为测试；CI 设置 `DUOHELM_REQUIRE_SHELLS=bash,powershell`，缺少任一 shell 即失败而不是跳过）与逐个文件的 `bash -n`；PR 另运行 `check-commit-messages.mjs <base>..<head>`，只检查本 PR 引入的提交。`main` 上每个提交单独成并发组且 `cancel-in-progress` 求值为 false，每次主干推进都产出完整构建；PR 按分支成组，新 push 取消旧运行。
+3. **CI 守卫路径**：向 `main` 推送或提交 PR 时触发 `.github/workflows/ci.yml` → 在 ubuntu-latest 与 windows-latest 上运行 `check-repo-guards.mjs`、全部 `scripts/*.test.mjs`（含 bash / PowerShell 助手脚本行为测试；CI 设置 `DUOHELM_REQUIRE_SHELLS=bash,powershell`，缺少任一 shell 即失败而不是跳过）与逐个文件的 `bash -n`；PR 另运行 `check-commit-messages.mjs <base>..<head>`，只检查本 PR 引入的提交（subject 的 `<area>: ` 之后必须含中文）；`.github/workflows/pr-title.yml` 在 PR 创建、同步、重开与**标题被编辑**时运行 `check-commit-messages.mjs --pr-title "$PR_TITLE"`，对标题施加同一规则（标题只经环境变量传入，不插值进命令行）。夜间复盘自动生成的提交与 PR 标题同样是中文模板（`scripts/nightly-audit.mjs`），且生成的提交信息在推送前会过同一守卫。`main` 上每个提交单独成并发组且 `cancel-in-progress` 求值为 false，每次主干推进都产出完整构建；PR 按分支成组，新 push 取消旧运行。
 4. **夜间复盘路径**：`.github/workflows/nightly-audit.yml` 在 `main` 上定时触发 → `scripts/nightly-audit.mjs gate` 校验水位线（可解析、是 `main` HEAD 的祖先）并判断是否有新提交、是否只需补开 PR → Claude 审查区间提交并更新 `LESSONS.md` / `docs/code-standards.md`，写出审计摘要 → `package` 拒绝越界修改与缺失摘要 → 不运行 Claude 的 publish job 复核补丁、推进水位线、运行守卫，推送按区间命名的分支并开复盘 PR → Maintainer 审查合入。未配置 `ANTHROPIC_API_KEY` 时整条路径空转成功。
 
 ## 状态转换（规则演进生命周期）
@@ -53,7 +53,7 @@
 ## 重要约束
 
 - **零外部依赖**：仓库级守卫脚本仅使用 Node.js 内置模块（`node:fs`、`node:path`、`node:test`、`node:assert`），避免引入脆弱的前端/脚本依赖链。
-- **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线、`main` 分支误配 `cancel-in-progress`，或 PR 中提交信息缺少 `<area>: ` subject / `Not run` 披露时，必须输出明确错误路径并以非零状态码退出。
+- **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线、`main` 分支误配 `cancel-in-progress`，或 PR 中提交信息缺少 `<area>: ` subject（或其描述不含中文）/ `Not run` 披露、PR 标题不满足同一格式时，必须输出明确错误路径并以非零状态码退出。
 - **沙箱与并发安全**：守卫自测在操作系统临时目录创建隔离夹具并清理，不修改工作区文件、不访问网络。测试启动的子进程统一使用 `scripts/test-support.mjs` 构造的环境：清除全部 `GIT_*` / `DUOHELM_*` 变量，`HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`XDG_*` 与 git 全局/系统配置指向夹具；`scripts/test-isolation.test.mjs` 以指向另一座仓库的 `GIT_DIR` 运行这些测试并断言该仓库不变。`with-suite-lock` 的锁由操作系统持有（Windows 为可继承的独占文件句柄，其他系统为 `flock`；bash 与 PowerShell 两种入口使用同一把锁），被包装的命令及其子进程继承它：持有者全部退出（包括崩溃）即自动释放，只杀包装脚本不会让两套测试重叠；锁文件内容只是诊断信息，超时时打印（细则见 [Agent 运维操作手册](../agent-operations.md) 第二节）。
 
 ## 失败与兼容行为

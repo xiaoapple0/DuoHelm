@@ -1,0 +1,35 @@
+name: PR Title
+
+# PR 标题与提交 subject 同一套规则：`<area>: <中文行为描述>`（见 docs/code-standards.md 第五节）。
+# 标题可以在 GitHub 上单独修改，所以除常规的 opened / synchronize / reopened 外还要在 edited 时重跑；
+# 单独成一个只跑几秒的工作流，避免每次改标题或正文都重跑 ci.yml 的 Linux + Windows 全矩阵。
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+# 同一个 PR 的新运行取消旧运行：标题以最后一次编辑为准。
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# 第三方 action 固定到完整 commit SHA（注释为对应 tag），与 ci.yml 保持一致，升级时一起更新。
+jobs:
+  pr-title:
+    name: PR title is Chinese
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # 标题是不受信任的输入：只经环境变量传入，绝不直接插值进 shell 命令行
+      - name: Check the PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: node scripts/check-commit-messages.mjs --pr-title "$PR_TITLE"
