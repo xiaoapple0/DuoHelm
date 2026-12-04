@@ -1,4 +1,4 @@
-<!-- reviewed-through: 054667b (initial baseline) -->
+<!-- reviewed-through: fd2f29031be5ca039be4d5053301c480ba504bea (initial baseline) -->
 # 合并工作教训库（Lessons from Merged Work）
 
 DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类 Maintainer 负责把控架构边界、产品决策、安全终审与规则升级。
