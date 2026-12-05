@@ -1,0 +1,16 @@
+# 生成命令（在仓库根目录运行）：buf generate proto --template proto/buf.gen.yaml
+# 插件用 `go run <模块>@<固定版本>` 调用，版本在此处固定；升级时同步更新 Taskfile.yml 中的 Buf 版本，
+# 并确认根 go.mod 里的 google.golang.org/protobuf 与 google.golang.org/grpc 不低于生成器版本。
+version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/xiaoapple0/duohelm/gen/go
+plugins:
+  - local: [go, run, google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12]
+    out: gen/go
+    opt: paths=source_relative
+  - local: [go, run, google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2]
+    out: gen/go
+    opt: paths=source_relative

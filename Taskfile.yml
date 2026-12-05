@@ -1,5 +1,10 @@
 version: '3'
 
+vars:
+  # Buf CLI 版本只在这里写一处；插件（protoc-gen-go 等）版本固定在 proto/buf.gen.yaml。
+  BUF_VERSION: v1.76.0
+  BUF: go run github.com/bufbuild/buf/cmd/buf@{{.BUF_VERSION}}
+
 tasks:
   build:
     desc: 构建根模块下的全部包
@@ -10,3 +15,13 @@ tasks:
     desc: 运行根模块下的全部 Go 测试
     cmds:
       - go test ./...
+
+  generate:
+    desc: 由 proto/ 重新生成 gen/go/ 下的 Go 代码（需要联网下载固定版本的工具，之后走模块缓存）
+    cmds:
+      - '{{.BUF}} generate proto --template proto/buf.gen.yaml'
+
+  generate:check:
+    desc: 校验入库的 gen/ 与干净目录重新生成的结果一致（要求 gen/ 相对 HEAD 无未提交改动，CI 的干净检出天然满足）
+    cmds:
+      - node scripts/check-generated.mjs --dir gen -- {{.BUF}} generate proto --template proto/buf.gen.yaml

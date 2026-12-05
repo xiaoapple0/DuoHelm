@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+// 插件生命周期契约（占位版本）。内核通过它与插件进程握手、探活与请求退出。
+// 当前只固定服务与方法的形状；字段在 M1 实现插件托管时再按需追加（只加字段、不改号、不复用号）。
+package duohelm.plugin.v1;
+
+service PluginLifecycle {
+  // Handshake 交换契约版本并让插件声明自己的能力。
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  // Health 探活。
+  rpc Health(HealthRequest) returns (HealthResponse);
+  // Shutdown 请求插件有序退出。
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+message HandshakeRequest {
+  // 内核期望的契约版本，例如 "duohelm.plugin.v1"。
+  string contract_version = 1;
+}
+
+message HandshakeResponse {
+  // 插件实际实现的契约版本。
+  string contract_version = 1;
+  // 插件声明的能力标识。
+  repeated string capabilities = 2;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  // 插件是否已就绪、可以接收请求。
+  bool ready = 1;
+}
+
+message ShutdownRequest {}
+
+message ShutdownResponse {}
