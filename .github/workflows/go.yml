@@ -74,11 +74,6 @@ jobs:
     name: Go lint and buf (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      # setup-go 会把 GOTOOLCHAIN 设为 local，只用 go.mod 精确指定的 1.26.0。而下面 go run 调用的 buf（要求 Go 1.26.7）
-      # 与 task（要求 Go 1.26.8）比它新，local 下会直接失败；这里放开为 auto，让 go 命令只为这些工具自动取用更新的工具链。
-      # build / vet / test 在上面的 test job 里，仍严格使用 go.mod 的版本。
-      GOTOOLCHAIN: auto
     steps:
       # buf breaking 需要读取 PR 基线提交，必须有完整历史
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -88,6 +83,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+
+      # setup-go 会通过 GITHUB_ENV 把 GOTOOLCHAIN 设为 local，只用 go.mod 精确指定的 1.26.0；GITHUB_ENV 的值会盖过 job 级 env，
+      # 所以必须在 setup-go 之后用步骤改回 auto。下面 go run 调用的 buf（要求 Go 1.26.7）与 task（要求 Go 1.26.8）比 1.26.0 新，
+      # local 下会直接失败；auto 只让这些工具自动取用更新的工具链。build / vet / test 在上面的 test job 里，仍严格使用 go.mod 的版本。
+      - name: Allow newer toolchains for go run tools
+        run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
 
       # 生成物一致性检查（scripts/check-generated.mjs）是 Node 脚本
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
