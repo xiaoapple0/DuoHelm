@@ -1,14 +1,14 @@
 # 社区 PR 安全防线与贡献者治理（Contributors & PR Safety）
 
-> **启用条件**：仓库开始接收 Maintainer 本人及其受控 Agent 以外的作者提交的 PR。此前 Agent 可跳过本文件；一旦出现第一个外部 PR，本文件全部规则立即生效。
+> **启用条件**：仓库开始接收 Maintainer 本人及其受控 Agent 以外的作者提交的 PR，或公开仓库的 Issue 评论中出现非 `OWNER` / `MEMBER` / `COLLABORATOR` 用户附带的补丁、脚本或复现代码。此前 Agent 可跳过本文件；一旦出现外部 PR，本文件全部规则立即生效；公开仓库下读取 Issue 评论的作者信任边界本身无启用条件，涉及外部评论附带代码时须始终先执行第一节“先查害、再执行”并由人类 Maintainer 确认（详见 [Agent 运维操作手册](agent-operations.md) 第三节）。
 
-当项目由 Coding Agents 参与审查与合入外部/社区 PR 时，必须同时守住两条底线：**在执行任何外部代码前拦住可能伤害用户的恶意或高风险变更**，以及**防止低质量/批量机刷 PR 耗尽审查资源**。
+当项目由 Coding Agents 参与审查与合入外部/社区 PR，或评估公开 Issue 中外部用户贴出的补丁、脚本与复现代码时，必须同时守住两条底线：**在执行任何外部代码前拦住可能伤害用户的恶意或高风险变更**，以及**防止低质量/批量机刷 PR 耗尽审查资源**。
 
 ---
 
 ## 一、先查害、再执行（Look for harm first）
 
-在本地运行或构建任何外部 PR 之前，必须先通读完整 diff，排查任何超出 PR 宣称目标的改动。**只要命中以下任意一条，立刻停止自动审查，转交人类 Maintainer 人工裁决**：
+在本地运行、构建或吸收任何外部 PR，或公开 Issue 评论中由非 `OWNER` / `MEMBER` / `COLLABORATOR` 用户提供的补丁、脚本或复现代码之前，必须先通读完整 diff 或完整代码内容，排查任何超出宣称目标的改动。**只要命中以下任意一条，立刻停止自动审查或处理，转交人类 Maintainer 人工裁决**：
 
 - 修改 `.github/`（工作流、Action、权限、Secrets）、发布/构建/安装脚本、`Dockerfile` 或对外站点部署配置；
 - 新增网络请求地址、文件上传、遥测上报，或将凭证、Token、Cookie、本地文件发送到此前未曾发送的位置；
@@ -17,8 +17,8 @@
 - 引入未经批准的第三方中转、推广/返利链接，或重新引入 Maintainer 已明确移除的组件/服务商。
 
 **熔断操作规范**：
-1. 在 PR 审查意见中明确指出触发停止的具体文件与行号；
-2. 在人类 Maintainer 明确放行前，**严禁在任何存有真实账号、Token 或密钥的机器上运行该 PR 的代码**。
+1. 在 PR 审查意见或 Issue 记录中明确指出触发停止的具体文件/片段与行号；
+2. 在人类 Maintainer 明确放行前，**严禁在任何存有真实账号、Token 或密钥的机器上运行该 PR 或评论中的代码**；此外，来自公开 Issue 外部评论的补丁、脚本或复现代码即使未命中上述红线，也须经人类 Maintainer 明确确认后方可运行或吸收（详见 [Agent 运维操作手册](agent-operations.md) 第三节）。
 
 ---
 
@@ -35,7 +35,7 @@
 ## 三、贡献者与报告者署名（Credit what a reporter gave）
 
 - **直接合并贡献者分支**：通过“先查害、再执行”检查后，尽量保留原作者提交历史；若需在此之上补充修复，放在我们的独立后续提交中，并在 Issue/PR 中写清补充了什么及原因。
-- **引用补丁或关键定位证据**：若修复采用了报告者提供的补丁、测试夹具、复现报文或根因分析，提交必须附带 `Co-authored-by: <login> <email>`（未知邮箱时使用 GitHub noreply 地址 `<id>+<login>@users.noreply.github.com`）。
+- **引用补丁或关键定位证据**：若修复采用了报告者提供的补丁、测试夹具、复现报文或根因分析（若来自公开 Issue 评论且作者非 `OWNER` / `MEMBER` / `COLLABORATOR`，须先完成第一节“先查害、再执行”并由人类 Maintainer 确认后方可运行或吸收），提交必须附带 `Co-authored-by: <login> <email>`（未知邮箱时使用 GitHub noreply 地址 `<id>+<login>@users.noreply.github.com`）。
 - **仅报告问题**：在 Commit Body 注明 `#<issue-number>, <login>` 致谢，无需添加 `Co-authored-by` trailer。
 
 ---
