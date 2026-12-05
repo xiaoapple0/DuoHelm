@@ -1,0 +1,13 @@
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+  except:
+    # Issue #7 M0.2 规格固定服务名为 PluginLifecycle（gRPC 方法路径含服务名，上线后改名是破坏性变更）；
+    # 只豁免这一条规则，其余 STANDARD 规则照常生效。
+    - SERVICE_SUFFIX
+breaking:
+  use:
+    - FILE
