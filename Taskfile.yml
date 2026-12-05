@@ -1,0 +1,12 @@
+version: '3'
+
+tasks:
+  build:
+    desc: 构建根模块下的全部包
+    cmds:
+      - go build ./...
+
+  test:
+    desc: 运行根模块下的全部 Go 测试
+    cmds:
+      - go test ./...
