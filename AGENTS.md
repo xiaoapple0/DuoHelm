@@ -7,8 +7,8 @@
 1. **子系统设计与架构契约**：修改任何已归档子系统前，先阅读 [子系统设计参考](docs/subsystems/README.md) 并核对其中链接的源码实现；准备或审查 PR 时，必须按该页规则同步更新契约文档并说明语义变更。
 2. **代码与验证规范**：所有实现、测试、提交与合入均须满足 [代码与验证规范](docs/code-standards.md)。
 3. **持续演进教训库**：修改代码前先阅读 [LESSONS.md](LESSONS.md)，避开近期合入工作中暴露过的返工点、验证盲区与回归模式。
-4. **外部 PR 安全与贡献者治理**：审查任何社区或外部 PR 前，必须先阅读 [贡献者与 PR 安全规则](docs/contributors.md)，严格执行“先查害、再执行（Look for harm first）”。
-5. **自动化运维与并发协作 SOP**：执行多 Agent 并行开发、全量测试互斥锁、Issue 认领、夜间复盘审计（Nightly Audit）或防 TOCTOU 合入时，遵循 [Agent 运维操作手册](docs/agent-operations.md)。
+4. **外部 PR / Issue 代码安全与贡献者治理**：审查任何社区或外部 PR，或评估公开 Issue 中非 `OWNER` / `MEMBER` / `COLLABORATOR` 用户评论附带的补丁、脚本与复现代码前，必须先阅读 [贡献者与 PR 安全规则](docs/contributors.md)，严格执行“先查害、再执行（Look for harm first）”（公开 Issue 评论的作者信任边界无启用条件，详见 [Agent 运维操作手册](docs/agent-operations.md) 第三节）。
+5. **自动化运维与并发协作 SOP**：执行多 Agent 并行开发、全量测试互斥锁、读取公开 Issue 评论与 Issue 认领、夜间复盘审计（Nightly Audit）或防 TOCTOU 合入时，遵循 [Agent 运维操作手册](docs/agent-operations.md)。
 
 ## 不可妥协的六条核心纪律
 
