@@ -104,7 +104,7 @@ func TestRejectedTargetsNeverReachDial(t *testing.T) {
 		d := &Dialer{dial: rec.dial}
 		conn, err := d.DialContext(context.Background(), "tcp", address)
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
 			t.Errorf("%s: 不应得到连接", address)
 		}
 		if !errors.Is(err, ErrNotLoopback) {
@@ -123,7 +123,7 @@ func TestLocalhostTriesNextLoopbackAddress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("第一个回环地址失败后应改拨第二个: %v", err)
 	}
-	conn.Close()
+	_ = conn.Close()
 	if got, want := strings.Join(rec.addrs, ","), "127.0.0.1:9,[::1]:9"; got != want {
 		t.Errorf("拨号顺序 = %s, 期望 %s", got, want)
 	}
@@ -137,7 +137,7 @@ func TestControlRejectsNonLoopbackBeforeConnect(t *testing.T) {
 	for _, address := range []string{testNet1 + ":80", "[" + docV6 + "]:80"} {
 		conn, err := (&Dialer{}).netDialer().DialContext(ctx, "tcp", address)
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
 		}
 		if !errors.Is(err, ErrNotLoopback) {
 			t.Errorf("底层拨号 %s: err = %v, 期望 ErrNotLoopback", address, err)
@@ -169,14 +169,14 @@ func TestDialRealLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	sb.Go("accept", func(ctx context.Context) {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			c.Close()
+			_ = c.Close()
 		}
 	})
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
@@ -187,7 +187,7 @@ func TestDialRealLoopback(t *testing.T) {
 			t.Errorf("拨 %s 失败: %v", host, err)
 			continue
 		}
-		conn.Close()
+		_ = conn.Close()
 	}
 }
 
@@ -198,21 +198,21 @@ func TestDialUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Skipf("本环境无法监听 unix 套接字: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	sb.Go("accept", func(ctx context.Context) {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			c.Close()
+			_ = c.Close()
 		}
 	})
 	conn, err := DialContext(context.Background(), "unix", path)
 	if err != nil {
 		t.Fatalf("拨 unix 套接字失败: %v", err)
 	}
-	conn.Close()
+	_ = conn.Close()
 }
 
 // 注意：本测试必须排在其他 HTTP 测试之前。http.ProxyFromEnvironment 在进程内第一次使用时才读取并缓存
@@ -236,7 +236,7 @@ func TestHTTPTransportIgnoresProxyEnvironment(t *testing.T) {
 	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 	resp, err := client.Get("http://" + testNet1 + ":8080/")
 	if resp != nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	if !errors.Is(err, ErrNotLoopback) {
 		t.Errorf("经环境代理访问非回环目标: err = %v, 期望 ErrNotLoopback", err)
@@ -249,7 +249,7 @@ func TestHTTPTransportIgnoresProxyEnvironment(t *testing.T) {
 func TestHTTPClient(t *testing.T) {
 	testsandbox.New(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("pong"))
+		_, _ = w.Write([]byte("pong"))
 	}))
 	defer srv.Close()
 	client := NewHTTPClient()
@@ -260,7 +260,7 @@ func TestHTTPClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("访问回环服务失败: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("状态码 = %d", resp.StatusCode)
 	}
@@ -269,7 +269,7 @@ func TestHTTPClient(t *testing.T) {
 	for _, target := range []string{"http://" + testNet1 + ":8080/", "https://" + testNet2 + "/", "https://[" + docV6 + "]/"} {
 		resp, err := client.Get(target)
 		if resp != nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 		}
 		if !errors.Is(err, ErrNotLoopback) {
 			t.Errorf("GET %s: err = %v, 期望 ErrNotLoopback", target, err)
@@ -303,7 +303,7 @@ func TestGRPCClientUsesGuard(t *testing.T) {
 		if err != nil {
 			t.Fatalf("grpc.NewClient: %v", err)
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})

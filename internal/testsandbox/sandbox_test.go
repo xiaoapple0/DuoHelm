@@ -46,9 +46,9 @@ func (f *fakeTB) Setenv(key, value string) {
 	old, had := os.LookupEnv(key)
 	f.restores = append(f.restores, func() {
 		if had {
-			os.Setenv(key, old)
+			_ = os.Setenv(key, old)
 		} else {
-			os.Unsetenv(key)
+			_ = os.Unsetenv(key)
 		}
 	})
 	if err := os.Setenv(key, value); err != nil {
