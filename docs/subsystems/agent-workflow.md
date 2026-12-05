@@ -7,7 +7,7 @@
 - **负责**：
   - 为所有 Coding Agent 提供统一的上下文入口与强制行为边界；
   - 维护“夜间复盘审计 → 教训沉淀 → 规范晋升 → 机械守卫”的自适应工程演进闭环；
-  - 提供社区 PR 静态危害熔断规则与人类在环（Human-on-the-loop）声誉治理框架；
+  - 提供社区 PR 与公开 Issue（正文及评论）的作者信任边界、静态危害熔断规则与人类在环（Human-on-the-loop）声誉治理框架；
   - 通过零依赖自动化守卫脚本与 CI 工作流，把关键治理不变量固化为必过检查；
   - 提供多 Agent 并发所需的本地 Worktree 隔离与全量测试互斥锁辅助脚本。
 - **不负责**：
@@ -23,8 +23,8 @@
 | 夜间复盘教训库与晋升台账 | [LESSONS.md](../../LESSONS.md) |
 | 代码、测试、提交与合入规范 | [docs/code-standards.md](../code-standards.md) |
 | 子系统架构契约总索引 | [docs/subsystems/README.md](README.md) |
-| 社区 PR 安全熔断与贡献者治理 | [docs/contributors.md](../contributors.md) |
-| Agent 运维与并发协作 SOP | [docs/agent-operations.md](../agent-operations.md) |
+| 社区 PR / 外部 Issue 代码安全熔断与贡献者治理 | [docs/contributors.md](../contributors.md) |
+| Agent 运维、公开 Issue 信任边界与并发协作 SOP | [docs/agent-operations.md](../agent-operations.md) |
 | 仓库级机械守卫实现与自测 | [scripts/check-repo-guards.mjs](../../scripts/check-repo-guards.mjs)、[scripts/check-repo-guards.test.mjs](../../scripts/check-repo-guards.test.mjs) |
 | 提交信息审计账本守卫 | [scripts/check-commit-messages.mjs](../../scripts/check-commit-messages.mjs)、[scripts/check-commit-messages.test.mjs](../../scripts/check-commit-messages.test.mjs) |
 | 助手脚本行为测试 | [scripts/helper-scripts.test.mjs](../../scripts/helper-scripts.test.mjs) |
