@@ -1,0 +1,16 @@
+# golangci-lint v2 配置。版本只在 Taskfile.yml 的 GOLANGCI_LINT_VERSION 写一处，CI 通过它读取。
+# 只作用于根模块（./...）；probes/ 下的独立模块不会被扫描（见 Issue #7 M0.6）。
+version: "2"
+
+linters:
+  # standard 即 golangci-lint 的默认集合：errcheck、govet、ineffassign、staticcheck、unused。
+  default: standard
+
+formatters:
+  enable:
+    - gofmt
+
+issues:
+  # 不限制同类问题的报告数量，避免问题被截断后在后续提交里逐批冒出
+  max-issues-per-linter: 0
+  max-same-issues: 0

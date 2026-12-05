@@ -1,3 +1,4 @@
 * text=auto
 *.sh text eol=lf
 gen/** text eol=lf linguist-generated=true
+*.go text eol=lf
