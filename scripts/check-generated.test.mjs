@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { checkGenerated } from './check-generated.mjs';
+import { checkGenerated, isDirectRun } from './check-generated.mjs';
 import { isolatedEnv, isolateProcessEnv } from './test-support.mjs';
 
 // 被测模块在进程内直接 spawn git（继承 process.env），所以先把本进程环境换成隔离环境。
@@ -138,4 +138,29 @@ test('命令行入口：缺少生成命令时退出码 2', (t) => {
     env: isolatedEnv(),
   });
   assert.equal(r.status, 2);
+});
+
+// isDirectRun 判断“本文件是否被直接执行”。判断错成 false 时脚本会静默退出 0、什么都没检查，
+// 所以大小写处理要按平台单独锁定。（本机 Node 下 argv[1] 与 import.meta.url 的大小写恒一致，
+// 无法靠子进程复现分歧，因此直接对纯函数传入大小写不同的路径。）
+// 用当前操作系统的真实路径构造，保证在 Windows 与 Linux 上都能跑。
+const swapCase = (s) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+const FAKE = path.resolve('repo', 'scripts', 'check-generated.mjs');
+const FAKE_URL = pathToFileURL(FAKE).href;
+
+test('isDirectRun：Windows 上路径只有大小写不同也视为直接运行', () => {
+  assert.notEqual(swapCase(FAKE), FAKE);
+  assert.equal(isDirectRun(swapCase(FAKE), FAKE_URL, 'win32'), true);
+});
+
+test('isDirectRun：非 Windows 上大小写不同是不同文件，不视为直接运行', () => {
+  assert.equal(isDirectRun(FAKE, FAKE_URL, 'linux'), true);
+  assert.equal(isDirectRun(swapCase(FAKE), FAKE_URL, 'linux'), false);
+});
+
+test('isDirectRun：没有 argv[1] 或指向别的文件时为 false', () => {
+  const other = path.resolve('repo', 'scripts', 'other.mjs');
+  assert.equal(isDirectRun(undefined, FAKE_URL, 'linux'), false);
+  assert.equal(isDirectRun(other, FAKE_URL, 'linux'), false);
+  assert.equal(isDirectRun(other, FAKE_URL, 'win32'), false);
 });

@@ -34,7 +34,7 @@ function porcelain(repoRoot, genDir) {
   // -uall：未跟踪目录展开为逐个文件，报错信息才能指出具体文件名
   const r = runGit(repoRoot, ['status', '--porcelain', '-uall', '--', genDir]);
   if (!r.ok) return { error: r.reason };
-  return { lines: r.stdout.split('\n').filter((l) => l.trim() !== '') };
+  return { lines: r.stdout.split(/\r?\n/).filter((l) => l.trim() !== '') };
 }
 
 export function checkGenerated({ repoRoot, genDir, command }) {
@@ -94,8 +94,16 @@ function parseArgs(argv) {
   return opts;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+// 与 check-repo-guards.mjs 的 isDirectRun() 同写法：Windows 文件系统不区分大小写，
+// argv[1] 与 import.meta.url 只有大小写不同时必须仍视为直接运行，否则脚本会静默退出 0 而什么都没检查。
+export function isDirectRun(argv1 = process.argv[1], metaUrl = import.meta.url, platform = process.platform) {
+  if (!argv1) return false;
+  const a = path.resolve(argv1);
+  const b = path.resolve(fileURLToPath(metaUrl));
+  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+if (isDirectRun()) {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts) {
     console.error(
