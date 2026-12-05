@@ -22,7 +22,8 @@ import (
 //   - net/http：DefaultClient、DefaultTransport、Get、Head、Post、PostForm、Transport（含字面量）；
 //     以及没有 Transport 字段的 http.Client{} 字面量和 new(http.Client)，它们会悄悄使用 DefaultTransport；
 //   - google.golang.org/grpc：Dial、DialContext、NewClient 的调用参数里必须出现 netguard.*（通常是
-//     grpc.WithContextDialer(netguard.DialContext)）。
+//     grpc.WithContextDialer(netguard.GRPCDialer("tcp"))）；
+//   - http.Client 字面量的 Transport 缺失或显式为 nil 都会回退到 DefaultTransport，同样视为违规。
 //
 // 不覆盖（需要时人工审查）：声明为零值的 var c http.Client；其他第三方客户端库（websocket 等）；
 // 经反射或接口间接取得的拨号器；net.Listen 等监听行为。
@@ -125,12 +126,15 @@ func scanFile(fset *token.FileSet, file *ast.File, rel string) []string {
 				for _, el := range n.Elts {
 					if kv, ok := el.(*ast.KeyValueExpr); ok {
 						if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Transport" {
-							hasTransport = true
+							// 显式写 Transport: nil 与不写等价，运行时同样回退到 http.DefaultTransport
+							if v, ok := kv.Value.(*ast.Ident); !ok || v.Name != "nil" {
+								hasTransport = true
+							}
 						}
 					}
 				}
 				if !hasTransport {
-					report(n.Pos(), "http.Client 字面量没有设置 Transport，会使用 http.DefaultTransport；请用 netguard.NewHTTPClient()")
+					report(n.Pos(), "http.Client 字面量没有设置非 nil 的 Transport，会使用 http.DefaultTransport；请用 netguard.NewHTTPClient()")
 				}
 			}
 		case *ast.CallExpr:
@@ -148,7 +152,7 @@ func scanFile(fset *token.FileSet, file *ast.File, rel string) []string {
 					})
 				}
 				if !usesGuard {
-					report(n.Pos(), "grpc.%s 的参数里没有引用 netguard（应使用 grpc.WithContextDialer(netguard.DialContext)）", sel.Sel.Name)
+					report(n.Pos(), "grpc.%s 的参数里没有引用 netguard（应使用 grpc.WithContextDialer(netguard.GRPCDialer(\"tcp\"))）", sel.Sel.Name)
 				}
 			}
 		}
@@ -210,6 +214,7 @@ func TestScanDirectDialsFixtures(t *testing.T) {
 		"http.DefaultTransport": `package x; import "net/http"; var c = http.DefaultTransport`,
 		"别名导入的 http":            `package x; import h "net/http"; func f() { h.Post("http://a", "", nil) }`,
 		"无 Transport 的 Client":  `package x; import "net/http"; var c = &http.Client{Timeout: 1}`,
+		"Transport 显式为 nil":     `package x; import "net/http"; var c = &http.Client{Transport: nil, Timeout: 1}`,
 		"new(http.Client)":      `package x; import "net/http"; var c = new(http.Client)`,
 		"自建 http.Transport":     `package x; import "net/http"; var t = &http.Transport{}`,
 		"tls.Dial":              `package x; import "crypto/tls"; func f() { tls.Dial("tcp", "a:1", nil) }`,
@@ -239,9 +244,9 @@ func TestScanDirectDialsFixtures(t *testing.T) {
 	allowed := map[string]string{
 		"net.Listen 与 JoinHostPort": `package x; import "net"; func f() { net.Listen("tcp", "127.0.0.1:0"); net.JoinHostPort("a", "1") }`,
 		"http.NewRequest 与 Server":  `package x; import "net/http"; var s = &http.Server{}; func f() { http.NewRequest("GET", "http://a", nil) }`,
-		"带 Transport 的 Client":      `package x; import "net/http"; var c = &http.Client{Transport: nil, Timeout: 1}`,
+		"带 Transport 的 Client":      `package x; import ("net/http"; "github.com/xiaoapple0/duohelm/internal/netguard"); var c = &http.Client{Transport: netguard.NewTransport(), Timeout: 1}`,
 		"Client 作为类型使用":             `package x; import "net/http"; func f(c *http.Client) *http.Client { return c }`,
-		"经 netguard 的 gRPC":         `package x; import ("google.golang.org/grpc"; "github.com/xiaoapple0/duohelm/internal/netguard"); func f() { grpc.NewClient("a:1", grpc.WithContextDialer(nil), grpc.WithAuthority("x"), grpc.WithDialer(netguard.DialContext)) }`,
+		"经 netguard 的 gRPC":         `package x; import ("google.golang.org/grpc"; "github.com/xiaoapple0/duohelm/internal/netguard"); func f() { grpc.NewClient("a:1", grpc.WithContextDialer(nil), grpc.WithAuthority("x"), grpc.WithContextDialer(netguard.GRPCDialer("tcp"))) }`,
 		"同名局部变量不是 net 包":            `package x; type d struct{}; func (d) Dial() {}; func f() { var net d; net.Dial() }`,
 	}
 	for name, src := range allowed {

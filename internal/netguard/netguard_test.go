@@ -294,12 +294,10 @@ func TestGRPCClientUsesGuard(t *testing.T) {
 		<-served
 	})
 
-	check := func(target string, dial func(context.Context, string, string) (net.Conn, error)) error {
+	check := func(target string, dial func(context.Context, string) (net.Conn, error)) error {
 		conn, err := grpc.NewClient("passthrough:///"+target,
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-				return dial(ctx, "tcp", addr)
-			}))
+			grpc.WithContextDialer(dial))
 		if err != nil {
 			t.Fatalf("grpc.NewClient: %v", err)
 		}
@@ -310,12 +308,12 @@ func TestGRPCClientUsesGuard(t *testing.T) {
 		return err
 	}
 
-	if err := check(ln.Addr().String(), DialContext); err != nil {
+	if err := check(ln.Addr().String(), GRPCDialer("tcp")); err != nil {
 		t.Errorf("经受控入口访问回环 gRPC 服务失败: %v", err)
 	}
 
 	rec := &recorder{}
-	err = check(testNet1+":50051", (&Dialer{dial: rec.dial}).DialContext)
+	err = check(testNet1+":50051", (&Dialer{dial: rec.dial}).GRPCDialer("tcp"))
 	if err == nil {
 		t.Fatal("访问非回环 gRPC 目标应当失败")
 	}

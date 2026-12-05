@@ -4,7 +4,8 @@
 // 谁只能访问回环：本地插件通信（内核 ↔ 插件）、客户端 ↔ 内核，以及所有测试里的项目网络客户端。
 // 它们都必须经由本包拨号：
 //   - HTTP 客户端使用 [NewTransport]（不读取代理环境变量，https 也走同一个拨号入口）；
-//   - gRPC 客户端使用 grpc.WithContextDialer(netguard.DialContext)；
+//   - gRPC 客户端使用 grpc.WithContextDialer(netguard.GRPCDialer("tcp"))
+//     （DialContext 有 network 参数，签名与 grpc.WithContextDialer 要求的 (ctx, addr) 不同，需经 [GRPCDialer] 适配）；
 //   - 其他直接拨号用 [DialContext]。
 //
 // 本包的测试目录里有一个静态扫描守卫，禁止项目代码绕过本包直接使用 net.Dial、
@@ -43,7 +44,8 @@ type Dialer struct {
 	dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-// DialContext 的签名可直接用于 http.Transport.DialContext 与 grpc.WithContextDialer。
+// DialContext 的签名可直接用于 http.Transport.DialContext；gRPC 的 grpc.WithContextDialer
+// 只有 (ctx, addr) 两个参数，请用 [Dialer.GRPCDialer] 或 [GRPCDialer] 适配。
 //
 // network 只支持 tcp、tcp4、tcp6、udp、udp4、udp6 与 unix、unixgram、unixpacket
 // （unix 套接字天然只在本机）。主机必须是回环 IP 字面量或 localhost：
@@ -81,7 +83,21 @@ func (d *Dialer) netDialer() *net.Dialer {
 	return &net.Dialer{Timeout: d.Timeout, Control: control}
 }
 
+// GRPCDialer 把 DialContext 适配成 grpc.WithContextDialer 要求的 (ctx, addr) 签名，
+// network 固定为调用方给定的值（gRPC 的 TCP 通道用 "tcp"，unix socket 用 "unix"）。
+func (d *Dialer) GRPCDialer(network string) func(ctx context.Context, address string) (net.Conn, error) {
+	return func(ctx context.Context, address string) (net.Conn, error) {
+		return d.DialContext(ctx, network, address)
+	}
+}
+
 var defaultDialer = &Dialer{}
+
+// GRPCDialer 使用零值 [Dialer]，见 [Dialer.GRPCDialer]：
+// grpc.NewClient(target, grpc.WithContextDialer(netguard.GRPCDialer("tcp")), ...)。
+func GRPCDialer(network string) func(ctx context.Context, address string) (net.Conn, error) {
+	return defaultDialer.GRPCDialer(network)
+}
 
 // DialContext 使用零值 [Dialer] 拨号。
 func DialContext(ctx context.Context, network, address string) (net.Conn, error) {
