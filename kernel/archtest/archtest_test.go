@@ -290,6 +290,19 @@ func TestParseGoMod(t *testing.T) {
 			t.Errorf("replace[2] = %+v", r)
 		}
 	})
+	t.Run("注释紧贴词尾", func(t *testing.T) {
+		// 词与 // 之间没有空格时，// 仍然开始行尾注释，不能并进词里。
+		mf, err := parseGoMod("module " + m + "\nrequire example.com/a v1.0.0// indirect\nreplace example.com/a => ./a// 本地\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(mf.Require) != 1 || mf.Require[0].Path != "example.com/a" {
+			t.Errorf("require = %+v，期望 example.com/a", mf.Require)
+		}
+		if len(mf.Replace) != 1 || mf.Replace[0].New.Path != "./a" {
+			t.Errorf("replace = %+v，期望新路径 ./a", mf.Replace)
+		}
+	})
 	for _, tc := range []struct{ name, src string }{
 		{"没有 module", "go 1.26\n"},
 		{"未知指令", "module " + m + "\n这不是 go.mod\n"},

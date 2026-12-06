@@ -269,7 +269,7 @@ func goModTokens(line string) ([]string, error) {
 		default:
 			j := i
 			for j < len(line) && !strings.ContainsRune(" \t\r", rune(line[j])) &&
-				!(line[j] == '/' && j+1 < len(line) && line[j+1] == '/') {
+				(line[j] != '/' || j+1 >= len(line) || line[j+1] != '/') {
 				j++
 			}
 			toks = append(toks, line[i:j])
