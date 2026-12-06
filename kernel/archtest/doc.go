@@ -17,8 +17,8 @@
 //     系统、架构专属文件和 //go:build !cgo 文件里的违规不会漏。自定义 build tag 下才编译的文件不在其中。
 //   - 自带 go.mod 的子目录是独立模块（如 probes/ 下的探针），不属于根模块，不被扫描。
 //   - 读取、解析失败，或某条规则的来源范围一个包都没匹配到，都按“未知”判失败，而不是当作“没有违规”。
-//   - 不覆盖：go.work 的 use 指令（M0.6 约定探针不加入 go.work）、反射或运行时拼出的 import、
-//     go:linkname 等绕过 import 的引用。
+//   - 不覆盖：go.work 的 use 指令（M0.6 约定探针不加入 go.work）、反射或运行时拼出的 import，
+//     以及 linkname 指令等绕过 import 的引用。
 //
 // 每条规则都有反例测试：在临时目录里构造一个真正违反该规则的模块，确认只有该规则报错
 // （Red-before-Green，见 archtest_test.go 的 TestRulesRejectViolations）。
