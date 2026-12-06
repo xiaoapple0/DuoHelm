@@ -42,9 +42,9 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - 证据：2026-12-05 PR #12（`66478031`、`8e49fa02`、`13649401` → 补提交 `6ce62732`，新增测试文件报出 16 处 `errcheck`）；2026-12-06 PR #13（`85fa939a` → `fef6906e` 修复 `SA9009`，`4b13ce54` → `7e696b0d` 修复 `QF1001`，两次均因本地未跑 `golangci-lint` 而在 PR CI 报红）。
 - Seen 2× (2026-12-05, 2026-12-06).
 
-**在 `.github/workflows/` 中覆盖第三方 Action 写入的环境变量时，必须在其后步骤写入 `GITHUB_ENV` 并在 PR CI 日志中核验最终生效值，不得仅靠本地测目标命令推定 job 级 `env` 生效。**
-- 原因与场景：GitHub Actions 中步骤写入 `GITHUB_ENV` 的值优先级高于 job 级 `env`。`actions/setup-go` v7.1.0 经 `GITHUB_ENV` 导出 `GOTOOLCHAIN=local`，仅在本地验证 `GOTOOLCHAIN=local` 会失败、并假设 job 级 `env: GOTOOLCHAIN: auto` 能覆盖它，导致真实 PR CI 的 `buf lint` 步骤直接报 Go 版本过旧失败返工。
-- 证据：2026-12-05 PR #11（`f3aa9e1b` → `b20989a3`，CI 运行 `47534916507` 实测 `GOTOOLCHAIN` 仍为 `local`，改为在 `setup-go` 后写 `$GITHUB_ENV`）。
+**在 `.github/workflows/` 中覆盖第三方 Action 经 `GITHUB_ENV` 写入的环境变量时，单步骤应使用 step 级 `env`，跨后续多步骤应在其后步骤写入 `GITHUB_ENV`，并在 PR CI 日志中核验最终生效值，不得仅靠本地测目标命令推定 job 级 `env` 生效。**
+- 原因与场景：GitHub Actions runner 会先合并 `GITHUB_ENV` 再应用当前步骤的 step 级 `env`，因此 `GITHUB_ENV` 的值会覆盖 job 级 `env`，但会被 step 级 `env` 或后续写入的 `GITHUB_ENV` 覆盖。`actions/setup-go` v7.1.0 经 `GITHUB_ENV` 导出 `GOTOOLCHAIN=local`，仅在本地验证 `GOTOOLCHAIN=local` 会失败、并假设 job 级 `env: GOTOOLCHAIN: auto` 能覆盖它，导致真实 PR CI 在 `buf lint` 步骤用 `go run` 启动 Task（`task@v3.55.0`）时因 Go 1.26.0 版本不足直接退出（Buf 本身尚未运行）。
+- 证据：2026-12-05 PR #11（`f3aa9e1b` → `b20989a3`，CI 运行 `47534916507` 实测 `GOTOOLCHAIN` 仍为 `local`，改为在 `setup-go` 后写 `$GITHUB_ENV` 以覆盖后续全部 `$TASK` 步骤）。
 - Seen 1× (2026-12-05).
 
 **修改已归档子系统的真相源源码（如向 `scripts/check-repo-guards.mjs` 新增守卫）时，必须在同一 PR 同步更新 `docs/subsystems/` 对应契约文档。**
@@ -52,8 +52,8 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - 证据：2026-12-06 PR #15（`81c432f2`，向 `scripts/check-repo-guards.mjs` 新增 `checkToolchainDocs` 守卫，同步了 `README.md` 与 `docs/code-standards.md`，未同步更新 `docs/subsystems/agent-workflow.md`）。
 - Seen 1× (2026-12-06).
 
-**Go 测试中避免为解析文本/配置而启动 `go` 子进程；确需在临时 `HOME` 沙箱中调用 `go` 命令时，必须显式关闭 Go telemetry（`GOTELEMETRY=off`），防止跨平台 `t.TempDir` 清理竞态。**
-- 原因与场景：`go` 命令会在沙箱 `HOME` 下写入 telemetry 文件（如 macOS 上的 `Library/Application Support/go/telemetry`），即使子进程退出也可能与 `t.TempDir` 的 `RemoveAll` 清理竞态并报 `directory not empty`，在 Windows 本地难以复现、在 macOS CI 间歇性爆红；目前 `internal/testsandbox/sandbox.go` 也尚未默认设置 `GOTELEMETRY=off`。
+**Go 测试中避免为解析文本/配置而启动 `go` 子进程；确需在临时目录沙箱中调用 `go` 命令时，须在隔离配置内显式运行 `go telemetry off`（设置 `GOTELEMETRY=off` 环境变量无效），防止跨平台 `t.TempDir` 清理竞态。**
+- 原因与场景：`go` 命令会在沙箱用户配置目录下写入 telemetry 文件（如 macOS 上的 `Library/Application Support/go/telemetry`），即使子进程退出也可能与 `t.TempDir` 的 `RemoveAll` 清理竞态并报 `directory not empty`，在 Windows 本地难以复现、在 macOS CI 间歇性爆红。实测 Go 工具链的 `GOTELEMETRY` 为只读设置，仅设环境变量 `GOTELEMETRY=off` 时 `go env GOTELEMETRY` 仍为 `local`，需在隔离配置目录内运行 `go telemetry off` 后才会生效；因此能用纯 Go 解析时优先不启 `go` 子进程。
 - 证据：2026-12-06 PR #13（`85fa939a` → `4b13ce54`，`kernel/archtest` 调用 `go mod edit -json` 在 `macos-latest` CI 触发 `TempDir RemoveAll cleanup: ... telemetry: directory not empty`，改为测试内自解析 `go.mod` 后消除）。
 - Seen 1× (2026-12-06).
 
@@ -73,9 +73,9 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 
 以下规则在夜间复盘中达到 `Seen 3×`（3 个不同日期），已晋升写入 [docs/code-standards.md](docs/code-standards.md)：
 
-**合入 PR 前必须在 PR 评论中针对最终 `HEAD` 提交写明 `reviewed head` SHA、实跑命令与结果，本地/会话内复核与 PR 正文不能替代；审查后若推送新修复提交，必须补充新 `HEAD` 的审查评论后再合入。**
-- 原因与场景：本地 Advisor 复核、PR 正文或 Commit Body 不会在 GitHub PR 评论区留下独立审查者针对最终合入 `HEAD` 的可核验记录；评审意见产生追加提交后不针对新 `HEAD` 补充评论，也会让防 TOCTOU 锚点失效。本区间 11 个已合入 PR 中仅 PR #6 在合入前留下了审查评论，其余 10 个横跨 3 个不同日期均在无审查评论、评审正文为空的情况下合入（其中 PR #10、#12、#13、#14 含评审后追加提交，且 PR #11/#12/#13 部分追加提交标注“未经独立复核”）。已晋升并收紧写入 [docs/code-standards.md](docs/code-standards.md) 第三节“PR 合入硬门槛”（若 Maintainer 有意对人工直接合入豁免此条，可在审查时按证据修订或降级该条款）。
-- 证据：2026-12-04 PR #2（`4242d609`）、PR #4（`5aff7899`，由 `equant88` 合入，无审查评论）；2026-12-05 PR #9（`20a77bf7`）、PR #10（`d14947d1`，含评审跟进提交 `a143941f`）、PR #11（`d0851780`，含 `b20989a3` 未经独立复核）、PR #12（`f38c35d6`，含评审修复提交 `9a37e5ca` 未经独立复核）；2026-12-06 PR #13（`281b3906`，含审阅修复提交 `31de5391`、`2e227c9e` 未经独立复核）、PR #14（`89b35345`，含审阅修复提交 `7dae1ad1`）、PR #15（`717afed1`）、PR #16（`8f007a90`）。
+**合入 PR 前必须在 PR 评论中针对最终 `HEAD` 留存实跑命令与结果的书面审查记录，本地/会话内复核、Commit Body 与 PR 正文不能替代。**
+- 原因与场景：本地 Advisor 复核、PR 正文或 Commit Body 不会在 GitHub PR 评论区留下审查者针对最终合入 `HEAD` 的实跑命令与结果记录。本区间 11 个已合入 PR 中仅 PR #6 留下了包含最终 SHA 与实跑结果的书面审查评论；其余 10 个横跨 3 个不同日期虽有 GitHub `APPROVED` 批准（且审批指向最终 head），但评审正文与 PR 评论均为空、缺命令与结果记录（其中 PR #10、#12、#13、#14 含评审后追加提交，PR #11/#12/#13 部分追加提交标注“未经独立复核”）。已在 [docs/code-standards.md](docs/code-standards.md) 第三节“PR 合入硬门槛”补充明确“本地复核、Commit Body 与 PR 正文不能替代 PR 评论中的审查记录”。
+- 证据：2026-12-04 PR #2（`4242d609`）、PR #4（`5aff7899`，由 `equant88` 合入，缺审查评论）；2026-12-05 PR #9（`20a77bf7`）、PR #10（`d14947d1`，含评审跟进提交 `a143941f`）、PR #11（`d0851780`，含 `b20989a3` 未经独立复核）、PR #12（`f38c35d6`，含评审修复提交 `9a37e5ca` 未经独立复核）；2026-12-06 PR #13（`281b3906`，含审阅修复提交 `31de5391`、`2e227c9e` 未经独立复核）、PR #14（`89b35345`，含审阅修复提交 `7dae1ad1`）、PR #15（`717afed1`）、PR #16（`8f007a90`）。
 - Seen 3× (2026-12-04, 2026-12-05, 2026-12-06).
 
 ---
