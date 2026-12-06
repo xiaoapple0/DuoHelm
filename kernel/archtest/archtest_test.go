@@ -11,9 +11,8 @@ import (
 const realModule = "github.com/xiaoapple0/duohelm"
 
 // checkRepo 解析 root 下的 go.mod 与全部包，返回违反规则表的结果。
-func checkRepo(t testing.TB, root string) ([]violation, error) {
-	t.Helper()
-	mf, err := readModFile(t, filepath.Join(root, "go.mod"))
+func checkRepo(root string) ([]violation, error) {
+	mf, err := readModFile(filepath.Join(root, "go.mod"))
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +55,7 @@ func declaresModule(goMod, module string) bool {
 
 // TestRepoFollowsDependencyRules 对真实仓库运行全部规则。
 func TestRepoFollowsDependencyRules(t *testing.T) {
-	vs, err := checkRepo(t, repoRoot(t))
+	vs, err := checkRepo(repoRoot(t))
 	if err != nil {
 		t.Fatalf("扫描仓库失败（未知状态，不能当作无违规）: %v", err)
 	}
@@ -157,7 +156,7 @@ var violationCases = []struct {
 func TestRulesRejectViolations(t *testing.T) {
 	// 对照：干净模块不能有任何违规，否则下面的反例无法说明问题出在新增的违规上。
 	t.Run("干净模块无违规", func(t *testing.T) {
-		vs, err := checkRepo(t, writeModule(t, cleanFiles()))
+		vs, err := checkRepo(writeModule(t, cleanFiles()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +170,7 @@ func TestRulesRejectViolations(t *testing.T) {
 			for k, v := range tc.files {
 				files[k] = v
 			}
-			vs, err := checkRepo(t, writeModule(t, files))
+			vs, err := checkRepo(writeModule(t, files))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -213,7 +212,7 @@ func TestUnknownStateFailsClosed(t *testing.T) {
 		files := cleanFiles()
 		delete(files, "kernel/cli/cli.go")
 		delete(files, "kernel/tui/tui.go")
-		vs, err := checkRepo(t, writeModule(t, files))
+		vs, err := checkRepo(writeModule(t, files))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,14 +223,14 @@ func TestUnknownStateFailsClosed(t *testing.T) {
 	t.Run("源码无法解析", func(t *testing.T) {
 		files := cleanFiles()
 		files["kernel/cli/broken.go"] = "这不是 Go 源码\n"
-		if _, err := checkRepo(t, writeModule(t, files)); err == nil {
+		if _, err := checkRepo(writeModule(t, files)); err == nil {
 			t.Fatal("无法解析的源码必须返回错误，而不是被跳过")
 		}
 	})
 	t.Run("go.mod 无法解析", func(t *testing.T) {
 		files := cleanFiles()
 		files["go.mod"] = "这不是 go.mod\n"
-		if _, err := checkRepo(t, writeModule(t, files)); err == nil {
+		if _, err := checkRepo(writeModule(t, files)); err == nil {
 			t.Fatal("无法解析的 go.mod 必须返回错误")
 		}
 	})
@@ -253,5 +252,57 @@ func TestMatchPattern(t *testing.T) {
 		if got := matchPattern(m, tc.pattern, tc.path); got != tc.want {
 			t.Errorf("matchPattern(%q, %q) = %v，期望 %v", tc.pattern, tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestParseGoMod(t *testing.T) {
+	const m = "example.com/m"
+	t.Run("括号块、注释与引号", func(t *testing.T) {
+		mf, err := parseGoMod("// 注释\r\nmodule \"" + m + "\" // 行尾注释\r\n\r\ngo 1.26\r\n\r\n" +
+			"require (\r\n\texample.com/a v1.0.0 // indirect\r\n\t\"example.com/b\" v1.1.0\r\n)\r\n\r\n" +
+			"require example.com/c v0.1.0\r\n\r\n" +
+			"replace (\r\n\texample.com/a => ./local/a\r\n\texample.com/b v1.1.0 => example.com/b2 v1.2.0\r\n)\r\n" +
+			"replace example.com/c => ../probes/c\r\n" +
+			"godebug (\r\n\tdefault=go1.26\r\n)\r\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mf.Module.Path != m {
+			t.Errorf("module = %q", mf.Module.Path)
+		}
+		var req []string
+		for _, r := range mf.Require {
+			req = append(req, r.Path)
+		}
+		if got := strings.Join(req, ","); got != "example.com/a,example.com/b,example.com/c" {
+			t.Errorf("require = %s", got)
+		}
+		if len(mf.Replace) != 3 {
+			t.Fatalf("replace 数量 = %d，期望 3", len(mf.Replace))
+		}
+		if r := mf.Replace[0]; r.Old.Path != "example.com/a" || r.New.Path != "./local/a" || r.New.Version != "" {
+			t.Errorf("replace[0] = %+v", r)
+		}
+		if r := mf.Replace[1]; r.Old.Path != "example.com/b" || r.New.Path != "example.com/b2" || r.New.Version != "v1.2.0" {
+			t.Errorf("replace[1] = %+v", r)
+		}
+		if r := mf.Replace[2]; r.New.Path != "../probes/c" {
+			t.Errorf("replace[2] = %+v", r)
+		}
+	})
+	for _, tc := range []struct{ name, src string }{
+		{"没有 module", "go 1.26\n"},
+		{"未知指令", "module " + m + "\n这不是 go.mod\n"},
+		{"块没有结束", "module " + m + "\nrequire (\n\texample.com/a v1.0.0\n"},
+		{"require 缺版本", "module " + m + "\nrequire example.com/a\n"},
+		{"replace 缺箭头", "module " + m + "\nreplace example.com/a ./a\n"},
+		{"replace 箭头右侧为空", "module " + m + "\nreplace example.com/a =>\n"},
+		{"引号没有结束", "module \"" + m + "\n"},
+	} {
+		t.Run("拒绝："+tc.name, func(t *testing.T) {
+			if mf, err := parseGoMod(tc.src); err == nil {
+				t.Fatalf("应当报错，实际解析出 %+v", mf)
+			}
+		})
 	}
 }

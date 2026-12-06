@@ -1,20 +1,15 @@
 package archtest
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"go/build"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
-	"testing"
-
-	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 )
 
 // pkgInfo 是一个项目内包的 import 信息，各系统的解析结果取并集。
@@ -123,7 +118,7 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-// modFile 是 `go mod edit -json` 输出里本包关心的部分。
+// modFile 是 go.mod 里本包关心的部分：module 路径、require 与 replace。
 type modFile struct {
 	Module  struct{ Path string }
 	Require []struct{ Path string }
@@ -133,32 +128,153 @@ type modFile struct {
 	}
 }
 
-// readModFile 用 go mod edit -json 解析 go.mod（该命令只读本地文件，不联网）。
-// 子进程经沙箱启动，保证测试结束前被回收，且不读写开发者真实的 Go 配置与缓存。
-func readModFile(t testing.TB, goMod string) (*modFile, error) {
-	t.Helper()
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		return nil, fmt.Errorf("找不到 go 命令: %w", err)
-	}
-	sb := testsandbox.New(t)
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(goBin, "mod", "edit", "-json", goMod)
-	cmd.Env = append(os.Environ(), "GOFLAGS=", "GOWORK=off", "GOPROXY=off")
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	proc, err := sb.Start(cmd)
+// readModFile 读取并解析 go.mod。
+func readModFile(goMod string) (*modFile, error) {
+	b, err := os.ReadFile(goMod)
 	if err != nil {
 		return nil, err
 	}
-	if err := proc.Wait(); err != nil {
-		return nil, fmt.Errorf("go mod edit -json %s: %w: %s", goMod, err, strings.TrimSpace(stderr.String()))
+	mf, err := parseGoMod(string(b))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", goMod, err)
 	}
-	var mf modFile
-	if err := json.Unmarshal(stdout.Bytes(), &mf); err != nil {
-		return nil, fmt.Errorf("解析 go mod edit 输出: %w", err)
+	return mf, nil
+}
+
+// goModDirectives 是 go.mod 允许出现的指令；遇到其他指令按“未知”报错，不当作没有。
+var goModDirectives = map[string]bool{
+	"module": true, "go": true, "toolchain": true, "godebug": true, "require": true,
+	"exclude": true, "replace": true, "retract": true, "tool": true, "ignore": true,
+}
+
+// parseGoMod 解析 go.mod 的 module、require、replace（含括号块写法、行尾注释、带引号的路径）。
+// 不再起 `go mod edit` 子进程：子进程会在沙箱 HOME 里写 telemetry 文件，
+// 与 t.TempDir 的清理在 macOS 上竞态（CI 实测 "directory not empty"）。
+func parseGoMod(src string) (*modFile, error) {
+	mf := &modFile{}
+	block := "" // 当前所在块的指令名，空表示不在块内
+	for n, raw := range strings.Split(src, "\n") {
+		toks, err := goModTokens(raw)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 行: %w", n+1, err)
+		}
+		if len(toks) == 0 {
+			continue
+		}
+		if block != "" {
+			if len(toks) == 1 && toks[0] == ")" {
+				block = ""
+				continue
+			}
+			if err := mf.apply(block, toks); err != nil {
+				return nil, fmt.Errorf("第 %d 行: %w", n+1, err)
+			}
+			continue
+		}
+		directive := toks[0]
+		if !goModDirectives[directive] {
+			return nil, fmt.Errorf("第 %d 行: 未知的 go.mod 指令 %q", n+1, directive)
+		}
+		if len(toks) == 2 && toks[1] == "(" {
+			block = directive
+			continue
+		}
+		if err := mf.apply(directive, toks[1:]); err != nil {
+			return nil, fmt.Errorf("第 %d 行: %w", n+1, err)
+		}
+	}
+	if block != "" {
+		return nil, fmt.Errorf("%s 块没有结束的右括号", block)
 	}
 	if mf.Module.Path == "" {
-		return nil, fmt.Errorf("%s 没有 module 指令", goMod)
+		return nil, errors.New("没有 module 指令")
 	}
-	return &mf, nil
+	return mf, nil
+}
+
+func (mf *modFile) apply(directive string, args []string) error {
+	switch directive {
+	case "module":
+		if len(args) != 1 {
+			return fmt.Errorf("module 需要 1 个参数，实际 %d 个", len(args))
+		}
+		mf.Module.Path = args[0]
+	case "require":
+		if len(args) < 2 {
+			return fmt.Errorf("require 需要“路径 版本”，实际 %v", args)
+		}
+		mf.Require = append(mf.Require, struct{ Path string }{args[0]})
+	case "replace":
+		arrow := -1
+		for i, a := range args {
+			if a == "=>" {
+				arrow = i
+				break
+			}
+		}
+		left, right := args[:max(arrow, 0)], []string(nil)
+		if arrow >= 0 {
+			right = args[arrow+1:]
+		}
+		if arrow < 0 || len(left) < 1 || len(left) > 2 || len(right) < 1 || len(right) > 2 {
+			return fmt.Errorf("replace 需要“旧路径 [版本] => 新路径 [版本]”，实际 %v", args)
+		}
+		var r struct {
+			Old struct{ Path string }
+			New struct{ Path, Version string }
+		}
+		r.Old.Path = left[0]
+		r.New.Path = right[0]
+		if len(right) == 2 {
+			r.New.Version = right[1]
+		}
+		mf.Replace = append(mf.Replace, r)
+	}
+	return nil
+}
+
+// goModTokens 把一行拆成词：去掉 // 行尾注释，支持 "..." 与 `...` 引号。
+func goModTokens(line string) ([]string, error) {
+	var toks []string
+	for i := 0; i < len(line); {
+		c := line[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\r':
+			i++
+		case c == '/' && i+1 < len(line) && line[i+1] == '/':
+			return toks, nil
+		case c == '"' || c == '`':
+			j := i + 1
+			for j < len(line) && line[j] != c {
+				if c == '"' && line[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			if j >= len(line) {
+				return nil, errors.New("引号没有结束")
+			}
+			s := line[i : j+1]
+			if c == '"' {
+				u, err := strconv.Unquote(s)
+				if err != nil {
+					return nil, err
+				}
+				s = u
+			} else {
+				s = s[1 : len(s)-1]
+			}
+			toks = append(toks, s)
+			i = j + 1
+		default:
+			j := i
+			for j < len(line) && !strings.ContainsRune(" \t\r", rune(line[j])) &&
+				!(line[j] == '/' && j+1 < len(line) && line[j+1] == '/') {
+				j++
+			}
+			toks = append(toks, line[i:j])
+			i = j
+		}
+	}
+	return toks, nil
 }
