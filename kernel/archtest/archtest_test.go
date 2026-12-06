@@ -21,7 +21,12 @@ func checkRepo(root string) ([]violation, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(checkImports(g, importRules), checkGoMod(mf)...), nil
+	probeVs, err := checkProbes(root, mf.Module.Path)
+	if err != nil {
+		return nil, err
+	}
+	out := append(checkImports(g, importRules), checkGoMod(mf)...)
+	return append(out, probeVs...), nil
 }
 
 // repoRoot 从当前测试目录向上找到声明 realModule 的 go.mod 所在目录。
@@ -66,10 +71,25 @@ func cleanFiles() map[string]string {
 		"kernel/internal/core/c.go": "package core\n",
 		"kernel/cmd/app/main.go":    "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
 		"gateway/cmd/gw/main.go":    "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
-		// 独立模块的探针：不属于根模块，即使它依赖 kernel/internal 也不被扫描
-		"probes/p1/go.mod": "module example.com/p1\n\ngo 1.26\n",
-		"probes/p1/p.go":   "package p1\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n",
+		// 独立模块的探针：不属于根模块，根模块的包扫描不会进入（模块路径固定在 probes/ 下，README 三个小节齐全）
+		"probes/p1/go.mod":    "module " + realModule + "/probes/p1\n\ngo 1.26\n",
+		"probes/p1/p.go":      "package p1\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
+		"probes/p1/README.md": goodProbeReadme,
+		// 发布选取：git archive 与 GitHub 源码包据此排除 probes/
+		".gitattributes": "* text=auto\nprobes/ export-ignore\n",
 	}
+}
+
+// goodProbeReadme 是满足 R5 的最小探针 README。
+const goodProbeReadme = "# p1\n\n## 运行方法\n\n手动运行 go run .\n\n## 通过标准\n\n退出码为 0\n\n## 实测结论\n\n尚未实测\n"
+
+// gitattributesCase 构造只改 .gitattributes 的反例文件集。
+func gitattributesCase(content string) map[string]string {
+	return map[string]string{".gitattributes": content}
+}
+
+func goWorkCase(content string) map[string]string {
+	return map[string]string{"go.work": content}
 }
 
 func writeModule(t *testing.T, files map[string]string) string {
@@ -155,6 +175,29 @@ var violationCases = []struct {
 		"kernel/cli/bad/bad.go":          imp("kernel/internal/core"),
 		"kernel/cli/bad/go.mod/keep.txt": "这是目录，不是模块文件\n",
 	}, "kernel/cli/bad → kernel/internal/core"},
+
+	// R4：探针必须与根模块隔离
+	{"R4 探针目录没有 go.mod", "R4", map[string]string{"probes/p2/p.go": "package p2\n", "probes/p2/README.md": goodProbeReadme}, "probes/p2 没有自己的 go.mod"},
+	{"R4 探针的 go.mod 是目录而不是文件", "R4", map[string]string{"probes/p2/go.mod/keep.txt": "目录\n", "probes/p2/README.md": goodProbeReadme}, "probes/p2 没有自己的 go.mod"},
+	{"R4 探针模块路径不在 probes/ 下", "R4", map[string]string{"probes/p1/go.mod": "module example.com/p1\n\ngo 1.26\n"}, "模块路径是 \"example.com/p1\""},
+	{"R4 探针模块路径与目录名不一致", "R4", map[string]string{"probes/p1/go.mod": "module " + realModule + "/probes/other\n\ngo 1.26\n"}, "约定必须是 \"" + realModule + "/probes/p1\""},
+	{"R4 go.work use 探针", "R4", goWorkCase("go 1.26\n\nuse (\n\t.\n\t./probes/p1\n)\n"), "go.work 不得 use probes 目录：./probes/p1"},
+	{"R4 go.work 单行 use 探针", "R4", goWorkCase("go 1.26\n\nuse .\nuse ./probes/p1\n"), "go.work 不得 use probes 目录：./probes/p1"},
+	{"R4 go.work 以 .. 绕路 use 探针", "R4", goWorkCase("go 1.26\n\nuse ./kernel/../probes/p1\n"), "go.work 不得 use probes 目录"},
+	{"R4 go.work use 大小写不同的探针目录", "R4", goWorkCase("go 1.26\n\nuse ./Probes/p1\n"), "go.work 不得 use probes 目录"},
+	{"R4 go.work replace 到探针目录", "R4", goWorkCase("go 1.26\n\nuse .\nreplace example.com/dep => ./probes/p1\n"), "go.work 不得 replace 到 probes 目录"},
+	{"R4 子目录里的 go.work use 探针", "R4", map[string]string{"tools/go.work": "go 1.26\n\nuse ../probes/p1\n"}, "tools/go.work 不得 use probes 目录"},
+	{"R4 .gitattributes 没有 probes 规则", "R4", gitattributesCase("* text=auto\n"), ".gitattributes 必须让 probes/ 目录整体 export-ignore"},
+	{"R4 .gitattributes 的 export-ignore 被后面的行取消", "R4", gitattributesCase("probes/ export-ignore\nprobes/ -export-ignore\n"), ".gitattributes 必须让 probes/ 目录整体 export-ignore"},
+	{"R4 .gitattributes 只排除了 probes 的某个子目录", "R4", gitattributesCase("probes/p1 export-ignore\n"), ".gitattributes 必须让 probes/ 目录整体 export-ignore"},
+	{"R4 .gitattributes 的规则写在注释里", "R4", gitattributesCase("# probes/ export-ignore\n"), ".gitattributes 必须让 probes/ 目录整体 export-ignore"},
+
+	// R5：探针自带 README
+	{"R5 探针没有 README", "R5", map[string]string{"probes/p2/go.mod": "module " + realModule + "/probes/p2\n\ngo 1.26\n"}, "probes/p2 缺少 README.md"},
+	{"R5 README 缺通过标准", "R5", map[string]string{"probes/p1/README.md": "# p1\n\n## 运行方法\n\n手动运行\n\n## 实测结论\n\n尚未实测\n"}, "缺少「## 通过标准」"},
+	{"R5 README 的小节是空的", "R5", map[string]string{"probes/p1/README.md": "# p1\n\n## 运行方法\n\n手动运行\n\n## 通过标准\n\n## 实测结论\n\n尚未实测\n"}, "「## 通过标准」小节是空的"},
+	{"R5 README 的标题只出现在代码块里", "R5", map[string]string{"probes/p1/README.md": "# p1\n\n## 运行方法\n\n手动运行\n\n## 通过标准\n\n退出码为 0\n\n```markdown\n## 实测结论\n\n示例\n```\n"}, "缺少「## 实测结论」"},
+	{"R5 README 的标题是三级标题", "R5", map[string]string{"probes/p1/README.md": "# p1\n\n## 运行方法\n\n手动运行\n\n## 通过标准\n\n退出码为 0\n\n### 实测结论\n\n尚未实测\n"}, "缺少「## 实测结论」"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
@@ -210,6 +253,15 @@ func TestEveryRuleHasViolationCase(t *testing.T) {
 	for _, r := range importRules {
 		if !covered[r.ID] {
 			missing = append(missing, r.ID)
+		}
+	}
+	for _, id := range extraRuleIDs {
+		if ids[id] {
+			t.Fatalf("规则 ID %s 重复", id)
+		}
+		ids[id] = true
+		if !covered[id] {
+			missing = append(missing, id)
 		}
 	}
 	sort.Strings(missing)

@@ -165,15 +165,25 @@ func checkGoMod(mf *modFile) []violation {
 		}
 	}
 	for _, r := range mf.Replace {
-		if isProbeModule(r.Old.Path) {
-			out = append(out, violation{ruleNoProbes, fmt.Sprintf("go.mod 不得 replace probes 模块：%s", r.Old.Path)})
-		}
-		if isProbeModule(r.New.Path) {
-			out = append(out, violation{ruleNoProbes, fmt.Sprintf("go.mod 不得 replace 到 probes 模块：%s => %s", r.Old.Path, r.New.Path)})
-		}
-		if r.New.Version == "" && hasDirSegment(r.New.Path, "probes") {
-			out = append(out, violation{ruleNoProbes, fmt.Sprintf("go.mod 不得 replace 到 probes 目录：%s => %s", r.Old.Path, r.New.Path)})
-		}
+		out = append(out, replaceViolations("go.mod", mf.Module.Path, r.Old.Path, r.New.Path, r.New.Version)...)
+	}
+	return out
+}
+
+// replaceViolations 检查一条 replace（go.mod 与 go.work 共用同一套判断，避免两处口径分叉）：
+// 旧路径或新路径是 probes 模块，或本地目录目标的路径里出现 probes 目录段，都算违规。
+// label 是出处（"go.mod" 或 "go.work"）。
+func replaceViolations(label, module, oldPath, newPath, newVersion string) []violation {
+	var out []violation
+	isProbeModule := func(p string) bool { return matchPattern(module, "probes/...", p) }
+	if isProbeModule(oldPath) {
+		out = append(out, violation{ruleNoProbes, fmt.Sprintf("%s 不得 replace probes 模块：%s", label, oldPath)})
+	}
+	if isProbeModule(newPath) {
+		out = append(out, violation{ruleNoProbes, fmt.Sprintf("%s 不得 replace 到 probes 模块：%s => %s", label, oldPath, newPath)})
+	}
+	if newVersion == "" && hasDirSegment(newPath, "probes") {
+		out = append(out, violation{ruleNoProbes, fmt.Sprintf("%s 不得 replace 到 probes 目录：%s => %s", label, oldPath, newPath)})
 	}
 	return out
 }
