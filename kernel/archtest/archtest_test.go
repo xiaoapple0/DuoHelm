@@ -1,0 +1,257 @@
+package archtest
+
+import (
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+const realModule = "github.com/xiaoapple0/duohelm"
+
+// checkRepo 解析 root 下的 go.mod 与全部包，返回违反规则表的结果。
+func checkRepo(t testing.TB, root string) ([]violation, error) {
+	t.Helper()
+	mf, err := readModFile(t, filepath.Join(root, "go.mod"))
+	if err != nil {
+		return nil, err
+	}
+	g, err := loadGraph(root, mf.Module.Path)
+	if err != nil {
+		return nil, err
+	}
+	return append(checkImports(g, importRules), checkGoMod(mf)...), nil
+}
+
+// repoRoot 从当前测试目录向上找到声明 realModule 的 go.mod 所在目录。
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+		if err == nil && declaresModule(string(b), realModule) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("向上没有找到 module %s 的 go.mod", realModule)
+		}
+		dir = parent
+	}
+}
+
+// declaresModule 逐行比较，兼容 Windows 检出时 go.mod 的 CRLF 换行。
+func declaresModule(goMod, module string) bool {
+	for _, line := range strings.Split(goMod, "\n") {
+		if strings.TrimSpace(line) == "module "+module {
+			return true
+		}
+	}
+	return false
+}
+
+// TestRepoFollowsDependencyRules 对真实仓库运行全部规则。
+func TestRepoFollowsDependencyRules(t *testing.T) {
+	vs, err := checkRepo(t, repoRoot(t))
+	if err != nil {
+		t.Fatalf("扫描仓库失败（未知状态，不能当作无违规）: %v", err)
+	}
+	for _, v := range vs {
+		t.Errorf("违反依赖方向 %s", v)
+	}
+}
+
+// cleanFiles 是一个满足全部规则的最小模块，每条规则的来源范围都至少有一个包。
+func cleanFiles() map[string]string {
+	return map[string]string{
+		"go.mod":                    "module " + realModule + "\n\ngo 1.26\n",
+		"gen/go/duohelm/v1/gen.go":  "package v1\n",
+		"internal/lib/lib.go":       "package lib\n",
+		"kernel/cli/cli.go":         "package cli\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
+		"kernel/tui/tui.go":         "package tui\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
+		"kernel/internal/core/c.go": "package core\n",
+		"kernel/cmd/app/main.go":    "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
+		"gateway/cmd/gw/main.go":    "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
+		// 独立模块的探针：不属于根模块，即使它依赖 kernel/internal 也不被扫描
+		"probes/p1/go.mod": "module example.com/p1\n\ngo 1.26\n",
+		"probes/p1/p.go":   "package p1\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n",
+	}
+}
+
+func writeModule(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for rel, content := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func ruleIDs(vs []violation) []string {
+	set := map[string]bool{}
+	for _, v := range vs {
+		set[v.Rule] = true
+	}
+	return sortedKeys(set)
+}
+
+func imp(path string) string {
+	return "package bad\n\nimport _ \"" + realModule + "/" + path + "\"\n"
+}
+
+// violationCases 为每条规则（以及规则 4 的 go.mod 部分）构造独立的反例：
+// 在干净模块上增改文件后，必须恰好只有该规则报错，并且报错信息里带上期望的依赖链或 go.mod 线索。
+var violationCases = []struct {
+	name    string
+	rule    string
+	files   map[string]string // 覆盖或新增到干净模块上的文件
+	mention string
+}{
+	{"R1 cli 直接依赖 kernel/internal", "R1", map[string]string{"kernel/cli/bad/bad.go": imp("kernel/internal/core")}, "kernel/cli/bad → kernel/internal/core"},
+	{"R1 tui 直接依赖 kernel/internal", "R1", map[string]string{"kernel/tui/bad/bad.go": imp("kernel/internal/core")}, "kernel/tui/bad → kernel/internal/core"},
+	{"R1 cli 经非 internal 的 kernel 包间接依赖", "R1", map[string]string{
+		"kernel/cli/bad/bad.go": imp("kernel/shared"),
+		"kernel/shared/s.go":    imp("kernel/internal/core"),
+	}, "kernel/cli/bad → kernel/shared → kernel/internal/core"},
+	{"R1 cli 的测试文件依赖 kernel/internal", "R1", map[string]string{"kernel/cli/bad/bad.go": "package bad\n", "kernel/cli/bad/bad_test.go": imp("kernel/internal/core")}, "kernel/cli/bad → kernel/internal/core"},
+	{"R1 仅 windows 才编译的文件里的违规", "R1", map[string]string{"kernel/cli/bad/bad_windows.go": imp("kernel/internal/core")}, "kernel/cli/bad → kernel/internal/core"},
+	{"R1 仅 arm64 才编译的文件里的违规", "R1", map[string]string{"kernel/cli/bad/bad_arm64.go": imp("kernel/internal/core")}, "kernel/cli/bad → kernel/internal/core"},
+	{"R1 仅 CGO 关闭才编译的文件里的违规", "R1", map[string]string{"kernel/cli/bad/bad_nocgo.go": "//go:build !cgo\n\n" + imp("kernel/internal/core")}, "kernel/cli/bad → kernel/internal/core"},
+	{"R2 gateway 直接依赖 kernel/internal", "R2", map[string]string{"gateway/bad/bad.go": imp("kernel/internal/core")}, "gateway/bad → kernel/internal/core"},
+	{"R2 gateway 经 kernel 包间接依赖", "R2", map[string]string{
+		"gateway/bad/bad.go": imp("kernel/shared"),
+		"kernel/shared/s.go": imp("kernel/internal/core"),
+	}, "gateway/bad → kernel/shared → kernel/internal/core"},
+	{"R3 internal 依赖 kernel", "R3", map[string]string{"internal/bad/bad.go": imp("kernel/shared"), "kernel/shared/s.go": "package shared\n"}, "internal/bad → kernel/shared"},
+	{"R3 internal 依赖 gateway", "R3", map[string]string{"internal/bad/bad.go": imp("gateway/shared"), "gateway/shared/s.go": "package shared\n"}, "internal/bad → gateway/shared"},
+	{"R4 kernel 依赖 probes", "R4", map[string]string{"kernel/cmd/bad/bad.go": imp("probes/p1")}, "kernel/cmd/bad → probes/p1"},
+	{"R4 gateway 依赖 probes", "R4", map[string]string{"gateway/cmd/bad/bad.go": imp("probes/p1")}, "gateway/cmd/bad → probes/p1"},
+	{"R4 gen 依赖 probes", "R4", map[string]string{"gen/go/bad/bad.go": imp("probes/p1")}, "gen/go/bad → probes/p1"},
+	{"R4 根 internal 依赖 probes", "R4", map[string]string{"internal/bad/bad.go": imp("probes/p1")}, "internal/bad → probes/p1"},
+	{"R4 经中间包间接依赖 probes", "R4", map[string]string{
+		"kernel/cmd/bad/bad.go": imp("internal/mid"),
+		"internal/mid/m.go":     imp("probes/p1"),
+	}, "kernel/cmd/bad → internal/mid → probes/p1"},
+	{"R4 go.mod require probes 模块", "R4", map[string]string{
+		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nrequire " + realModule + "/probes/p1 v0.0.0\n",
+	}, "go.mod 不得 require probes 模块"},
+	{"R4 go.mod replace probes 模块", "R4", map[string]string{
+		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nreplace " + realModule + "/probes/p1 => example.com/other v1.0.0\n",
+	}, "go.mod 不得 replace probes 模块"},
+	{"R4 go.mod replace 到 probes 目录", "R4", map[string]string{
+		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nreplace example.com/dep => ./probes/p1\n",
+	}, "go.mod 不得 replace 到 probes 目录"},
+}
+
+// TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
+func TestRulesRejectViolations(t *testing.T) {
+	// 对照：干净模块不能有任何违规，否则下面的反例无法说明问题出在新增的违规上。
+	t.Run("干净模块无违规", func(t *testing.T) {
+		vs, err := checkRepo(t, writeModule(t, cleanFiles()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(vs) != 0 {
+			t.Fatalf("干净模块不应有违规: %v", vs)
+		}
+	})
+	for _, tc := range violationCases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := cleanFiles()
+			for k, v := range tc.files {
+				files[k] = v
+			}
+			vs, err := checkRepo(t, writeModule(t, files))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ruleIDs(vs); len(got) != 1 || got[0] != tc.rule {
+				t.Fatalf("期望只有规则 %s 报错，实际 %v: %v", tc.rule, got, vs)
+			}
+			var joined []string
+			for _, v := range vs {
+				joined = append(joined, v.Msg)
+			}
+			if !strings.Contains(strings.Join(joined, "\n"), tc.mention) {
+				t.Fatalf("报错应包含 %q，实际: %v", tc.mention, vs)
+			}
+		})
+	}
+}
+
+// TestEveryRuleHasViolationCase 防止新增规则却忘了写反例（规则表与反例表必须一一对应）。
+func TestEveryRuleHasViolationCase(t *testing.T) {
+	covered := map[string]bool{}
+	for _, tc := range violationCases {
+		covered[tc.rule] = true
+	}
+	var missing []string
+	for _, r := range importRules {
+		if !covered[r.ID] {
+			missing = append(missing, r.ID)
+		}
+	}
+	sort.Strings(missing)
+	if len(missing) > 0 {
+		t.Fatalf("这些规则没有反例测试: %v", missing)
+	}
+}
+
+// 未知不等于没有违规：规则来源范围匹配不到包、源码无法解析时必须失败。
+func TestUnknownStateFailsClosed(t *testing.T) {
+	t.Run("来源范围为空", func(t *testing.T) {
+		files := cleanFiles()
+		delete(files, "kernel/cli/cli.go")
+		delete(files, "kernel/tui/tui.go")
+		vs, err := checkRepo(t, writeModule(t, files))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ruleIDs(vs); len(got) != 1 || got[0] != "R1" || !strings.Contains(vs[0].Msg, "没有匹配到任何包") {
+			t.Fatalf("来源范围为空应由 R1 报告，实际 %v", vs)
+		}
+	})
+	t.Run("源码无法解析", func(t *testing.T) {
+		files := cleanFiles()
+		files["kernel/cli/broken.go"] = "这不是 Go 源码\n"
+		if _, err := checkRepo(t, writeModule(t, files)); err == nil {
+			t.Fatal("无法解析的源码必须返回错误，而不是被跳过")
+		}
+	})
+	t.Run("go.mod 无法解析", func(t *testing.T) {
+		files := cleanFiles()
+		files["go.mod"] = "这不是 go.mod\n"
+		if _, err := checkRepo(t, writeModule(t, files)); err == nil {
+			t.Fatal("无法解析的 go.mod 必须返回错误")
+		}
+	})
+}
+
+func TestMatchPattern(t *testing.T) {
+	const m = "example.com/m"
+	for _, tc := range []struct {
+		pattern, path string
+		want          bool
+	}{
+		{"kernel/...", m + "/kernel", true},
+		{"kernel/...", m + "/kernel/cli/x", true},
+		{"kernel/...", m + "/kernelx", false},
+		{"kernel/...", "other.com/kernel", false},
+		{"kernel/cli", m + "/kernel/cli", true},
+		{"kernel/cli", m + "/kernel/cli/x", false},
+	} {
+		if got := matchPattern(m, tc.pattern, tc.path); got != tc.want {
+			t.Errorf("matchPattern(%q, %q) = %v，期望 %v", tc.pattern, tc.path, got, tc.want)
+		}
+	}
+}
