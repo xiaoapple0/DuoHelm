@@ -16,7 +16,8 @@ import (
 //   - probes/<名称>/ 必须自带 go.mod，模块路径必须是 <根模块>/probes/<名称>。没有 go.mod 的探针目录会悄悄并入根模块，
 //     被三平台的 ./... 构建、测试与 lint 扫到；模块路径固定在 probes/ 下，是为了让上面 checkGoMod 对
 //     require / replace 的识别（按路径前缀）真正生效；
-//   - 任何 go.work 的 use / replace 不得指向 probes（“不加入 go.work”）；
+//   - probes/ 根目录下不得直接放 .go 文件或 go.mod（没有 go.mod 的 .go 文件属于根模块的包 <根模块>/probes）；
+//   - 任何 go.work 的 use / replace 不得指向 probes（“不加入 go.work”）；相对路径按 go.work 所在目录解析；
 //   - 根 .gitattributes 必须让 probes/ 目录整体 export-ignore：这是目前唯一真实存在的“发布选取”机制
 //     （git archive 与 GitHub 源码包据此排除），最终发布产物的清单留到 M4 对真实产物验收。
 //
@@ -61,7 +62,13 @@ func checkProbeDirs(root, module string) ([]violation, error) {
 	var out []violation
 	for _, e := range entries {
 		if !e.IsDir() {
-			continue // probes/README.md 等约定文件
+			// probes/ 根目录本身没有 go.mod：直接放在这里的 .go 文件属于根模块的包 <根模块>/probes，会被 ./... 扫到；
+			// 放 go.mod 则让 probes/ 自己成为一个模块，探针不再各自独立。其余是 README.md 等约定文件。
+			// 以 . 或 _ 开头的文件 go 命令会忽略。
+			if n := e.Name(); !strings.HasPrefix(n, ".") && !strings.HasPrefix(n, "_") && (strings.HasSuffix(n, ".go") || n == "go.mod") {
+				out = append(out, violation{ruleNoProbes, fmt.Sprintf("probes/%s 不得直接放在 probes/ 根目录：探针必须各自放在 probes/<名称>/ 下的独立模块里，否则会并入根模块被 ./... 扫描", n)})
+			}
+			continue
 		}
 		if n := e.Name(); strings.HasPrefix(n, ".") || strings.HasPrefix(n, "_") || n == "testdata" {
 			continue // go 命令与 loadGraph 同样忽略这些目录，它们不可能成为包
@@ -134,7 +141,8 @@ func readmeSections(src string) map[string]int {
 			}
 			continue
 		}
-		if n >= 3 {
+		// 反引号围栏的 info string 不能含反引号（CommonMark）：行首的 ```go run .``` 是行内代码，不是围栏。
+		if n >= 3 && (ch != '`' || !strings.Contains(rest, "`")) {
 			fenceCh, fenceLen = ch, n // 围栏分隔行本身不算内容：只有一个空代码块的小节仍然是空的
 			continue
 		}
@@ -195,13 +203,26 @@ func checkGoWork(root, module string) ([]violation, error) {
 		if err != nil {
 			return fmt.Errorf("%s: %w", rel, err)
 		}
+		// 相对路径相对于 go.work 所在目录：probes/go.work 里的 `use ./p1`、probes/p1/go.work 里的 `use .`
+		// 字面上没有 probes 目录段，解析后才指向 probes。字面路径与解析后的路径都要查（前者拦住 ../ 走出仓库根再折返的写法）。
+		resolve := func(p string) string {
+			p = strings.ReplaceAll(p, "\\", "/")
+			if strings.HasPrefix(p, "/") || filepath.IsAbs(p) {
+				return p
+			}
+			return path.Join(path.Dir(rel), p)
+		}
 		for _, u := range uses {
-			if hasDirSegment(u, "probes") {
+			if hasDirSegment(u, "probes") || hasDirSegment(resolve(u), "probes") {
 				out = append(out, violation{ruleNoProbes, fmt.Sprintf("%s 不得 use probes 目录：%s（探针不加入 go.work）", rel, u)})
 			}
 		}
 		for _, r := range replaces {
-			out = append(out, replaceViolations(rel, module, r.old, r.new, r.newVersion)...)
+			vs := replaceViolations(rel, module, r.old, r.new, r.newVersion)
+			if len(vs) == 0 && r.newVersion == "" {
+				vs = replaceViolations(rel, module, r.old, resolve(r.new), "")
+			}
+			out = append(out, vs...)
 		}
 		return nil
 	})
@@ -306,7 +327,8 @@ func checkExportIgnore(root, _ string) ([]violation, error) {
 
 // exportIgnored 按 gitattributes 的“后面的行覆盖前面的行”规则，判断根目录下的 dir 目录是否被整体 export-ignore。
 // 只认单独写的 export-ignore；-export-ignore、!export-ignore、export-ignore=值 都表示没有生效。
-// 看不懂的写法（带引号的模式、** 模式、会定义 export-ignore 的 [attr] 宏）按“未知”返回错误，不当作“没有”。
+// 看不懂的写法（带引号的模式、** 模式、[!...] 与 POSIX 字符类、会定义 export-ignore 的 [attr] 宏，
+// 以及 export-ignore 所在行里的非法属性写法，如 git 会丢弃整行的行尾 # 注释）按“未知”返回错误，不当作“没有”。
 // 以 ! 开头的模式 git 会忽略，这里同样忽略。
 func exportIgnored(src, dir string) (bool, error) {
 	ignored := false
@@ -331,6 +353,13 @@ func exportIgnored(src, dir string) (bool, error) {
 		if !mentions || strings.HasPrefix(pattern, "!") {
 			continue
 		}
+		// git 遇到非法属性名（最常见的是行尾 # 注释，gitattributes 不支持行尾注释）会丢弃整行，
+		// 这行的 export-ignore 实际不会生效；看不懂就按“未知”处理，而不是当作生效。
+		for _, a := range attrs {
+			if !validAttrToken(a) {
+				return false, fmt.Errorf("第 %d 行: export-ignore 所在行里有非法的属性写法 %q，git 会丢弃整行（gitattributes 不支持行尾注释）", n+1, a)
+			}
+		}
 		matched, err := attrPatternMatchesDir(pattern, dir)
 		if err != nil {
 			return false, fmt.Errorf("第 %d 行: %w", n+1, err)
@@ -350,6 +379,26 @@ func exportIgnored(src, dir string) (bool, error) {
 	return ignored, nil
 }
 
+// validAttrToken 判断 gitattributes 的一个属性写法是否合法：name、-name、!name 或 name=值。
+// 属性名只能由字母、数字、- _ . 组成且不能以 - 开头（与 git 的 attr_name_valid 一致）。
+func validAttrToken(tok string) bool {
+	name := tok
+	if i := strings.IndexByte(name, '='); i >= 0 {
+		name = name[:i]
+	} else if strings.HasPrefix(name, "-") || strings.HasPrefix(name, "!") {
+		name = name[1:]
+	}
+	if name == "" || name[0] == '-' {
+		return false
+	}
+	for _, c := range []byte(name) {
+		if c != '-' && c != '.' && c != '_' && (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
 // attrPatternMatchesDir 判断 .gitattributes 的模式是否匹配根目录下名为 dir 的目录。
 // 不含 / 的模式（去掉首尾 / 后）按 glob 匹配目录名；中间含 / 的模式只可能匹配更深的路径，对根目录下的 dir 不匹配。
 func attrPatternMatchesDir(pattern, dir string) (bool, error) {
@@ -359,6 +408,13 @@ func attrPatternMatchesDir(pattern, dir string) (bool, error) {
 	p := strings.TrimPrefix(strings.TrimSuffix(pattern, "/"), "/")
 	if strings.Contains(p, "**") {
 		return false, fmt.Errorf("不支持含 ** 的模式 %s，无法判定（请写成 %s/）", pattern, dir)
+	}
+	// git 的 wildmatch 里 [!x] 表示取反（[^x] 也行），而 path.Match 只认 [^x]，会把 [!x] 当成字面的 ! 或 x，语义相反；
+	// [[:alpha:]] 这类 POSIX 字符类 path.Match 也不支持。这些写法按“未知”处理。
+	for _, bad := range []string{"[!", "[:", "[=", "[."} {
+		if strings.Contains(p, bad) {
+			return false, fmt.Errorf("不支持含 %s 的模式 %s，无法与 git 的通配符语义对齐，无法判定（请写成 %s/）", bad, pattern, dir)
+		}
 	}
 	if strings.Contains(p, "/") {
 		return false, nil

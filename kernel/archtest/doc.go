@@ -12,9 +12,10 @@
 //     根 go.mod 也不得 require / replace 任何 probes/ 模块。
 //
 // probes/ 约定（Issue #7 M0.6，约定文档见 probes/README.md，实现见 probes_test.go）在规则 4 之上追加：
-//   - 规则 4（续）：probes/<名称>/ 必须自带 go.mod 且模块路径为 <根模块>/probes/<名称>；任何 go.work 的 use / replace
-//     不得指向 probes；根 .gitattributes 必须让 probes/ 整体 export-ignore（git archive 与 GitHub 源码包据此排除，
-//     这是目前唯一存在的发布选取机制，最终发布产物清单留到 M4 验收）；
+//   - 规则 4（续）：probes/<名称>/ 必须自带 go.mod 且模块路径为 <根模块>/probes/<名称>；
+//     probes/ 根目录下不得直接放 .go 文件或 go.mod；任何 go.work 的 use / replace 不得指向 probes
+//     （相对路径按 go.work 所在目录解析）；根 .gitattributes 必须让 probes/ 整体 export-ignore
+//     （git archive 与 GitHub 源码包据此排除，这是目前唯一存在的发布选取机制，最终发布产物清单留到 M4 验收）；
 //   - 规则 5：probes/<名称>/README.md 必须有非空的「运行方法」「通过标准」「实测结论」三个二级小节。
 //
 // 扫描口径与限制：
@@ -24,8 +25,9 @@
 //   - 自带 go.mod 的子目录是独立模块（如 probes/ 下的探针），不属于根模块，不被扫描。
 //   - 读取、解析失败，或某条规则的任何一个来源模式没匹配到包，都按“未知”判失败，而不是当作“没有违规”。
 //   - go.work 与 .gitattributes 同样按“未知即失败”处理：无法解析的 go.work、无法判定的 .gitattributes 写法
-//     （含 ** 或引号的模式、会定义 export-ignore 的 [attr] 宏）、读取失败都返回错误；.gitattributes 的解析器另有
-//     与真实 git archive 的交叉验证测试。
+//     （含 **、引号、[!...]、POSIX 字符类的模式，会定义 export-ignore 的 [attr] 宏，
+//     export-ignore 所在行里的行尾注释等非法属性写法）、读取失败都返回错误；
+//     .gitattributes 的解析器另有与真实 git archive 的交叉验证测试。
 //   - 不覆盖：反射或运行时拼出的 import，以及 linkname 指令等绕过 import 的引用；符号链接指向的探针目录；
 //     $GIT_DIR/info/attributes 与子目录里的 .gitattributes；core.ignorecase 对 .gitattributes 模式大小写的影响；
 //     经环境变量 GOWORK 指定的工作区文件。

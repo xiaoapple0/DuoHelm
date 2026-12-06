@@ -6,7 +6,8 @@
 ## 目录与模块
 
 - 每个探针是一个独立 Go 模块：`probes/<名称>/go.mod`，模块路径必须是 `github.com/xiaoapple0/duohelm/probes/<名称>`。
-- 探针**不加入 `go.work`**（根目录或任何子目录的 `go.work` 都不得 `use` 或 `replace` 到 `probes/`）。
+- `probes/` 根目录下不能直接放 `.go` 文件或 `go.mod`（没有 `go.mod` 的 `.go` 文件会并入根模块）；探针代码只放在 `probes/<名称>/` 里。
+- 探针**不加入 `go.work`**（根目录或任何子目录的 `go.work` 都不得 `use` 或 `replace` 到 `probes/`，相对路径按 `go.work` 所在目录解析）。
 - 根模块不得 `require` / `replace` 任何探针；`kernel`、`gateway`、`gen`、根 `internal` 不得依赖 `probes/...`（规则 R4）。
 - 因为有自己的 `go.mod`，根目录的 `./...`、`go vet`、`golangci-lint` 都不会扫描探针；探针要在自己的目录里单独运行。
 - 根 `.gitattributes` 里的 `probes/ export-ignore` 让 `git archive` 与 GitHub 源码包排除整个 `probes/`。

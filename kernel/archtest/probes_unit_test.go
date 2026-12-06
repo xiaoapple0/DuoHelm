@@ -70,6 +70,8 @@ func TestReadmeSections(t *testing.T) {
 		{"三级标题算小节内容", "## A\n### 子\n文字\n", map[string]int{"A": 2}},
 		{"一级标题结束小节", "## A\n文字\n# 新\n不属于 A\n", map[string]int{"A": 1}},
 		{"没有空格的标题不算", "##A\n", map[string]int{}},
+		{"行首的行内三反引号不是围栏", "## A\n```go run .``` 说明\n## B\n正文\n", map[string]int{"A": 1, "B": 1}},
+		{"波浪线围栏的 info 里可以有反引号", "## A\n~~~ a`b\n## B\n~~~\n", map[string]int{"A": 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := readmeSections(tc.src)
@@ -112,6 +114,9 @@ var exportIgnoreCases = []struct {
 	{"以 ! 开头的模式被忽略", "!probes/ export-ignore\n", false},
 	{"注释", "# probes/ export-ignore\n", false},
 	{"CRLF 换行", "probes/ export-ignore\r\n", true},
+	{"CRLF 换行且被取消", "probes/ export-ignore\r\nprobes/ -export-ignore\r\n", false},
+	{"字符类取反写成 [^...]（首字符不是 x，匹配）", "[^x]robes/ export-ignore\n", true},
+	{"字符类取反写成 [^...]（排除了 p，不匹配）", "[^p]robes/ export-ignore\n", false},
 }
 
 func TestExportIgnored(t *testing.T) {
@@ -132,6 +137,11 @@ func TestExportIgnored(t *testing.T) {
 		{"带引号的模式", "\"probes/\" export-ignore\n"},
 		{"非法 glob", "pro[ export-ignore\n"},
 		{"宏定义里出现 export-ignore", "[attr]hide export-ignore\nprobes/ hide\n"},
+		{"行尾注释（git 会丢弃整行）", "probes/ export-ignore # 发布时排除\n"},
+		{"字符类取反写成 [!...]（wildmatch 与 path.Match 语义相反）", "[!p]robes/ export-ignore\n"},
+		{"取消行里的 [!...]", "probes/ export-ignore\n[!x]robes/ -export-ignore\n"},
+		{"POSIX 字符类", "[[:alpha:]]robes/ export-ignore\n"},
+		{"属性名含非法字符", "probes/ export-ignore@\n"},
 	} {
 		t.Run("未知："+tc.name, func(t *testing.T) {
 			if got, err := exportIgnored(tc.src, "probes"); err == nil {
@@ -151,9 +161,6 @@ func TestExportIgnoredMatchesGitArchive(t *testing.T) {
 	sb := testsandbox.New(t)
 	for _, tc := range exportIgnoreCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if strings.Contains(tc.src, "\r") {
-				t.Skip("CRLF 属于 .gitattributes 的写法细节，只验证解析器本身")
-			}
 			repo := filepath.Join(sb.Root, "repo-"+strings.NewReplacer(" ", "_", "/", "_").Replace(tc.name))
 			files := map[string]string{
 				".gitattributes":      tc.src,
@@ -224,6 +231,8 @@ func TestProbesFailClosed(t *testing.T) {
 		{"子目录里的 go.work 无法解析", map[string]string{"tools/go.work": "use (\n"}},
 		{".gitattributes 含无法判定的 ** 模式", gitattributesCase("probes/** export-ignore\n")},
 		{"探针的 go.mod 无法解析", map[string]string{"probes/p1/go.mod": "这不是 go.mod\n"}},
+		{".gitattributes 的 export-ignore 后带行尾注释", gitattributesCase("* text=auto\nprobes/ export-ignore # 发布时排除\n")},
+		{".gitattributes 的字符类取反写成 [!...]", gitattributesCase("* text=auto\n[!p]robes/ export-ignore\n")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := cleanFiles()

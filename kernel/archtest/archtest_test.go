@@ -56,7 +56,7 @@ func TestRepoFollowsDependencyRules(t *testing.T) {
 		t.Fatalf("扫描仓库失败（未知状态，不能当作无违规）: %v", err)
 	}
 	for _, v := range vs {
-		t.Errorf("违反依赖方向 %s", v)
+		t.Errorf("违反架构约束 %s", v)
 	}
 }
 
@@ -187,6 +187,14 @@ var violationCases = []struct {
 	{"R4 go.work use 大小写不同的探针目录", "R4", goWorkCase("go 1.26\n\nuse ./Probes/p1\n"), "go.work 不得 use probes 目录"},
 	{"R4 go.work replace 到探针目录", "R4", goWorkCase("go 1.26\n\nuse .\nreplace example.com/dep => ./probes/p1\n"), "go.work 不得 replace 到 probes 目录"},
 	{"R4 子目录里的 go.work use 探针", "R4", map[string]string{"tools/go.work": "go 1.26\n\nuse ../probes/p1\n"}, "tools/go.work 不得 use probes 目录"},
+	// 审核发现的漏报（PR 审核第 1、3 项）：probes/ 根目录本身没有 go.mod，直接放 .go 文件会并入根模块；
+	// go.work 在 probes/ 内时，use / replace 的相对路径要按 go.work 所在目录解析。
+	{"R4 probes 根目录下直接放 .go 文件", "R4", map[string]string{"probes/stray.go": "package probes\n"}, "probes/stray.go 不得直接放在 probes/ 根目录"},
+	{"R4 probes 根目录下直接放 _test.go 文件", "R4", map[string]string{"probes/stray_test.go": "package probes\n"}, "probes/stray_test.go 不得直接放在 probes/ 根目录"},
+	{"R4 probes 根目录下直接放 go.mod", "R4", map[string]string{"probes/go.mod": "module " + realModule + "/probes\n\ngo 1.26\n"}, "probes/go.mod 不得直接放在 probes/ 根目录"},
+	{"R4 probes 里的 go.work use 相对路径", "R4", map[string]string{"probes/go.work": "go 1.26\n\nuse ./p1\n"}, "probes/go.work 不得 use probes 目录：./p1"},
+	{"R4 探针里的 go.work use 当前目录", "R4", map[string]string{"probes/p1/go.work": "go 1.26\n\nuse .\n"}, "probes/p1/go.work 不得 use probes 目录：."},
+	{"R4 probes 里的 go.work replace 到相对目录", "R4", map[string]string{"probes/go.work": "go 1.26\n\nreplace example.com/dep => ./p1\n"}, "probes/go.work 不得 replace 到 probes 目录"},
 	{"R4 .gitattributes 没有 probes 规则", "R4", gitattributesCase("* text=auto\n"), ".gitattributes 必须让 probes/ 目录整体 export-ignore"},
 	{"R4 .gitattributes 的 export-ignore 被后面的行取消", "R4", gitattributesCase("probes/ export-ignore\nprobes/ -export-ignore\n"), ".gitattributes 必须让 probes/ 目录整体 export-ignore"},
 	{"R4 .gitattributes 只排除了 probes 的某个子目录", "R4", gitattributesCase("probes/p1 export-ignore\n"), ".gitattributes 必须让 probes/ 目录整体 export-ignore"},
