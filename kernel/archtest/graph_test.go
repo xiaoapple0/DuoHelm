@@ -44,6 +44,9 @@ func scanContexts() []build.Context {
 	return out
 }
 
+// statFile 是读取文件状态的入口，测试里替换它来模拟 os.Stat 的非“不存在”错误。
+var statFile = os.Stat
+
 // loadGraph 解析 root（根模块目录）下所有包。任何无法解析的目录都返回错误，不静默跳过。
 func loadGraph(root, module string) (*graph, error) {
 	g := &graph{Module: module, Pkgs: map[string]*pkgInfo{}}
@@ -67,8 +70,12 @@ func loadGraph(root, module string) (*graph, error) {
 				return filepath.SkipDir
 			}
 			// 自带 go.mod 的子目录是独立模块（probes/ 下的探针），不属于根模块
-			if _, err := os.Stat(filepath.Join(p, "go.mod")); err == nil {
-				return filepath.SkipDir
+			if info, err := statFile(filepath.Join(p, "go.mod")); err == nil {
+				if !info.IsDir() { // 名为 go.mod 的目录不是模块文件
+					return filepath.SkipDir
+				}
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("读取 %s/go.mod 的状态: %w", rel, err) // 未知不等于不存在
 			}
 		}
 		imports, testImports := map[string]bool{}, map[string]bool{}
@@ -80,7 +87,7 @@ func loadGraph(root, module string) (*graph, error) {
 				continue
 			}
 			if err != nil {
-				return fmt.Errorf("解析 %s（GOOS=%s）: %w", rel, ctx.GOOS, err)
+				return fmt.Errorf("解析 %s（GOOS=%s GOARCH=%s CGO=%v）: %w", rel, ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled, err)
 			}
 			found = true
 			for _, s := range pkg.Imports {
@@ -147,6 +154,11 @@ var goModDirectives = map[string]bool{
 	"exclude": true, "replace": true, "retract": true, "tool": true, "ignore": true,
 }
 
+// goModBlockDirectives 是允许写成 `指令 ( ... )` 括号块的指令；module、go、toolchain 只能单行。
+var goModBlockDirectives = map[string]bool{
+	"godebug": true, "require": true, "exclude": true, "replace": true, "retract": true, "tool": true, "ignore": true,
+}
+
 // parseGoMod 解析 go.mod 的 module、require、replace（含括号块写法、行尾注释、带引号的路径）。
 // 不再起 `go mod edit` 子进程：子进程会在沙箱 HOME 里写 telemetry 文件，
 // 与 t.TempDir 的清理在 macOS 上竞态（CI 实测 "directory not empty"）。
@@ -176,6 +188,9 @@ func parseGoMod(src string) (*modFile, error) {
 			return nil, fmt.Errorf("第 %d 行: 未知的 go.mod 指令 %q", n+1, directive)
 		}
 		if len(toks) == 2 && toks[1] == "(" {
+			if !goModBlockDirectives[directive] {
+				return nil, fmt.Errorf("第 %d 行: %s 指令不能使用括号块", n+1, directive)
+			}
 			block = directive
 			continue
 		}
@@ -198,9 +213,12 @@ func (mf *modFile) apply(directive string, args []string) error {
 		if len(args) != 1 {
 			return fmt.Errorf("module 需要 1 个参数，实际 %d 个", len(args))
 		}
+		if mf.Module.Path != "" {
+			return fmt.Errorf("重复的 module 指令：%q 之后又出现 %q", mf.Module.Path, args[0])
+		}
 		mf.Module.Path = args[0]
 	case "require":
-		if len(args) < 2 {
+		if len(args) != 2 {
 			return fmt.Errorf("require 需要“路径 版本”，实际 %v", args)
 		}
 		mf.Require = append(mf.Require, struct{ Path string }{args[0]})

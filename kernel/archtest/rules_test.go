@@ -77,17 +77,25 @@ func matchAny(module string, patterns []string, importPath string) bool {
 func checkImports(g *graph, rules []importRule) []violation {
 	var out []violation
 	for _, r := range rules {
+		// 每个来源模式都必须至少匹配到一个包：只检查合集会让其中一个目录改名后静默失效。
 		var sources []string
+		for _, pattern := range r.From {
+			matched := false
+			for p := range g.Pkgs {
+				if matchPattern(g.Module, pattern, p) {
+					matched = true
+				}
+			}
+			if !matched {
+				out = append(out, violation{r.ID, fmt.Sprintf("来源模式 %s 没有匹配到任何包，规则无法生效（%s）", pattern, r.Desc)})
+			}
+		}
 		for p := range g.Pkgs {
 			if matchAny(g.Module, r.From, p) {
 				sources = append(sources, p)
 			}
 		}
 		sort.Strings(sources)
-		if len(sources) == 0 {
-			out = append(out, violation{r.ID, fmt.Sprintf("来源范围 %v 没有匹配到任何包，规则无法生效（%s）", r.From, r.Desc)})
-			continue
-		}
 		for _, src := range sources {
 			for _, chain := range forbiddenChains(g, src, r.Forbidden) {
 				out = append(out, violation{r.ID, fmt.Sprintf("%s（%s）", g.trim(chain), r.Desc)})
@@ -160,6 +168,9 @@ func checkGoMod(mf *modFile) []violation {
 		if isProbeModule(r.Old.Path) {
 			out = append(out, violation{ruleNoProbes, fmt.Sprintf("go.mod 不得 replace probes 模块：%s", r.Old.Path)})
 		}
+		if isProbeModule(r.New.Path) {
+			out = append(out, violation{ruleNoProbes, fmt.Sprintf("go.mod 不得 replace 到 probes 模块：%s => %s", r.Old.Path, r.New.Path)})
+		}
 		if r.New.Version == "" && hasDirSegment(r.New.Path, "probes") {
 			out = append(out, violation{ruleNoProbes, fmt.Sprintf("go.mod 不得 replace 到 probes 目录：%s => %s", r.Old.Path, r.New.Path)})
 		}
@@ -170,7 +181,8 @@ func checkGoMod(mf *modFile) []violation {
 func hasDirSegment(p, seg string) bool {
 	p = strings.ReplaceAll(p, "\\", "/")
 	for _, s := range strings.Split(path.Clean(p), "/") {
-		if s == seg {
+		// Windows、macOS 默认的文件系统大小写不敏感，./Probes/x 与 ./probes/x 是同一个目录。
+		if strings.EqualFold(s, seg) {
 			return true
 		}
 	}

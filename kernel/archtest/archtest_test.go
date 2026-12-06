@@ -1,6 +1,7 @@
 package archtest
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,8 +32,8 @@ func repoRoot(t *testing.T) string {
 		t.Fatal(err)
 	}
 	for {
-		b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
-		if err == nil && declaresModule(string(b), realModule) {
+		// 用与规则检查同一个解析器：某层 go.mod 解析不了就当作不是目标，继续向上找；找不到会 Fatal，不会静默放行。
+		if mf, err := readModFile(filepath.Join(dir, "go.mod")); err == nil && mf.Module.Path == realModule {
 			return dir
 		}
 		parent := filepath.Dir(dir)
@@ -41,16 +42,6 @@ func repoRoot(t *testing.T) string {
 		}
 		dir = parent
 	}
-}
-
-// declaresModule 逐行比较，兼容 Windows 检出时 go.mod 的 CRLF 换行。
-func declaresModule(goMod, module string) bool {
-	for _, line := range strings.Split(goMod, "\n") {
-		if strings.TrimSpace(line) == "module "+module {
-			return true
-		}
-	}
-	return false
 }
 
 // TestRepoFollowsDependencyRules 对真实仓库运行全部规则。
@@ -150,6 +141,20 @@ var violationCases = []struct {
 	{"R4 go.mod replace 到 probes 目录", "R4", map[string]string{
 		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nreplace example.com/dep => ./probes/p1\n",
 	}, "go.mod 不得 replace 到 probes 目录"},
+	{"R4 go.mod replace 到带版本的 probes 模块", "R4", map[string]string{
+		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nreplace example.com/dep => " + realModule + "/probes/p1 v0.0.0\n",
+	}, "go.mod 不得 replace 到 probes 模块"},
+	{"R4 go.mod replace 到大小写不同的 probes 目录", "R4", map[string]string{
+		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nreplace example.com/dep => ./Probes/p1\n",
+	}, "go.mod 不得 replace 到 probes 目录"},
+	{"R1 cli 的外部测试包依赖 kernel/internal", "R1", map[string]string{
+		"kernel/cli/bad/bad.go":        "package bad\n",
+		"kernel/cli/bad/bad_x_test.go": "package bad_test\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n",
+	}, "kernel/cli/bad → kernel/internal/core"},
+	{"R1 cli 下名为 go.mod 的目录不是独立模块", "R1", map[string]string{
+		"kernel/cli/bad/bad.go":          imp("kernel/internal/core"),
+		"kernel/cli/bad/go.mod/keep.txt": "这是目录，不是模块文件\n",
+	}, "kernel/cli/bad → kernel/internal/core"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
@@ -190,6 +195,13 @@ func TestRulesRejectViolations(t *testing.T) {
 
 // TestEveryRuleHasViolationCase 防止新增规则却忘了写反例（规则表与反例表必须一一对应）。
 func TestEveryRuleHasViolationCase(t *testing.T) {
+	ids := map[string]bool{}
+	for _, r := range importRules {
+		if ids[r.ID] {
+			t.Fatalf("规则 ID %s 重复", r.ID)
+		}
+		ids[r.ID] = true
+	}
 	covered := map[string]bool{}
 	for _, tc := range violationCases {
 		covered[tc.rule] = true
@@ -208,6 +220,31 @@ func TestEveryRuleHasViolationCase(t *testing.T) {
 
 // 未知不等于没有违规：规则来源范围匹配不到包、源码无法解析时必须失败。
 func TestUnknownStateFailsClosed(t *testing.T) {
+	t.Run("多个来源模式中只有一个匹配不到", func(t *testing.T) {
+		files := cleanFiles()
+		delete(files, "kernel/tui/tui.go") // kernel/cli 仍在，R1 整体范围非空，但 kernel/tui/... 已无包
+		vs, err := checkRepo(writeModule(t, files))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ruleIDs(vs); len(got) != 1 || got[0] != "R1" || !strings.Contains(vs[0].Msg, "kernel/tui/...") ||
+			!strings.Contains(vs[0].Msg, "没有匹配到任何包") {
+			t.Fatalf("单个来源模式匹配不到包应由 R1 报告，实际 %v", vs)
+		}
+	})
+	t.Run("目录状态读取失败", func(t *testing.T) {
+		old := statFile
+		t.Cleanup(func() { statFile = old })
+		statFile = func(name string) (os.FileInfo, error) {
+			if filepath.Base(filepath.Dir(name)) == "cli" && filepath.Base(name) == "go.mod" {
+				return nil, fs.ErrPermission
+			}
+			return os.Stat(name)
+		}
+		if _, err := checkRepo(writeModule(t, cleanFiles())); err == nil {
+			t.Fatal("go.mod 状态读取失败（非“不存在”）必须返回错误，而不是当作没有 go.mod")
+		}
+	})
 	t.Run("来源范围为空", func(t *testing.T) {
 		files := cleanFiles()
 		delete(files, "kernel/cli/cli.go")
@@ -311,6 +348,10 @@ func TestParseGoMod(t *testing.T) {
 		{"replace 缺箭头", "module " + m + "\nreplace example.com/a ./a\n"},
 		{"replace 箭头右侧为空", "module " + m + "\nreplace example.com/a =>\n"},
 		{"引号没有结束", "module \"" + m + "\n"},
+		{"require 多余参数", "module " + m + "\nrequire example.com/a v1.0.0 extra\n"},
+		{"重复 module", "module " + m + "\nmodule example.com/other\n"},
+		{"module 不能用括号块", "module (\n\t" + m + "\n)\n"},
+		{"go 不能用括号块", "module " + m + "\ngo (\n\t1.26\n)\n"},
 	} {
 		t.Run("拒绝："+tc.name, func(t *testing.T) {
 			if mf, err := parseGoMod(tc.src); err == nil {
