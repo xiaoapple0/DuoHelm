@@ -1,0 +1,59 @@
+name: Probe P1 (manual)
+
+# 探针 P1（本地通信）的三平台手动实测。只允许手动触发（workflow_dispatch）：
+# 探针不是产品代码，绝不挂 push / pull_request，不进入默认 CI（约定见 probes/README.md）。
+# 结果打印在日志与 Job Summary 里，由人工回写 probes/p1-local-ipc/README.md 的“实测结论”。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  p1:
+    name: P1 local IPC (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: probes/p1-local-ipc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 版本取自探针自己的 go.mod，与根模块同为 Go 1.26.0。
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: probes/p1-local-ipc/go.mod
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Create venv and install pinned dependencies
+        run: |
+          python -m venv .venv
+          if [ -x .venv/bin/python ]; then PY=.venv/bin/python; else PY=.venv/Scripts/python.exe; fi
+          "$PY" -m pip install --disable-pip-version-check -r requirements.txt
+          "$PY" -c "import grpc, google.protobuf, sys; print(sys.version, grpc.__version__, google.protobuf.__version__)"
+
+      - name: Unit tests of the verdict functions
+        run: go test ./...
+
+      # 候选 B（回环 TCP）三平台都必须通过；候选 A（UDS）在 Linux / macOS 必须通过，
+      # Windows 上允许“不支持”（会如实记录），但不允许 FAIL。
+      - name: Run probe
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then REQUIRE=tcp; else REQUIRE=uds,tcp; fi
+          if [ -x .venv/bin/python ]; then PY=.venv/bin/python; else PY=.venv/Scripts/python.exe; fi
+          go run . -python "$PY" -require "$REQUIRE" -summary "$RUNNER_TEMP/p1-summary.md"
+
+      - name: Publish summary
+        if: always()
+        run: |
+          echo "Runner: $RUNNER_OS $RUNNER_ARCH (image ${ImageOS:-?} ${ImageVersion:-?})" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$RUNNER_TEMP/p1-summary.md" ]; then cat "$RUNNER_TEMP/p1-summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
