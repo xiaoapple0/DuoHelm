@@ -1,4 +1,4 @@
-<!-- reviewed-through: 6ce526b2f544ab15635da28442a47fd38afcd761 (2026-12-04 09:33 +0800) -->
+<!-- reviewed-through: 8f007a90068f3bf9764c5b8f49c4f593871339ab (2026-12-06 12:10 +0800) -->
 # 合并工作教训库（Lessons from Merged Work）
 
 DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类 Maintainer 负责把控架构边界、产品决策、安全终审与规则升级。
@@ -32,7 +32,30 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 
 ## 活跃教训（Active Lessons）
 
-（当前为初始基线，尚未记录合入返工教训。首次夜间复盘后在此按主题分组追加。）
+**编写静态守卫或自写配置/语法解析器时，提交前必须对绕过路径与真实工具语义做对抗性排查，确保未知与异常写法一律 fail-closed，且文档与报错文案不得超出守卫实际检查范围。**
+- 原因与场景：初稿容易把“键存在、字面匹配或无错误返回”当成合规，或在自写解析器中沿用宿主语言标准库语义而与真实工具分叉——例如 Windows 入口路径大小写敏感导致守卫静默退出 0、`http.Client{Transport: nil}` 被放行并写入“合规”夹具、目录 `go.mod` 与非不存在类 `os.Stat` 错误被吞成跳过条件、`.gitattributes` 行尾注释与 `[!...]` 字符类与真实 `git` 语义相反、`go.work` 未按所在目录解析相对路径、规则文案把黑名单写成白名单、报错推荐的 `grpc.WithContextDialer(netguard.DialContext)` 签名无法编译。编写守卫/解析器时必须按对手视角逐项构造大小写、相对路径基准、显式零值/空值、异常语法与真实工具交叉对照用例，并核对文案与真实检查口径一致。
+- 证据：2026-12-05 PR #10（`0e90bcfb` → `a143941f`，`scripts/check-generated.mjs` 入口大小写与 CRLF；同类点 `scripts/nightly-audit.mjs` 仍留待后续修复）、PR #12（`8e49fa02` → `9a37e5ca`，`netguard` 放过显式 `Transport: nil` 且注释/报错 gRPC 签名不符）；2026-12-06 PR #13（`85fa939a` / `4b13ce54` → `31de5391`、`2e227c9e`，`kernel/archtest` 四处盲区/fail-closed 缺口与 R1 文案过严）、PR #14（`3a3fb292` → `7dae1ad1`，`probes` 守卫三处漏报与 `.gitattributes` / README 围栏解析分叉）。
+- Seen 2× (2026-12-05, 2026-12-06).
+
+**改动 Go 代码或文档注释后，必须在本地提交前运行与 CI 相同固定版本的 `golangci-lint`（`task lint`），不得仅凭 `go vet` 和 `go test` 提交再靠 PR CI 试错。**
+- 原因与场景：`go vet` 与 `go test` 覆盖不到 `errcheck` 与 `staticcheck` 规则（例如测试里未显式处理的 `Close`/`Write`/`Setenv` 返回值、注释续行以 `go:` 开头触发 `SA9009`、可化简布尔表达式触发 `QF1001`）。提交前跳过固定版本 `golangci-lint` 会把本可在本地拦截的告警拖到推送后连续追加修复提交（对比：PR #14 在提交前运行固定版本 `golangci-lint` 即当场拦截了 2 处 `QF1001`）。
+- 证据：2026-12-05 PR #12（`66478031`、`8e49fa02`、`13649401` → 补提交 `6ce62732`，新增测试文件报出 16 处 `errcheck`）；2026-12-06 PR #13（`85fa939a` → `fef6906e` 修复 `SA9009`，`4b13ce54` → `7e696b0d` 修复 `QF1001`，两次均因本地未跑 `golangci-lint` 而在 PR CI 报红）。
+- Seen 2× (2026-12-05, 2026-12-06).
+
+**在 `.github/workflows/` 中覆盖第三方 Action 经 `GITHUB_ENV` 写入的环境变量时，单步骤应使用 step 级 `env`，跨后续多步骤应在其后步骤写入 `GITHUB_ENV`，并在 PR CI 日志中核验最终生效值，不得仅靠本地测目标命令推定 job 级 `env` 生效。**
+- 原因与场景：GitHub Actions runner 会先合并 `GITHUB_ENV` 再应用当前步骤的 step 级 `env`，因此 `GITHUB_ENV` 的值会覆盖 job 级 `env`，但会被 step 级 `env` 或后续写入的 `GITHUB_ENV` 覆盖。`actions/setup-go` v7.1.0 经 `GITHUB_ENV` 导出 `GOTOOLCHAIN=local`，仅在本地验证 `GOTOOLCHAIN=local` 会失败、并假设 job 级 `env: GOTOOLCHAIN: auto` 能覆盖它，导致真实 PR CI 在 `buf lint` 步骤用 `go run` 启动 Task（`task@v3.55.0`）时因 Go 1.26.0 版本不足直接退出（Buf 本身尚未运行）。
+- 证据：2026-12-05 PR #11（`f3aa9e1b` → `b20989a3`，CI 运行 `47534916507` 实测 `GOTOOLCHAIN` 仍为 `local`，改为在 `setup-go` 后写 `$GITHUB_ENV` 以覆盖后续全部 `$TASK` 步骤）。
+- Seen 1× (2026-12-05).
+
+**修改已归档子系统的真相源源码（如向 `scripts/check-repo-guards.mjs` 新增守卫）时，必须在同一 PR 同步更新 `docs/subsystems/` 对应契约文档。**
+- 原因与场景：`AGENTS.md` 与 `docs/code-standards.md` 要求修改已归档子系统时同步更新契约文档，但仅改动仓库守卫脚本并同步了 `README.md` / `docs/code-standards.md` 时，容易遗漏 `docs/subsystems/agent-workflow.md`（其“单一真相源”与“重要约束”列出了 `check-repo-guards.mjs` 的全部检查项），导致子系统契约与实际守卫清单脱节。
+- 证据：2026-12-06 PR #15（`81c432f2`，向 `scripts/check-repo-guards.mjs` 新增 `checkToolchainDocs` 守卫，同步了 `README.md` 与 `docs/code-standards.md`，未同步更新 `docs/subsystems/agent-workflow.md`）。
+- Seen 1× (2026-12-06).
+
+**Go 测试中避免为解析文本/配置而启动 `go` 子进程；确需在临时目录沙箱中调用 `go` 命令时，须在隔离配置内显式运行 `go telemetry off`（设置 `GOTELEMETRY=off` 环境变量无效），防止跨平台 `t.TempDir` 清理竞态。**
+- 原因与场景：`go` 命令会在沙箱用户配置目录下写入 telemetry 文件（如 macOS 上的 `Library/Application Support/go/telemetry`），即使子进程退出也可能与 `t.TempDir` 的 `RemoveAll` 清理竞态并报 `directory not empty`，在 Windows 本地难以复现、在 macOS CI 间歇性爆红。实测 Go 工具链的 `GOTELEMETRY` 为只读设置，仅设环境变量 `GOTELEMETRY=off` 时 `go env GOTELEMETRY` 仍为 `local`，需在隔离配置目录内运行 `go telemetry off` 后才会生效；因此能用纯 Go 解析时优先不启 `go` 子进程。
+- 证据：2026-12-06 PR #13（`85fa939a` → `4b13ce54`，`kernel/archtest` 调用 `go mod edit -json` 在 `macos-latest` CI 触发 `TempDir RemoveAll cleanup: ... telemetry: directory not empty`，改为测试内自解析 `go.mod` 后消除）。
+- Seen 1× (2026-12-06).
 
 ---
 
@@ -47,6 +70,13 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - 主干红测即刻止血，禁止以 `fails the same on origin/main`、`passes alone`、`under load` 作为放行借口；
 - Commit Body 作为不可抵赖的审计账本，且合入强制 `--match-head-commit`；
 - 多 Agent 必须通过独立 `git worktree` 与仓库级 `suite.lock`（所有 worktree 共享）隔离并发冲突。
+
+以下规则在夜间复盘中达到 `Seen 3×`（3 个不同日期），已晋升写入 [docs/code-standards.md](docs/code-standards.md)：
+
+**合入 PR 前必须在 PR 评论中针对最终 `HEAD` 留存实跑命令与结果的书面审查记录，本地/会话内复核、Commit Body 与 PR 正文不能替代。**
+- 原因与场景：本地 Advisor 复核、PR 正文或 Commit Body 不会在 GitHub PR 评论区留下审查者针对最终合入 `HEAD` 的实跑命令与结果记录。本区间 11 个已合入 PR 中仅 PR #6 留下了包含最终 SHA 与实跑结果的书面审查评论；其余 10 个横跨 3 个不同日期虽有 GitHub `APPROVED` 批准（且审批指向最终 head），但评审正文与 PR 评论均为空、缺命令与结果记录（其中 PR #10、#12、#13、#14 含评审后追加提交，PR #11/#12/#13 部分追加提交标注“未经独立复核”）。已在 [docs/code-standards.md](docs/code-standards.md) 第三节“PR 合入硬门槛”补充明确“本地复核、Commit Body 与 PR 正文不能替代 PR 评论中的审查记录”。
+- 证据：2026-12-04 PR #2（`4242d609`）、PR #4（`5aff7899`，由 `equant88` 合入，缺审查评论）；2026-12-05 PR #9（`20a77bf7`）、PR #10（`d14947d1`，含评审跟进提交 `a143941f`）、PR #11（`d0851780`，含 `b20989a3` 未经独立复核）、PR #12（`f38c35d6`，含评审修复提交 `9a37e5ca` 未经独立复核）；2026-12-06 PR #13（`281b3906`，含审阅修复提交 `31de5391`、`2e227c9e` 未经独立复核）、PR #14（`89b35345`，含审阅修复提交 `7dae1ad1`）、PR #15（`717afed1`）、PR #16（`8f007a90`）。
+- Seen 3× (2026-12-04, 2026-12-05, 2026-12-06).
 
 ---
 

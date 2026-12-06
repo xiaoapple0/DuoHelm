@@ -59,7 +59,7 @@
 ### PR 合入硬门槛
 
 - 审查者必须把 PR 分支拉到本地、合入最新 `main` 并在合并结果上实跑验收检查；**只看 diff 不算完成审查**。
-- 先在 PR 评论中写明**审查的提交 SHA（reviewed head）以及实跑命令与结果**，再执行合入，严禁留下无验证记录的合并。
+- 先在 PR 评论中写明**审查的提交 SHA（reviewed head）以及实跑命令与结果**，再执行合入，严禁留下无验证记录的合并。本地/会话内复核（如 Advisor 复核）、Commit Body 或 PR 正文均不能替代 PR 评论中的审查记录。
 - 合入时必须强制携带防 TOCTOU 校验锁：
   ```sh
   gh pr merge <pr-number> --rebase --match-head-commit <reviewed-sha>   # 或 --merge
