@@ -22,7 +22,7 @@ const ruleNoProbes = "R4"
 var importRules = []importRule{
 	{
 		ID:        "R1",
-		Desc:      "kernel/cli、kernel/tui 不得依赖 kernel/internal（只依赖生成的契约 gen/go）",
+		Desc:      "kernel/cli、kernel/tui 不得依赖 kernel/internal（与内核交互走生成的契约 gen/go，本规则不限制其他包）",
 		From:      []string{"kernel/cli/...", "kernel/tui/..."},
 		Forbidden: []string{"kernel/internal/..."},
 	},
