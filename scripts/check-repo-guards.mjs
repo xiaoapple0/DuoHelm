@@ -10,6 +10,8 @@
  * 5. docs/subsystems/ 下（含子目录）每份子系统设计参考均已登记至 docs/subsystems/README.md；
  * 6. 会在 push 到 main 时运行的 CI 工作流，cancel-in-progress 必须是 false，或在 push 到 main 的上下文中
  *    求值为假的表达式（evaluateExpression；无法求值的表达式按不安全处理）。
+ * 7. README.md 的“工具链版本”表与真源文件（go.mod、Taskfile.yml、go.yml、buf.gen.yaml、各工作流的 node-version）一致；
+ *    仓库没有任何 Go 工具链文件时不适用；有任何一个时，缺少真源、读不出版本、表缺行或版本不同都算失败。
  */
 
 import fs from 'node:fs';
@@ -617,6 +619,153 @@ export function checkWorkflowMainConcurrency(rootDir) {
   return errors;
 }
 
+/** 出现其中任何一个文件，就说明仓库已有 Go 工具链，README 的工具链版本表随之生效。 */
+const TOOLCHAIN_TRIGGER_FILES = ['go.mod', 'Taskfile.yml', 'proto/buf.gen.yaml'];
+
+/** 工具链版本的真源：re 必须带 g 标志，只取第一个捕获组，同一文件里出现多个不同取值时报错。 */
+const TOOLCHAIN_SOURCES = [
+  { tool: 'Go', file: 'go.mod', yaml: false, re: /^go[ \t]+(\d+\.\d+(?:\.\d+)?)[ \t]*$/gm },
+  { tool: 'Buf CLI', file: 'Taskfile.yml', yaml: true, re: /^[ \t]+BUF_VERSION:[ \t]*(v\d+\.\d+\.\d+)[ \t]*$/gm },
+  {
+    tool: 'golangci-lint',
+    file: 'Taskfile.yml',
+    yaml: true,
+    re: /^[ \t]+GOLANGCI_LINT_VERSION:[ \t]*(v\d+\.\d+\.\d+)[ \t]*$/gm,
+  },
+  {
+    tool: 'go-task',
+    file: '.github/workflows/go.yml',
+    yaml: true,
+    re: /^[ \t]+TASK:[ \t]*go run github\.com\/go-task\/task\/v3\/cmd\/task@(v\d+\.\d+\.\d+)[ \t]*$/gm,
+  },
+  { tool: 'protoc-gen-go', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-go@(v\d+\.\d+\.\d+)(?![\w.-])/g },
+  { tool: 'protoc-gen-go-grpc', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-go-grpc@(v\d+\.\d+\.\d+)(?![\w.-])/g },
+];
+
+/** 行文里会复述版本号的文档：除 README 的版本表外，这些文档里的 task 调用命令与 Node 要求也要与真源一致。 */
+const TOOLCHAIN_PROSE_DOCS = ['README.md', 'AGENTS.md', 'docs/code-standards.md'];
+
+function readNormalized(abs, isYaml) {
+  const text = readUtf8(abs).replace(/\r/g, '');
+  return isYaml
+    ? text
+        .split('\n')
+        .map(stripYamlComment)
+        .join('\n')
+    : text;
+}
+
+function isFile(abs) {
+  return fs.existsSync(abs) && fs.statSync(abs).isFile();
+}
+
+/** 返回 { value } 或 { error }：恰好一个取值才算读出，没有或多个不同取值都是 unknown。 */
+function readSingleVersion(text, re) {
+  const values = [...new Set([...text.matchAll(re)].map((m) => m[1]))];
+  if (values.length === 1) return { value: values[0] };
+  return { error: values.length === 0 ? 'no version found' : `conflicting versions ${values.join(', ')}` };
+}
+
+/** 各工作流 node-version 的主版本；取值必须一致，且形如 22 或 22.x。 */
+function readNodeMajor(rootDir) {
+  const wfDir = path.join(rootDir, '.github', 'workflows');
+  if (!fs.existsSync(wfDir) || !fs.statSync(wfDir).isDirectory()) return { error: '.github/workflows is missing' };
+  const majors = new Set();
+  for (const entry of fs.readdirSync(wfDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) continue;
+    const text = readNormalized(path.join(wfDir, entry.name), true);
+    for (const m of text.matchAll(/^[ \t]+node-version:[ \t]*(.*?)[ \t]*$/gm)) {
+      const v = m[1].replace(/^(['"])(.*)\1$/, '$2');
+      const major = /^(\d+)(?:\.x)?$/.exec(v);
+      if (!major) return { error: `${entry.name} has node-version "${m[1]}" that is not a plain major version like 22` };
+      majors.add(major[1]);
+    }
+  }
+  if (majors.size === 0) return { error: 'no node-version found in .github/workflows' };
+  if (majors.size > 1) return { error: `workflows use different node-version majors (${[...majors].join(', ')})` };
+  return { value: `≥ ${[...majors][0]}` };
+}
+
+/** 读取 README 里 `| 工具 | 版本 | ... |` 形式的表格行，返回工具名 → 版本单元格（去掉反引号）的列表。 */
+function readToolchainTableRows(readmeText) {
+  const rows = [];
+  for (const line of readmeText.split(/\r?\n/)) {
+    if (!line.trim().startsWith('|')) continue;
+    const cells = line
+      .trim()
+      .replace(/^\||\|$/g, '')
+      .split('|')
+      .map((c) => c.trim().replace(/`/g, ''));
+    if (cells.length >= 2) rows.push({ tool: cells[0], version: cells[1] });
+  }
+  return rows;
+}
+
+export function checkToolchainDocs(rootDir) {
+  if (!TOOLCHAIN_TRIGGER_FILES.some((rel) => fs.existsSync(path.join(rootDir, rel)))) return [];
+
+  const errors = [];
+  const expected = [];
+  for (const { tool, file, yaml, re } of TOOLCHAIN_SOURCES) {
+    const abs = path.join(rootDir, file);
+    if (!isFile(abs)) {
+      errors.push(`toolchain version source ${file} (for ${tool}) is missing`);
+      continue;
+    }
+    const got = readSingleVersion(readNormalized(abs, yaml), re);
+    if (got.error) errors.push(`cannot read the ${tool} version from ${file}: ${got.error}`);
+    else expected.push({ tool, file, version: got.value });
+  }
+  const node = readNodeMajor(rootDir);
+  if (node.error) errors.push(`cannot read the Node.js version from workflows: ${node.error}`);
+  else expected.push({ tool: 'Node.js', file: '.github/workflows/*.yml', version: node.value });
+
+  const readme = path.join(rootDir, 'README.md');
+  if (!isFile(readme)) {
+    errors.push('README.md is missing, so the toolchain version table cannot be checked');
+    return errors;
+  }
+  const rows = readToolchainTableRows(readUtf8(readme));
+  for (const { tool, file, version } of expected) {
+    const matching = rows.filter((r) => r.tool === tool);
+    if (matching.length !== 1) {
+      errors.push(
+        `README.md toolchain table must have exactly one "| ${tool} | ... |" row (found ${matching.length}); ` +
+          `expected version ${version} from ${file}`
+      );
+    } else if (matching[0].version !== version) {
+      errors.push(
+        `README.md toolchain table lists ${tool} as "${matching[0].version}" but ${file} says "${version}"`
+      );
+    }
+  }
+
+  // 文档里表格之外的同类复制品（可复制的 task 调用命令、“Node.js ≥ N”的行文）也不得与真源分叉。
+  const wanted = (tool) => expected.find((e) => e.tool === tool);
+  for (const rel of TOOLCHAIN_PROSE_DOCS) {
+    const abs = path.join(rootDir, rel);
+    if (!isFile(abs)) continue;
+    const text = readUtf8(abs);
+    const task = wanted('go-task');
+    if (task) {
+      for (const m of text.matchAll(/go-task\/task\/v3\/cmd\/task@(v[\w.-]+)/g)) {
+        if (m[1] !== task.version) {
+          errors.push(`${rel} invokes task@${m[1]} but ${task.file} says "${task.version}"`);
+        }
+      }
+    }
+    const nodeVer = wanted('Node.js');
+    if (nodeVer) {
+      for (const m of text.matchAll(/Node(?:\.js)?[ \t]*≥[ \t]*(\d+)/g)) {
+        if (`≥ ${m[1]}` !== nodeVer.version) {
+          errors.push(`${rel} requires "Node.js ≥ ${m[1]}" but ${nodeVer.file} says "${nodeVer.version}"`);
+        }
+      }
+    }
+  }
+  return errors;
+}
+
 export function checkRepo(rootDir) {
   return [
     ...checkRequiredFiles(rootDir),
@@ -625,6 +774,7 @@ export function checkRepo(rootDir) {
     ...checkMarkdownLinks(rootDir),
     ...checkSubsystemsIndex(rootDir),
     ...checkWorkflowMainConcurrency(rootDir),
+    ...checkToolchainDocs(rootDir),
   ];
 }
 
