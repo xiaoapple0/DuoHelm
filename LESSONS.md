@@ -1,4 +1,4 @@
-<!-- reviewed-through: 6ce526b2f544ab15635da28442a47fd38afcd761 (2026-12-04 09:33 +0800) -->
+<!-- reviewed-through: 8f007a90068f3bf9764c5b8f49c4f593871339ab (2026-12-06 12:10 +0800) -->
 # 合并工作教训库（Lessons from Merged Work）
 
 DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类 Maintainer 负责把控架构边界、产品决策、安全终审与规则升级。
@@ -32,7 +32,34 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 
 ## 活跃教训（Active Lessons）
 
-（当前为初始基线，尚未记录合入返工教训。首次夜间复盘后在此按主题分组追加。）
+### 验证顺序：CI 必跑的检查先在本地跑
+
+**改动 Go 代码后，推送前必须在本地以 Taskfile 固定的版本运行 CI 的同一套静态检查（至少 `golangci-lint run ./...`）；本地跑不了时在 Commit Body 写明，并预期 CI 会红，不得把 lint 当成“推送后再看”的默认步骤。**
+- 原因与场景：多个提交只在本机跑了 `go vet` / `go test` 就推送，lint 问题只能靠 PR 上的 CI 发现，每次都要追加一个修复提交、多跑一轮 CI。errcheck、staticcheck SA9009、QF1001 都是 `go vet` 不报、`golangci-lint` 必报的问题。7e696b0 的 body 自己写明这是同一 PR 第三次只能靠 CI 发现问题。CI 环境相关的假设（如 job 级 `env` 能否覆盖 setup-go 写入 `GITHUB_ENV` 的值）同样应在提交前查证，或在 body 里写明未验证。正确做法：推送前运行 `go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<Taskfile 固定版本> run ./...`（或 `task lint`），模块缓存缺失时先在联网状态下预热，而不是记为 Not run 后交给 CI。
+- 证据：
+  - 6ce6273（2026-12-05，PR #12）：前三个提交未跑 lint，补跑后修 16 处 errcheck；
+  - b20989a（2026-12-05，PR #11）：上一提交的 job 级 `GOTOOLCHAIN: auto` 未经验证，PR CI 的 lint job 红；
+  - fef6906（2026-12-06，PR #13）：PR CI 报 staticcheck SA9009；
+  - 7e696b0（2026-12-06，PR #13）：PR CI 报 staticcheck QF1001；
+  - 4b13ce5（2026-12-06，PR #13）：macOS 作业因 `go mod edit` 子进程与 TempDir 清理竞态而红，只能靠 CI 发现（佐证）。
+- Seen 2× (2026-12-05, 2026-12-06).
+
+### 新守卫：提交前先对抗性地找放行缺口
+
+**新增或扩展守卫时，提交前必须按被守卫工具的真实语义逐项构造“看似合规、实际违规”的反例（字段出现但取值无效、大小写不敏感的文件系统、注释与引号、多个来源模式逐个匹配、相对路径按所在目录解析），并尽量与真实工具交叉验证；不能判定的写法按 unknown 失败。**
+- 原因与场景：本区间三个新守卫都在合入前被审阅指出放行缺口，各自追加了修复提交：netguard 的静态守卫把“`Transport` 字段出现”当成“字段有效”，显式 `Transport: nil` 被放进合规用例；archtest 依赖规则守卫漏掉带版本的 replace、大小写变体、单个来源模式失配、非“不存在”的 stat 错误；probes 守卫漏掉 probes/ 根目录的 .go 文件、`.gitattributes` 行尾注释与 `[!x]` 取反（与真实 git 语义相反）、go.work 中相对 go.work 所在目录的 use/replace。这类缺口不会让任何既有测试变红，只有主动扮演“绕过者”才能发现。
+- 证据：
+  - 8e49fa0 → 9a37e5c（2026-12-05，PR #12）：`Transport: nil` 放行，注释中的 gRPC 用法签名不符无法编译；
+  - 85fa939 → 31de539（2026-12-06，PR #13）：审阅指出四处盲区与 fail-closed 缺口；
+  - 3a3fb29 → 7dae1ad（2026-12-06，PR #14）：首个提交 18 分钟后修三处阻塞漏报与解析口径。
+- Seen 2× (2026-12-05, 2026-12-06).
+
+### 范围外的同类点必须落到可追踪的位置
+
+**修复中发现但不在本次范围内的同类问题，必须当场修复或开 Issue 跟踪并在 Commit Body 引用编号；只在 PR 正文里披露不算处理。**
+- 原因与场景：a143941 修复了 `scripts/check-generated.mjs` 中区分大小写的“是否直接运行”判断（Windows 上会静默退出 0、什么都不检查），并指出 `scripts/nightly-audit.mjs` 有同样写法，但只在 PR 中披露、留给 Maintainer。PR 合入后没有 Issue 跟踪，截至 8f007a9 该处（`scripts/nightly-audit.mjs` 的 `isDirectRun`）仍是区分大小写比较。披露在已合入 PR 的正文里，之后没有人会再看到。
+- 证据：a143941（2026-12-05，PR #10）；`gh issue list --search isDirectRun --state all` 于 2026-12-06 无结果。
+- Seen 1× (2026-12-05).
 
 ---
 
