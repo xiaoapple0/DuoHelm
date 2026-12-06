@@ -34,3 +34,20 @@ node scripts/check-commit-messages.mjs origin/main..HEAD
 ```
 
 以上命令需要 Node.js ≥ 22、Git ≥ 2.31（详见 [README.md](README.md)）。
+
+仓库已有 Go 代码与 `buf` 契约，Go 栈的检查同样必跑，不得只跑自己改到的包。命令经 `Taskfile.yml` 的任务入口运行（`task` 没有安装时的调用方式、各任务的含义与全部工具版本见 [README.md](README.md) 的“环境要求与工具链”）：
+
+```sh
+task fmt:check
+task vet
+task lint
+task test
+task buf:lint
+task generate:check
+CGO_ENABLED=0 go build ./kernel/... ./gateway/...
+```
+
+- `task test` 经仓库级套件锁运行；本地多会话并行时不要改用 `test:unlocked`。
+- 改动 `proto/` 或 `gen/` 时另跑 `task buf:breaking`（默认对比 `origin/main`）。
+- 在 Linux 或 macOS 上，涉及并发、协程或定时器的改动在推送前另跑 `CGO_ENABLED=1 go test -race ./...`；CI 在这两个平台上运行它，Windows 暂不运行。
+- Go 栈的命令与 Node 守卫是两个彼此独立的入口，不要互相替代。

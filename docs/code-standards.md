@@ -49,7 +49,7 @@
 2. **沙箱运行证明**：确认测试未触碰宿主机真实目录、钥匙串、运行中的服务或外部网络。
 3. **全量静态检查、构建与测试套件**：
    - 运行仓库级机械守卫与脚本测试：`node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"`，并用 `node scripts/check-commit-messages.mjs origin/main..HEAD` 检查本分支提交信息（需要 Node.js ≥ 22、Git ≥ 2.31）。
-   - 随着项目引入具体语言栈，运行对应的全量格式化检查、静态检查、跨平台构建/检查与全量测试套件——**禁止只跑自己以为改到的局部模块**，因为跨模块 Guard Tests 往往位于未直接改动的目录中。
+   - 随着项目引入具体语言栈，运行对应的全量格式化检查、静态检查、跨平台构建/检查与全量测试套件——**禁止只跑自己以为改到的局部模块**，因为跨模块 Guard Tests 往往位于未直接改动的目录中。Go 与 `buf` 栈的具体命令见 [AGENTS.md](../AGENTS.md) 的“本地必跑守卫检查”，工具版本与任务入口见 [README.md](../README.md) 的“环境要求与工具链”。
    - 在 shell 管道命令链中必须启用 `set -o pipefail`（或 PowerShell `$ErrorActionPreference = 'Stop'` + 检查 `$LASTEXITCODE`），防止 `test | tail && git push` 吞掉失败退出码。
 4. **跨平台与 UI 变更验证（如适用）**：
    - 涉及平台相关路径、进程或系统调用时，必须在对应目标平台或明确标注的环境中实测；仅交叉编译通过不等于测试通过。
@@ -128,8 +128,11 @@
 
 遵循“**规则反复被遗漏就下沉为自动检查**”的原则：
 
-1. **仓库级通用守卫**（当前已启用）：由 [scripts/check-repo-guards.mjs](../scripts/check-repo-guards.mjs) 统一检查治理文档完整性、`CLAUDE.md` 注入、`LESSONS.md` 审计水位线、Markdown 断链、子系统索引一致性及主干 CI 并发策略；[scripts/check-commit-messages.mjs](../scripts/check-commit-messages.mjs) 在 PR CI 中检查本 PR 每个非合并提交的 `<area>: ` subject（描述部分须含中文）与 `Not run` / `Not tried` / `Not covered` 披露行（也可作为本地 `commit-msg` 钩子：`--message-file <path>`）；同一脚本的 `--pr-title` 检查 PR 标题，由 [.github/workflows/pr-title.yml](../.github/workflows/pr-title.yml) 在标题创建与编辑时运行。
-2. **未来语言栈接入约定**（启用条件：引入第一批业务代码）：当 DuoHelm 确定后端/前端/CLI 技术栈后，应在引入第一批业务代码的同时建立：
-   - 统一零污染测试沙箱入口（重定向 HOME/配置目录、禁止非 loopback 外网访问、清理环境变量与提供外部 CLI 假替身）；
-   - 针对高频架构约束的静态/动态 Guard Tests（如禁止绕过统一进程封装、路由与 CLI 登记一致性、资源预算校验）；
-   - 孪生守卫（Twin Guards）：若跨包约束经常因局部测试漏跑而在主干爆红，将该检查同步挂入改动源包必跑的测试入口。
+1. **仓库级通用守卫**（当前已启用）：由 [scripts/check-repo-guards.mjs](../scripts/check-repo-guards.mjs) 统一检查治理文档完整性、`CLAUDE.md` 注入、`LESSONS.md` 审计水位线、Markdown 断链、子系统索引一致性、主干 CI 并发策略，以及 [README.md](../README.md) “环境要求与工具链”表中的版本与各真源文件（`go.mod`、`Taskfile.yml`、`proto/buf.gen.yaml`、CI 工作流）一致，且 README、`AGENTS.md` 与本文里复述的 `task@版本` 调用命令及“Node.js ≥ N”要求也不与真源分叉；[scripts/check-commit-messages.mjs](../scripts/check-commit-messages.mjs) 在 PR CI 中检查本 PR 每个非合并提交的 `<area>: ` subject（描述部分须含中文）与 `Not run` / `Not tried` / `Not covered` 披露行（也可作为本地 `commit-msg` 钩子：`--message-file <path>`）；同一脚本的 `--pr-title` 检查 PR 标题，由 [.github/workflows/pr-title.yml](../.github/workflows/pr-title.yml) 在标题创建与编辑时运行。
+2. **语言栈接入约定**：引入一门语言栈的第一批代码时，必须同时建立零污染测试沙箱、针对架构约束的 Guard Tests 与孪生守卫。Go 栈已在 M0（Issue #7）建立如下内容，新的 Go 测试与代码必须使用它们：
+   - **零污染测试沙箱**：[internal/testsandbox](../internal/testsandbox/sandbox.go) 把 `HOME`、`USERPROFILE`、`XDG_*`、`APPDATA`、`LOCALAPPDATA` 与临时目录重定向到测试私有目录，清理代理、`GIT_*` 与 `DUOHELM_*` 环境变量，并在测试结束时检查后台任务与子进程已退出。它通过修改本进程环境变量生效，只约束按环境变量取路径的代码，并且不能用于并行测试（`t.Parallel`）；当前没有提供外部 CLI 的假替身，需要时随首个用到的测试补充。
+   - **受控拨号入口**：[internal/netguard](../internal/netguard/netguard.go) 只允许项目自己的网络客户端连接本机回环，非回环目标在拨号前即被拒绝；同目录的 [guard_test.go](../internal/netguard/guard_test.go) 静态扫描禁止项目代码绕过它直接使用 `net.Dial`、`http.DefaultClient` 等。它不是进程级断网，第三方库与直接系统调用不受约束，所以测试仍然不得依赖真实外网。
+   - **模块边界测试**：[kernel/archtest](../kernel/archtest/doc.go) 用表驱动规则锁定包依赖方向，新增一条依赖方向规则只需在规则表加一行并补一个反例测试；`probes/` 的目录约定（[probes/README.md](../probes/README.md)）也由它机械强制。
+   - **套件锁**：`task test` 经仓库级套件锁运行（见 [Agent 运维操作手册](agent-operations.md) 第二节）。
+   - **孪生守卫（Twin Guards）**（启用条件：出现过跨包约束因局部测试漏跑而在主干爆红的实例）：目前没有这样的实例，所以没有为此建立专门的挂接；出现后，将该检查同步挂入改动源包必跑的测试入口。
+   - 其余语言栈（Python 插件、前端、桌面外壳）在引入第一批代码时按同一要求建立；这些栈目前尚未落地，具体工具链约定见 [README.md](../README.md) 的“环境要求与工具链”。

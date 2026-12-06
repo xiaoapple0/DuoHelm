@@ -12,6 +12,7 @@ import {
   checkRepo,
   checkRequiredFiles,
   checkSubsystemsIndex,
+  checkToolchainDocs,
   checkWorkflowMainConcurrency,
   parseWatermark,
 } from './check-repo-guards.mjs';
@@ -294,3 +295,195 @@ for (const [name, lines] of SAFE_CANCEL_CASES) {
     assert.deepEqual(workflowErrors(t, lines), []);
   });
 }
+
+// ---- README 工具链版本表与真源文件一致（checkToolchainDocs） ----
+
+const TOOLCHAIN_FILES = {
+  'go.mod': 'module example.com/demo\n\ngo 1.26.0\n\nrequire google.golang.org/grpc v1.85.0\n',
+  'Taskfile.yml': [
+    "version: '3'",
+    '',
+    'vars:',
+    '  BUF_VERSION: v1.76.0',
+    '  GOLANGCI_LINT_VERSION: v2.15.0',
+    '',
+  ].join('\n'),
+  'proto/buf.gen.yaml': [
+    '# 插件用 go run <模块>@<固定版本> 调用',
+    'version: v2',
+    'plugins:',
+    '  - local: [go, run, google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12]',
+    '    out: gen/go',
+    '  - local: [go, run, google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2]',
+    '    out: gen/go',
+    '',
+  ].join('\n'),
+  '.github/workflows/go.yml': [
+    'name: Go',
+    'on:',
+    '  push:',
+    '    branches: [main]',
+    'concurrency:',
+    '  group: g',
+    "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}",
+    'env:',
+    '  TASK: go run github.com/go-task/task/v3/cmd/task@v3.55.0',
+    'jobs:',
+    '  lint:',
+    '    steps:',
+    '      - uses: actions/setup-node@v4',
+    '        with:',
+    '          node-version: 22',
+    '',
+  ].join('\n'),
+  'README.md': [
+    '# Demo',
+    '',
+    '| 工具 | 版本 | 真源文件 |',
+    '| --- | --- | --- |',
+    '| Go | 1.26.0 | `go.mod` |',
+    '| Node.js | ≥ 22 | workflows |',
+    '| Buf CLI | v1.76.0 | `Taskfile.yml` |',
+    '| golangci-lint | v2.15.0 | `Taskfile.yml` |',
+    '| go-task | v3.55.0 | `go.yml` |',
+    '| protoc-gen-go | v1.36.12 | `proto/buf.gen.yaml` |',
+    '| protoc-gen-go-grpc | v1.6.2 | `proto/buf.gen.yaml` |',
+    '',
+  ].join('\n'),
+};
+
+function makeToolchainRepo(t, overrides = {}) {
+  const dir = makeValidSandboxRepo(t);
+  const files = { ...TOOLCHAIN_FILES, ...overrides };
+  for (const [rel, content] of Object.entries(files)) {
+    if (content === null) {
+      fs.rmSync(path.join(dir, rel), { force: true });
+    } else {
+      writeFixtureFile(dir, rel, content);
+    }
+  }
+  return dir;
+}
+
+test('toolchain guard accepts a README table that matches every source', (t) => {
+  const dir = makeToolchainRepo(t);
+  assert.deepEqual(checkToolchainDocs(dir), []);
+  assert.deepEqual(checkRepo(dir), []);
+});
+
+test('toolchain guard does not apply to a repository without any Go toolchain file', (t) => {
+  const dir = makeValidSandboxRepo(t);
+  assert.deepEqual(checkToolchainDocs(dir), []);
+});
+
+test('toolchain guard tolerates CRLF line endings in the sources and README', (t) => {
+  const crlf = Object.fromEntries(Object.entries(TOOLCHAIN_FILES).map(([k, v]) => [k, v.replace(/\n/g, '\r\n')]));
+  const dir = makeToolchainRepo(t, crlf);
+  assert.deepEqual(checkToolchainDocs(dir), []);
+});
+
+const SOURCE_DRIFT_CASES = [
+  ['Go', 'go.mod', '1.26.0', '1.26.1'],
+  ['Buf CLI', 'Taskfile.yml', 'v1.76.0', 'v1.77.0'],
+  ['golangci-lint', 'Taskfile.yml', 'v2.15.0', 'v2.16.0'],
+  ['go-task', '.github/workflows/go.yml', 'v3.55.0', 'v3.56.0'],
+  ['protoc-gen-go', 'proto/buf.gen.yaml', 'protoc-gen-go@v1.36.12', 'protoc-gen-go@v1.37.0'],
+  ['protoc-gen-go-grpc', 'proto/buf.gen.yaml', 'protoc-gen-go-grpc@v1.6.2', 'protoc-gen-go-grpc@v1.7.0'],
+  ['Node.js', '.github/workflows/go.yml', 'node-version: 22', 'node-version: 24'],
+];
+
+for (const [tool, file, from, to] of SOURCE_DRIFT_CASES) {
+  test(`toolchain guard fails when ${file} moves ${tool} away from the README table`, (t) => {
+    const changed = TOOLCHAIN_FILES[file].replace(from, to);
+    assert.notEqual(changed, TOOLCHAIN_FILES[file], 'fixture replacement must change the source');
+    const errors = checkToolchainDocs(makeToolchainRepo(t, { [file]: changed }));
+    assert.equal(errors.length, 1, errors.join('\n'));
+    assert.match(errors[0], new RegExp(`README\\.md toolchain table lists ${tool.replace('.', '\\.')} `));
+  });
+}
+
+test('toolchain guard fails when a README row is missing or duplicated, or README.md is gone', (t) => {
+  const withoutRow = TOOLCHAIN_FILES['README.md'].replace(/^\| golangci-lint .*\n/m, '');
+  const missing = checkToolchainDocs(makeToolchainRepo(t, { 'README.md': withoutRow }));
+  assert.equal(missing.length, 1);
+  assert.match(missing[0], /exactly one "\| golangci-lint \| \.\.\. \|" row \(found 0\)/);
+
+  const duplicated = TOOLCHAIN_FILES['README.md'] + '| Go | 1.26.0 | 另一处 |\n';
+  const dup = checkToolchainDocs(makeToolchainRepo(t, { 'README.md': duplicated }));
+  assert.equal(dup.length, 1);
+  assert.match(dup[0], /"\| Go \| \.\.\. \|" row \(found 2\)/);
+
+  const gone = checkToolchainDocs(makeToolchainRepo(t, { 'README.md': null }));
+  assert.equal(gone.length, 1);
+  assert.match(gone[0], /README\.md is missing/);
+});
+
+test('toolchain guard treats an unreadable or missing source as unknown, not as matching', (t) => {
+  const noVersion = TOOLCHAIN_FILES['Taskfile.yml'].replace('  BUF_VERSION: v1.76.0\n', '');
+  const unreadable = checkToolchainDocs(makeToolchainRepo(t, { 'Taskfile.yml': noVersion }));
+  assert.equal(unreadable.length, 1);
+  assert.match(unreadable[0], /cannot read the Buf CLI version from Taskfile\.yml: no version found/);
+
+  const conflicting = TOOLCHAIN_FILES['Taskfile.yml'] + '  BUF_VERSION: v1.99.0\n';
+  const conflict = checkToolchainDocs(makeToolchainRepo(t, { 'Taskfile.yml': conflicting }));
+  assert.equal(conflict.length, 1);
+  assert.match(conflict[0], /conflicting versions v1\.76\.0, v1\.99\.0/);
+
+  // 只剩 go.mod 时，其余真源缺失必须报错，不能因为“没有触发文件”而放过
+  const onlyGoMod = makeToolchainRepo(t, { 'Taskfile.yml': null, 'proto/buf.gen.yaml': null });
+  const errors = checkToolchainDocs(onlyGoMod);
+  assert.ok(errors.some((e) => /Taskfile\.yml \(for Buf CLI\) is missing/.test(e)), errors.join('\n'));
+  assert.ok(errors.some((e) => /proto\/buf\.gen\.yaml \(for protoc-gen-go\) is missing/.test(e)), errors.join('\n'));
+});
+
+test('toolchain guard ignores commented-out plugin lines', (t) => {
+  const commented = TOOLCHAIN_FILES['proto/buf.gen.yaml'] + '#  - local: [go, run, x/cmd/protoc-gen-go@v0.0.1]\n';
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { 'proto/buf.gen.yaml': commented })), []);
+});
+
+test('toolchain guard requires every workflow to agree on a plain Node major version', (t) => {
+  const quoted = TOOLCHAIN_FILES['.github/workflows/go.yml'].replace('node-version: 22', "node-version: '22.x'");
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/go.yml': quoted })), []);
+
+  const second = ['on: pull_request', 'jobs:', '  a:', '    steps:', '      - with:', '          node-version: 20', ''].join(
+    '\n'
+  );
+  const disagree = checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/extra.yml': second }));
+  assert.equal(disagree.length, 1);
+  assert.match(disagree[0], /different node-version majors \(20, 22\)/);
+
+  const lts = TOOLCHAIN_FILES['.github/workflows/go.yml'].replace('node-version: 22', 'node-version: lts/*');
+  const notPlain = checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/go.yml': lts }));
+  assert.equal(notPlain.length, 1);
+  assert.match(notPlain[0], /not a plain major version/);
+
+  const none = TOOLCHAIN_FILES['.github/workflows/go.yml'].replace(/\s+- uses: actions\/setup-node@v4\n\s+with:\n\s+node-version: 22\n/, '\n');
+  const missing = checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/go.yml': none }));
+  assert.equal(missing.length, 1, missing.join('\n'));
+  assert.match(missing[0], /no node-version found/);
+});
+
+test('toolchain guard also checks task invocations and Node requirements repeated in prose docs', (t) => {
+  const readme = TOOLCHAIN_FILES['README.md'];
+  const goodProse =
+    '\n运行 `go run github.com/go-task/task/v3/cmd/task@v3.55.0 test`，需要 **Node.js ≥ 22**。\n';
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { 'README.md': readme + goodProse })), []);
+
+  for (const [rel, base] of [
+    ['README.md', readme],
+    ['AGENTS.md', '# agents\n'],
+    ['docs/code-standards.md', '# standards\n'],
+  ]) {
+    const staleTask = checkToolchainDocs(
+      makeToolchainRepo(t, {
+        [rel]: base + '\ngo run github.com/go-task/task/v3/cmd/task@v3.54.0 test\n',
+      })
+    );
+    assert.equal(staleTask.length, 1, `${rel}: ${staleTask.join('\n')}`);
+    assert.match(staleTask[0], new RegExp(`^${rel.replace('.', '\.')} invokes task@v3\.54\.0 but `));
+
+    const staleNode = checkToolchainDocs(makeToolchainRepo(t, { [rel]: base + '\n需要 Node.js ≥ 20 与 Git。\n' }));
+    assert.equal(staleNode.length, 1, `${rel}: ${staleNode.join('\n')}`);
+    assert.match(staleNode[0], new RegExp(`^${rel.replace('.', '\.')} requires "Node\.js ≥ 20" but `));
+  }
+});
