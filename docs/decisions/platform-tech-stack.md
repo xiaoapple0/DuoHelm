@@ -8,7 +8,7 @@
 | --- | --- |
 | 已定（已落地） | 选择已确认，仓库里已有对应代码与检查，“落地依据”列给出入口。 |
 | 已定（尚未落地） | 选择已确认，但仓库里还没有对应实现；首批相关代码引入时再落地。 |
-| 暂定，待 Pn 验证 | 选择尚未经技术探针验证，探针结论可能改变它。探针编号取自 Issue #7；目前 `probes/` 下有探针 P1（[probes/p1-local-ipc](../../probes/p1-local-ipc/README.md)）与探针 P2（[probes/p2-process-tree](../../probes/p2-process-tree/README.md)），约定见 [probes/README.md](../../probes/README.md)；P1 只在 Windows 上实测，三平台结论待补齐并经 Maintainer 确认；P2 已在三平台实测、其选型结论同样待 Maintainer 确认后才回写本文；其余各项的实测结论仍是“尚未实测”。 |
+| 暂定，待 Pn 验证 | 选择尚未经技术探针验证，探针结论可能改变它。探针编号取自 Issue #7；目前 `probes/` 下有探针 P1（[probes/p1-local-ipc](../../probes/p1-local-ipc/README.md)）与探针 P2（[probes/p2-process-tree](../../probes/p2-process-tree/README.md)），约定见 [probes/README.md](../../probes/README.md)；P1 已在 Windows、Linux、macOS 三平台实测，其“本地插件通信”结论待 Maintainer 确认后才回写本文；P2 已在三平台实测、其选型结论同样待 Maintainer 确认后才回写本文；其余各项的实测结论仍是“尚未实测”。 |
 
 工具的具体版本以各自的真源文件为准，见 [README.md](../../README.md) 的“工具链版本”表，本页不重复版本号。
 
@@ -26,7 +26,7 @@
 
 | 决策项 | 当前选择 | 状态 | 简短理由 |
 | --- | --- | --- | --- |
-| 本地插件通信 | gRPC + Protobuf over UDS；Windows 上 UDS 不可用时退回回环 TCP，备选 stdio 管道 | 暂定，待 P1 验证 | 复用同一份 Buf 契约；Windows 对 UDS 的支持需要实测。 |
+| 本地插件通信 | gRPC + Protobuf over 回环 TCP（`127.0.0.1` 随机端口 + 会话 Token + 就绪文件交换端口），三平台统一；UDS 作为备选，stdio 管道作最后兜底 | 暂定，P1 已三平台实测，待 Maintainer 确认 | 复用同一份 Buf 契约；三平台探针均通过，且不依赖 Windows 最低版本（UDS 需要 Windows 10 1803+）。同机进程可连、浏览器经 localhost 访问等风险由会话 Token 与 M1.6 约束兜底。UDS 的备选方案与改用条件见 [P1 探针 README](../../probes/p1-local-ipc/README.md)，该段随 PR #26 合入。 |
 | 跨机网关协议 | 复用插件 gRPC 契约 + mTLS + 一次性配对码 + 证书指纹固定；由内核主动连接网关 | 暂定，待 P6 验证（模拟版） | 一套契约覆盖本地与跨机；内核主动外连网关，内核所在机器不需要开放入站端口。 |
 | 客户端形态：桌面外壳 | Wails v3 + 原生 HTML/CSS/JS（零构建，`//go:embed`）；WebView 受阻时切换 Tauri 2 | 暂定，待 P7 验证 | 与内核同为 Go 技术栈，前端不引入构建链。 |
 | 客户端形态：CLI 与 TUI | CLI 用 `cobra`，TUI 用 Bubble Tea，与内核同一二进制 | 暂定，待 P9 验证 | 一个二进制覆盖内核、CLI、TUI 三种入口。 |
