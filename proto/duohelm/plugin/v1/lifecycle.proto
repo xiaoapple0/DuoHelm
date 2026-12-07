@@ -1,11 +1,11 @@
 syntax = "proto3";
 
-// 插件生命周期契约（占位版本）。内核通过它与插件进程握手、探活与请求退出。
-// 当前只固定服务与方法的形状；字段在 M1 实现插件托管时再按需追加（只加字段、不改号、不复用号）。
+// 插件生命周期契约。内核通过它与插件进程握手、探活与请求退出。
+// 演进规则：只追加字段、不改号、不复用号、不删字段（buf breaking 的 FILE 规则机械强制）。
 package duohelm.plugin.v1;
 
 service PluginLifecycle {
-  // Handshake 交换契约版本并让插件声明自己的能力。
+  // Handshake 交换契约版本并让插件声明自己的身份、能力与实现的契约。
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   // Health 探活。
   rpc Health(HealthRequest) returns (HealthResponse);
@@ -14,15 +14,27 @@ service PluginLifecycle {
 }
 
 message HandshakeRequest {
-  // 内核期望的契约版本，例如 "duohelm.plugin.v1"。
+  // 主生命周期契约名，固定为 "duohelm.plugin.v1"，与 HandshakeResponse.contract_version 语义对称。
+  // 它只标识“按哪一份生命周期契约握手”，不携带 SemVer；精确版本号见 kernel_contracts。
   string contract_version = 1;
+  // 内核自身的版本号（SemVer），仅用于诊断与日志，不参与兼容性判定。
+  string kernel_version = 2;
+  // 内核支持的全部契约及其 SemVer，例如 {"duohelm.plugin.v1": "1.0.0", "duohelm.echo.v1": "1.0.0"}。
+  map<string, string> kernel_contracts = 3;
 }
 
 message HandshakeResponse {
-  // 插件实际实现的契约版本。
+  // 主生命周期契约名，固定为 "duohelm.plugin.v1"，与 HandshakeRequest.contract_version 语义对称。
+  // 它不携带 SemVer；插件实现的各契约的精确版本号见 contract_versions。
   string contract_version = 1;
   // 插件声明的能力标识。
   repeated string capabilities = 2;
+  // 插件清单中声明的插件 ID（反向域名格式），内核据此核对是否启动了正确的插件。
+  string plugin_id = 3;
+  // 插件的版本号（SemVer），内核据此与清单 version 核对。
+  string plugin_version = 4;
+  // 插件实际实现的全部契约及其 SemVer，例如 {"duohelm.plugin.v1": "1.0.0", "duohelm.echo.v1": "1.0.0"}。
+  map<string, string> contract_versions = 5;
 }
 
 message HealthRequest {}
@@ -30,8 +42,13 @@ message HealthRequest {}
 message HealthResponse {
   // 插件是否已就绪、可以接收请求。
   bool ready = 1;
+  // 人类可读的状态说明（例如未就绪的原因），仅用于诊断与日志。
+  string status_message = 2;
 }
 
-message ShutdownRequest {}
+message ShutdownRequest {
+  // 内核给插件完成有序退出的宽限期（毫秒）；超时后内核会强制终止进程树。0 表示由插件自行决定。
+  int64 grace_period_ms = 1;
+}
 
 message ShutdownResponse {}

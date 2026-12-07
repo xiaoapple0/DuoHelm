@@ -298,6 +298,44 @@ for (const [name, lines] of SAFE_CANCEL_CASES) {
 
 // ---- README 工具链版本表与真源文件一致（checkToolchainDocs） ----
 
+const PYPROJECT = [
+  '[project]',
+  'name = "duohelm-sdk"',
+  'requires-python = ">=3.11"',
+  'dependencies = [',
+  '  "duohelm-proto",',
+  '  "grpcio==1.86.0",',
+  '  "protobuf==7.36.2",',
+  ']',
+  '',
+  '[dependency-groups]',
+  'dev = [',
+  '  "grpcio-tools==1.86.0",',
+  '  "pyright[nodejs]==1.1.414",',
+  '  "pytest==9.2.0",',
+  '  "ruff==0.17.6",',
+  ']',
+  '',
+].join('\n');
+
+const LOCKED = {
+  grpcio: '1.86.0',
+  'grpcio-tools': '1.86.0',
+  protobuf: '7.36.2',
+  pyright: '1.1.414',
+  pytest: '9.2.0',
+  ruff: '0.17.6',
+};
+
+/** 按 uv.lock 的真实写法生成夹具；某个包的取值为 null 表示锁文件里没有它。 */
+function lockFile(overrides = {}) {
+  const versions = { ...LOCKED, ...overrides };
+  const blocks = Object.entries(versions)
+    .filter(([, v]) => v !== null)
+    .map(([name, v]) => `[[package]]\nname = "${name}"\nversion = "${v}"\nsource = { registry = "https://pypi.org/simple" }\n`);
+  return ['version = 1', 'requires-python = ">=3.11"', '', ...blocks].join('\n');
+}
+
 const TOOLCHAIN_FILES = {
   'go.mod': 'module example.com/demo\n\ngo 1.26.0\n\nrequire google.golang.org/grpc v1.85.0\n',
   'Taskfile.yml': [
@@ -306,8 +344,11 @@ const TOOLCHAIN_FILES = {
     'vars:',
     '  BUF_VERSION: v1.76.0',
     '  GOLANGCI_LINT_VERSION: v2.15.0',
+    '  UV_VERSION: 0.13.9',
     '',
   ].join('\n'),
+  'sdk/python/pyproject.toml': PYPROJECT,
+  'sdk/python/uv.lock': lockFile(),
   'proto/buf.gen.yaml': [
     '# 插件用 go run <模块>@<固定版本> 调用',
     'version: v2',
@@ -334,6 +375,13 @@ const TOOLCHAIN_FILES = {
     '      - uses: actions/setup-node@v4',
     '        with:',
     '          node-version: 22',
+    '      - name: Read uv version from Taskfile.yml',
+    '        run: |',
+    "          v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\\r')",
+    '          echo "UV_VERSION=$v" >> "$GITHUB_ENV"',
+    '      - uses: astral-sh/setup-uv@v5',
+    '        with:',
+    '          version: ${{ env.UV_VERSION }}',
     '',
   ].join('\n'),
   'README.md': [
@@ -348,6 +396,14 @@ const TOOLCHAIN_FILES = {
     '| go-task | v3.55.0 | `go.yml` |',
     '| protoc-gen-go | v1.36.12 | `proto/buf.gen.yaml` |',
     '| protoc-gen-go-grpc | v1.6.2 | `proto/buf.gen.yaml` |',
+    '| uv | 0.13.9 | `Taskfile.yml` |',
+    '| Python | ≥ 3.11 | `sdk/python/pyproject.toml` |',
+    '| ruff | 0.17.6 | pyproject |',
+    '| pyright | 1.1.414 | pyproject |',
+    '| pytest | 9.2.0 | pyproject |',
+    '| grpcio | 1.86.0 | pyproject |',
+    '| grpcio-tools | 1.86.0 | pyproject |',
+    '| protobuf | 7.36.2 | pyproject |',
     '',
   ].join('\n'),
 };
@@ -486,4 +542,232 @@ test('toolchain guard also checks task invocations and Node requirements repeate
     assert.equal(staleNode.length, 1, `${rel}: ${staleNode.join('\n')}`);
     assert.match(staleNode[0], new RegExp(`^${rel.replace('.', '\.')} requires "Node\.js ≥ 20" but `));
   }
+});
+
+// ---- Python 工具链：uv 版本、pyproject 固定包与 uv.lock（checkToolchainDocs） ----
+
+function expectOneError(errors, pattern) {
+  assert.equal(errors.length, 1, errors.join('\n'));
+  assert.match(errors[0], pattern);
+}
+
+test('toolchain guard fails when Taskfile.yml moves uv or pyproject moves Python away from the README table', (t) => {
+  const uv = TOOLCHAIN_FILES['Taskfile.yml'].replace('UV_VERSION: 0.13.9', 'UV_VERSION: 0.14.0');
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, { 'Taskfile.yml': uv })), /README\.md toolchain table lists uv as "0\.13\.9" but Taskfile\.yml says "0\.14\.0"/);
+
+  const py = TOOLCHAIN_FILES['sdk/python/pyproject.toml'].replace('>=3.11', '>=3.12');
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/pyproject.toml': py })), /lists Python as "≥ 3\.11" but sdk\/python\/pyproject\.toml says "≥ 3\.12"/);
+});
+
+for (const name of Object.keys(LOCKED)) {
+  test(`toolchain guard requires pyproject, uv.lock and the README to agree on ${name}`, (t) => {
+    const pinned = (v) => TOOLCHAIN_FILES['sdk/python/pyproject.toml'].replace(new RegExp(`"(${name}(?:\\[nodejs\\])?)==${LOCKED[name].replace(/\./g, '\\.')}"`), `"$1==${v}"`);
+    assert.notEqual(pinned('9.9.9'), TOOLCHAIN_FILES['sdk/python/pyproject.toml']);
+
+    // 只改 pyproject：README 与 uv.lock 都落后
+    const onlyPyproject = checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/pyproject.toml': pinned('9.9.9') }));
+    assert.ok(onlyPyproject.some((e) => new RegExp(`uv\\.lock locks ${name} to ${LOCKED[name].replace(/\./g, '\\.')} but .*pins 9\\.9\\.9`).test(e)), onlyPyproject.join('\n'));
+    assert.ok(onlyPyproject.some((e) => new RegExp(`README\\.md toolchain table lists ${name} as`).test(e)), onlyPyproject.join('\n'));
+
+    // 只改 uv.lock：pyproject 与 README 一致，锁文件分叉
+    const onlyLock = checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/uv.lock': lockFile({ [name]: '9.9.9' }) }));
+    expectOneError(onlyLock, new RegExp(`uv\\.lock locks ${name} to 9\\.9\\.9 but sdk/python/pyproject\\.toml pins `));
+
+    // 锁文件里没有这个包
+    expectOneError(checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/uv.lock': lockFile({ [name]: null }) })), new RegExp(`uv\\.lock has no locked ${name} `));
+  });
+}
+
+test('toolchain guard treats a missing or conflicting uv.lock and an unpinned package as unknown', (t) => {
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/uv.lock': null })), /uv\.lock is missing/);
+
+  const twice = TOOLCHAIN_FILES['sdk/python/uv.lock'] + '\n[[package]]\nname = "ruff"\nversion = "0.0.1"\n';
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/uv.lock': twice })), /locks ruff to several different versions/);
+
+  // CRLF 的锁文件与 pyproject 与 LF 等价
+  const crlfLock = TOOLCHAIN_FILES['sdk/python/uv.lock'].replace(/\n/g, '\r\n');
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/uv.lock': crlfLock })), []);
+
+  // 范围写法不是精确固定：读不到就是 unknown，而不是“匹配”
+  const ranged = TOOLCHAIN_FILES['sdk/python/pyproject.toml'].replace('"ruff==0.17.6"', '"ruff>=0.17.6"');
+  const errors = checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/pyproject.toml': ranged }));
+  expectOneError(errors, /cannot read the ruff version from sdk\/python\/pyproject\.toml: no version found/);
+
+  // 同一个包固定两次且版本不同
+  const dup = TOOLCHAIN_FILES['sdk/python/pyproject.toml'].replace('  "ruff==0.17.6",', '  "ruff==0.17.6",\n  "ruff==0.18.0",');
+  const dupErrors = checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/pyproject.toml': dup }));
+  assert.ok(dupErrors.some((e) => /cannot read the ruff version .*conflicting versions 0\.17\.6, 0\.18\.0/.test(e)), dupErrors.join('\n'));
+
+});
+
+test('toolchain guard reports every Python source as missing when sdk/python/pyproject.toml is gone', (t) => {
+  const errors = checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/pyproject.toml': null }));
+  assert.ok(errors.some((e) => /sdk\/python\/pyproject\.toml \(for Python\) is missing/.test(e)), errors.join('\n'));
+  assert.ok(errors.some((e) => /sdk\/python\/pyproject\.toml \(for grpcio-tools\) is missing/.test(e)), errors.join('\n'));
+});
+
+test('toolchain guard reads TOML with comments and quotes like TOML does', (t) => {
+  // 被注释掉的固定版本不算数，行尾注释不影响读取，字符串里的 # 不是注释
+  const commented = TOOLCHAIN_FILES['sdk/python/pyproject.toml']
+    .replace('  "ruff==0.17.6",', '  "ruff==0.17.6", # 固定版本\n  # "ruff==0.18.0",')
+    .replace('name = "duohelm-sdk"', 'name = "duohelm-sdk#1"');
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/pyproject.toml': commented })), []);
+
+  const onlyCommented = TOOLCHAIN_FILES['sdk/python/pyproject.toml'].replace('  "ruff==0.17.6",', '  # "ruff==0.17.6",');
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/pyproject.toml': onlyCommented })), /cannot read the ruff version from sdk\/python\/pyproject\.toml: no version found/);
+
+  const crlf = TOOLCHAIN_FILES['sdk/python/pyproject.toml'].replace(/\n/g, '\r\n');
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { 'sdk/python/pyproject.toml': crlf })), []);
+});
+
+test('toolchain guard requires grpcio and grpcio-tools to be the same version', (t) => {
+  const pyproject = TOOLCHAIN_FILES['sdk/python/pyproject.toml'].replace('"grpcio-tools==1.86.0"', '"grpcio-tools==1.85.0"');
+  const readme = TOOLCHAIN_FILES['README.md'].replace('| grpcio-tools | 1.86.0 |', '| grpcio-tools | 1.85.0 |');
+  const errors = checkToolchainDocs(
+    makeToolchainRepo(t, { 'sdk/python/pyproject.toml': pyproject, 'sdk/python/uv.lock': lockFile({ 'grpcio-tools': '1.85.0' }), 'README.md': readme })
+  );
+  expectOneError(errors, /pins grpcio 1\.86\.0 but grpcio-tools 1\.85\.0/);
+});
+
+// ---- 工作流里的 uv 安装方式 ----
+
+const SETUP_UV_STEPS = (version) => [
+  '      - uses: astral-sh/setup-uv@v5',
+  '        with:',
+  `          version: ${version}`,
+];
+
+function withGoWorkflow(replaceFn) {
+  return { '.github/workflows/go.yml': replaceFn(TOOLCHAIN_FILES['.github/workflows/go.yml']) };
+}
+
+function replaceSetupUv(version) {
+  return (text) => {
+    const next = text.replace(/ {6}- uses: astral-sh\/setup-uv@v5\n {8}with:\n {10}version: .*\n/, SETUP_UV_STEPS(version).join('\n') + '\n');
+    assert.notEqual(next, text, 'fixture replacement must change the workflow');
+    return next;
+  };
+}
+
+test('uv workflow guard accepts a literal version equal to Taskfile.yml and a quoted one', (t) => {
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withGoWorkflow(replaceSetupUv('0.13.9')))), []);
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withGoWorkflow(replaceSetupUv('"0.13.9"')))), []);
+  const crlf = replaceSetupUv('0.13.9')(TOOLCHAIN_FILES['.github/workflows/go.yml']).replace(/\n/g, '\r\n');
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/go.yml': crlf })), []);
+});
+
+for (const [name, version, pattern] of [
+  ['a different literal version', '0.13.8', /setup-uv installs uv "0\.13\.8" but Taskfile\.yml says "0\.13\.9"/],
+  ['latest', 'latest', /installs uv "latest" but Taskfile\.yml says/],
+  ['a version range', '">=0.13"', /installs uv ">=0\.13" but Taskfile\.yml says/],
+  ['another expression', '${{ env.OTHER }}', /installs uv "\$\{\{ env\.OTHER \}\}" but Taskfile\.yml says/],
+]) {
+  test(`uv workflow guard fails when setup-uv installs ${name}`, (t) => {
+    expectOneError(checkToolchainDocs(makeToolchainRepo(t, withGoWorkflow(replaceSetupUv(version)))), pattern);
+  });
+}
+
+test('uv workflow guard fails when setup-uv has no version, two versions, or env.UV_VERSION has no reader', (t) => {
+  const noVersion = withGoWorkflow((text) => text.replace(/ {8}with:\n {10}version: \$\{\{ env\.UV_VERSION \}\}\n/, ''));
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, noVersion)), /setup-uv must set exactly one "version:" \(found 0\)/);
+
+  const two = withGoWorkflow((text) => text.replace('          version: ${{ env.UV_VERSION }}\n', '          version: ${{ env.UV_VERSION }}\n          version: 0.13.9\n'));
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, two)), /setup-uv must set exactly one "version:" \(found 2\)/);
+
+  // 注释里的 version 不算
+  const commentedOnly = withGoWorkflow((text) => text.replace('          version: ${{ env.UV_VERSION }}\n', '          # version: 0.13.9\n'));
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, commentedOnly)), /setup-uv must set exactly one "version:" \(found 0\)/);
+
+  // env.UV_VERSION 必须有从 Taskfile.yml 读值并写入 GITHUB_ENV 的步骤
+  const noReader = withGoWorkflow((text) => text.replace(/ {6}- name: Read uv version from Taskfile\.yml\n {8}run: \|\n.*\n.*\n/, ''));
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, noReader)), /version uses env\.UV_VERSION but this job has no step that reads UV_VERSION from Taskfile\.yml/);
+
+  // 下一个步骤里的 version 不属于 setup-uv
+  const nextStep = withGoWorkflow((text) =>
+    text.replace(/ {8}with:\n {10}version: \$\{\{ env\.UV_VERSION \}\}\n/, '') + '      - uses: other/action@v1\n        with:\n          version: 0.13.9\n'
+  );
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, nextStep)), /setup-uv must set exactly one "version:" \(found 0\)/);
+});
+
+test('uv workflow guard only allows pip with an exact pin and never the install script', (t) => {
+  const withRun = (line) => ({ '.github/workflows/extra.yml': ['on: pull_request', 'jobs:', '  a:', '    steps:', `      - run: ${line}`, ''].join('\n') });
+
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('python -m pip install uv==0.13.9'))), []);
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install ruff==0.17.6'))), []);
+
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv'))), /extra\.yml:5: pip installs uv "unpinned"/);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('python -m pip install --upgrade uv'))), /pip installs uv "unpinned"/);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('pipx install uv==0.13.8'))), /pip installs uv "0\.13\.8" but Taskfile\.yml says "0\.13\.9"/);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('curl -LsSf https://astral.sh/uv/install.sh | sh'))), /installs uv with the upstream install script/);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('curl -LsSf https://astral.sh/uv/0.13.9/install.sh | sh'))), /installs uv with the upstream install script/);
+
+  // 注释里的安装命令不算
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('echo ok # pip install uv'))), []);
+});
+
+test('uv workflow guard rejects every non-exact pip spelling of uv and checks every occurrence on a line', (t) => {
+  const withRun = (line) => ({ '.github/workflows/extra.yml': ['on: pull_request', 'jobs:', '  a:', '    steps:', `      - run: ${line}`, ''].join('\n') });
+
+  // `uv===x`、`uv=x`、范围等写法都不是 `==<UV_VERSION>`；以前的正则把 `=` 排除在外而整行漏检。
+  for (const [spelling, shown] of [
+    ['uv===0.13.9', '===0.13.9'],
+    ['uv=0.13.9', '=0.13.9'],
+    ['uv>=0.13.9', '>=0.13.9'],
+    ['uv~=0.13.9', '~=0.13.9'],
+    ['"uv>=0.13"', '>=0.13'],
+    ['uv == 0.13.8', '0.13.8'],
+  ]) {
+    const errors = checkToolchainDocs(makeToolchainRepo(t, withRun(`pip install ${spelling}`)));
+    expectOneError(errors, new RegExp(`pip installs uv "${shown.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" but Taskfile\\.yml says "0\\.13\\.9"`));
+  }
+
+  // 同一行里第一个 uv 合规、第二个不合规，不能只看第一个。
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv==0.13.9 uv'))), /pip installs uv "unpinned"/);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv==0.13.9 uv==0.13.8'))), /pip installs uv "0\.13\.8"/);
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv==0.13.9 ruff==0.17.6'))), []);
+
+  // `&&` 之后的 uv 是命令不是 pip 的参数；但 `&&` 之后再来一条 pip install uv 仍要检查。
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv==0.13.9 && uv --version'))), []);
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install ruff==0.17.6 && uv sync'))), []);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install ruff==0.17.6 && pip install uv'))), /pip installs uv "unpinned"/);
+});
+
+test('uv workflow guard also checks setup-uv written with quotes or different case', (t) => {
+  for (const uses of ["'astral-sh/setup-uv@v5'", '"astral-sh/setup-uv@v5"', 'Astral-SH/Setup-UV@v5']) {
+    const rewrite = (version) =>
+      withGoWorkflow((text) => text.replace('- uses: astral-sh/setup-uv@v5', `- uses: ${uses}`).replace('version: ${{ env.UV_VERSION }}', `version: ${version}`));
+    assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, rewrite('0.13.9'))), [], `accepts a correct step written as ${uses}`);
+    expectOneError(checkToolchainDocs(makeToolchainRepo(t, rewrite('0.13.8'))), /setup-uv installs uv "0.13.8" but Taskfile.yml says "0.13.9"/);
+  }
+});
+
+test('uv workflow guard requires the Taskfile.yml reader in the same job as the env.UV_VERSION setup-uv', (t) => {
+  const reader = [
+    '      - name: Read uv version from Taskfile.yml',
+    '        run: |',
+    "          v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\\r')",
+    '          echo "UV_VERSION=$v" >> "$GITHUB_ENV"',
+  ];
+  const setup = ['      - uses: astral-sh/setup-uv@v5', '        with:', '          version: ${{ env.UV_VERSION }}'];
+  const workflow = (jobA, jobB) => ({ '.github/workflows/multi.yml': ['on: pull_request', 'jobs:', '  a:', '    steps:', ...jobA, '  b:', '    steps:', ...jobB, ''].join('\n') });
+
+  // 各 job 自己读取：通过。
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, workflow([...reader, ...setup], [...reader, ...setup]))), []);
+  // 读取步骤只在 job a，job b 引用 env.UV_VERSION 却没有读取：job b 必须报错（旧实现按整文件判定会放过）。
+  const errors = checkToolchainDocs(makeToolchainRepo(t, workflow([...reader, ...setup], setup)));
+  expectOneError(errors, /multi\.yml:\d+: version uses env\.UV_VERSION but this job has no step that reads UV_VERSION/);
+  assert.match(errors[0], /multi\.yml:14:/, 'the error must point at the setup-uv step of job b');
+  // 读取步骤写在后一个 job 里也不能给前一个 job 兜底。
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, workflow(setup, [...reader, ...setup]))), /multi\.yml:\d+: version uses env\.UV_VERSION/);
+});
+
+test('toolchain guard requires every workflow to invoke the same task version as go.yml', (t) => {
+  const python = ['on: pull_request', 'env:', '  TASK: go run github.com/go-task/task/v3/cmd/task@v3.55.0', 'jobs: {}', ''].join('\n');
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/python.yml': python })), []);
+
+  const stale = python.replace('v3.55.0', 'v3.54.0');
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/python.yml': stale })), /python\.yml invokes task@v3\.54\.0 but \.github\/workflows\/go\.yml says "v3\.55\.0"/);
+
+  const commented = python.replace('  TASK:', '  # TASK:').replace('v3.55.0', 'v3.54.0') + '  TASK: go run github.com/go-task/task/v3/cmd/task@v3.55.0\n';
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/python.yml': commented })), []);
 });

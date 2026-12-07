@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+// 业务无关的回声契约，仅供 sim-echo 模拟插件与托管链路的端到端测试、SDK 示例使用。
+package duohelm.echo.v1;
+
+service EchoService {
+  // Echo 一元调用：原样返回 message，并回报插件进程 PID；delay_ms 用于模拟慢响应与超时。
+  rpc Echo(EchoRequest) returns (EchoResponse);
+  // EchoStream 双向流调用：每收到一条请求就回一条响应，客户端关闭发送端后服务端有序结束。
+  rpc EchoStream(stream EchoStreamRequest) returns (stream EchoStreamResponse);
+}
+
+message EchoRequest {
+  string message = 1;
+  // 服务端处理前等待的毫秒数。
+  int64 delay_ms = 2;
+}
+
+message EchoResponse {
+  string message = 1;
+  // 处理请求的插件进程 PID（os.getpid()）。
+  int64 pid = 2;
+}
+
+message EchoStreamRequest {
+  string message = 1;
+  // 服务端处理该条消息前等待的毫秒数。
+  int64 delay_ms = 2;
+}
+
+message EchoStreamResponse {
+  string message = 1;
+  // 处理请求的插件进程 PID（os.getpid()）。
+  int64 pid = 2;
+}
