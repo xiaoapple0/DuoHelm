@@ -7,6 +7,11 @@ vars:
   # golangci-lint 版本只在这里写一处；.github/workflows/go.yml 从本行读取，不另写一份。
   GOLANGCI_LINT_VERSION: v2.15.0
   GOLANGCI_LINT: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@{{.GOLANGCI_LINT_VERSION}}
+  # uv 版本只在这里写一处；.github/workflows/go.yml 与 python.yml 从本行读取，scripts/generate-proto.mjs 也据此校验本机 uv。
+  # ruff、pyright、pytest、grpcio 等 Python 工具与依赖的版本固定在 sdk/python/pyproject.toml 与 sdk/python/uv.lock。
+  UV_VERSION: 0.13.9
+  # Python 任务统一在 sdk/python 的 .venv 里按锁文件运行（--frozen：不改 uv.lock，锁文件过期即失败）。
+  UV_RUN: uv run --frozen --directory sdk/python
   # buf breaking 的对比基线（Git 引用，默认远端 main）；CI 在 PR 里改为 PR 的 base sha。
   BUF_BREAKING_BASE: origin/main
 
@@ -32,14 +37,14 @@ tasks:
       - go test ./...
 
   generate:
-    desc: 由 proto/ 重新生成 gen/go/ 下的 Go 代码（需要联网下载固定版本的工具，之后走模块缓存）
+    desc: 由 proto/ 重新生成 gen/go/ 与 gen/python/（统一入口 scripts/generate-proto.mjs；需要联网下载固定版本的工具，且本机 uv 必须是 UV_VERSION）
     cmds:
-      - '{{.BUF}} generate proto --template proto/buf.gen.yaml'
+      - node scripts/generate-proto.mjs --uv-version {{.UV_VERSION}} -- {{.BUF}}
 
   generate:check:
     desc: 校验入库的 gen/ 与干净目录重新生成的结果一致（要求 gen/ 相对 HEAD 无未提交改动，CI 的干净检出天然满足）
     cmds:
-      - node scripts/check-generated.mjs --dir gen -- {{.BUF}} generate proto --template proto/buf.gen.yaml
+      - node scripts/check-generated.mjs --dir gen -- node scripts/generate-proto.mjs --uv-version {{.UV_VERSION}} -- {{.BUF}}
 
   fmt:check:
     desc: gofmt -l 的输出必须为空（gofmt -l 发现问题时退出码仍为 0，所以要判断输出）
@@ -65,3 +70,19 @@ tasks:
     desc: 对比 {{.BUF_BREAKING_BASE}} 上的契约，检查 proto/ 是否引入破坏性变更
     cmds:
       - '{{.BUF}} breaking proto --against ".git#ref={{.BUF_BREAKING_BASE}},subdir=proto"'
+
+  py:lint:
+    desc: 运行 ruff check 与 ruff format --check（sdk/python，固定版本见 sdk/python/pyproject.toml）
+    cmds:
+      - '{{.UV_RUN}} ruff check .'
+      - '{{.UV_RUN}} ruff format --check .'
+
+  py:typecheck:
+    desc: 运行 pyright（sdk/python）
+    cmds:
+      - '{{.UV_RUN}} pyright'
+
+  py:test:
+    desc: 运行 pytest（sdk/python；没有收集到用例时 pytest 以退出码 5 失败，不会静默通过）
+    cmds:
+      - '{{.UV_RUN}} pytest'

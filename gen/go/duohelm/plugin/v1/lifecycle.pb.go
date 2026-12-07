@@ -4,8 +4,8 @@
 // 	protoc        (unknown)
 // source: duohelm/plugin/v1/lifecycle.proto
 
-// 插件生命周期契约（占位版本）。内核通过它与插件进程握手、探活与请求退出。
-// 当前只固定服务与方法的形状；字段在 M1 实现插件托管时再按需追加（只加字段、不改号、不复用号）。
+// 插件生命周期契约。内核通过它与插件进程握手、探活与请求退出。
+// 演进规则：只追加字段、不改号、不复用号、不删字段（buf breaking 的 FILE 规则机械强制）。
 
 package pluginv1
 
@@ -26,8 +26,13 @@ const (
 
 type HandshakeRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 内核期望的契约版本，例如 "duohelm.plugin.v1"。
+	// 主生命周期契约名，固定为 "duohelm.plugin.v1"，与 HandshakeResponse.contract_version 语义对称。
+	// 它只标识“按哪一份生命周期契约握手”，不携带 SemVer；精确版本号见 kernel_contracts。
 	ContractVersion string `protobuf:"bytes,1,opt,name=contract_version,json=contractVersion,proto3" json:"contract_version,omitempty"`
+	// 内核自身的版本号（SemVer），仅用于诊断与日志，不参与兼容性判定。
+	KernelVersion string `protobuf:"bytes,2,opt,name=kernel_version,json=kernelVersion,proto3" json:"kernel_version,omitempty"`
+	// 内核支持的全部契约及其 SemVer，例如 {"duohelm.plugin.v1": "1.0.0", "duohelm.echo.v1": "1.0.0"}。
+	KernelContracts map[string]string `protobuf:"bytes,3,rep,name=kernel_contracts,json=kernelContracts,proto3" json:"kernel_contracts,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -69,14 +74,35 @@ func (x *HandshakeRequest) GetContractVersion() string {
 	return ""
 }
 
+func (x *HandshakeRequest) GetKernelVersion() string {
+	if x != nil {
+		return x.KernelVersion
+	}
+	return ""
+}
+
+func (x *HandshakeRequest) GetKernelContracts() map[string]string {
+	if x != nil {
+		return x.KernelContracts
+	}
+	return nil
+}
+
 type HandshakeResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 插件实际实现的契约版本。
+	// 主生命周期契约名，固定为 "duohelm.plugin.v1"，与 HandshakeRequest.contract_version 语义对称。
+	// 它不携带 SemVer；插件实现的各契约的精确版本号见 contract_versions。
 	ContractVersion string `protobuf:"bytes,1,opt,name=contract_version,json=contractVersion,proto3" json:"contract_version,omitempty"`
 	// 插件声明的能力标识。
-	Capabilities  []string `protobuf:"bytes,2,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Capabilities []string `protobuf:"bytes,2,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
+	// 插件清单中声明的插件 ID（反向域名格式），内核据此核对是否启动了正确的插件。
+	PluginId string `protobuf:"bytes,3,opt,name=plugin_id,json=pluginId,proto3" json:"plugin_id,omitempty"`
+	// 插件的版本号（SemVer），内核据此与清单 version 核对。
+	PluginVersion string `protobuf:"bytes,4,opt,name=plugin_version,json=pluginVersion,proto3" json:"plugin_version,omitempty"`
+	// 插件实际实现的全部契约及其 SemVer，例如 {"duohelm.plugin.v1": "1.0.0", "duohelm.echo.v1": "1.0.0"}。
+	ContractVersions map[string]string `protobuf:"bytes,5,rep,name=contract_versions,json=contractVersions,proto3" json:"contract_versions,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *HandshakeResponse) Reset() {
@@ -123,6 +149,27 @@ func (x *HandshakeResponse) GetCapabilities() []string {
 	return nil
 }
 
+func (x *HandshakeResponse) GetPluginId() string {
+	if x != nil {
+		return x.PluginId
+	}
+	return ""
+}
+
+func (x *HandshakeResponse) GetPluginVersion() string {
+	if x != nil {
+		return x.PluginVersion
+	}
+	return ""
+}
+
+func (x *HandshakeResponse) GetContractVersions() map[string]string {
+	if x != nil {
+		return x.ContractVersions
+	}
+	return nil
+}
+
 type HealthRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -162,7 +209,9 @@ func (*HealthRequest) Descriptor() ([]byte, []int) {
 type HealthResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// 插件是否已就绪、可以接收请求。
-	Ready         bool `protobuf:"varint,1,opt,name=ready,proto3" json:"ready,omitempty"`
+	Ready bool `protobuf:"varint,1,opt,name=ready,proto3" json:"ready,omitempty"`
+	// 人类可读的状态说明（例如未就绪的原因），仅用于诊断与日志。
+	StatusMessage string `protobuf:"bytes,2,opt,name=status_message,json=statusMessage,proto3" json:"status_message,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -204,8 +253,17 @@ func (x *HealthResponse) GetReady() bool {
 	return false
 }
 
+func (x *HealthResponse) GetStatusMessage() string {
+	if x != nil {
+		return x.StatusMessage
+	}
+	return ""
+}
+
 type ShutdownRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 内核给插件完成有序退出的宽限期（毫秒）；超时后内核会强制终止进程树。0 表示由插件自行决定。
+	GracePeriodMs int64 `protobuf:"varint,1,opt,name=grace_period_ms,json=gracePeriodMs,proto3" json:"grace_period_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -238,6 +296,13 @@ func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ShutdownRequest.ProtoReflect.Descriptor instead.
 func (*ShutdownRequest) Descriptor() ([]byte, []int) {
 	return file_duohelm_plugin_v1_lifecycle_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ShutdownRequest) GetGracePeriodMs() int64 {
+	if x != nil {
+		return x.GracePeriodMs
+	}
+	return 0
 }
 
 type ShutdownResponse struct {
@@ -280,16 +345,29 @@ var File_duohelm_plugin_v1_lifecycle_proto protoreflect.FileDescriptor
 
 const file_duohelm_plugin_v1_lifecycle_proto_rawDesc = "" +
 	"\n" +
-	"!duohelm/plugin/v1/lifecycle.proto\x12\x11duohelm.plugin.v1\"=\n" +
+	"!duohelm/plugin/v1/lifecycle.proto\x12\x11duohelm.plugin.v1\"\x8d\x02\n" +
 	"\x10HandshakeRequest\x12)\n" +
-	"\x10contract_version\x18\x01 \x01(\tR\x0fcontractVersion\"b\n" +
+	"\x10contract_version\x18\x01 \x01(\tR\x0fcontractVersion\x12%\n" +
+	"\x0ekernel_version\x18\x02 \x01(\tR\rkernelVersion\x12c\n" +
+	"\x10kernel_contracts\x18\x03 \x03(\v28.duohelm.plugin.v1.HandshakeRequest.KernelContractsEntryR\x0fkernelContracts\x1aB\n" +
+	"\x14KernelContractsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd4\x02\n" +
 	"\x11HandshakeResponse\x12)\n" +
 	"\x10contract_version\x18\x01 \x01(\tR\x0fcontractVersion\x12\"\n" +
-	"\fcapabilities\x18\x02 \x03(\tR\fcapabilities\"\x0f\n" +
-	"\rHealthRequest\"&\n" +
+	"\fcapabilities\x18\x02 \x03(\tR\fcapabilities\x12\x1b\n" +
+	"\tplugin_id\x18\x03 \x01(\tR\bpluginId\x12%\n" +
+	"\x0eplugin_version\x18\x04 \x01(\tR\rpluginVersion\x12g\n" +
+	"\x11contract_versions\x18\x05 \x03(\v2:.duohelm.plugin.v1.HandshakeResponse.ContractVersionsEntryR\x10contractVersions\x1aC\n" +
+	"\x15ContractVersionsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x0f\n" +
+	"\rHealthRequest\"M\n" +
 	"\x0eHealthResponse\x12\x14\n" +
-	"\x05ready\x18\x01 \x01(\bR\x05ready\"\x11\n" +
-	"\x0fShutdownRequest\"\x12\n" +
+	"\x05ready\x18\x01 \x01(\bR\x05ready\x12%\n" +
+	"\x0estatus_message\x18\x02 \x01(\tR\rstatusMessage\"9\n" +
+	"\x0fShutdownRequest\x12&\n" +
+	"\x0fgrace_period_ms\x18\x01 \x01(\x03R\rgracePeriodMs\"\x12\n" +
 	"\x10ShutdownResponse2\x8d\x02\n" +
 	"\x0fPluginLifecycle\x12V\n" +
 	"\tHandshake\x12#.duohelm.plugin.v1.HandshakeRequest\x1a$.duohelm.plugin.v1.HandshakeResponse\x12M\n" +
@@ -309,7 +387,7 @@ func file_duohelm_plugin_v1_lifecycle_proto_rawDescGZIP() []byte {
 	return file_duohelm_plugin_v1_lifecycle_proto_rawDescData
 }
 
-var file_duohelm_plugin_v1_lifecycle_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_duohelm_plugin_v1_lifecycle_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_duohelm_plugin_v1_lifecycle_proto_goTypes = []any{
 	(*HandshakeRequest)(nil),  // 0: duohelm.plugin.v1.HandshakeRequest
 	(*HandshakeResponse)(nil), // 1: duohelm.plugin.v1.HandshakeResponse
@@ -317,19 +395,23 @@ var file_duohelm_plugin_v1_lifecycle_proto_goTypes = []any{
 	(*HealthResponse)(nil),    // 3: duohelm.plugin.v1.HealthResponse
 	(*ShutdownRequest)(nil),   // 4: duohelm.plugin.v1.ShutdownRequest
 	(*ShutdownResponse)(nil),  // 5: duohelm.plugin.v1.ShutdownResponse
+	nil,                       // 6: duohelm.plugin.v1.HandshakeRequest.KernelContractsEntry
+	nil,                       // 7: duohelm.plugin.v1.HandshakeResponse.ContractVersionsEntry
 }
 var file_duohelm_plugin_v1_lifecycle_proto_depIdxs = []int32{
-	0, // 0: duohelm.plugin.v1.PluginLifecycle.Handshake:input_type -> duohelm.plugin.v1.HandshakeRequest
-	2, // 1: duohelm.plugin.v1.PluginLifecycle.Health:input_type -> duohelm.plugin.v1.HealthRequest
-	4, // 2: duohelm.plugin.v1.PluginLifecycle.Shutdown:input_type -> duohelm.plugin.v1.ShutdownRequest
-	1, // 3: duohelm.plugin.v1.PluginLifecycle.Handshake:output_type -> duohelm.plugin.v1.HandshakeResponse
-	3, // 4: duohelm.plugin.v1.PluginLifecycle.Health:output_type -> duohelm.plugin.v1.HealthResponse
-	5, // 5: duohelm.plugin.v1.PluginLifecycle.Shutdown:output_type -> duohelm.plugin.v1.ShutdownResponse
-	3, // [3:6] is the sub-list for method output_type
-	0, // [0:3] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	6, // 0: duohelm.plugin.v1.HandshakeRequest.kernel_contracts:type_name -> duohelm.plugin.v1.HandshakeRequest.KernelContractsEntry
+	7, // 1: duohelm.plugin.v1.HandshakeResponse.contract_versions:type_name -> duohelm.plugin.v1.HandshakeResponse.ContractVersionsEntry
+	0, // 2: duohelm.plugin.v1.PluginLifecycle.Handshake:input_type -> duohelm.plugin.v1.HandshakeRequest
+	2, // 3: duohelm.plugin.v1.PluginLifecycle.Health:input_type -> duohelm.plugin.v1.HealthRequest
+	4, // 4: duohelm.plugin.v1.PluginLifecycle.Shutdown:input_type -> duohelm.plugin.v1.ShutdownRequest
+	1, // 5: duohelm.plugin.v1.PluginLifecycle.Handshake:output_type -> duohelm.plugin.v1.HandshakeResponse
+	3, // 6: duohelm.plugin.v1.PluginLifecycle.Health:output_type -> duohelm.plugin.v1.HealthResponse
+	5, // 7: duohelm.plugin.v1.PluginLifecycle.Shutdown:output_type -> duohelm.plugin.v1.ShutdownResponse
+	5, // [5:8] is the sub-list for method output_type
+	2, // [2:5] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_duohelm_plugin_v1_lifecycle_proto_init() }
@@ -343,7 +425,7 @@ func file_duohelm_plugin_v1_lifecycle_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_duohelm_plugin_v1_lifecycle_proto_rawDesc), len(file_duohelm_plugin_v1_lifecycle_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   6,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

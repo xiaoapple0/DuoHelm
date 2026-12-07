@@ -622,7 +622,15 @@ export function checkWorkflowMainConcurrency(rootDir) {
 /** 出现其中任何一个文件，就说明仓库已有 Go 工具链，README 的工具链版本表随之生效。 */
 const TOOLCHAIN_TRIGGER_FILES = ['go.mod', 'Taskfile.yml', 'proto/buf.gen.yaml'];
 
-/** 工具链版本的真源：re 必须带 g 标志，只取第一个捕获组，同一文件里出现多个不同取值时报错。 */
+const PYTHON_PROJECT_FILE = 'sdk/python/pyproject.toml';
+const PYTHON_LOCK_FILE = 'sdk/python/uv.lock';
+/** 在 sdk/python/pyproject.toml 里以 `name==X.Y.Z` 精确固定、并要求 uv.lock 解析到同一版本的 Python 包。 */
+const PYTHON_PINNED_PACKAGES = ['ruff', 'pyright', 'pytest', 'grpcio', 'grpcio-tools', 'protobuf'];
+
+/**
+ * 工具链版本的真源：re 必须带 g 标志，只取第一个捕获组，同一文件里出现多个不同取值时报错。
+ * yaml / toml 标志决定读取前剥掉哪种注释（被注释掉的版本不算数）；format 把捕获值转成 README 表里的写法。
+ */
 const TOOLCHAIN_SOURCES = [
   { tool: 'Go', file: 'go.mod', yaml: false, re: /^go[ \t]+(\d+\.\d+(?:\.\d+)?)[ \t]*$/gm },
   { tool: 'Buf CLI', file: 'Taskfile.yml', yaml: true, re: /^[ \t]+BUF_VERSION:[ \t]*(v\d+\.\d+\.\d+)[ \t]*$/gm },
@@ -638,6 +646,21 @@ const TOOLCHAIN_SOURCES = [
     yaml: true,
     re: /^[ \t]+TASK:[ \t]*go run github\.com\/go-task\/task\/v3\/cmd\/task@(v\d+\.\d+\.\d+)[ \t]*$/gm,
   },
+  { tool: 'uv', file: 'Taskfile.yml', yaml: true, re: /^[ \t]+UV_VERSION:[ \t]*(\d+\.\d+\.\d+)[ \t]*$/gm },
+  {
+    tool: 'Python',
+    file: PYTHON_PROJECT_FILE,
+    toml: true,
+    re: /^requires-python[ \t]*=[ \t]*">=(\d+\.\d+)"[ \t]*$/gm,
+    format: (v) => `≥ ${v}`,
+  },
+  ...PYTHON_PINNED_PACKAGES.map((name) => ({
+    tool: name,
+    file: PYTHON_PROJECT_FILE,
+    toml: true,
+    // 只认 "name==X.Y.Z"（可带 [extras]）的精确固定；范围写法（>=、~=）读不到就按 unknown 报错。
+    re: new RegExp(`"${name}(?:\\[[\\w,-]+\\])?==(\\d+(?:\\.\\d+)*)"`, 'g'),
+  })),
   { tool: 'protoc-gen-go', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-go@(v\d+\.\d+\.\d+)(?![\w.-])/g },
   { tool: 'protoc-gen-go-grpc', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-go-grpc@(v\d+\.\d+\.\d+)(?![\w.-])/g },
 ];
@@ -645,14 +668,29 @@ const TOOLCHAIN_SOURCES = [
 /** 行文里会复述版本号的文档：除 README 的版本表外，这些文档里的 task 调用命令与 Node 要求也要与真源一致。 */
 const TOOLCHAIN_PROSE_DOCS = ['README.md', 'AGENTS.md', 'docs/code-standards.md'];
 
-function readNormalized(abs, isYaml) {
+/** 去掉 TOML 行内注释：只认字符串之外的 #（基本字符串与字面量字符串），不处理多行字符串。 */
+function stripTomlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (quote === '"' && c === '\\') i++;
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+/** kind：'yaml' 与 'toml' 先剥掉各自的注释，其他值（'plain'）原样返回；CR 一律去掉。 */
+function readNormalized(abs, kind) {
   const text = readUtf8(abs).replace(/\r/g, '');
-  return isYaml
-    ? text
-        .split('\n')
-        .map(stripYamlComment)
-        .join('\n')
-    : text;
+  if (kind === 'yaml') return text.split('\n').map(stripYamlComment).join('\n');
+  if (kind === 'toml') return text.split('\n').map(stripTomlComment).join('\n');
+  return text;
 }
 
 function isFile(abs) {
@@ -673,7 +711,7 @@ function readNodeMajor(rootDir) {
   const majors = new Set();
   for (const entry of fs.readdirSync(wfDir, { withFileTypes: true })) {
     if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) continue;
-    const text = readNormalized(path.join(wfDir, entry.name), true);
+    const text = readNormalized(path.join(wfDir, entry.name), 'yaml');
     for (const m of text.matchAll(/^[ \t]+node-version:[ \t]*(.*?)[ \t]*$/gm)) {
       const v = m[1].replace(/^(['"])(.*)\1$/, '$2');
       const major = /^(\d+)(?:\.x)?$/.exec(v);
@@ -701,24 +739,147 @@ function readToolchainTableRows(readmeText) {
   return rows;
 }
 
+/** 读取 uv.lock 里 `[[package]]` 的 name → version；同名包出现多个不同版本记为 null（冲突）。 */
+function readLockedPackages(lockText) {
+  const locked = new Map();
+  for (const m of lockText.replace(/\r/g, '').matchAll(/^\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"/gm)) {
+    locked.set(m[1], locked.has(m[1]) && locked.get(m[1]) !== m[2] ? null : m[2]);
+  }
+  return locked;
+}
+
+/**
+ * sdk/python/uv.lock 必须把每个固定的 Python 包解析到 pyproject.toml 里 `==` 固定的同一版本
+ * （锁文件被手改或忘记重新 lock 时 `uv run --frozen` 不会报错，只有这里能抓到）；
+ * grpcio-tools 生成的代码要求运行期 grpcio 不低于它，所以两者必须是同一版本。
+ */
+function checkPythonLock(rootDir, expected) {
+  const errors = [];
+  const lockAbs = path.join(rootDir, PYTHON_LOCK_FILE);
+  if (!isFile(lockAbs)) return [`${PYTHON_LOCK_FILE} is missing, so the pinned Python versions cannot be checked against the lock`];
+  const locked = readLockedPackages(readUtf8(lockAbs));
+  for (const name of PYTHON_PINNED_PACKAGES) {
+    const want = expected.find((e) => e.tool === name);
+    if (!want) continue; // 读不到 pyproject 固定版本的错误已在上面报告
+    const got = locked.get(name);
+    if (got === undefined) errors.push(`${PYTHON_LOCK_FILE} has no locked ${name} (${PYTHON_PROJECT_FILE} pins ${want.version})`);
+    else if (got === null) errors.push(`${PYTHON_LOCK_FILE} locks ${name} to several different versions`);
+    else if (got !== want.version) {
+      errors.push(`${PYTHON_LOCK_FILE} locks ${name} to ${got} but ${PYTHON_PROJECT_FILE} pins ${want.version}`);
+    }
+  }
+  const grpcio = expected.find((e) => e.tool === 'grpcio');
+  const grpcioTools = expected.find((e) => e.tool === 'grpcio-tools');
+  if (grpcio && grpcioTools && grpcio.version !== grpcioTools.version) {
+    errors.push(
+      `${PYTHON_PROJECT_FILE} pins grpcio ${grpcio.version} but grpcio-tools ${grpcioTools.version}; ` +
+        `generated code requires the grpcio runtime to be at least the grpcio-tools version, so keep them equal`
+    );
+  }
+  return errors;
+}
+
+/**
+ * 工作流里安装 uv 只能经 astral-sh/setup-uv，且 `version:` 必须是 Taskfile.yml 的 UV_VERSION：
+ * 字面量等于它，或 `${{ env.UV_VERSION }}` 并且同一工作流里有从 Taskfile.yml 读出该值并写入 GITHUB_ENV 的步骤。
+ * 缺少 `version:`（action 默认取最新版）、取值不同、或用 pip / 安装脚本装 uv 都是错误。
+ */
+function checkUvWorkflows(rootDir, uvVersion) {
+  const errors = [];
+  const wfDir = path.join(rootDir, '.github', 'workflows');
+  if (!fs.existsSync(wfDir) || !fs.statSync(wfDir).isDirectory()) return errors;
+  for (const entry of fs.readdirSync(wfDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) continue;
+    const rel = `.github/workflows/${entry.name}`;
+    const text = readNormalized(path.join(wfDir, entry.name), 'yaml');
+    const lines = text.split('\n');
+    const readsTaskfile =
+      /sed\b[^\n]*UV_VERSION[^\n]*Taskfile\.yml/.test(text) && /UV_VERSION=[^\n]*>>[ \t]*"?\$GITHUB_ENV/.test(text);
+
+    // 其他安装途径：安装脚本一律不允许；pip / pipx 只允许精确固定到 Taskfile.yml 的版本（探针工作流就是这样装的）。
+    lines.forEach((line, i) => {
+      const where = `${rel}:${i + 1}`;
+      if (/astral\.sh\/uv\/(?:[^\s/]+\/)*install\.(?:sh|ps1)/.test(line)) {
+        errors.push(`${where}: installs uv with the upstream install script; use astral-sh/setup-uv or pip with uv==${uvVersion}`);
+      }
+      const pip = /\b(?:pip3?|pipx)\b[^\n]*\binstall\b[^\n]*?(?<![\w.-])uv(?:==([\w.]+))?(?![\w.=-])/.exec(line);
+      if (pip && pip[1] !== uvVersion) {
+        errors.push(`${where}: pip installs uv "${pip[1] ?? 'unpinned'}" but Taskfile.yml says "${uvVersion}"`);
+      }
+    });
+
+    lines.forEach((line, i) => {
+      const m = /^([ \t]*)(?:-[ \t]+)?uses:[ \t]*astral-sh\/setup-uv@\S+[ \t]*$/.exec(line);
+      if (!m) return;
+      const keyIndent = line.length - line.replace(/^[ \t]*(?:-[ \t]+)?/, '').length;
+      const versions = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j];
+        if (next.trim() === '') continue;
+        const indent = next.length - next.trimStart().length;
+        if (indent < keyIndent) break; // 下一个步骤（"- " 的缩进比步骤内的键浅）
+        const v = /^[ \t]*version:[ \t]*(.*?)[ \t]*$/.exec(next);
+        if (v && indent > keyIndent) versions.push(unquoteYaml(v[1]));
+      }
+      const where = `${rel}:${i + 1}`;
+      if (versions.length !== 1) {
+        errors.push(`${where}: astral-sh/setup-uv must set exactly one "version:" (found ${versions.length}); expected ${uvVersion} from Taskfile.yml`);
+      } else if (/^\$\{\{[ \t]*env\.UV_VERSION[ \t]*\}\}$/.test(versions[0])) {
+        if (!readsTaskfile) {
+          errors.push(`${where}: version uses env.UV_VERSION but the workflow has no step that reads UV_VERSION from Taskfile.yml into $GITHUB_ENV`);
+        }
+      } else if (versions[0] !== uvVersion) {
+        errors.push(`${where}: astral-sh/setup-uv installs uv "${versions[0]}" but Taskfile.yml says "${uvVersion}"`);
+      }
+    });
+  }
+  return errors;
+}
+
+/**
+ * 其他工作流（python.yml 等）里复述的 `TASK: go run ...task@版本` 必须与 go.yml 里读到的 go-task 版本一致；
+ * 否则 go.yml 升级后，这些工作流会悄悄停在旧版本，而守卫只核对了 go.yml。
+ */
+function checkWorkflowTaskPins(rootDir, taskVersion) {
+  const errors = [];
+  const wfDir = path.join(rootDir, '.github', 'workflows');
+  if (!fs.existsSync(wfDir) || !fs.statSync(wfDir).isDirectory()) return errors;
+  for (const entry of fs.readdirSync(wfDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) continue;
+    const text = readNormalized(path.join(wfDir, entry.name), 'yaml');
+    for (const m of text.matchAll(/go-task\/task\/v3\/cmd\/task@(\S+)/g)) {
+      if (m[1] !== taskVersion) {
+        errors.push(`.github/workflows/${entry.name} invokes task@${m[1]} but .github/workflows/go.yml says "${taskVersion}"`);
+      }
+    }
+  }
+  return errors;
+}
+
 export function checkToolchainDocs(rootDir) {
   if (!TOOLCHAIN_TRIGGER_FILES.some((rel) => fs.existsSync(path.join(rootDir, rel)))) return [];
 
   const errors = [];
   const expected = [];
-  for (const { tool, file, yaml, re } of TOOLCHAIN_SOURCES) {
+  for (const { tool, file, yaml, toml, re, format } of TOOLCHAIN_SOURCES) {
     const abs = path.join(rootDir, file);
     if (!isFile(abs)) {
       errors.push(`toolchain version source ${file} (for ${tool}) is missing`);
       continue;
     }
-    const got = readSingleVersion(readNormalized(abs, yaml), re);
+    const got = readSingleVersion(readNormalized(abs, yaml ? 'yaml' : toml ? 'toml' : 'plain'), re);
     if (got.error) errors.push(`cannot read the ${tool} version from ${file}: ${got.error}`);
-    else expected.push({ tool, file, version: got.value });
+    else expected.push({ tool, file, version: format ? format(got.value) : got.value });
   }
   const node = readNodeMajor(rootDir);
   if (node.error) errors.push(`cannot read the Node.js version from workflows: ${node.error}`);
   else expected.push({ tool: 'Node.js', file: '.github/workflows/*.yml', version: node.value });
+
+  errors.push(...checkPythonLock(rootDir, expected));
+  const uv = expected.find((e) => e.tool === 'uv');
+  if (uv) errors.push(...checkUvWorkflows(rootDir, uv.version));
+  const taskPin = expected.find((e) => e.tool === 'go-task');
+  if (taskPin) errors.push(...checkWorkflowTaskPins(rootDir, taskPin.version));
 
   const readme = path.join(rootDir, 'README.md');
   if (!isFile(readme)) {

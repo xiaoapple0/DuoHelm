@@ -1,0 +1,6 @@
+# Python：uv 虚拟环境、字节码与工具缓存（gen/python 下的 __pycache__ 也在此列，不能让它污染 generate:check）
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/

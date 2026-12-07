@@ -1,0 +1,80 @@
+"""冒烟测试：生成契约经 duohelm-proto 装进 .venv 后可被导入，并完成序列化 / 反序列化往返。"""
+
+import json
+import os
+import sys
+from importlib import metadata
+from pathlib import Path
+
+from duohelm.echo.v1 import echo_pb2
+from duohelm.plugin.v1 import lifecycle_pb2
+
+import duohelm_sdk
+
+
+def test_generated_contracts_come_from_the_installed_duohelm_proto() -> None:
+    # 经 [tool.uv.sources] 装进 .venv 的 duohelm-proto 提供生成代码，而不是靠 pytest 的 rootdir / sys.path 凑出来。
+    assert sys.prefix != sys.base_prefix, "测试必须在 uv 管理的 .venv 里运行"
+    direct_url = json.loads(metadata.distribution("duohelm-proto").read_text("direct_url.json") or "{}")
+    assert direct_url["url"].endswith("/gen/python")
+    assert direct_url["dir_info"]["editable"] is True
+
+    gen_python = Path(lifecycle_pb2.__file__).resolve().parents[3]
+    assert (gen_python.parent.name, gen_python.name) == ("gen", "python")
+    assert Path(echo_pb2.__file__).resolve().is_relative_to(gen_python)
+
+
+def test_sdk_package_is_isolated_from_generated_namespace() -> None:
+    # SDK 的顶层包固定为 duohelm_sdk，不占用 duohelm 顶层包名（生成物使用 duohelm.*）。
+    assert duohelm_sdk.__name__ == "duohelm_sdk"
+    assert lifecycle_pb2.DESCRIPTOR.package == "duohelm.plugin.v1"
+    assert echo_pb2.DESCRIPTOR.package == "duohelm.echo.v1"
+
+
+def test_handshake_messages_round_trip_with_appended_fields() -> None:
+    request = lifecycle_pb2.HandshakeRequest(
+        contract_version="duohelm.plugin.v1",
+        kernel_version="0.1.0",
+        kernel_contracts={"duohelm.plugin.v1": "1.0.0", "duohelm.echo.v1": "1.0.0"},
+    )
+    decoded_request = lifecycle_pb2.HandshakeRequest.FromString(request.SerializeToString())
+    assert decoded_request == request
+    assert decoded_request.kernel_contracts["duohelm.echo.v1"] == "1.0.0"
+
+    response = lifecycle_pb2.HandshakeResponse(
+        contract_version="duohelm.plugin.v1",
+        capabilities=["echo"],
+        plugin_id="cn.duohelm.sim.echo",
+        plugin_version="0.1.0",
+        contract_versions={"duohelm.plugin.v1": "1.0.0"},
+    )
+    decoded_response = lifecycle_pb2.HandshakeResponse.FromString(response.SerializeToString())
+    assert decoded_response == response
+    assert decoded_response.plugin_id == "cn.duohelm.sim.echo"
+
+    health = lifecycle_pb2.HealthResponse(ready=True, status_message="ok")
+    assert lifecycle_pb2.HealthResponse.FromString(health.SerializeToString()) == health
+    shutdown = lifecycle_pb2.ShutdownRequest(grace_period_ms=5000)
+    assert lifecycle_pb2.ShutdownRequest.FromString(shutdown.SerializeToString()).grace_period_ms == 5000
+
+
+def test_echo_messages_round_trip() -> None:
+    request = echo_pb2.EchoRequest(message="你好", delay_ms=10)
+    assert echo_pb2.EchoRequest.FromString(request.SerializeToString()) == request
+
+    response = echo_pb2.EchoResponse(message="你好", pid=1234)
+    assert echo_pb2.EchoResponse.FromString(response.SerializeToString()) == response
+
+    stream_request = echo_pb2.EchoStreamRequest(message="s", delay_ms=0)
+    assert echo_pb2.EchoStreamRequest.FromString(stream_request.SerializeToString()) == stream_request
+    stream_response = echo_pb2.EchoStreamResponse(message="s", pid=1)
+    assert echo_pb2.EchoStreamResponse.FromString(stream_response.SerializeToString()) == stream_response
+
+
+def test_sandbox_redirects_home_and_clears_project_env(sandbox: Path) -> None:
+    # conftest.py 的 autouse 沙箱：HOME 等指向测试私有目录，DUOHELM_* / GIT_* / 代理变量被清理。
+    assert Path(os.environ["HOME"]) == sandbox
+    assert Path(os.environ["USERPROFILE"]) == sandbox
+    assert Path.home() == sandbox
+    assert not [name for name in os.environ if name.startswith(("DUOHELM_", "GIT_"))]
+    assert "HTTP_PROXY" not in os.environ

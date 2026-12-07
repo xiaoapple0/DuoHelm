@@ -4,8 +4,8 @@
 // - protoc             (unknown)
 // source: duohelm/plugin/v1/lifecycle.proto
 
-// 插件生命周期契约（占位版本）。内核通过它与插件进程握手、探活与请求退出。
-// 当前只固定服务与方法的形状；字段在 M1 实现插件托管时再按需追加（只加字段、不改号、不复用号）。
+// 插件生命周期契约。内核通过它与插件进程握手、探活与请求退出。
+// 演进规则：只追加字段、不改号、不复用号、不删字段（buf breaking 的 FILE 规则机械强制）。
 
 package pluginv1
 
@@ -31,7 +31,7 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type PluginLifecycleClient interface {
-	// Handshake 交换契约版本并让插件声明自己的能力。
+	// Handshake 交换契约版本并让插件声明自己的身份、能力与实现的契约。
 	Handshake(ctx context.Context, in *HandshakeRequest, opts ...grpc.CallOption) (*HandshakeResponse, error)
 	// Health 探活。
 	Health(ctx context.Context, in *HealthRequest, opts ...grpc.CallOption) (*HealthResponse, error)
@@ -81,7 +81,7 @@ func (c *pluginLifecycleClient) Shutdown(ctx context.Context, in *ShutdownReques
 // All implementations must embed UnimplementedPluginLifecycleServer
 // for forward compatibility.
 type PluginLifecycleServer interface {
-	// Handshake 交换契约版本并让插件声明自己的能力。
+	// Handshake 交换契约版本并让插件声明自己的身份、能力与实现的契约。
 	Handshake(context.Context, *HandshakeRequest) (*HandshakeResponse, error)
 	// Health 探活。
 	Health(context.Context, *HealthRequest) (*HealthResponse, error)

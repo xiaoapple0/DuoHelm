@@ -1,0 +1,14 @@
+# 由 scripts/generate-proto.mjs 生成，请勿手工修改；重新生成：task generate
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "duohelm-proto"
+version = "0.1.0"
+description = "DuoHelm Protobuf 契约的 Python 生成代码（纯生成产物）"
+requires-python = ">=3.11"
+dependencies = ["grpcio>=1.86.0", "protobuf>=7.36.2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["duohelm"]

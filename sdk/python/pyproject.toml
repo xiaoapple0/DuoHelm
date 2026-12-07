@@ -1,3 +1,47 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
 [project]
 name = "duohelm-sdk"
 version = "0.0.0"
+description = "DuoHelm Python 插件 SDK（M1.3 仅含冒烟骨架，完整实现在 M1.8）"
+requires-python = ">=3.11"
+# 运行期依赖在此精确固定；gen/python/pyproject.toml 的下限由 scripts/generate-proto.mjs 从这里读取。
+dependencies = [
+  "duohelm-proto",
+  "grpcio==1.86.0",
+  "protobuf==7.36.2",
+]
+
+[dependency-groups]
+dev = [
+  "grpcio-tools==1.86.0",
+  "pyright[nodejs]==1.1.414",
+  "pytest==9.2.0",
+  "ruff==0.17.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["duohelm_sdk"]
+
+# duohelm-proto 是 gen/python 的纯生成包：经本地路径依赖装进本目录的 .venv（editable，
+# 重新生成后 .venv 立即可见），运行期、pyright 与 pytest 统一走 `from duohelm.plugin.v1 import ...`。
+[tool.uv.sources]
+duohelm-proto = { path = "../../gen/python", editable = true }
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pyright]
+include = ["duohelm_sdk", "tests"]
+pythonVersion = "3.11"
+typeCheckingMode = "strict"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"

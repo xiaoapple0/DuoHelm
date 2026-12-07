@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 env:
-  # Taskfile.yml 里的 buf 版本与 golangci-lint 版本是单一来源；task 本身固定在这里，经 go run 调用。
+  # Taskfile.yml 里的 buf、golangci-lint 与 uv 版本是单一来源；task 本身固定在这里，经 go run 调用。
   TASK: go run github.com/go-task/task/v3/cmd/task@v3.55.0
 
 # 第三方 action 固定到完整 commit SHA（注释为对应 tag），升级时同时更新两者。
@@ -95,6 +95,22 @@ jobs:
         with:
           node-version: 22
 
+      # 统一生成（scripts/generate-proto.mjs）要用固定版本的 uv 运行 grpc_tools.protoc；版本与 python.yml 同源，读自 Taskfile.yml。
+      - name: Read uv version from Taskfile.yml
+        run: |
+          v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 UV_VERSION" >&2; exit 1; }
+          echo "UV_VERSION=$v" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      # 按 uv.lock 准备 sdk/python 的 .venv（含 gen/python 的 editable 安装与 grpcio-tools），generate:check 才能同时验证 Go 与 Python 生成物。
+      - name: Prepare sdk/python dependencies
+        run: uv sync --frozen --directory sdk/python
+
       - name: Read golangci-lint version from Taskfile.yml
         run: |
           v=$(sed -n 's/^  GOLANGCI_LINT_VERSION: *//p' Taskfile.yml | tr -d '\r')
@@ -108,7 +124,7 @@ jobs:
       - name: buf lint
         run: $TASK buf:lint
 
-      # 在干净目录重新生成，gen/ 必须与入库内容逐字节一致；只在 Linux 运行（Issue #7 M0.2）
+      # 在干净目录重新生成（gen/go 与 gen/python），gen/ 必须与入库内容逐字节一致；只在 Linux 运行（Issue #7 M0.2）
       - name: Generated code is up to date
         run: $TASK generate:check
 

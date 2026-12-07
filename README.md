@@ -7,12 +7,12 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：只有 monorep
 - **Go 根模块** `github.com/xiaoapple0/duohelm`（版本见下文工具链表）：
   - `kernel/cmd/duohelm`：内核、CLI、TUI 共用二进制的最小入口，目前只支持 `--version`；`kernel/cli`、`kernel/tui` 是占位包；`kernel/internal` 尚无内容。
   - `gateway/cmd/duohelm-gateway`：独立网关宿主的最小入口，目前只支持 `--version`。
-  - `proto/` 与 `gen/go/`：用 `buf` 管理的第一份占位契约（`duohelm.plugin.v1` 的 `PluginLifecycle`），生成的 Go 代码入库，CI 校验它与重新生成的结果一致。
+  - `proto/`、`gen/go/` 与 `gen/python/`：用 `buf` 管理的契约（`duohelm.plugin.v1` 的 `PluginLifecycle`、业务无关的 `duohelm.echo.v1` 的 `EchoService`），由 `scripts/generate-proto.mjs` 统一生成 Go 与 Python 代码并入库（`gen/` 是纯生成目录，禁止手工修改），CI 校验它与重新生成的结果一致。
   - `internal/testsandbox`：零污染测试沙箱，把用户目录与临时目录重定向到测试私有目录，清理代理、Git 与 `DUOHELM_` 环境变量，并检查测试启动的后台任务与子进程在测试结束前退出。
   - `internal/netguard`：受控拨号入口，项目自己的网络客户端经它拨号时只能连接本机回环，非回环目标在拨号前即被拒绝（不是整个进程的断网）。
   - `kernel/archtest`：用测试锁定包依赖方向（`kernel/cli`、`kernel/tui`、`gateway` 不得依赖 `kernel/internal`，根 `internal` 不得依赖 `kernel`、`gateway`，生产代码不得依赖 `probes/`）以及 `probes/` 约定。
   - `probes/`：技术可行性探针目录，每个探针是独立 Go 模块，约定见 [probes/README.md](probes/README.md)；目前有探针 P1（[probes/p1-local-ipc](probes/p1-local-ipc/README.md)，本地通信）与探针 P2（[probes/p2-process-tree](probes/p2-process-tree/README.md)，进程树清理）。
-  - `sdk/python/`：只有一个只含包名与版本的 `pyproject.toml` 占位，Python 工具链尚未接入。
+  - `sdk/python/`：Python 工具链（`uv` / `ruff` / `pyright` / `pytest`，三平台 CI）与 `duohelm_sdk` 最小冒烟骨架，经本地路径依赖把 `gen/python`（包名 `duohelm-proto`）装进自己的 `.venv`；完整 SDK 属 M1.8。
 - **Agent 协作基础设施**（只需 Node.js 与 Git）：
   - Agent 入口与规范：`CLAUDE.md` → `AGENTS.md`、`LESSONS.md`。
   - 仓库守卫与提交信息守卫：`scripts/check-*.mjs`，PR CI 会运行。
@@ -39,7 +39,7 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：只有 monorep
 
 ### 工具链版本
 
-下表是版本的**文档副本**，真源是“真源文件”一列。升级时先改真源，再改本表；`node scripts/check-repo-guards.mjs` 会逐行核对本表与真源，并检查本文、`AGENTS.md`、`docs/code-standards.md` 里复述的 `task@版本` 调用命令与“Node.js ≥ N”要求，不一致即报错。
+下表是版本的**文档副本**，真源是“真源文件”一列。升级时先改真源，再改本表；`node scripts/check-repo-guards.mjs` 会逐行核对本表与真源，检查 `sdk/python/uv.lock` 把上表里的 Python 包解析到与 `pyproject.toml` 相同的版本，检查工作流里的 `astral-sh/setup-uv`（以及 pip 安装）使用的 uv 版本等于 `UV_VERSION`（禁止用 `astral.sh/uv/.../install.sh|ps1` 安装脚本装 uv），检查所有工作流里的 `task@版本` 与 `go.yml` 一致，并检查本文、`AGENTS.md`、`docs/code-standards.md` 里复述的 `task@版本` 调用命令与“Node.js ≥ N”要求，不一致即报错。
 
 | 工具 | 版本 | 真源文件 |
 | --- | --- | --- |
@@ -48,12 +48,21 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：只有 monorep
 | Buf CLI | v1.76.0 | `Taskfile.yml` 的 `BUF_VERSION` |
 | golangci-lint | v2.15.0 | `Taskfile.yml` 的 `GOLANGCI_LINT_VERSION` |
 | go-task | v3.55.0 | `.github/workflows/go.yml` 的 `TASK` |
+| uv | 0.13.9 | `Taskfile.yml` 的 `UV_VERSION` |
+| Python | ≥ 3.11 | `sdk/python/pyproject.toml` 的 `requires-python` |
+| ruff | 0.17.6 | `sdk/python/pyproject.toml`（`uv.lock` 须解析到同一版本） |
+| pyright | 1.1.414 | 同上 |
+| pytest | 9.2.0 | 同上 |
+| grpcio | 1.86.0 | 同上 |
+| grpcio-tools | 1.86.0 | 同上（必须与 grpcio 同版本：生成代码要求运行期 grpcio 不低于它） |
+| protobuf | 7.36.2 | 同上 |
 | protoc-gen-go | v1.36.12 | `proto/buf.gen.yaml` |
 | protoc-gen-go-grpc | v1.6.2 | `proto/buf.gen.yaml` |
 
 - **Go**：`go.mod` 的 `go` 行是构建与测试要求的最低版本，CI 的构建、测试 job 用 `go-version-file: go.mod` 读取它。内核与网关是纯 Go（无 CGO），CI 用 `CGO_ENABLED=0 go build ./kernel/... ./gateway/...` 验收。
 - **Buf、golangci-lint、go-task** 不需要预先安装：`Taskfile.yml` 与 CI 都经 `go run <模块>@<固定版本>` 调用它们，首次运行需要联网下载到 Go 模块缓存，之后走缓存。它们要求的 Go 版本可能比 `go.mod` 里的新，本机 `GOTOOLCHAIN` 保持默认的 `auto` 即可自动取用更新的工具链；设为 `local` 时则需要本机 Go 不低于这些工具要求的版本。
 - **Node.js ≥ 22**（与 CI 一致；`node --test "scripts/*.test.mjs"` 的 glob 参数需要 Node 21+）与 **Git ≥ 2.31**（`with-suite-lock` 依赖 `git rev-parse --path-format=absolute`）用于仓库守卫与协作脚本。
+- **uv 与 Python 工具**：`uv` 需要预先安装且版本必须等于 `Taskfile.yml` 的 `UV_VERSION`（`scripts/generate-proto.mjs` 会校验本机 uv 版本；CI 经 `astral-sh/setup-uv` 读取同一值安装）。`ruff`、`pyright`、`pytest`、`grpcio`、`grpcio-tools`、`protobuf` 在 `sdk/python/pyproject.toml` 里用 `==` 精确固定并锁进 `sdk/python/uv.lock`，不需要单独安装：`task py:*` 经 `uv run --frozen --directory sdk/python` 在该目录的 `.venv` 里运行（首次运行需要联网下载依赖与 Python 解释器）。
 - **Shell**：PowerShell 脚本兼容 Windows PowerShell 5.1 与 PowerShell 7+。`with-suite-lock` 在 Windows 上由 PowerShell 持锁（Git Bash 入口也需要 `powershell.exe` 或 `pwsh.exe`；手动直接运行 `.ps1` 时，默认的脚本执行策略可能拒绝加载，需要像 `Taskfile.yml` 那样加 `-ExecutionPolicy Bypass`），在 Linux 等系统上需要 util-linux 的 `flock`（macOS 默认没有，可 `brew install flock`）。
 
 ### 任务入口
@@ -74,8 +83,11 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 | `lint` | 固定版本的 `golangci-lint`，只扫描根模块（不含 `probes/` 下的独立模块） |
 | `buf:lint` | 对 `proto/` 运行 `buf lint` |
 | `buf:breaking` | 对比 `BUF_BREAKING_BASE`（默认 `origin/main`）上的契约，检查是否引入破坏性变更 |
-| `generate` | 由 `proto/` 重新生成 `gen/go/` |
-| `generate:check` | 校验入库的 `gen/` 与干净目录重新生成的结果一致 |
+| `generate` | 由 `proto/` 重新生成 `gen/go/` 与 `gen/python/`（统一入口 `scripts/generate-proto.mjs`：先 `buf generate`，再经 `uv run` 调 `grpc_tools.protoc`） |
+| `generate:check` | 校验入库的 `gen/`（Go 与 Python）与干净目录重新生成的结果一致 |
+| `py:lint` | `ruff check` 与 `ruff format --check`（`sdk/python`） |
+| `py:typecheck` | `pyright`（`sdk/python`） |
+| `py:test` | `pytest`（`sdk/python`；没有收集到用例即失败） |
 
 ### 持续集成
 
@@ -83,7 +95,8 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 - `.github/workflows/go.yml`：
   - Linux、Windows、macOS 三平台运行 `go build`、`go vet`、`gofmt -l`、`go test`，以及 `CGO_ENABLED=0` 的内核与网关构建；
   - Linux 与 macOS 另跑 `go test -race ./...`（Windows 的 `-race` 要等 runner 的 C 工具链验证后再启用）；
-  - Linux 上运行 `golangci-lint`、`buf lint`、生成物一致性检查，PR 上还有 `buf breaking`。
+  - Linux 上运行 `golangci-lint`、`buf lint`、生成物一致性检查（`gen/go` 与 `gen/python`，该 job 先安装固定版本 uv 并按 `uv.lock` 准备 `sdk/python` 依赖），PR 上还有 `buf breaking`。
+- `.github/workflows/python.yml`：Linux、Windows、macOS 三平台运行 `task py:lint`、`py:typecheck`、`py:test`，并用 `uv lock --check` 核对 `uv.lock` 没有落后于 `pyproject.toml`。
 - 守卫的 Node 入口与 Go 的 `task` 入口彼此独立，互不替代。
 
 ### 已约定、尚未落地
@@ -91,7 +104,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 下面几项是已确定的约定，但仓库里还没有对应的代码或 CI，**现在不要求遵守，也没有机械守卫**；首批相关代码引入时再落地并移出本节：
 
 - **日志**：内核与网关用标准库 `log/slog`（目前没有任何日志代码）。
-- **Python 插件工具链**：用 `uv` 为每个插件管理独立虚拟环境（`pyproject.toml` + `uv.lock`），用 `ruff` 与 `pyright` 做静态检查，在引入首批 Python 代码时接入 CI。
+- **每个插件一个独立虚拟环境**：插件用 `uv` 管理自己的 `.venv`（`pyproject.toml` + `uv.lock`，同样经本地路径依赖装入 `gen/python`），随首个插件（M1.8 的 `sim-echo`）落地；`sdk/python/` 目前只是 SDK 自身的冒烟骨架，插件的 Python 检查接入 CI 也在那时扩展。
 
 ## 无人值守边界
 

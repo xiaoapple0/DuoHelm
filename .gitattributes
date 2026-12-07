@@ -3,3 +3,6 @@
 gen/** text eol=lf linguist-generated=true
 *.go text eol=lf
 probes/ export-ignore
+*.py text eol=lf
+*.pyi text eol=lf
+sdk/python/uv.lock text eol=lf
