@@ -5,6 +5,7 @@ package pluginipc
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,17 +37,61 @@ func holdExclusive(t *testing.T, p string) func() {
 	return release
 }
 
-// 共享锁冲突是短暂的：重试直到锁释放并读到内容。
+// transientThenReal 返回一个读取函数：前 n 次返回 ERROR_SHARING_VIOLATION（形态与 os.Open 失败时的 *PathError 相同），之后走真实读取。
+func transientThenReal(n int, calls *int) func(string) (string, error) {
+	return func(p string) (string, error) {
+		*calls++
+		if *calls <= n {
+			return "", &os.PathError{Op: "open", Path: p, Err: windows.ERROR_SHARING_VIOLATION}
+		}
+		return readReadyFile(p)
+	}
+}
+
+// 确定性版本：不依赖操作系统是否真的执行共享模式（CI 的 Windows 磁盘上 share=0 的独占持有并不总能挡住 os.Open）。
+func TestWaitReadyFileRetriesInjectedSharingViolation(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "ready")
+	if err := WriteReadyFile(p, "127.0.0.1:777"); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	got, err := waitReadyFile(ctxMillis(t, 10_000), p, fastWait(), transientThenReal(5, &calls))
+	if err != nil || got != "127.0.0.1:777" {
+		t.Fatalf("应在冲突消失后读到内容: %q, %v", got, err)
+	}
+	if calls != 6 {
+		t.Fatalf("读取次数 = %d，期望 6（5 次冲突 + 1 次成功）", calls)
+	}
+}
+
+func TestWaitReadyFileInjectedSharingViolationIsBoundedByContext(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "ready")
+	calls := 0
+	_, err := waitReadyFile(ctxMillis(t, 200), p, fastWait(), transientThenReal(1<<30, &calls))
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "最后一次读取错误") {
+		t.Fatalf("应在 ctx 超时后返回并带上最后一次读取错误: %v", err)
+	}
+	if calls < 2 {
+		t.Fatalf("应当重试，读取次数 = %d", calls)
+	}
+}
+
+// requireRealSharingViolation 在当前文件系统不执行共享模式时跳过依赖真实文件锁的测试（上面的注入版本已确定性覆盖重试语义）。
+func requireRealSharingViolation(t *testing.T, p string) {
+	t.Helper()
+	if _, err := readReadyFile(p); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Skipf("当前文件系统没有对 share=0 的独占持有返回 ERROR_SHARING_VIOLATION（得到 %v），跳过真实文件锁测试", err)
+	}
+}
+
+// 共享锁冲突是短暂的：重试直到锁释放并读到内容（真实文件锁版本）。
 func TestWaitReadyFileRetriesWindowsSharingViolation(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "ready")
 	if err := WriteReadyFile(p, "127.0.0.1:777"); err != nil {
 		t.Fatal(err)
 	}
-	// 先确认冲突是真实存在的，否则下面的重试测试没有意义。
 	release := holdExclusive(t, p)
-	if _, err := readReadyFile(p); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-		t.Fatalf("前提不成立：独占持有时应得到 ERROR_SHARING_VIOLATION，得到 %v", err)
-	}
+	requireRealSharingViolation(t, p)
 	time.AfterFunc(150*time.Millisecond, release)
 	got, err := WaitReadyFile(ctxMillis(t, 10_000), p, fastWait())
 	if err != nil {
@@ -64,6 +109,7 @@ func TestWaitReadyFileSharingViolationIsBoundedByContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	holdExclusive(t, p)
+	requireRealSharingViolation(t, p)
 	_, err := WaitReadyFile(ctxMillis(t, 200), p, fastWait())
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "最后一次读取错误") {
 		t.Fatalf("应在 ctx 超时后返回并带上最后一次读取错误: %v", err)

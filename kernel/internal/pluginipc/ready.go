@@ -38,6 +38,12 @@ type ReadyWait struct {
 //
 // 返回的端点尚未校验，调用方必须经 [ValidateEndpoint] 校验后才能拨号（[Session.Dial] 已封装）。
 func WaitReadyFile(ctx context.Context, path string, w ReadyWait) (string, error) {
+	return waitReadyFile(ctx, path, w, readReadyFile)
+}
+
+// waitReadyFile 是 [WaitReadyFile] 的实现；read 可注入，供测试在不依赖操作系统文件锁行为的前提下
+// 确定性地构造“读取遇到短暂冲突”的场景。
+func waitReadyFile(ctx context.Context, path string, w ReadyWait, read func(string) (string, error)) (string, error) {
 	interval := w.Interval
 	if interval <= 0 {
 		interval = defaultPollEvery
@@ -47,7 +53,7 @@ func WaitReadyFile(ctx context.Context, path string, w ReadyWait) (string, error
 
 	var lastTransient error
 	for {
-		ep, err := readReadyFile(path)
+		ep, err := read(path)
 		switch {
 		case err == nil:
 			return ep, nil
@@ -59,7 +65,7 @@ func WaitReadyFile(ctx context.Context, path string, w ReadyWait) (string, error
 		}
 		select {
 		case <-w.Exited:
-			if ep, err := readReadyFile(path); err == nil {
+			if ep, err := read(path); err == nil {
 				return ep, nil
 			}
 			return "", ErrPluginExited
