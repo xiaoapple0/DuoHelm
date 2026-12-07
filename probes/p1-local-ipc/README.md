@@ -4,8 +4,8 @@
 
 候选方案：
 
-- **候选 A（首选）**：Unix Domain Socket（UDS）。
-- **候选 B（Windows 备选）**：`127.0.0.1:0` 随机端口回环 TCP + 就绪文件把实际端口交回 Go。
+- **候选 A（UDS，已实测，暂未采用）**：Unix Domain Socket（UDS）。
+- **候选 B（回环 TCP，暂定三平台统一采用）**：`127.0.0.1:0` 随机端口回环 TCP + 就绪文件把实际端口交回 Go。
 - **候选 C（仅评估）**：父子进程 `stdin`/`stdout` 管道承载分帧 Protobuf，见下文“候选 C 评估”。
 
 探针是手动运行的一次性程序：不进入默认 CI 与发布物，不读写任何真实凭证（会话 Token 每次运行由 `crypto/rand` 随机生成，只经环境变量交给子进程，从不打印）。通信契约本身不是探针要验证的对象，所以 Go 与 Python 两侧都直接使用 Protobuf 知名类型 `google.protobuf.StringValue` 与手写的 gRPC 方法名（`/duohelm.probe.v1.Echo/Unary`、`/duohelm.probe.v1.Echo/Bidi`），不引入代码生成。
@@ -73,21 +73,24 @@
 
 ## 实测结论
 
-> 结论状态：**Windows 已实测；macOS 与 Linux 尚未实测**（本次开发机是 Windows，需在 PR 合入后或经 `workflow_dispatch` 手动运行三平台工作流补齐）。以下“推荐方案”为**暂定**，须待三平台结果齐全并经 Maintainer 确认后，才回写 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“本地插件通信”行；本 PR 不修改该决策行。
+> 结论状态：**Windows、Linux、macOS 三平台均已实测**（Windows 为本地开发机与 CI `windows-latest`；Linux、macOS 为 CI 托管 runner，运行见下方）。以下“推荐方案”为**暂定**，须经 Maintainer 确认后，才回写 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“本地插件通信”行；本 PR 不修改该决策行。
 
 ### 实测环境与结果
 
 | 平台 | OS | Go | Python | grpcio | protobuf | 候选 A（UDS） | 候选 B（回环 TCP） |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Windows | Windows 11 Pro 10.0.26300（本地开发机，amd64） | 1.26.7 | 3.12.16（uv 管理的 CPython） | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
-| Linux | 尚未实测 | — | — | — | — | 尚未实测 | 尚未实测 |
-| macOS | 尚未实测 | — | — | — | — | 尚未实测 | 尚未实测 |
+| Windows（本地） | Windows 11 Pro 10.0.26300（本地开发机，amd64） | 1.26.7 | 3.12.16（uv 管理的 CPython） | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
+| Windows（CI） | Windows Server 2025 10.0.26100（`windows-latest`，amd64） | 1.26.0 | 3.12.10 | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
+| Linux（CI） | Linux 7.0.0 azure，glibc 2.43（`ubuntu-latest`，amd64） | 1.26.0 | 3.12.16 | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
+| macOS（CI） | macOS 26.7.2（`macos-latest`，arm64） | 1.26.0 | 3.12.10 | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
 
 Windows 上两个候选的全部检查项（含无 Token / 错误 Token 的一元与双向流均为 `UNAUTHENTICATED`、50 条消息有序双向流、256 KiB 大消息、退出后无残留、子进程与临时目录均已回收）都是 `PASS`，运行命令 `go run .`（退出码 0）。
 
+CI 手动运行 [47790299127](https://github.com/xiaoapple0/DuoHelm/actions/runs/47790299127)（`probe-p1.yml`，`workflow_dispatch`，提交 `45b5178`）三平台全部成功：Linux 与 macOS 各 26 项检查、Windows CI 24 项检查，均为 `PASS`，无 `FAIL`。两者的差别是 Linux 与 macOS 独有的两项 POSIX 检查（UDS 的私有目录 `0700`、socket `0600` 与属主，TCP 的私有目录 `0700` 与属主），Windows 不计入。
+
 Windows 上的观察：
 
-- **`grpcio` 1.86.0 原生支持在 Windows 上监听 `unix:<盘符路径>`**（`add_insecure_port("unix:C:\\...\\s.sock")` 返回非 0），Go 用 `net.Dialer` 的 `unix` 网络连接成功。这一结论只针对本机 Windows 11 与 `grpcio` 1.86.0；Win10 1803+ 与更旧的 `grpcio` 版本未实测。
+- **`grpcio` 1.86.0 原生支持在 Windows 上监听 `unix:<盘符路径>`**（`add_insecure_port("unix:C:\\...\\s.sock")` 返回非 0），Go 用 `net.Dialer` 的 `unix` 网络连接成功。这一结论在本机 Windows 11 与 CI 的 Windows Server 2025 上（`grpcio` 1.86.0）均已验证；Win10 1803+ 与更旧的 `grpcio` 版本未实测。
 - Windows 上 `os.Chmod` 与 `umask` 不设置 NTFS DACL，探针不校验 POSIX 权限位，只确认文件存在；Windows 上 UDS 的访问控制依赖用户私有的 `%TEMP%` 目录与会话 Token，**没有 POSIX 下 `0700`/`0600` 提供的额外隔离**，也没有 `SO_PEERCRED` 这类对端身份校验。
 - 优雅停止时 `grpcio` 自身会清理 socket 文件（关闭显式 `unlink` 后仍无残留）；服务端被强杀后 socket 文件**会残留**——内核（M1.6/M1.7）必须自己删除私有目录，不能依赖服务端清理。
 
@@ -100,7 +103,20 @@ Windows 上的观察：
 - **优点**：没有 socket 文件、端口与残留清理问题，生命周期天然与父子进程绑定（父进程退出即 EOF），不涉及防火墙提示。
 - **结论**：本探针中至少有一个 socket 候选在 Windows 上通过，因此**不启用候选 C**；它保留为“两种 socket 都不可用”时的最后兜底，届时再单独立项实现。
 
-### 暂定推荐（待 macOS / Linux 实测与 Maintainer 确认）
+### 暂定推荐（三平台统一采用回环 TCP，待 Maintainer 确认）
 
-- 候选 A 与候选 B 在 Windows 上都通过，意味着“Windows UDS 不可用、必须退回回环 TCP”这一假设**在本机上不成立**；是否在 Windows 上也首选 UDS，还取决于 Win10 等其他 Windows 版本与更多 `grpcio` 版本的表现，目前只有一台 Windows 11 的证据。
-- 在三平台结果齐全前，不改变 [platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 里“暂定，待 P1 验证”的现有表述；M1.6 需等 Maintainer 拍板后再开始。
+- **三平台统一使用候选 B**（`127.0.0.1:0` 回环 TCP + 会话 Token + 就绪文件）。理由：三平台均已通过全部检查；只需维护一套传输与端点交换实现；不依赖 Windows 最低版本（UDS 需要 Windows 10 1803+）。
+- 统一采用 TCP 的代价，须在 M1.6 中落实为约束：
+  - 同机任何进程都能连接回环端口，鉴权完全依赖会话 Token。Token 每次会话随机生成，只经环境变量等私有渠道交给子进程，不得写入日志或命令行。
+  - 服务端只能绑定 `127.0.0.1`，不得绑定 `0.0.0.0`，否则端口会暴露到局域网，并可能触发防火墙提示。
+  - 就绪文件及其所在目录必须是用户私有的。内核只在服务端写入就绪文件之后才读取端口，退出时删除就绪文件，避免旧端口被其他进程占用后被误连；每次连接都要通过 Token 校验。
+  - 浏览器中的网页理论上可以尝试访问 localhost 端口（例如经 DNS rebinding），UDS 不存在这一途径。探针未测试此场景；M1.6 须确认未鉴权请求在任何情况下都不会进入业务逻辑。
+- 三平台结果已齐全，但仍须 Maintainer 确认后，才回写 [platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“本地插件通信”行；本 PR 不修改该决策行。拍板并回写后，M1.6 的门禁 P1 才可以放行。
+
+### 备选方案记录：候选 A（UDS，已实测，暂未采用）
+
+- **实测**：三平台候选 A 全部检查项通过。Linux、macOS 额外通过 POSIX 的 `0700`/`0600` 与属主校验。
+- **前提**：Linux、macOS 原生支持。Windows 需要 Windows 10 1803（build 17134）及以上；Windows 7、8.1 与 Win10 1803 之前的版本不支持。Windows 上的实测只覆盖 Windows 11 与 Windows Server 2025，Win10 1803+ 未实测。
+- **优点**：不占用 TCP 端口，不走回环网络栈；Linux、macOS 上可用文件权限位与 `SO_PEERCRED` / `LOCAL_PEERCRED` 做双重防线（探针只校验了权限位，未实现对端身份校验）；不需要端口交换。
+- **缺点**：Windows 上没有权限位与对端校验，只能依赖 `%TEMP%` 私有目录与会话 Token；服务端被强杀后 socket 文件会残留，内核必须自行删除私有目录；Unix 下路径长度受限（约 108 字节）。
+- **何时改用**：若安全评审认为同机回环端口的风险不可接受，并且 Maintainer 确认最低支持 Windows 10 1803+，可改用候选 A。改用前须补上 Linux、macOS 的对端身份校验，并补测 Windows 10 1803+。
