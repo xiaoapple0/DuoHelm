@@ -73,21 +73,24 @@
 
 ## 实测结论
 
-> 结论状态：**Windows 已实测；macOS 与 Linux 尚未实测**（本次开发机是 Windows，需在 PR 合入后或经 `workflow_dispatch` 手动运行三平台工作流补齐）。以下“推荐方案”为**暂定**，须待三平台结果齐全并经 Maintainer 确认后，才回写 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“本地插件通信”行；本 PR 不修改该决策行。
+> 结论状态：**Windows、Linux、macOS 三平台均已实测**（Windows 为本地开发机与 CI `windows-latest`；Linux、macOS 为 CI 托管 runner，运行见下方）。以下“推荐方案”为**暂定**，须经 Maintainer 确认后，才回写 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“本地插件通信”行；本 PR 不修改该决策行。
 
 ### 实测环境与结果
 
 | 平台 | OS | Go | Python | grpcio | protobuf | 候选 A（UDS） | 候选 B（回环 TCP） |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Windows | Windows 11 Pro 10.0.26300（本地开发机，amd64） | 1.26.7 | 3.12.16（uv 管理的 CPython） | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
-| Linux | 尚未实测 | — | — | — | — | 尚未实测 | 尚未实测 |
-| macOS | 尚未实测 | — | — | — | — | 尚未实测 | 尚未实测 |
+| Windows（本地） | Windows 11 Pro 10.0.26300（本地开发机，amd64） | 1.26.7 | 3.12.16（uv 管理的 CPython） | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
+| Windows（CI） | Windows Server 2025 10.0.26100（`windows-latest`，amd64） | 1.26.0 | 3.12.10 | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
+| Linux（CI） | Linux 7.0.0 azure，glibc 2.43（`ubuntu-latest`，amd64） | 1.26.0 | 3.12.16 | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
+| macOS（CI） | macOS 26.7.2（`macos-latest`，arm64） | 1.26.0 | 3.12.10 | 1.86.0 | 7.36.2 | **PASS** | **PASS** |
 
 Windows 上两个候选的全部检查项（含无 Token / 错误 Token 的一元与双向流均为 `UNAUTHENTICATED`、50 条消息有序双向流、256 KiB 大消息、退出后无残留、子进程与临时目录均已回收）都是 `PASS`，运行命令 `go run .`（退出码 0）。
 
+CI 手动运行 [47790299127](https://github.com/xiaoapple0/DuoHelm/actions/runs/47790299127)（`probe-p1.yml`，`workflow_dispatch`，提交 `45b5178`）三平台全部成功：Linux 与 macOS 各 26 项检查、Windows CI 24 项检查，均为 `PASS`，无 `FAIL`。两者的差别是 Linux 与 macOS 独有的两项 POSIX 检查（UDS 的私有目录 `0700`、socket `0600` 与属主，TCP 的私有目录 `0700` 与属主），Windows 不计入。
+
 Windows 上的观察：
 
-- **`grpcio` 1.86.0 原生支持在 Windows 上监听 `unix:<盘符路径>`**（`add_insecure_port("unix:C:\\...\\s.sock")` 返回非 0），Go 用 `net.Dialer` 的 `unix` 网络连接成功。这一结论只针对本机 Windows 11 与 `grpcio` 1.86.0；Win10 1803+ 与更旧的 `grpcio` 版本未实测。
+- **`grpcio` 1.86.0 原生支持在 Windows 上监听 `unix:<盘符路径>`**（`add_insecure_port("unix:C:\\...\\s.sock")` 返回非 0），Go 用 `net.Dialer` 的 `unix` 网络连接成功。这一结论在本机 Windows 11 与 CI 的 Windows Server 2025 上（`grpcio` 1.86.0）均已验证；Win10 1803+ 与更旧的 `grpcio` 版本未实测。
 - Windows 上 `os.Chmod` 与 `umask` 不设置 NTFS DACL，探针不校验 POSIX 权限位，只确认文件存在；Windows 上 UDS 的访问控制依赖用户私有的 `%TEMP%` 目录与会话 Token，**没有 POSIX 下 `0700`/`0600` 提供的额外隔离**，也没有 `SO_PEERCRED` 这类对端身份校验。
 - 优雅停止时 `grpcio` 自身会清理 socket 文件（关闭显式 `unlink` 后仍无残留）；服务端被强杀后 socket 文件**会残留**——内核（M1.6/M1.7）必须自己删除私有目录，不能依赖服务端清理。
 
@@ -100,7 +103,8 @@ Windows 上的观察：
 - **优点**：没有 socket 文件、端口与残留清理问题，生命周期天然与父子进程绑定（父进程退出即 EOF），不涉及防火墙提示。
 - **结论**：本探针中至少有一个 socket 候选在 Windows 上通过，因此**不启用候选 C**；它保留为“两种 socket 都不可用”时的最后兜底，届时再单独立项实现。
 
-### 暂定推荐（待 macOS / Linux 实测与 Maintainer 确认）
+### 暂定推荐（三平台已实测，待 Maintainer 确认）
 
-- 候选 A 与候选 B 在 Windows 上都通过，意味着“Windows UDS 不可用、必须退回回环 TCP”这一假设**在本机上不成立**；是否在 Windows 上也首选 UDS，还取决于 Win10 等其他 Windows 版本与更多 `grpcio` 版本的表现，目前只有一台 Windows 11 的证据。
-- 在三平台结果齐全前，不改变 [platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 里“暂定，待 P1 验证”的现有表述；M1.6 需等 Maintainer 拍板后再开始。
+- **Linux、macOS**：候选 A（UDS）全部检查项通过，并通过了 POSIX 的 `0700`/`0600` 权限与属主检查，首选候选 A。
+- **Windows**：候选 A 与候选 B 在本机 Windows 11 与 CI 的 Windows Server 2025 上都通过，说明“Windows UDS 不可用、必须退回回环 TCP”这一假设**不成立**。但 Windows 上 UDS 没有 POSIX 权限隔离与 `SO_PEERCRED` 类对端校验，只依赖用户私有的 `%TEMP%` 与会话 Token；回环 TCP 同样依赖会话 Token，并需要就绪文件交换端口。两者取舍须由 Maintainer 拍板；Win10 等其他 Windows 版本尚未实测。
+- 三平台结果已齐全，但仍须 Maintainer 确认后，才回写 [platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“本地插件通信”行；本 PR 不修改该决策行。拍板并回写后，M1.6 的门禁 P1 才可以放行。
