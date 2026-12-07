@@ -281,3 +281,47 @@ func TestScanDirectDialsFixtures(t *testing.T) {
 		}
 	})
 }
+
+// 本机插件通信包 kernel/internal/pluginipc 必须被守卫覆盖：真实的 dial.go 合规，
+// 而把其中的 netguard 拨号器去掉（或改成直接 net.Dial）必须被扫出。
+func TestScanCoversPluginIPCDial(t *testing.T) {
+	realSrc, err := os.ReadFile(filepath.Join(moduleRoot(t), "kernel", "internal", "pluginipc", "dial.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(realSrc)
+	const guarded = "grpc.WithContextDialer(netguard.GRPCDialer(network))"
+	if !strings.Contains(src, guarded) {
+		t.Fatalf("dial.go 不再包含 %q，请同步更新本守卫夹具", guarded)
+	}
+	scan := func(t *testing.T, content string) []string {
+		t.Helper()
+		root := t.TempDir()
+		for rel, c := range map[string]string{
+			"go.mod":                            "module fixture\n",
+			"kernel/internal/pluginipc/dial.go": content,
+		} {
+			p := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		found, err := scanDirectDials(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	if found := scan(t, src); len(found) != 0 {
+		t.Errorf("真实 dial.go 不应被扫出: %v", found)
+	}
+	if found := scan(t, strings.Replace(src, guarded, "grpc.WithAuthority(\"x\")", 1)); len(found) == 0 {
+		t.Error("去掉 netguard 拨号器后 pluginipc/dial.go 必须被守卫扫出")
+	}
+	if found := scan(t, "package pluginipc\n\nimport \"net\"\n\nfunc f() { net.Dial(\"tcp\", \"127.0.0.1:1\") }\n"); len(found) == 0 {
+		t.Error("pluginipc 包内的直接 net.Dial 必须被守卫扫出")
+	}
+}
