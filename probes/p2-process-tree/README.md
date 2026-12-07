@@ -107,7 +107,7 @@ CI 数据来自 [运行 47741069678](https://github.com/xiaoapple0/DuoHelm/actio
 | POSIX 方案 A（watchdog） | **零残留** | **零残留** | **零残留** |
 | POSIX 方案 B（SDK 监看管道） | 零残留 | `grandchild`、`stubborn` **残留** | **全部残留** |
 
-- **Windows**：内核被 `TerminateProcess` 或崩溃时，OS 关闭内核持有的 Job 句柄（该句柄不可继承，除内核外没有任何进程持有），`KILL_ON_JOB_CLOSE` 杀光整个 Job，不需要任何额外进程。`CREATE_SUSPENDED` 让插件在加入 Job 之前一条指令都没执行，所以它拉起的孙进程一定在 Job 里；“延后加入”的对照证明这个窗口真实存在。`os/exec` 不暴露主线程句柄，探针用线程快照找到挂起进程的唯一线程再 `ResumeThread`。
+- **Windows**：内核被 `TerminateProcess` 或崩溃时，OS 关闭内核持有的 Job 句柄（该句柄不可继承，除内核外没有任何进程持有），`KILL_ON_JOB_CLOSE` 杀光整个 Job，不需要任何额外进程。`CREATE_SUSPENDED` 让插件在加入 Job 之前一条指令都没执行，所以它拉起的孙进程一定在 Job 里；“延后加入”的对照证明这个窗口真实存在。`os/exec` 不暴露主线程句柄，探针用线程快照（`CreateToolhelp32Snapshot`）找到挂起进程的唯一线程再 `ResumeThread`；快照要遍历全系统线程，且安全软件向新进程注入线程时“唯一线程”的假设可能不成立（探针里会报错而不是误恢复）。M1.5 的生产实现应改为直接调用 `windows.CreateProcess`，从 `PROCESS_INFORMATION.Thread` 拿到主线程句柄再 `ResumeThread`，既不依赖全局枚举，也避开该边界。
 - **方案 B 的边界**（已实测）：监看逻辑住在插件里，所以只在“插件还活着且事件循环没卡死”时有效。插件被先杀、或卡住时，内核再被杀，孙进程无人清理；而且它要求**每一种语言的每个插件**都正确实现（非 SDK 的第三方插件拿不到保护）。
 - **方案 A 的对照**：控制管道写端泄漏给插件（没设 `O_CLOEXEC`）时，内核被强杀后 EOF 永远不会到达，`watchdog` 自己与整棵树一起残留，所以**写端必须 `O_CLOEXEC` 且只在内核持有**；停用时不 disarm 就关管道，watchdog 会对原 pgid 发 `SIGKILL`（日志里能看到 `fire pgid=`），正常路径下 disarm 后 watchdog 静默退出（日志只有 `armed`、`disarmed`）。
 - **意外发现（Linux、macOS 一致，仅记录）**：插件被 `SIGSTOP` 后再杀内核，插件所在进程组变成孤儿进程组且含已停止成员，内核按 POSIX 规则向全组发 `SIGHUP` + `SIGCONT`，连无机制的对照组里大部分进程也被清掉了；只有显式捕获 `SIGHUP` 的 `stubborn` 活了下来。所以这个“卡住”场景**不能**当作方案 B 的边界用例（改用“插件不读 stdin”的卡死），也**不能**把孤儿进程组规则当作清理机制：它只在成员被停止时才触发，且依赖孙进程不处理 `SIGHUP`。
@@ -115,7 +115,7 @@ CI 数据来自 [运行 47741069678](https://github.com/xiaoapple0/DuoHelm/actio
 
 ### 场景 4：脱离进程组的孙进程（边界）
 
-- **POSIX（Linux、macOS 一致）**：孙进程自行调用 `setsid()` 或 `setpgid(0, 0)` 后，方案 A 的 watchdog 在内核被强杀时确实 `fire` 了，正常停用时的 `SIGTERM`/`SIGKILL` 整组也发了，但脱离者**依然存活**；方案 B 同样。进程组是协作式的边界，**无法约束主动脱离的后代**。可能的加强手段（均未实现、未测）：Linux 的 cgroup、`PR_SET_CHILD_SUBREAPER` 加遍历后代、`PR_SET_PDEATHSIG`（只对直接子进程、且受创建线程退出影响）；macOS 没有等价的内核机制。结论：靠 SDK 约定“插件不得主动脱离进程组”，并在文档里写明这是已知边界。
+- **POSIX（Linux、macOS 一致）**：孙进程自行调用 `setsid()` 或 `setpgid(0, 0)` 后，方案 A 的 watchdog 在内核被强杀时确实 `fire` 了，正常停用时的 `SIGTERM`/`SIGKILL` 整组也发了，但脱离者**依然存活**；方案 B 同样。进程组是协作式的边界，**无法约束主动脱离的后代**。可能的加强手段（均未实现、未测）：Linux 的 cgroup、`PR_SET_CHILD_SUBREAPER` 加遍历后代（它只是让孤儿后代过继给“最近的 subreaper”而不是 PID 1；内核自己被 `SIGKILL` 时 subreaper 身份随之消失，后代仍会过继给 PID 1，没有谁来清理，所以解决不了场景 2、3；它只有在存在一个比内核更长寿的看护进程时才有用，那就等价于方案 A 的 watchdog）、`PR_SET_PDEATHSIG`（只对直接子进程、且受创建线程退出影响）；macOS 没有等价的内核机制。结论：靠 SDK 约定“插件不得主动脱离进程组”，并在文档里写明这是已知边界。
 - **Windows**：孙进程尝试 `CREATE_BREAKAWAY_FROM_JOB`，Job 未设 `BREAKAWAY_OK` 时被拒绝（`Access is denied.`）；`DETACHED_PROCESS` 虽然成功，但 Job 与控制台无关，仍被一并清理，零残留。对照：Job 设了 `BREAKAWAY_OK` 时孙进程能逃出并残留。所以 Job **不要**设 `BREAKAWAY_OK`。
 
 ### 场景 5：`.venv` 直启 vs `uv run`

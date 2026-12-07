@@ -65,7 +65,10 @@ func runKernel(dir string) int {
 		return 5
 	}
 	if mech == mechWatchdog {
-		_ = waitPIDs(dir, []string{"watchdog"}, 5*time.Second)
+		if err := waitPIDs(dir, []string{"watchdog"}, 5*time.Second); err != nil {
+			appendLine(dir, "kernel.result", "error=watchdog-not-ready: "+err.Error())
+			return 5 // fail-closed：watchdog 没就绪就不能报 kernel.ready，否则会把“没有保护”误测成“零残留”
+		}
 	}
 	launchDaemon(dir, extra)
 	appendLine(dir, "kernel.ready", "ok")
@@ -190,6 +193,7 @@ func runPlugin(dir string) int {
 	}
 	if err := waitPIDs(dir, names, 10*time.Second); err != nil {
 		appendLine(dir, "plugin.errors", err.Error())
+		return 5 // fail-closed：孙进程没起来就不能报 plugin.ready，否则“零残留”会是假 PASS
 	}
 	appendLine(dir, "plugin.ready", "ok")
 	if hasExtra(extra, extraDeafPlugin) {

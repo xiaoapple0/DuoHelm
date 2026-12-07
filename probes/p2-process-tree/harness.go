@@ -178,19 +178,14 @@ func runCase(self, root string, tc testCase) (res caseResult) {
 		case <-kernelDone:
 		default:
 			killProcess(cmd.Process)
-		}
-		for i := 0; i < 3; i++ {
-			for _, r := range refs {
-				if r.alive() {
-					r.kill()
-				}
+			select { // 等 cmd.Wait 协程退出，避免它在本函数返回后仍持有 kernel.stderr 等句柄
+			case <-kernelDone:
+			case <-time.After(5 * time.Second):
+				res.notes = append(res.notes, "kernel 在被强杀 5 秒后仍未退出")
 			}
-			if len(aliveNames(refs)) == 0 {
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
 		}
-		if left := aliveNames(refs); len(left) > 0 {
+		// refs 可能还是空的（kernel 没能就绪就提前返回）：reapRegistered 会按目录里已写出的 .pid 补登记再清理。
+		if left := reapRegistered(dir, refs); len(left) > 0 {
 			res.notes = append(res.notes, "清理后仍存活："+strings.Join(left, ","))
 		}
 		for _, r := range refs {
@@ -224,12 +219,14 @@ func runCase(self, root string, tc testCase) (res caseResult) {
 		} else {
 			outer.close()
 		}
-	case "plugin-then-kernel":
-		refs["plugin"].kill()
-		time.Sleep(300 * time.Millisecond)
-		killProcess(cmd.Process)
-	case "stop-plugin-then-kernel":
-		refs["plugin"].stop()
+	case "plugin-then-kernel", "stop-plugin-then-kernel":
+		if pr, perr := pluginRef(refs); perr != nil {
+			fail("%v", perr)
+		} else if tc.kill == "plugin-then-kernel" {
+			pr.kill()
+		} else {
+			pr.stop()
+		}
 		time.Sleep(300 * time.Millisecond)
 		killProcess(cmd.Process)
 	}
@@ -273,6 +270,16 @@ func runCase(self, root string, tc testCase) (res caseResult) {
 		res.verdict = "PASS"
 	}
 	return
+}
+
+// pluginRef 取已登记的插件引用。登记缺失（plugin.pid 没写出或读不到）时返回错误，
+// 绝不能退化成零值引用：POSIX 上 kill(0, ...) 会向 harness 自己所在的进程组发信号。
+func pluginRef(refs map[string]procRef) (procRef, error) {
+	r, ok := refs["plugin"]
+	if !ok || !validPID(r.pid) {
+		return procRef{}, fmt.Errorf("plugin 未登记（没有有效的 plugin.pid），拒绝对零值进程引用发信号")
+	}
+	return r, nil
 }
 
 func withoutName(refs map[string]procRef, name string) map[string]procRef {
@@ -345,4 +352,27 @@ func shortName(n string) string {
 func jsonArray(a []string) string {
 	b, _ := json.Marshal(a)
 	return string(b)
+}
+
+// reapRegistered 清理 dir 里所有已登记（有 .pid 文件）且仍存活的进程，并合并进 refs 返回仍存活的名字。
+func reapRegistered(dir string, refs map[string]procRef) []string {
+	for name, r := range loadRefs(dir) {
+		if _, ok := refs[name]; ok {
+			r.close() // 已有引用（含 Windows 进程句柄）就沿用，丢弃重复打开的这份
+			continue
+		}
+		refs[name] = r
+	}
+	for i := 0; i < 3; i++ {
+		for _, r := range refs {
+			if r.alive() {
+				r.kill()
+			}
+		}
+		if len(aliveNames(refs)) == 0 {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return aliveNames(refs)
 }

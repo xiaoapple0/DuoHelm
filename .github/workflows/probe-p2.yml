@@ -42,10 +42,14 @@ jobs:
 
       # 单元测试 + 端到端用例（测试二进制自己重入扮演各角色，不启动 go 子进程）；P2_UV 打开场景 5 的端到端用例。
       - name: Tests
+        env:
+          CGO_ENABLED: "0" # 机械锁定纯 Go（无 CGO）
         run: P2_UV=uv go test -count=1 ./...
 
       # 场景 1–3、5 三平台都必须有通过的判定；场景 4 是 POSIX 反例 / Windows 逃逸对照，场景 6 只在 Windows 运行。
       - name: Run probe
+        env:
+          CGO_ENABLED: "0"
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then REQUIRE=1,2,3,4,5,6; else REQUIRE=1,2,3,4,5; fi
           go run . -uv uv -require "$REQUIRE" -summary "$RUNNER_TEMP/p2-summary.md"

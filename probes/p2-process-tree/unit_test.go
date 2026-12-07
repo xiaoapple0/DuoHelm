@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDiffSets(t *testing.T) {
@@ -179,4 +182,73 @@ func TestWatchdogDisarmCaseDeclared(t *testing.T) {
 		return
 	}
 	t.Fatal("缺少 S1-graceful/watchdog 用例")
+}
+
+func TestValidPID(t *testing.T) {
+	for _, bad := range []int{0, 1, -1, -2, -4242} {
+		if validPID(bad) {
+			t.Errorf("pid=%d 不应被视为有效", bad)
+		}
+	}
+	for _, ok := range []int{2, 4242} {
+		if !validPID(ok) {
+			t.Errorf("pid=%d 应当有效", ok)
+		}
+	}
+}
+
+func TestPluginRefRequiresRegistration(t *testing.T) {
+	if _, err := pluginRef(map[string]procRef{}); err == nil {
+		t.Fatal("plugin 未登记时必须报错，而不是返回零值引用")
+	}
+	if _, err := pluginRef(map[string]procRef{"plugin": {pid: 0}}); err == nil {
+		t.Fatal("plugin 的 pid 无效时必须报错")
+	}
+	if _, err := pluginRef(map[string]procRef{"plugin": {pid: 4242}}); err != nil {
+		t.Fatalf("有效登记不应报错：%v", err)
+	}
+}
+
+// reapRegistered 必须在 refs 为空（kernel 没能就绪、harness 提前返回）时，仍按目录里已写出的 .pid 文件清理进程。
+func TestReapRegisteredFindsUnregisteredProcesses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("会拉起真实进程")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	c := exec.Command(self)
+	c.Env = roleEnv("sleeper", dir, envName+"=orphan")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = c.Wait(); close(exited) }()
+	defer func() { _ = c.Process.Kill(); <-exited }()
+	if err := waitPIDs(dir, []string{"orphan"}, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	left := reapRegistered(dir, map[string]procRef{})
+	if len(left) != 0 {
+		t.Fatalf("清理后仍存活：%v", left)
+	}
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("已写出 .pid 的进程没有被清理")
+	}
+}
+
+// Windows 的环境变量名大小写不敏感：宿主里残留的小写 p2_* 也必须被滤掉，否则会与探针自己的 P2_* 冲突。
+func TestRoleEnvDropsP2VarsCaseInsensitively(t *testing.T) {
+	t.Setenv("p2_stale", "1")
+	t.Setenv("P2_STALE_UPPER", "1")
+	for _, e := range roleEnv("kernel", t.TempDir()) {
+		if strings.HasPrefix(strings.ToUpper(e), "P2_STALE") {
+			t.Errorf("宿主残留的 P2_* 变量不应传给子进程：%q", e)
+		}
+	}
 }

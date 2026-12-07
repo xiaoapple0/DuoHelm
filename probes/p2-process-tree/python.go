@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -45,6 +47,7 @@ func preparePython(root, uv, basePython string) (*pythonEnv, error) {
 		"UV_CACHE_DIR=" + filepath.Join(root, "uv-cache"),
 		"UV_PYTHON_DOWNLOADS=never",
 		"UV_NO_PROGRESS=1",
+		"UV_NO_CONFIG=1", // 不读宿主机的 uv.toml / pyproject 里的 [tool.uv]，保持离线探针可重复
 		"UV_PROJECT_ENVIRONMENT=" + filepath.Join(proj, ".venv"),
 	}
 	args := []string{"venv", "--offline", filepath.Join(proj, ".venv")}
@@ -73,21 +76,18 @@ func preparePython(root, uv, basePython string) (*pythonEnv, error) {
 }
 
 func runWithEnv(dir string, env []string, name string, args ...string) (string, error) {
-	c := exec.Command(name, args...)
+	// CommandContext 在超时时由 os/exec 自己终止进程并回收：没有跨协程读取 c.Process，也就没有数据竞态与 nil 解引用。
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, name, args...)
+	c.WaitDelay = 5 * time.Second // 超时杀掉 uv/python 后，即使有后代还握着输出管道，CombinedOutput 也不会无限等下去
 	c.Dir = dir
 	c.Env = append(os.Environ(), env...)
-	done := make(chan struct{})
-	var out []byte
-	var err error
-	go func() { out, err = c.CombinedOutput(); close(done) }()
-	select {
-	case <-done:
-		return string(out), err
-	case <-time.After(120 * time.Second):
-		killProcess(c.Process)
-		<-done
+	out, err := c.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return string(out), fmt.Errorf("超时")
 	}
+	return string(out), err
 }
 
 // pythonCases 比较两种启动方式：直接启动 .venv 内的 python，与 `uv run` 包装进程。

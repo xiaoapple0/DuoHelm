@@ -96,6 +96,9 @@ func readPID(dir, name string) (int, bool) {
 	return pid, true
 }
 
+// validPID：pid ≤ 1 一律不可信。kill(0) 是调用者自己的进程组，kill(-1) 是“所有可杀进程”，1 是 init。
+func validPID(pid int) bool { return pid > 1 }
+
 // waitPIDs 等待所有 <name>.pid 出现；超时返回仍缺失的名字。
 func waitPIDs(dir string, names []string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
@@ -139,7 +142,7 @@ func readText(dir, file string) string {
 func roleEnv(role, dir string, kv ...string) []string {
 	var env []string
 	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "P2_") {
+		if strings.HasPrefix(strings.ToUpper(e), "P2_") { // Windows 的环境变量名大小写不敏感
 			continue
 		}
 		env = append(env, e)

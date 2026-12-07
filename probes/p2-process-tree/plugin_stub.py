@@ -21,11 +21,11 @@ D = os.environ["P2_DIR"]
 def put(name, text, mode="w"):
     tmp = os.path.join(D, name + ".tmp")
     if mode == "w":
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
         os.replace(tmp, os.path.join(D, name))
     else:
-        with open(os.path.join(D, name), "a") as f:
+        with open(os.path.join(D, name), "a", encoding="utf-8") as f:
             f.write(text)
 
 
@@ -36,7 +36,8 @@ GRAND = (
     "    if s is not None:\n"
     "        signal.signal(s, signal.SIG_IGN)\n"
     "tmp = os.path.join(d, 'pygrand.pid.tmp')\n"
-    "open(tmp, 'w').write(str(os.getpid()))\n"
+    "with open(tmp, 'w') as f:\n"
+    "    f.write(str(os.getpid()))\n"
     "os.replace(tmp, os.path.join(d, 'pygrand.pid'))\n"
     "while True:\n"
     "    time.sleep(1)\n"

@@ -148,6 +148,7 @@ func startTree(dir, mech, extra string) (*tree, error) {
 		}
 	}
 	if err := cmd.Start(); err != nil {
+		t.closeJob()
 		return nil, err
 	}
 	t.cmd = cmd
@@ -168,13 +169,26 @@ func startTree(dir, mech, extra string) (*tree, error) {
 		}
 	case mechJobLate:
 		// 对照组：进程已在运行，延迟之后才加入 Job；加入之前派生的孙进程不会被追溯纳入。
-		time.Sleep(400 * time.Millisecond)
+		// 等插件把孙进程都登记好（plugin.ready）再入 Job，而不是靠固定 sleep：高负载下孙进程可能迟迟未启动。
+		if !waitFile(dir, "plugin.ready", 10*time.Second) {
+			_ = cmd.Process.Kill()
+			t.closeJob()
+			return nil, fmt.Errorf("对照组：10 秒内等不到 plugin.ready，无法确定“延后入 Job”的时机")
+		}
 		if err := assignToJob(t.job, cmd.Process.Pid); err != nil {
 			return nil, fmt.Errorf("AssignProcessToJobObject 失败：%w", err)
 		}
 		appendLine(dir, "kernel.assign", "late-ok")
 	}
 	return t, nil
+}
+
+// closeJob 关闭 Job 句柄（KILL_ON_JOB_CLOSE：Job 里的进程随之被终止）；仅用于 startTree 的失败路径。
+func (t *tree) closeJob() {
+	if t.job != 0 {
+		_ = windows.CloseHandle(t.job)
+		t.job = 0
+	}
 }
 
 // directTerm：Windows 没有 SIGTERM，最接近的“礼貌”信号是 CTRL_BREAK_EVENT（要求进程组与共享控制台）。

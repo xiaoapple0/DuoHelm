@@ -67,12 +67,18 @@ func startTree(dir, mech, extra string) (*tree, error) {
 	if hasExtra(extra, extraLeakWriteEnd) && t.wdW != nil {
 		cmd.ExtraFiles = []*os.File{t.wdW} // 对照组：故意把写端泄漏给插件
 	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
+	fail := func(err error) (*tree, error) { // 失败路径：关闭控制管道写端，未武装的 watchdog 会静默退出（码 4），不留句柄与孤儿
+		if t.wdW != nil {
+			_ = t.wdW.Close()
+		}
 		return nil, err
 	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fail(err)
+	}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return fail(err)
 	}
 	t.cmd, t.stdin, t.pgid = cmd, stdin, cmd.Process.Pid
 	registerDirect(dir, external, t.pgid)
@@ -80,7 +86,7 @@ func startTree(dir, mech, extra string) (*tree, error) {
 
 	if t.wdW != nil {
 		if _, err := fmt.Fprintf(t.wdW, "A%d\n", t.pgid); err != nil {
-			return nil, fmt.Errorf("向 watchdog 发送 arm 失败：%w", err)
+			return fail(fmt.Errorf("向 watchdog 发送 arm 失败：%w", err))
 		}
 	}
 	return t, nil
@@ -162,7 +168,11 @@ func (t *tree) finish() string {
 }
 
 // killOwnGroup 是方案 B 的“父管道 EOF → 清理”动作：插件向自己所在的进程组发 SIGKILL（包括自己）。
-func killOwnGroup() { _ = syscall.Kill(-syscall.Getpgrp(), syscall.SIGKILL) }
+func killOwnGroup() {
+	if pgid := syscall.Getpgrp(); validPID(pgid) {
+		_ = sendSignal(-pgid, syscall.SIGKILL)
+	}
+}
 
 // escapeGroup 让当前进程脱离原进程组：setsid()（新会话 + 新进程组）或 setpgid(0, 0)（仅新进程组）。
 func escapeGroup(kind string) (string, error) {
@@ -244,6 +254,9 @@ func openRef(pid int) (procRef, error) { return procRef{pid: pid}, nil }
 
 // alive：进程存在且不是僵尸。僵尸（已退出、等待被回收）对“残留”判定应视为已退出。
 func (r procRef) alive() bool {
+	if !validPID(r.pid) {
+		return false // pid 0 / 1 / 负数：kill(0, 0) 会“成功”，不能当成进程存活
+	}
 	err := syscall.Kill(r.pid, 0)
 	if err != nil && err != syscall.EPERM {
 		return false
@@ -251,11 +264,21 @@ func (r procRef) alive() bool {
 	return !isZombie(r.pid)
 }
 
-func (r procRef) kill()  { _ = syscall.Kill(r.pid, syscall.SIGKILL) }
+func (r procRef) kill()  { r.send(syscall.SIGKILL) }
 func (r procRef) close() {}
 
 // stop 向进程发 SIGSTOP（模拟插件卡死）。
-func (r procRef) stop() { _ = syscall.Kill(r.pid, syscall.SIGSTOP) }
+func (r procRef) stop() { r.send(syscall.SIGSTOP) }
+
+// sendSignal 是发信号的唯一出口，测试里可替换为记录器（对真实 pid 0 / -1 发 SIGKILL 会波及整个进程组乃至全部进程）。
+var sendSignal = syscall.Kill
+
+// send 只向有效 pid（> 1）发信号；其余一律不发。
+func (r procRef) send(sig syscall.Signal) {
+	if validPID(r.pid) {
+		_ = sendSignal(r.pid, sig)
+	}
+}
 
 func killProcess(p *os.Process) { _ = p.Kill() }
 
