@@ -680,7 +680,7 @@ test('uv workflow guard fails when setup-uv has no version, two versions, or env
 
   // env.UV_VERSION 必须有从 Taskfile.yml 读值并写入 GITHUB_ENV 的步骤
   const noReader = withGoWorkflow((text) => text.replace(/ {6}- name: Read uv version from Taskfile\.yml\n {8}run: \|\n.*\n.*\n/, ''));
-  expectOneError(checkToolchainDocs(makeToolchainRepo(t, noReader)), /version uses env\.UV_VERSION but the workflow has no step that reads UV_VERSION from Taskfile\.yml/);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, noReader)), /version uses env\.UV_VERSION but this job has no step that reads UV_VERSION from Taskfile\.yml/);
 
   // 下一个步骤里的 version 不属于 setup-uv
   const nextStep = withGoWorkflow((text) =>
@@ -755,7 +755,7 @@ test('uv workflow guard requires the Taskfile.yml reader in the same job as the 
   assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, workflow([...reader, ...setup], [...reader, ...setup]))), []);
   // 读取步骤只在 job a，job b 引用 env.UV_VERSION 却没有读取：job b 必须报错（旧实现按整文件判定会放过）。
   const errors = checkToolchainDocs(makeToolchainRepo(t, workflow([...reader, ...setup], setup)));
-  expectOneError(errors, /multi\.yml:\d+: version uses env\.UV_VERSION but the workflow has no step that reads UV_VERSION/);
+  expectOneError(errors, /multi\.yml:\d+: version uses env\.UV_VERSION but this job has no step that reads UV_VERSION/);
   assert.match(errors[0], /multi\.yml:14:/, 'the error must point at the setup-uv step of job b');
   // 读取步骤写在后一个 job 里也不能给前一个 job 兜底。
   expectOneError(checkToolchainDocs(makeToolchainRepo(t, workflow(setup, [...reader, ...setup]))), /multi\.yml:\d+: version uses env\.UV_VERSION/);

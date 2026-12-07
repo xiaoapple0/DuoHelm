@@ -864,7 +864,7 @@ function checkUvWorkflows(rootDir, uvVersion) {
         errors.push(`${where}: astral-sh/setup-uv must set exactly one "version:" (found ${versions.length}); expected ${uvVersion} from Taskfile.yml`);
       } else if (/^\$\{\{[ \t]*env\.UV_VERSION[ \t]*\}\}$/.test(versions[0])) {
         if (!readsTaskfile) {
-          errors.push(`${where}: version uses env.UV_VERSION but the workflow has no step that reads UV_VERSION from Taskfile.yml into $GITHUB_ENV`);
+          errors.push(`${where}: version uses env.UV_VERSION but this job has no step that reads UV_VERSION from Taskfile.yml into $GITHUB_ENV`);
         }
       } else if (versions[0] !== uvVersion) {
         errors.push(`${where}: astral-sh/setup-uv installs uv "${versions[0]}" but Taskfile.yml says "${uvVersion}"`);

@@ -64,10 +64,10 @@ export function discoverProtos(repoRoot) {
   return out.sort();
 }
 
-/** .proto 是否声明了 service（去掉注释后按行首 `service Name {` 判断）；只有声明了 service 的文件才有 gRPC 产物。 */
+/** .proto 是否声明了 service（去掉注释后按行首 `service Name {` 判断，`{` 可以另起一行；不处理字符串字面量里的 `/*`）；只有声明了 service 的文件才有 gRPC 产物。 */
 export function declaresService(text) {
   const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-  return /^[ \t]*service[ \t]+[A-Za-z_]\w*[ \t]*\{/m.test(code);
+  return /^[ \t]*service\s+[A-Za-z_]\w*\s*\{/m.test(code);
 }
 
 /** 读取失败按“声明了 service”处理：多期望产物只会让缺失更容易被发现（unknown 不等于 none）。 */

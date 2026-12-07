@@ -364,6 +364,10 @@ test('declaresService and expectedOutputs only expect gRPC files for protos that
   assert.equal(declaresService('// service Foo {\nmessage M {}\n'), false);
   assert.equal(declaresService('/* service Foo {\n} */\nmessage M {}\n'), false);
   assert.equal(declaresService('  service   Foo   {'), true);
+  // `{` 另起一行同样是 service 声明；漏判会让缺失的 *_grpc 产物不再被发现（fail-open）。
+  assert.equal(declaresService('service Foo\n{\n}\n'), true);
+  assert.equal(declaresService('service Foo // 说明\n  {\n}\n'), true);
+  assert.equal(declaresService('message M {}\nservice\n  Foo\n{\n}\n'), true);
   assert.equal(declaresService('message M { string service = 1; }\n'), false);
 
   const outputs = expectedOutputs(['duohelm/m/v1/m.proto'], () => false);
