@@ -1,0 +1,195 @@
+package supervisor
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
+	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
+)
+
+// 默认值：与 Issue #20 M1.7 规格一致。Options 里对应字段为 0 表示取这些默认值。
+const (
+	DefaultHealthInterval         = 5 * time.Second
+	DefaultHealthFailureThreshold = 3
+	DefaultBackoffInitial         = 1 * time.Second
+	DefaultBackoffMax             = 30 * time.Second
+	DefaultStableWindow           = 60 * time.Second
+	DefaultMaxConsecutiveFailures = 5
+	// DefaultLogLineMax 是转发给 slog 的单行输出的最大字节数，超长部分被截断（并继续消费到行尾），防止缓冲无界增长。
+	DefaultLogLineMax = 64 << 10
+	// DefaultDrainTimeout 是进程树清理后等待 stdout / stderr 读取协程退出的上限。
+	DefaultDrainTimeout = 2 * time.Second
+)
+
+// LaunchSpec 是交给 [CommandBuilder] 的一次拉起的上下文。
+type LaunchSpec struct {
+	PluginDir string
+	Manifest  *manifest.Manifest
+	// Launch 是该 Supervisor 的第几次拉起（从 1 开始，含失败的尝试），便于测试按次数注入不同的 mock 行为。
+	Launch int
+}
+
+// CommandBuilder 构造尚未启动的插件命令，供单元测试注入轻量 mock 进程离线快跑。
+//
+// 约定：返回的 *exec.Cmd 不得设置 Stdin / Stdout / Stderr / SysProcAttr（supervisor 自己接管输出管道，
+// 进程树相关属性由 proctree 设置）；cmd.Env 为 nil 表示继承内核环境，supervisor 随后会把本次会话的
+// DUOHELM_PLUGIN_* 变量（含会话 Token）合并进去，所以构造器不得自己设置这些变量。返回错误按永久错误处理：
+// 构造命令（例如找不到解释器）是确定性的，重试没有意义。
+type CommandBuilder func(spec LaunchSpec) (*exec.Cmd, error)
+
+// Options 是创建 [Supervisor] 的参数。零值字段取默认值，负值是错误（fail closed）。
+type Options struct {
+	// PluginDir 是插件目录（含 duohelm.toml 与 .venv），必填。
+	PluginDir string
+	// RuntimeDir 是会话私有目录（socket / 就绪文件）的父目录，空表示系统临时目录。
+	RuntimeDir string
+	// Transport 是本机传输，零值取 TCP（探针 P1 的三平台结论）。
+	Transport pluginipc.Transport
+	// CommandBuilder 为空时使用 [DefaultCommandBuilder]（.venv 内 python -m <entrypoint>）。
+	CommandBuilder CommandBuilder
+	// Logger 为空时使用 slog.Default()。插件的 stdout / stderr 与状态变化都经它输出，并带 plugin_id 属性。
+	Logger *slog.Logger
+
+	// KernelVersion 写入 HandshakeRequest.kernel_version（仅诊断用），为空取 "dev"。
+	KernelVersion string
+	// KernelContracts 是内核支持的契约表，nil 取 manifest.KernelContracts()；非 nil 的空表表示“什么都不支持”。
+	KernelContracts map[string]manifest.SemVer
+	// GOOS 是用于平台兼容判定的系统名，空取 runtime.GOOS（测试可注入以覆盖其他平台）。
+	GOOS string
+
+	// 三个生命周期超时：0 取清单声明（省略时取内核默认），并始终不超过内核上限（manifest.Max*MS）。
+	// 握手时限从进程拉起开始计，覆盖“等待就绪文件 + 建连 + Handshake”；.venv 的依赖安装不在其内。
+	HandshakeTimeout time.Duration
+	HealthTimeout    time.Duration
+	ShutdownTimeout  time.Duration
+
+	// HealthInterval 是 Health 探活间隔（默认 5s）；HealthFailureThreshold 是连续失败多少次触发重启（默认 3）。
+	HealthInterval         time.Duration
+	HealthFailureThreshold int
+
+	// BackoffInitial / BackoffMax 是退避的起点与上限（默认 1s / 30s，每次翻倍：1s、2s、4s、8s、16s、30s）。
+	BackoffInitial time.Duration
+	BackoffMax     time.Duration
+	// StableWindow：持续 active 满这么久后连续失败计数清零（默认 60s）。
+	StableWindow time.Duration
+	// MaxConsecutiveFailures：连续失败达到这个次数转 paused（默认 5）。
+	MaxConsecutiveFailures int
+
+	// LogLineMax 是单行输出的最大字节数（默认 64KB）；DrainTimeout 见 [DefaultDrainTimeout]。
+	LogLineMax   int
+	DrainTimeout time.Duration
+}
+
+// config 是应用默认值并校验后的不可变配置。
+type config struct {
+	Options
+	builder CommandBuilder
+	logger  *slog.Logger
+}
+
+func newConfig(o Options) (*config, error) {
+	if strings.TrimSpace(o.PluginDir) == "" {
+		return nil, errors.New("supervisor: PluginDir 不能为空")
+	}
+	for name, d := range map[string]time.Duration{
+		"HandshakeTimeout": o.HandshakeTimeout, "HealthTimeout": o.HealthTimeout, "ShutdownTimeout": o.ShutdownTimeout,
+		"HealthInterval": o.HealthInterval, "BackoffInitial": o.BackoffInitial, "BackoffMax": o.BackoffMax,
+		"StableWindow": o.StableWindow, "DrainTimeout": o.DrainTimeout,
+	} {
+		if d < 0 {
+			return nil, fmt.Errorf("supervisor: %s 不能为负（%v）", name, d)
+		}
+	}
+	for name, n := range map[string]int{
+		"HealthFailureThreshold": o.HealthFailureThreshold, "MaxConsecutiveFailures": o.MaxConsecutiveFailures, "LogLineMax": o.LogLineMax,
+	} {
+		if n < 0 {
+			return nil, fmt.Errorf("supervisor: %s 不能为负（%d）", name, n)
+		}
+	}
+
+	c := &config{Options: o, builder: o.CommandBuilder, logger: o.Logger}
+	if c.Transport == "" {
+		c.Transport = pluginipc.TransportTCP
+	}
+	if _, err := pluginipc.ParseTransport(string(c.Transport)); err != nil {
+		return nil, err
+	}
+	if c.builder == nil {
+		c.builder = DefaultCommandBuilder
+	}
+	if c.logger == nil {
+		c.logger = slog.Default()
+	}
+	if c.KernelVersion == "" {
+		c.KernelVersion = "dev"
+	}
+	if c.KernelContracts == nil {
+		c.KernelContracts = manifest.KernelContracts()
+	}
+	if c.GOOS == "" {
+		c.GOOS = runtime.GOOS
+	}
+	setDefault(&c.HealthInterval, DefaultHealthInterval)
+	setDefault(&c.BackoffInitial, DefaultBackoffInitial)
+	setDefault(&c.BackoffMax, DefaultBackoffMax)
+	setDefault(&c.StableWindow, DefaultStableWindow)
+	setDefault(&c.DrainTimeout, DefaultDrainTimeout)
+	if c.BackoffMax < c.BackoffInitial {
+		c.BackoffMax = c.BackoffInitial
+	}
+	if c.HealthFailureThreshold == 0 {
+		c.HealthFailureThreshold = DefaultHealthFailureThreshold
+	}
+	if c.MaxConsecutiveFailures == 0 {
+		c.MaxConsecutiveFailures = DefaultMaxConsecutiveFailures
+	}
+	if c.LogLineMax == 0 {
+		c.LogLineMax = DefaultLogLineMax
+	}
+	return c, nil
+}
+
+func setDefault(d *time.Duration, def time.Duration) {
+	if *d == 0 {
+		*d = def
+	}
+}
+
+// timeouts 是某份清单对应的实际生命周期超时：Options 覆盖值优先，否则取清单（已含内核默认），
+// 最后都不超过内核上限（“取内核上限与清单声明的较小值”）。
+type timeouts struct{ handshake, health, shutdown time.Duration }
+
+func (c *config) timeouts(m *manifest.Manifest) timeouts {
+	eff := m.EffectiveTimeouts()
+	pick := func(override, fromManifest time.Duration, limitMS int64) time.Duration {
+		d := fromManifest
+		if override > 0 {
+			d = override
+		}
+		return min(d, time.Duration(limitMS)*time.Millisecond)
+	}
+	return timeouts{
+		handshake: pick(c.HandshakeTimeout, eff.Handshake, manifest.MaxHandshakeMS),
+		health:    pick(c.HealthTimeout, eff.Health, manifest.MaxHealthMS),
+		shutdown:  pick(c.ShutdownTimeout, eff.Shutdown, manifest.MaxShutdownMS),
+	}
+}
+
+// backoffDelay 返回第 n 次连续失败（n 从 1 开始）之后的退避时长：initial * 2^(n-1)，不超过 max，且不会溢出。
+func (c *config) backoffDelay(n int) time.Duration {
+	d := c.BackoffInitial
+	for i := 1; i < n; i++ {
+		if d >= c.BackoffMax/2 {
+			return c.BackoffMax
+		}
+		d *= 2
+	}
+	return min(d, c.BackoffMax)
+}
