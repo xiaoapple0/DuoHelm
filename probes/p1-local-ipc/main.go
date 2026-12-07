@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,15 +37,18 @@ func run(args []string, stdout, stderr *os.File) int {
 		say(stderr, "-messages 必须 ≥ 20\n")
 		return 2
 	}
-	req := splitSet(*require)
+	if *timeout <= 0 {
+		say(stderr, "-timeout 必须 > 0\n")
+		return 2
+	}
+	trs, req, err := parseCandidates(*transports, *require)
+	if err != nil {
+		say(stderr, "%v\n", err)
+		return 2
+	}
 
 	var results []candidateResult
-	for _, tr := range strings.Split(*transports, ",") {
-		tr = strings.TrimSpace(tr)
-		if tr != "uds" && tr != "tcp" {
-			say(stderr, "未知候选 %q\n", tr)
-			return 2
-		}
+	for _, tr := range trs {
 		ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 		r := runCandidate(ctx, *python, *script, tr, *msgs)
 		cancel()
@@ -68,12 +72,37 @@ func defaultPython() string {
 	return filepath.Join(".venv", "bin", "python")
 }
 
-func splitSet(s string) map[string]bool {
-	m := map[string]bool{}
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			m[p] = true
+// parseCandidates 在运行任何候选之前校验 -transport 与 -require：名称只能是 uds / tcp，
+// -transport 不得为空或重复，-require 必须是 -transport 的子集。任何异常写法都是参数错误（exit 2），
+// 绝不静默忽略——否则 "-require udp" 这类笔误会让“必须通过”的要求形同虚设。
+func parseCandidates(transports, require string) ([]string, map[string]bool, error) {
+	valid := func(n string) bool { return n == "uds" || n == "tcp" }
+	var trs []string
+	seen := map[string]bool{}
+	for _, p := range strings.Split(transports, ",") {
+		p = strings.TrimSpace(p)
+		if !valid(p) {
+			return nil, nil, fmt.Errorf("-transport 含未知候选 %q（只能是 uds、tcp）", p)
 		}
+		if seen[p] {
+			return nil, nil, fmt.Errorf("-transport 重复指定 %q", p)
+		}
+		seen[p] = true
+		trs = append(trs, p)
 	}
-	return m
+	req := map[string]bool{}
+	if strings.TrimSpace(require) == "" {
+		return trs, req, nil
+	}
+	for _, p := range strings.Split(require, ",") {
+		p = strings.TrimSpace(p)
+		if !valid(p) {
+			return nil, nil, fmt.Errorf("-require 含未知候选 %q（只能是 uds、tcp）", p)
+		}
+		if !seen[p] {
+			return nil, nil, fmt.Errorf("-require 的候选 %q 不在 -transport 里，不会被运行", p)
+		}
+		req[p] = true
+	}
+	return trs, req, nil
 }

@@ -9,8 +9,8 @@
   P1_SKIP_UNLINK            仅探针用：设为 1 时退出前不显式删除 socket，用来单独观察 grpcio 自身是否清理
 
 关闭信号：父进程关闭本进程的 stdin（读到 EOF）即优雅退出。Windows 没有 SIGTERM，stdin EOF 三平台一致。
-bind 失败（例如 Windows 上 grpcio 不支持 unix:）时向 stderr 写 "P1-UNSUPPORTED: ..." 并以退出码 3 结束，
-让探针把“不支持”与“崩溃”区分开。
+uds 的 bind 失败（例如 Windows 上 grpcio 不支持 unix:）时向 stderr 写 "P1-UNSUPPORTED: ..." 并以退出码 3 结束，
+让探针把“不支持”与“崩溃”区分开；tcp 的 bind 失败不是“不支持”（回环 TCP 无处不在），按普通错误以退出码 1 结束。
 """
 
 import hmac
@@ -54,14 +54,14 @@ class BearerAuth(grpc.ServerInterceptor):
         self._expected = ("Bearer " + token).encode("utf-8")
 
     def intercept_service(self, continuation, handler_call_details):
+        entries = [v for k, v in handler_call_details.invocation_metadata if k == "authorization"]
+        # 恰好一个 authorization 条目才可能通过；多个条目含义不明，一律拒绝（fail-closed）。
         got = b""
-        for key, value in handler_call_details.invocation_metadata:
-            if key == "authorization":
-                got = value.encode("utf-8") if isinstance(value, str) else value
-                break
+        if len(entries) == 1:
+            got = entries[0].encode("utf-8") if isinstance(entries[0], str) else entries[0]
         handler = continuation(handler_call_details)
         # compare_digest 为常量时间比较；长度不同也走同一比较路径。
-        if not hmac.compare_digest(got, self._expected):
+        if len(entries) != 1 or not hmac.compare_digest(got, self._expected):
             return _deny(handler)
         return handler
 
@@ -104,6 +104,11 @@ def _write_ready(path, endpoint):
     os.replace(tmp, path)
 
 
+def _fatal(message):
+    print("P1-ERROR: " + message, file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
 def _unsupported(message):
     print("P1-UNSUPPORTED: " + message, file=sys.stderr, flush=True)
     sys.exit(EXIT_UNSUPPORTED)
@@ -114,9 +119,12 @@ def main():
     endpoint = os.environ["DUOHELM_PLUGIN_ENDPOINT"]
     ready_file = os.environ["DUOHELM_READY_FILE"]
     token = os.environ.pop("DUOHELM_SESSION_TOKEN")
+    if not token:
+        _fatal("DUOHELM_SESSION_TOKEN is empty")  # 空 Token 会让 "Bearer " 成为有效凭据，必须拒绝
     skip_unlink = os.environ.get("P1_SKIP_UNLINK") == "1"
 
-    # 绑定前收紧 umask：新建的 socket 文件权限为 0600。Windows 无 POSIX umask 语义，跳过。
+    # 绑定前收紧 umask：bind 以 0777 & ~umask 创建 socket，即 0700，同时保证并发创建的其他文件不会对外可读；
+    # 绑定后再显式 chmod 0600（见下）才得到约定的 socket 权限。Windows 无 POSIX umask 语义，跳过。
     if os.name == "posix":
         os.umask(0o077)
 
@@ -127,16 +135,21 @@ def main():
             sock_path = endpoint
             listen = "unix:" + endpoint
         elif transport == "tcp":
-            listen = endpoint  # 127.0.0.1:0，由系统分配随机回环端口
+            if endpoint != "127.0.0.1:0":
+                _fatal("tcp endpoint must be exactly 127.0.0.1:0, got %r" % endpoint)
+            listen = endpoint  # 由系统分配随机回环端口
         else:
             raise SystemExit("unknown transport: " + transport)
 
+        fail = _unsupported if transport == "uds" else _fatal
         try:
             port = server.add_insecure_port(listen)
         except RuntimeError as e:
-            _unsupported("add_insecure_port(%r) raised %s: %s" % (listen, type(e).__name__, e))
+            fail("add_insecure_port(%r) raised %s: %s" % (listen, type(e).__name__, e))
         if port == 0:
-            _unsupported("add_insecure_port(%r) returned 0 (bind failed)" % listen)
+            fail("add_insecure_port(%r) returned 0 (bind failed)" % listen)
+        if transport == "uds" and os.name == "posix":
+            os.chmod(sock_path, 0o600)  # 显式收紧，不依赖 bind 的创建模式
         if transport == "tcp":
             endpoint = "127.0.0.1:%d" % port  # 无论传入什么，这里的主机固定为回环
 

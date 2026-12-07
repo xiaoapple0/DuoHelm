@@ -29,6 +29,12 @@ func dialFunc(transport, endpoint string) func(context.Context, string) (net.Con
 	return func(ctx context.Context, _ string) (net.Conn, error) {
 		var d net.Dialer
 		network := "tcp"
+		if transport == "tcp" {
+			// 第二道防线：即使上游漏了校验，也绝不向非 127.0.0.1 的地址拨号。
+			if err := validateTCPEndpoint(endpoint); err != nil {
+				return nil, err
+			}
+		}
 		if transport == "uds" {
 			network = "unix"
 		}
@@ -75,15 +81,22 @@ func callBidi(ctx context.Context, cc *grpc.ClientConn, msgs []string) ([]string
 	if err != nil {
 		return nil, err
 	}
-	sendErr := make(chan error, 1)
+	var sendErr error
+	sendDone := make(chan struct{})
+	// 任何提前返回都先取消流再等发送协程退出，不留下仍在 SendMsg 的 goroutine。
+	defer func() {
+		cancel()
+		<-sendDone
+	}()
 	go func() {
+		defer close(sendDone)
 		for _, m := range msgs {
 			if err := st.SendMsg(wrapperspb.String(m)); err != nil {
-				sendErr <- err
+				sendErr = err
 				return
 			}
 		}
-		sendErr <- st.CloseSend() // 有序关闭：发完即半关闭，随后等服务端 EOF
+		sendErr = st.CloseSend() // 有序关闭：发完即半关闭，随后等服务端 EOF
 	}()
 	var got []string
 	for {
@@ -97,8 +110,9 @@ func callBidi(ctx context.Context, cc *grpc.ClientConn, msgs []string) ([]string
 		}
 		got = append(got, out.Value)
 	}
-	if err := <-sendErr; err != nil && !isEOF(err) {
-		return got, fmt.Errorf("发送侧错误：%w", err)
+	<-sendDone
+	if sendErr != nil && !isEOF(sendErr) {
+		return got, fmt.Errorf("发送侧错误：%w", sendErr)
 	}
 	return got, nil
 }

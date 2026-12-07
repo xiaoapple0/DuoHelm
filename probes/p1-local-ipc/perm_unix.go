@@ -34,7 +34,7 @@ func checkPrivate(dir, sock string) error {
 		return fmt.Errorf("%s 不是 socket 文件（模式 %v）", sock, si.Mode())
 	}
 	if perm := si.Mode().Perm(); perm != 0o600 {
-		return fmt.Errorf("socket 权限 %#o，期望 0600（umask(0o077) 未生效）", perm)
+		return fmt.Errorf("socket 权限 %#o，期望 0600（服务端绑定后未显式 chmod 0600；bind 在 umask 0o077 下只给 0700）", perm)
 	}
 	return nil
 }

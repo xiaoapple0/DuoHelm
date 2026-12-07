@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 func isNotExist(err error) bool { return errors.Is(err, fs.ErrNotExist) }
@@ -73,7 +74,7 @@ func startServer(cfg serverConfig) (*serverProc, error) {
 	cmd := exec.Command(cfg.python, cfg.script)
 	env := make([]string, 0, len(os.Environ())+6)
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(strings.ToUpper(kv), "DUOHELM_") && !strings.HasPrefix(kv, "P1_") {
+		if !strings.HasPrefix(strings.ToUpper(kv), "DUOHELM_") && !strings.HasPrefix(strings.ToUpper(kv), "P1_") {
 			env = append(env, kv)
 		}
 	}
@@ -106,12 +107,27 @@ func startServer(cfg serverConfig) (*serverProc, error) {
 	return s, nil
 }
 
-// errUnsupported 表示服务端明确报告“该传输在本平台不可用”（退出码 3 与 P1-UNSUPPORTED 标记）。
+// exitUnsupported 是 server.py 报告“uds 无法在本平台监听”时的退出码（EXIT_UNSUPPORTED）。
+const exitUnsupported = 3
+
+// exitCodeOf 取子进程退出码；正常退出为 0，无法判断（非 ExitError）为 -1。
+func exitCodeOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return -1
+}
+
+// errUnsupported 表示服务端明确报告“uds 在本平台不可用”（退出码 3 与 P1-UNSUPPORTED 标记，tcp 不适用）。
 type errUnsupported struct{ reason string }
 
 func (e *errUnsupported) Error() string { return e.reason }
 
-// waitReady 轮询就绪文件，返回其中的端点。进程在就绪前退出时：带 P1-UNSUPPORTED 标记算“不支持”，其余算失败。
+// waitReady 轮询就绪文件，返回其中的端点。进程在就绪前退出时：退出码恰为 3 且带 P1-UNSUPPORTED 标记才算“不支持”，其余（含退出码 0）都算失败。
 // Windows 上就绪文件可能因共享冲突短暂读失败，轮询自然重试。
 func (s *serverProc) waitReady(ctx context.Context, readyFile string) (string, error) {
 	tick := time.NewTicker(25 * time.Millisecond)
@@ -126,7 +142,7 @@ func (s *serverProc) waitReady(ctx context.Context, readyFile string) (string, e
 			if b, err := os.ReadFile(readyFile); err == nil && len(b) > 0 {
 				return strings.TrimSpace(string(b)), nil
 			}
-			if msg := s.stderr.String(); strings.Contains(msg, "P1-UNSUPPORTED:") {
+			if msg := s.stderr.String(); exitCodeOf(s.waitEr) == exitUnsupported && strings.Contains(msg, "P1-UNSUPPORTED:") {
 				i := strings.Index(msg, "P1-UNSUPPORTED:")
 				return "", &errUnsupported{strings.TrimSpace(msg[i+len("P1-UNSUPPORTED:"):])}
 			}
@@ -160,8 +176,14 @@ func (s *serverProc) kill() {
 		return
 	default:
 	}
+	// 不要在这里关 stdin：服务端（含 venv 启动器派生的子进程）读到 EOF 会优雅退出并清理 socket，
+	// “强杀后是否残留”的崩溃模拟观察就失真了。stdin 由 cmd.Wait 在进程退出后统一关闭。
 	_ = s.cmd.Process.Kill()
-	<-s.done
+	select {
+	case <-s.done:
+	case <-time.After(10 * time.Second):
+		// Kill 之后仍未回收几乎不可能；不无限阻塞，把诊断留给调用方。
+	}
 }
 
 // envLine 返回服务端打印的 P1-ENV JSON（没有则为空）。
@@ -174,10 +196,15 @@ func (s *serverProc) envLine() string {
 	return ""
 }
 
+// tail 保留最后约 600 字节，且从 UTF-8 字符边界开始，不切开多字节字符。
 func tail(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 600 {
-		return "…" + s[len(s)-600:]
+	if len(s) <= 600 {
+		return s
 	}
-	return s
+	cut := len(s) - 600
+	for cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut++
+	}
+	return "…" + s[cut:]
 }

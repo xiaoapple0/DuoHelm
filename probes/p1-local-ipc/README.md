@@ -36,7 +36,7 @@
    go run . -summary result.md               # 同时把 Markdown 结果表写到文件
    ```
 
-   探针以退出码表达结论：`0` 通过，`1` 未通过，`2` 参数错误。判定函数的单元测试（纯逻辑，不启动子进程、不联网）：`go test ./...`；端到端也可以经 `P1_PYTHON=<解释器路径> go test -run EndToEnd -v .` 运行（未设置 `P1_PYTHON` 时跳过）。
+   探针以退出码表达结论：`0` 通过，`1` 未通过，`2` 参数错误。参数在运行任何候选之前校验：`-transport` 与 `-require` 只能是 `uds` / `tcp`（拼写错误、重复、空项都是参数错误，不会被静默忽略），`-require` 必须是 `-transport` 的子集，`-timeout` 必须大于 0。判定函数的单元测试（纯逻辑，不启动子进程、不联网）：`go test ./...`；端到端也可以经 `P1_PYTHON=<解释器路径> go test -run EndToEnd -v .` 运行（未设置 `P1_PYTHON` 时跳过）。
 
 3. 三平台手动实测（可选）：在 GitHub Actions 里手动触发 [`Probe P1 (manual)`](../../.github/workflows/probe-p1.yml) 工作流（仅 `workflow_dispatch`，没有 `push` / `pull_request` 触发器），它在 `ubuntu-latest`、`windows-latest`、`macos-latest` 上运行上述步骤，并把结果写入 Job Summary。
 
@@ -51,8 +51,8 @@
 ### 探针做了什么
 
 1. Go 创建 `0700` 私有目录（`os.MkdirTemp`），生成 32 字节随机 Token，经环境变量 `DUOHELM_PLUGIN_TRANSPORT` / `DUOHELM_PLUGIN_ENDPOINT` / `DUOHELM_READY_FILE` / `DUOHELM_SESSION_TOKEN`（变量名与 M1.6 规格一致）启动 [server.py](server.py)；
-2. Python 在绑定前 `umask(0o077)`，监听 UDS 或 `127.0.0.1:0`，把实际端点写入临时文件后 `os.replace` 原子落盘为就绪文件；绑定失败（例如某平台不支持 `unix:`）时以退出码 3 和 `P1-UNSUPPORTED:` 标记退出，探针据此把“不支持”与“崩溃”区分开；
-3. Go 校验就绪文件端点（UDS 必须严格等于分配路径；TCP 必须严格是 `127.0.0.1:<1..65535>`），在 POSIX 上校验目录 `0700`、非符号链接、属主为当前用户、socket 为 `0600`；
+2. Python 在绑定前 `umask(0o077)`，监听 UDS 或 `127.0.0.1:0`（`bind` 以 `0777 & ~umask` 创建 socket，即 `0700`，所以 POSIX 上在绑定成功后再**显式 `chmod 0600`**，不依赖 umask 得到 `0600`），把实际端点写入临时文件后 `os.replace` 原子落盘为就绪文件；服务端对坏配置 fail-closed（空 Token、非 `127.0.0.1:0` 的 TCP 端点、未知传输都以非 0 退出且不写就绪文件，metadata 里出现多个 `authorization` 条目一律拒绝）；**仅 UDS** 绑定失败（例如某平台不支持 `unix:`）时以退出码 3 和 `P1-UNSUPPORTED:` 标记退出，探针据此把“不支持”与“崩溃”区分开——只有“退出码恰为 3 且带标记”才算 `UNSUPPORTED`，TCP 绑定失败与其他任何提前退出都是 `FAIL`；
+3. Go 校验就绪文件端点（UDS 必须严格等于分配路径；TCP 必须严格是 `127.0.0.1:<1..65535>`），在 POSIX 上校验目录 `0700`、非符号链接、属主为当前用户、socket 为 `0600`。**任何一项校验失败，探针立即记 `FAIL` 并停止该候选：不拨号、不发送会话 Token**；TCP 拨号函数自身还会再校验一次端点（第二道防线）；
 4. Go 以 `passthrough:///p1` 为目标、自定义 `ContextDialer` 拨号（不触发 `dns` resolver，也避开 gRPC 对 `unix:///C:/...` 路径的 URL 解析歧义），客户端拦截器（一元与流式都覆盖）附加 `authorization: Bearer <token>`；
 5. 依次验证：无 Token / 错误 Token 的一元与双向流调用；正确 Token 的一元调用、256 KiB 大消息和 50 条消息的有序双向流（发完 `CloseSend`，收到 EOF 为有序关闭）；
 6. 关闭子进程的 `stdin`（三平台一致的关闭信号，Windows 没有 SIGTERM），Python 优雅停止并清理，Go 检查退出码为 0、socket 文件与私有目录无残留、端点不再可连接；超时则强杀，任何提前返回路径都会回收子进程并删除私有目录；
@@ -67,7 +67,7 @@
 3. 就绪文件端点合规（UDS：等于分配路径；TCP：严格 `127.0.0.1:<1..65535>`）；POSIX 上目录 `0700`、socket `0600`、属主为当前用户；
 4. 关闭 `stdin` 后服务端在 15 秒内以退出码 0 退出，退出后 socket 文件不存在、私有目录为空、端点不可再连接，且探针结束时没有残留子进程与临时目录。
 
-候选整体结论为 `PASS`、`FAIL` 或 `UNSUPPORTED`（服务端明确报告该传输在本平台无法监听，仅用于判断候选 A 在 Windows 上是否可用）。探针整体通过的条件：没有任何候选 `FAIL`，且至少一个候选 `PASS`；`-require` 列出的候选必须 `PASS`。
+候选整体结论为 `PASS`、`FAIL` 或 `UNSUPPORTED`（服务端明确报告该传输在本平台无法监听，仅用于判断候选 A 在 Windows 上是否可用）。探针整体通过的条件：没有任何候选 `FAIL`，且至少一个候选 `PASS`；`-require` 列出的每个候选都必须已运行且 `PASS`（没运行、`UNSUPPORTED`、`FAIL` 都不算）。
 
 候选 C 不跑代码，只做文字评估；方案选型的通过条件是：为每个平台至少有一个候选 `PASS`，并且推荐结论经 Maintainer 确认。
 

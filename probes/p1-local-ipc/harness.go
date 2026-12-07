@@ -115,22 +115,13 @@ func runCandidate(ctx context.Context, python, script, transport string, n int) 
 	res.env = srv.envLine()
 	add(pass("就绪文件原子写出并被读取", got))
 
-	if transport == "uds" {
-		add(verdict("就绪文件端点等于内核分配的 socket 路径", validateUDSEndpoint(got, endpoint)))
-		perr := checkPrivate(dir, sock)
-		name := "私有目录 0700、socket 0600、属主为当前用户（POSIX）"
-		if !permChecked {
-			add(info("POSIX 权限位", "Windows 不适用：chmod/umask 不设置 NTFS DACL，仅确认文件存在"))
-			if perr != nil {
-				add(fail("目录与 socket 存在", perr))
-			}
-		} else {
-			add(verdict(name, perr))
-		}
-	} else {
-		add(verdict("就绪文件端点严格为 127.0.0.1:<1..65535>", validateTCPEndpoint(got)))
-		endpoint = got
+	// fail-closed：端点或权限校验任何一项失败，就不再拨号，更不会把会话 Token 发给未经校验的端点。
+	checks := preflight(transport, got, endpoint, checkPrivate(dir, sock))
+	add(checks...)
+	if hasFail(checks) {
+		return
 	}
+	endpoint = got
 	_ = os.Remove(ready)
 
 	add(runAuthChecks(ctx, transport, endpoint, token+"x")...)
@@ -218,6 +209,36 @@ func privateDir(transport string) (string, error) {
 	return dir, nil
 }
 
+// preflight 在拨号前校验就绪文件端点与私有目录/socket 属性。permErr 是 checkPrivate 的结果
+// （由调用方传入以保持本函数与平台无关、可单元测试）。返回的检查项里只要有 FAIL，调用方就必须停止，不得拨号。
+func preflight(transport, got, allocated string, permErr error) []check {
+	var cs []check
+	permName := "私有目录 0700、属主为当前用户（POSIX）"
+	if transport == "uds" {
+		cs = append(cs, verdict("就绪文件端点等于内核分配的 socket 路径", validateUDSEndpoint(got, allocated)))
+		permName = "私有目录 0700、socket 0600、属主为当前用户（POSIX）"
+	} else {
+		cs = append(cs, verdict("就绪文件端点严格为 127.0.0.1:<1..65535>", validateTCPEndpoint(got)))
+	}
+	if !permChecked {
+		cs = append(cs, info("POSIX 权限位", "Windows 不适用：chmod/umask 不设置 NTFS DACL，仅确认文件存在"))
+		if permErr != nil {
+			cs = append(cs, fail("目录与 socket 存在", permErr))
+		}
+		return cs
+	}
+	return append(cs, verdict(permName, permErr))
+}
+
+func hasFail(cs []check) bool {
+	for _, c := range cs {
+		if c.status == statFail {
+			return true
+		}
+	}
+	return false
+}
+
 func listDir(dir string) []string {
 	es, err := os.ReadDir(dir)
 	if err != nil {
@@ -240,20 +261,23 @@ func dialOnce(transport, endpoint string) error {
 	return err
 }
 
-// exitCode：任何 FAIL → 1；-require 中的候选必须 PASS；否则至少一个候选 PASS。
+// exitCode：任何 FAIL → 1；-require 中的每个候选都必须已运行且 PASS（没运行、UNSUPPORTED 都不算）；
+// 否则至少一个候选 PASS。
 func exitCode(results []candidateResult, require map[string]bool) int {
 	anyPass := false
 	code := 0
+	ran := map[string]string{}
 	for _, r := range results {
-		switch {
-		case r.outcome == statPass:
+		ran[r.transport] = r.outcome
+		switch r.outcome {
+		case statPass:
 			anyPass = true
-		case r.outcome == statFail:
-			code = 1
-		case r.outcome == outUnsupported && require[r.transport]:
+		case statFail:
 			code = 1
 		}
-		if require[r.transport] && r.outcome != statPass {
+	}
+	for tr := range require {
+		if ran[tr] != statPass {
 			code = 1
 		}
 	}
@@ -293,7 +317,7 @@ func markdown(results []candidateResult) string {
 		}
 		b.WriteString("\n\n| 检查项 | 结果 | 说明 |\n| --- | --- | --- |\n")
 		for _, c := range r.checks {
-			fmt.Fprintf(&b, "| %s | %s | %s |\n", c.name, c.status, strings.ReplaceAll(c.detail, "|", "\\|"))
+			fmt.Fprintf(&b, "| %s | %s | %s |\n", c.name, c.status, strings.ReplaceAll(strings.NewReplacer("\r", " ", "\n", " ").Replace(c.detail), "|", "\\|"))
 		}
 		b.WriteString("\n")
 	}
