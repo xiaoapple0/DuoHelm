@@ -4,8 +4,8 @@
 
 候选方案：
 
-- **候选 A（首选）**：Unix Domain Socket（UDS）。
-- **候选 B（Windows 备选）**：`127.0.0.1:0` 随机端口回环 TCP + 就绪文件把实际端口交回 Go。
+- **候选 A（UDS，已实测，暂未采用）**：Unix Domain Socket（UDS）。
+- **候选 B（回环 TCP，暂定三平台统一采用）**：`127.0.0.1:0` 随机端口回环 TCP + 就绪文件把实际端口交回 Go。
 - **候选 C（仅评估）**：父子进程 `stdin`/`stdout` 管道承载分帧 Protobuf，见下文“候选 C 评估”。
 
 探针是手动运行的一次性程序：不进入默认 CI 与发布物，不读写任何真实凭证（会话 Token 每次运行由 `crypto/rand` 随机生成，只经环境变量交给子进程，从不打印）。通信契约本身不是探针要验证的对象，所以 Go 与 Python 两侧都直接使用 Protobuf 知名类型 `google.protobuf.StringValue` 与手写的 gRPC 方法名（`/duohelm.probe.v1.Echo/Unary`、`/duohelm.probe.v1.Echo/Bidi`），不引入代码生成。
@@ -103,8 +103,20 @@ Windows 上的观察：
 - **优点**：没有 socket 文件、端口与残留清理问题，生命周期天然与父子进程绑定（父进程退出即 EOF），不涉及防火墙提示。
 - **结论**：本探针中至少有一个 socket 候选在 Windows 上通过，因此**不启用候选 C**；它保留为“两种 socket 都不可用”时的最后兜底，届时再单独立项实现。
 
-### 暂定推荐（三平台已实测，待 Maintainer 确认）
+### 暂定推荐（三平台统一采用回环 TCP，待 Maintainer 确认）
 
-- **Linux、macOS**：候选 A（UDS）全部检查项通过，并通过了 POSIX 的 `0700`/`0600` 权限与属主检查，首选候选 A。
-- **Windows**：候选 A 与候选 B 在本机 Windows 11 与 CI 的 Windows Server 2025 上都通过，说明“Windows UDS 不可用、必须退回回环 TCP”这一假设**不成立**。但 Windows 上 UDS 没有 POSIX 权限隔离与 `SO_PEERCRED` 类对端校验，只依赖用户私有的 `%TEMP%` 与会话 Token；回环 TCP 同样依赖会话 Token，并需要就绪文件交换端口。两者取舍须由 Maintainer 拍板；Win10 等其他 Windows 版本尚未实测。
+- **三平台统一使用候选 B**（`127.0.0.1:0` 回环 TCP + 会话 Token + 就绪文件）。理由：三平台均已通过全部检查；只需维护一套传输与端点交换实现；不依赖 Windows 最低版本（UDS 需要 Windows 10 1803+）。
+- 统一采用 TCP 的代价，须在 M1.6 中落实为约束：
+  - 同机任何进程都能连接回环端口，鉴权完全依赖会话 Token。Token 每次会话随机生成，只经环境变量等私有渠道交给子进程，不得写入日志或命令行。
+  - 服务端只能绑定 `127.0.0.1`，不得绑定 `0.0.0.0`，否则端口会暴露到局域网，并可能触发防火墙提示。
+  - 就绪文件及其所在目录必须是用户私有的。内核只在服务端写入就绪文件之后才读取端口，退出时删除就绪文件，避免旧端口被其他进程占用后被误连；每次连接都要通过 Token 校验。
+  - 浏览器中的网页理论上可以尝试访问 localhost 端口（例如经 DNS rebinding），UDS 不存在这一途径。探针未测试此场景；M1.6 须确认未鉴权请求在任何情况下都不会进入业务逻辑。
 - 三平台结果已齐全，但仍须 Maintainer 确认后，才回写 [platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“本地插件通信”行；本 PR 不修改该决策行。拍板并回写后，M1.6 的门禁 P1 才可以放行。
+
+### 备选方案记录：候选 A（UDS，已实测，暂未采用）
+
+- **实测**：三平台候选 A 全部检查项通过。Linux、macOS 额外通过 POSIX 的 `0700`/`0600` 与属主校验。
+- **前提**：Linux、macOS 原生支持。Windows 需要 Windows 10 1803（build 17134）及以上；Windows 7、8.1 与 Win10 1803 之前的版本不支持。Windows 上的实测只覆盖 Windows 11 与 Windows Server 2025，Win10 1803+ 未实测。
+- **优点**：不占用 TCP 端口，不走回环网络栈；Linux、macOS 上可用文件权限位与 `SO_PEERCRED` / `LOCAL_PEERCRED` 做双重防线（探针只校验了权限位，未实现对端身份校验）；不需要端口交换。
+- **缺点**：Windows 上没有权限位与对端校验，只能依赖 `%TEMP%` 私有目录与会话 Token；服务端被强杀后 socket 文件会残留，内核必须自行删除私有目录；Unix 下路径长度受限（约 108 字节）。
+- **何时改用**：若安全评审认为同机回环端口的风险不可接受，并且 Maintainer 确认最低支持 Windows 10 1803+，可改用候选 A。改用前须补上 Linux、macOS 的对端身份校验，并补测 Windows 10 1803+。
