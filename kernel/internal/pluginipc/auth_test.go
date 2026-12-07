@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,5 +220,81 @@ func TestTokenMatches(t *testing.T) {
 		if tokenMatches(tok, got) {
 			t.Errorf("不应匹配 %q", got)
 		}
+	}
+}
+
+// 调用方经 grpc.ChainUnaryInterceptor / ChainStreamInterceptor 追加的拦截器排在鉴权之后：未鉴权请求不会触达它们。
+func TestNewServerCallerChainInterceptorsRunAfterAuth(t *testing.T) {
+	testsandboxEnv(t)
+	tok := mustToken(t)
+	var unaryHits, streamHits atomic.Int64
+	srv, err := NewServer(tok,
+		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+			unaryHits.Add(1)
+			return h(ctx, req)
+		}),
+		grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+			streamHits.Add(1)
+			return h(srv, ss)
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &echoServer{}
+	echov1.RegisterEchoServiceServer(srv, svc)
+	l, err := Listen(TransportTCP, TCPListenEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = srv.Serve(l) }()
+	t.Cleanup(func() { srv.Stop(); <-done })
+
+	ctx := ctxTimeout(t)
+	raw := rawConn(t, l.Addr().String())
+	wantCode(t, "无 Token 一元", callEcho(ctx, raw), codes.Unauthenticated)
+	wantCode(t, "无 Token 流式", callStream(ctx, raw), codes.Unauthenticated)
+	if unaryHits.Load() != 0 || streamHits.Load() != 0 || svc.calls.Load() != 0 {
+		t.Fatalf("未鉴权请求触达了后面的拦截器/handler: unary=%d stream=%d handler=%d", unaryHits.Load(), streamHits.Load(), svc.calls.Load())
+	}
+	cc, err := Dial(DialConfig{Transport: TransportTCP, Endpoint: l.Addr().String(), Token: tok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cc.Close() })
+	if err := callEcho(ctx, cc); err != nil {
+		t.Fatal(err)
+	}
+	if err := callStream(ctx, cc); err != nil {
+		t.Fatal(err)
+	}
+	if unaryHits.Load() != 1 || streamHits.Load() != 1 {
+		t.Fatalf("鉴权通过后调用方拦截器应各执行一次: unary=%d stream=%d", unaryHits.Load(), streamHits.Load())
+	}
+}
+
+// 调用方若传入单拦截器选项（grpc.UnaryInterceptor / StreamInterceptor），它会被 grpc 固定排在所有 Chain* 之前，
+// 绕过鉴权顺序；NewServer 自己占用这两个槽位，调用方误传时 grpc 立即 panic，而不是静默改变顺序。
+func TestNewServerRejectsCallerSingleInterceptorOptions(t *testing.T) {
+	tok := mustToken(t)
+	for name, opt := range map[string]grpc.ServerOption{
+		"UnaryInterceptor": grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+			return h(ctx, req)
+		}),
+		"StreamInterceptor": grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+			return h(srv, ss)
+		}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("调用方传入单拦截器选项应当 panic，而不是排到鉴权之前")
+				}
+			}()
+			srv, err := NewServer(tok, opt)
+			if err == nil {
+				srv.Stop()
+			}
+		})
 	}
 }

@@ -22,11 +22,15 @@ func ctxMillis(t *testing.T, ms int) context.Context {
 func TestWaitReadyFileReadsAtomicallyWrittenFile(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "ready")
-	done := make(chan error, 1)
+	var writeErr error
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		time.Sleep(60 * time.Millisecond)
-		done <- WriteReadyFile(p, "127.0.0.1:4242")
+		writeErr = WriteReadyFile(p, "127.0.0.1:4242")
 	}()
+	// 主流程提前 Fatal 时也要等写文件的协程结束，避免与 t.TempDir 清理竞态。
+	t.Cleanup(func() { <-finished })
 	got, err := WaitReadyFile(ctxMillis(t, 10_000), p, fastWait())
 	if err != nil {
 		t.Fatal(err)
@@ -34,8 +38,9 @@ func TestWaitReadyFileReadsAtomicallyWrittenFile(t *testing.T) {
 	if got != "127.0.0.1:4242" {
 		t.Fatalf("端点 %q", got)
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	<-finished
+	if writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	// 临时文件已被重命名走，目录里只剩就绪文件。
 	ents, _ := os.ReadDir(dir)
@@ -66,7 +71,9 @@ func TestWaitReadyFileTimesOutWhenMissing(t *testing.T) {
 
 func TestWaitReadyFileReportsPluginExit(t *testing.T) {
 	exited := make(chan struct{})
-	go func() { time.Sleep(40 * time.Millisecond); close(exited) }()
+	finished := make(chan struct{})
+	go func() { defer close(finished); time.Sleep(40 * time.Millisecond); close(exited) }()
+	t.Cleanup(func() { <-finished })
 	_, err := WaitReadyFile(ctxMillis(t, 10_000), filepath.Join(t.TempDir(), "ready"), ReadyWait{Interval: 5 * time.Millisecond, Exited: exited})
 	if !errors.Is(err, ErrPluginExited) {
 		t.Fatalf("应返回 ErrPluginExited: %v", err)

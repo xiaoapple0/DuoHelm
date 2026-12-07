@@ -162,7 +162,7 @@ func TestSessionDoesNotLeakToken(t *testing.T) {
 }
 
 func TestSessionCloseRemovesDirAndIsIdempotent(t *testing.T) {
-	sb := testsandboxSession(t)
+	sb := testsandboxTmp(t)
 	s, err := NewSession(TransportTCP, sb)
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestSessionCloseRemovesDirAndIsIdempotent(t *testing.T) {
 }
 
 func TestSessionRejectsUnknownTransport(t *testing.T) {
-	if _, err := NewSession(Transport("pipe"), testsandboxSession(t)); err == nil {
+	if _, err := NewSession(Transport("pipe"), testsandboxTmp(t)); err == nil {
 		t.Fatal("未知传输方式应被拒绝")
 	}
 }

@@ -73,3 +73,72 @@ func TestPrivateDirIs0700(t *testing.T) {
 		t.Fatalf("权限 %#o，期望 0700", fi.Mode().Perm())
 	}
 }
+
+// 创建之后、收紧权限之前，目录被换成指向别人 0755 目录的符号链接：必须拒绝，且不得改动受害目录的权限
+// （os.Chmod 会跟随符号链接，不先 Lstat 就会把别人的目录改成 0700）。
+func TestPrivateDirSymlinkSwapDoesNotChmodVictim(t *testing.T) {
+	root := t.TempDir()
+	victim := filepath.Join(root, "victim")
+	if err := os.Mkdir(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opt := dirOptions{mkdirTemp: func(parent, pattern string) (string, error) {
+		p, err := os.MkdirTemp(parent, pattern)
+		if err != nil {
+			return "", err
+		}
+		if err := os.Remove(p); err != nil {
+			return "", err
+		}
+		if err := os.Symlink(victim, p); err != nil {
+			return "", err
+		}
+		return p, nil
+	}}
+	base := filepath.Join(root, "base")
+	if err := os.Mkdir(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newPrivateDir(base, TransportTCP, opt); !errors.Is(err, ErrUnsafeDir) {
+		t.Fatalf("符号链接应以 ErrUnsafeDir 被拒绝: %v", err)
+	}
+	fi, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("受害目录权限被改成了 %#o（chmod 跟随了符号链接）", fi.Mode().Perm())
+	}
+	ents, _ := os.ReadDir(base)
+	if len(ents) != 0 {
+		t.Fatalf("失败后不应残留条目: %v", ents)
+	}
+}
+
+// Listen 创建的 UDS socket 文件权限恰为 0600。
+func TestListenUDSSocketIs0600(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "dh-l-")
+	if err != nil {
+		t.Skipf("无法在 /tmp 下建目录: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "s.sock")
+	l, err := Listen(TransportUDS, sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	fi, err := os.Lstat(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Type()&os.ModeSocket == 0 {
+		t.Fatalf("%s 不是 socket: %v", sock, fi.Mode())
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("socket 权限 %#o，期望 0600", perm)
+	}
+}

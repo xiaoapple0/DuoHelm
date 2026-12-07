@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,23 +27,20 @@ func holdExclusive(t *testing.T, p string) func() {
 	if err != nil {
 		t.Fatalf("独占打开: %v", err)
 	}
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			_ = windows.CloseHandle(h)
-		}
-	}
+	// 释放函数会同时被定时器协程与 t.Cleanup 调用：sync.Once 保证只关闭一次句柄且无数据竞争
+	// （重复关闭句柄在 Windows 上可能误关已被复用的其他句柄）。
+	var once sync.Once
+	release := func() { once.Do(func() { _ = windows.CloseHandle(h) }) }
 	t.Cleanup(release)
 	return release
 }
 
-// transientThenReal 返回一个读取函数：前 n 次返回 ERROR_SHARING_VIOLATION（形态与 os.Open 失败时的 *PathError 相同），之后走真实读取。
-func transientThenReal(n int, calls *int) func(string) (string, error) {
+// transientThenReal 返回一个读取函数：前 n 次返回 werr（形态与 os.Open 失败时的 *PathError 相同），之后走真实读取。
+func transientThenReal(n int, calls *int, werr error) func(string) (string, error) {
 	return func(p string) (string, error) {
 		*calls++
 		if *calls <= n {
-			return "", &os.PathError{Op: "open", Path: p, Err: windows.ERROR_SHARING_VIOLATION}
+			return "", &os.PathError{Op: "open", Path: p, Err: werr}
 		}
 		return readReadyFile(p)
 	}
@@ -55,7 +53,7 @@ func TestWaitReadyFileRetriesInjectedSharingViolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	got, err := waitReadyFile(ctxMillis(t, 10_000), p, fastWait(), transientThenReal(5, &calls))
+	got, err := waitReadyFile(ctxMillis(t, 10_000), p, fastWait(), transientThenReal(5, &calls, windows.ERROR_SHARING_VIOLATION))
 	if err != nil || got != "127.0.0.1:777" {
 		t.Fatalf("应在冲突消失后读到内容: %q, %v", got, err)
 	}
@@ -67,7 +65,7 @@ func TestWaitReadyFileRetriesInjectedSharingViolation(t *testing.T) {
 func TestWaitReadyFileInjectedSharingViolationIsBoundedByContext(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "ready")
 	calls := 0
-	_, err := waitReadyFile(ctxMillis(t, 200), p, fastWait(), transientThenReal(1<<30, &calls))
+	_, err := waitReadyFile(ctxMillis(t, 200), p, fastWait(), transientThenReal(1<<30, &calls, windows.ERROR_SHARING_VIOLATION))
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "最后一次读取错误") {
 		t.Fatalf("应在 ctx 超时后返回并带上最后一次读取错误: %v", err)
 	}
@@ -92,7 +90,9 @@ func TestWaitReadyFileRetriesWindowsSharingViolation(t *testing.T) {
 	}
 	release := holdExclusive(t, p)
 	requireRealSharingViolation(t, p)
-	time.AfterFunc(150*time.Millisecond, release)
+	// 定时器在测试结束前必须停掉；回调与 t.Cleanup 里的 release 由 sync.Once 串行化。
+	timer := time.AfterFunc(150*time.Millisecond, release)
+	t.Cleanup(func() { timer.Stop() })
 	got, err := WaitReadyFile(ctxMillis(t, 10_000), p, fastWait())
 	if err != nil {
 		t.Fatalf("应在锁释放后读到内容: %v", err)
@@ -113,5 +113,37 @@ func TestWaitReadyFileSharingViolationIsBoundedByContext(t *testing.T) {
 	_, err := WaitReadyFile(ctxMillis(t, 200), p, fastWait())
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "最后一次读取错误") {
 		t.Fatalf("应在 ctx 超时后返回并带上最后一次读取错误: %v", err)
+	}
+}
+
+// 三种瞬态错误都会重试；非瞬态错误立即原样返回、不重试。
+func TestWaitReadyFileTransientErrorClasses(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err       error
+		wantRetry bool
+	}{
+		"ERROR_SHARING_VIOLATION": {windows.ERROR_SHARING_VIOLATION, true},
+		"ERROR_LOCK_VIOLATION":    {windows.ERROR_LOCK_VIOLATION, true},
+		"ERROR_ACCESS_DENIED":     {windows.ERROR_ACCESS_DENIED, true},
+		"ERROR_INVALID_DATA":      {windows.ERROR_INVALID_DATA, false},
+		"ERROR_NOT_SUPPORTED":     {windows.ERROR_NOT_SUPPORTED, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "ready")
+			if err := WriteReadyFile(p, "127.0.0.1:777"); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			got, err := waitReadyFile(ctxMillis(t, 10_000), p, fastWait(), transientThenReal(3, &calls, tc.err))
+			if tc.wantRetry {
+				if err != nil || got != "127.0.0.1:777" || calls != 4 {
+					t.Fatalf("应重试到成功: %q, %v, 读取 %d 次", got, err, calls)
+				}
+				return
+			}
+			if !errors.Is(err, tc.err) || calls != 1 {
+				t.Fatalf("非瞬态错误应立即返回且不重试: %v, 读取 %d 次", err, calls)
+			}
+		})
 	}
 }

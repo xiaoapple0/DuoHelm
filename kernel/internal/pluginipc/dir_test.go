@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 )
 
 func assertGone(t *testing.T, p string) {
@@ -221,5 +223,85 @@ func TestVerifyPrivateDirRejectsNonDirectories(t *testing.T) {
 	}
 	if err := verifyPrivateDir(filepath.Join(root, "missing"), currentUID()); !errors.Is(err, ErrUnsafeDir) {
 		t.Errorf("不存在应被拒绝（未知不等于安全）: %v", err)
+	}
+}
+
+// 相对路径的 base 必须先规范化为绝对路径：就绪文件与 socket 路径要在内核与子进程（不同工作目录）之间有同一含义，
+// 且 UDS 的长度估算必须基于真实的绝对路径。
+func TestPrivateDirRelativeBaseBecomesAbsoluteTCP(t *testing.T) {
+	cwd := testsandboxTmp(t)
+	t.Chdir(cwd)
+	mustNoErr(t, os.Mkdir("run", 0o700))
+	d, err := NewPrivateDir("run", TransportTCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	for _, p := range []string{d.Path(), d.ReadyFilePath(), d.SocketPath()} {
+		if !filepath.IsAbs(p) {
+			t.Errorf("路径 %q 必须是绝对路径", p)
+		}
+	}
+	// 目录在进程工作目录变化之后仍然能被 Close 清理到正确位置。
+	t.Chdir(t.TempDir())
+	mustNoErr(t, d.Close())
+	if _, err := os.Lstat(d.Path()); !os.IsNotExist(err) {
+		t.Fatalf("Close 后目录应不存在: %v", err)
+	}
+}
+
+func TestPrivateDirRelativeBaseUDSUsesAbsoluteLengthAndFallsBack(t *testing.T) {
+	cwd := testsandboxTmp(t)
+	t.Chdir(cwd)
+	rel := filepath.Join("a", strings.Repeat("d", 40))
+	mustNoErr(t, os.MkdirAll(rel, 0o700))
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	absBase := filepath.Join(wd, rel)
+	// 上限比“绝对路径下的最坏长度”小 1：绝对路径放不下，但相对路径（缺陷版本拿它估算）放得下；
+	// 回退候选 wd 本身（比 absBase 短 40 多字节）放得下。
+	limit := worstSocketLen(absBase) - 1
+	if worstSocketLen(rel) > limit || worstSocketLen(wd) > limit {
+		t.Fatalf("测试前提不成立: rel=%d wd=%d limit=%d", worstSocketLen(rel), worstSocketLen(wd), limit)
+	}
+	d, err := newPrivateDir(rel, TransportUDS, dirOptions{maxSocketPath: limit, tempDir: func() string { return wd }, posixFallback: "-"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if !filepath.IsAbs(d.SocketPath()) {
+		t.Errorf("socket 路径 %q 必须是绝对路径", d.SocketPath())
+	}
+	if filepath.Dir(d.Path()) != wd {
+		t.Errorf("相对 base 展开后放不下，应回退到 %q，实际建在 %q", wd, d.Path())
+	}
+	if len(d.SocketPath()) > limit {
+		t.Errorf("socket 路径 %d 字节超过上限 %d", len(d.SocketPath()), limit)
+	}
+}
+
+// 相对 base 展开后放得下时，产出的 Session 能被同包的 ValidateEndpoint 接受（缺陷版本因相对路径必然失败）。
+func TestSessionUDSRelativeRuntimeDirIsUsable(t *testing.T) {
+	base := shortBase(t)
+	testsandbox.New(t)
+	short, err := os.MkdirTemp(base, "dh-rel-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	if worstSocketLen(filepath.Join(short, "r")) > MaxUDSPathLen {
+		t.Skipf("系统临时目录过长，展开后的最坏 socket 路径 %d 字节超过 %d", worstSocketLen(filepath.Join(short, "r")), MaxUDSPathLen)
+	}
+	t.Chdir(short)
+	mustNoErr(t, os.Mkdir("r", 0o700))
+	s, err := NewSession(TransportUDS, "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := ValidateEndpoint(TransportUDS, s.Dir().SocketPath(), s.Dir().SocketPath()); err != nil {
+		t.Fatalf("会话分配的 socket 路径应通过校验: %v", err)
 	}
 }

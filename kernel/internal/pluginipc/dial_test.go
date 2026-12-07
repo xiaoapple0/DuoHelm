@@ -218,3 +218,59 @@ func TestUDSWeirdDirectoryNameEndToEnd(t *testing.T) {
 		t.Fatalf("错误 Token 应 UNAUTHENTICATED，得到 %s", got)
 	}
 }
+
+// 代理环境变量不得影响本机 IPC：把代理指向金丝雀，TCP 与 UDS 的拨号都不经过它，RPC 正常。
+// 注：当前 grpc-go（设置了自定义拨号器时不启用代理解析）下这条在没有 WithNoProxy 时同样为绿，
+// 它是对 grpc 将来行为变化的回归防线；WithNoProxy 本身由 TestDialOptionsDisableProxy 钉住。
+func TestDialIgnoresProxyEnvironment(t *testing.T) {
+	c := newCanary(t)
+	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"} {
+		t.Setenv(k, "http://"+c.addr)
+	}
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	for _, tr := range []Transport{TransportTCP, TransportUDS} {
+		t.Run(string(tr), func(t *testing.T) {
+			tok := mustToken(t)
+			var ep, alloc string
+			if tr == TransportUDS {
+				dir, err := os.MkdirTemp(shortBase(t), "dh-px-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(dir) })
+				ep = filepath.Join(dir, "s.sock")
+				alloc = ep
+			} else {
+				ep = TCPListenEndpoint
+			}
+			addr := servePlugin(t, tr, ep, tok, &echoServer{})
+			if tr == TransportTCP {
+				ep = addr
+			}
+			cc, err := Dial(DialConfig{Transport: tr, Endpoint: ep, AllocatedPath: alloc, Token: tok})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cc.Close() })
+			if err := callEcho(ctxTimeout(t), cc); err != nil {
+				t.Fatalf("设置代理环境变量后调用应仍直连成功: %v", err)
+			}
+		})
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := c.conns.Load(); n != 0 {
+		t.Fatalf("代理金丝雀收到 %d 个连接", n)
+	}
+}
+
+// 钉住 dial.go 显式禁用代理（防御纵深，与 netguard.NewTransport 的 Proxy: nil 一致）。
+func TestDialOptionsDisableProxy(t *testing.T) {
+	src, err := os.ReadFile("dial.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "grpc.WithNoProxy()") {
+		t.Fatal("dial.go 的 grpc.NewClient 必须显式传入 grpc.WithNoProxy()")
+	}
+}

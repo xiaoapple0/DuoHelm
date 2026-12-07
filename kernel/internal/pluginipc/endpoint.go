@@ -15,7 +15,8 @@ func parseLoopbackTCP(ep string, minPort int) error {
 	if err != nil {
 		return fmt.Errorf("%w: %q 不是 host:port", ErrInvalidEndpoint, ep)
 	}
-	if host != "127.0.0.1" {
+	// SplitHostPort 会剥掉方括号（"[127.0.0.1]:80" 得到 host=127.0.0.1），所以还要对整串做字面比对。
+	if host != "127.0.0.1" || ep != "127.0.0.1:"+port {
 		return fmt.Errorf("%w: %q 的主机必须逐字等于 127.0.0.1", ErrInvalidEndpoint, ep)
 	}
 	n, err := strconv.Atoi(port)
@@ -35,7 +36,7 @@ func checkUDSPath(p string) error {
 	case !filepath.IsAbs(p):
 		return fmt.Errorf("%w: UDS 路径 %q 不是绝对路径", ErrInvalidEndpoint, p)
 	case len(p) > MaxUDSPathLen:
-		return fmt.Errorf("%w: UDS 路径 %d 字节，超过安全上限 %d", ErrSocketPathTooLong, len(p), MaxUDSPathLen)
+		return fmt.Errorf("%w: %w: UDS 路径 %d 字节，超过安全上限 %d", ErrInvalidEndpoint, ErrSocketPathTooLong, len(p), MaxUDSPathLen)
 	}
 	return nil
 }

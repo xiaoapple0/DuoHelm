@@ -16,7 +16,7 @@ func TestValidateTCPEndpointRejectsMalicious(t *testing.T) {
 		"127.1:8080", "0x7f.0.0.1:8080", "2130706433:8080", "[::ffff:127.0.0.1]:8080", "192.0.2.1:8080", "10.0.0.1:8080",
 		"example.com:80", "127.0.0.1.example.com:80", "user@127.0.0.1:80", "127.0.0.1:80/path", "http://127.0.0.1:80",
 		"dns:///127.0.0.1:80", "passthrough:///127.0.0.1:80", "127.0.0.1:80,127.0.0.1:81", "127.0.0.1:80:81",
-		"unix:///tmp/x.sock", "/tmp/x.sock",
+		"unix:///tmp/x.sock", "/tmp/x.sock", "[127.0.0.1]:8080", "[127.0.0.1]:1",
 	}
 	for _, ep := range bad {
 		err := ValidateEndpoint(TransportTCP, ep, "")
@@ -119,5 +119,15 @@ func TestParseTransport(t *testing.T) {
 		if _, err := ParseTransport(s); err == nil {
 			t.Errorf("ParseTransport(%q) 应失败", s)
 		}
+	}
+}
+
+// 路径过长同时是 ErrSocketPathTooLong 与 ErrInvalidEndpoint：ValidateEndpoint 的文档承诺“所有失败都包装 ErrInvalidEndpoint”。
+func TestValidateEndpointTooLongWrapsBothSentinels(t *testing.T) {
+	p := absShort(t)
+	long := filepath.Join(filepath.Dir(p), strings.Repeat("x", MaxUDSPathLen))
+	err := ValidateEndpoint(TransportUDS, long, long)
+	if !errors.Is(err, ErrSocketPathTooLong) || !errors.Is(err, ErrInvalidEndpoint) {
+		t.Fatalf("应同时包装 ErrSocketPathTooLong 与 ErrInvalidEndpoint: %v", err)
 	}
 }

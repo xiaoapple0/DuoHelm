@@ -103,8 +103,12 @@ func ServerStreamInterceptor(tok Token) (grpc.StreamServerInterceptor, error) {
 	}, nil
 }
 
-// NewServer 创建已装好服务端校验器的 gRPC Server（一元与流式都覆盖）。校验器排在调用方追加的拦截器之前，
-// 调用方只需注册服务并 Serve。Token 无效返回错误。
+// NewServer 创建已装好服务端校验器的 gRPC Server（一元与流式都覆盖），调用方只需注册服务并 Serve。Token 无效返回错误。
+//
+// 校验器占用 grpc.UnaryInterceptor / grpc.StreamInterceptor 这两个“单拦截器”槽位：grpc 保证它们恒先于所有
+// grpc.ChainUnaryInterceptor / ChainStreamInterceptor 执行，所以调用方经 opts 追加的 Chain* 拦截器一定排在鉴权之后，
+// 未鉴权请求到不了它们。调用方若自己再传 grpc.UnaryInterceptor / grpc.StreamInterceptor，grpc 会 panic
+// （“已设置，不能重置”），这是有意为之：比静默把调用方拦截器排到鉴权之前更安全。需要追加拦截器时请用 Chain* 选项。
 func NewServer(tok Token, opts ...grpc.ServerOption) (*grpc.Server, error) {
 	unary, err := ServerUnaryInterceptor(tok)
 	if err != nil {
@@ -114,6 +118,6 @@ func NewServer(tok Token, opts ...grpc.ServerOption) (*grpc.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	all := append([]grpc.ServerOption{grpc.ChainUnaryInterceptor(unary), grpc.ChainStreamInterceptor(stream)}, opts...)
+	all := append([]grpc.ServerOption{grpc.UnaryInterceptor(unary), grpc.StreamInterceptor(stream)}, opts...)
 	return grpc.NewServer(all...), nil
 }

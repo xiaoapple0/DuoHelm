@@ -30,10 +30,11 @@ type PrivateDir struct {
 }
 
 type dirOptions struct {
-	tempDir       func() string // 默认 os.TempDir
-	posixFallback string        // 默认 posixFallbackDir（Windows 为空）
-	maxSocketPath int           // 默认 MaxUDSPathLen
-	getuid        func() int    // 默认 currentUID
+	tempDir       func() string                                // 默认 os.TempDir
+	posixFallback string                                       // 默认 posixFallbackDir（Windows 为空）
+	maxSocketPath int                                          // 默认 MaxUDSPathLen
+	getuid        func() int                                   // 默认 currentUID
+	mkdirTemp     func(parent, pattern string) (string, error) // 默认 os.MkdirTemp；测试注入以模拟创建后被换成符号链接
 }
 
 func (o dirOptions) withDefaults() dirOptions {
@@ -48,6 +49,9 @@ func (o dirOptions) withDefaults() dirOptions {
 	}
 	if o.getuid == nil {
 		o.getuid = currentUID
+	}
+	if o.mkdirTemp == nil {
+		o.mkdirTemp = os.MkdirTemp
 	}
 	return o
 }
@@ -74,7 +78,11 @@ func newPrivateDir(base string, t Transport, opt dirOptions) (*PrivateDir, error
 		if base == "" {
 			base = opt.tempDir()
 		}
-		return makePrivateDir(base, opt)
+		abs, err := absDir(base)
+		if err != nil {
+			return nil, err
+		}
+		return makePrivateDir(abs, opt)
 	}
 
 	// 候选按需求值：前一个放得下就不会碰后面的。
@@ -88,8 +96,12 @@ func newPrivateDir(base string, t Transport, opt dirOptions) (*PrivateDir, error
 		if c == "" {
 			continue
 		}
+		c, err := absDir(c)
+		if err != nil {
+			return nil, err
+		}
 		// 创建前按最坏情况估算：目录名 = 前缀 + 随机十六进制 + "-" + MkdirTemp 随机数。
-		worst := len(filepath.Join(c, dirNamePrefix)) + 2*dirEntropyBytes + 1 + maxMkdirTempSuffix + 1 + len(socketName)
+		worst := worstSocketLen(c)
 		if worst > opt.maxSocketPath {
 			tooLong = append(tooLong, fmt.Errorf("候选目录 %q 过长（socket 路径最坏 %d 字节，上限 %d）", c, worst, opt.maxSocketPath))
 			continue
@@ -107,15 +119,36 @@ func newPrivateDir(base string, t Transport, opt dirOptions) (*PrivateDir, error
 	return nil, fmt.Errorf("%w: %w", ErrSocketPathTooLong, errors.Join(tooLong...))
 }
 
+// absDir 把目录规范化为绝对路径：内核与插件子进程的工作目录可以不同，就绪文件与 socket 路径必须在两边含义一致，
+// UDS 的长度估算也必须基于真实的绝对路径。无法解析时返回错误，不退回相对路径。
+func absDir(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("pluginipc: 无法把 %q 规范化为绝对路径: %w", p, err)
+	}
+	return abs, nil
+}
+
+// worstSocketLen 是在 parent 下建私有目录后 socket 路径的最坏长度：目录名 = 前缀 + 随机十六进制 + "-" + MkdirTemp 随机数。
+func worstSocketLen(parent string) int {
+	return len(filepath.Join(parent, dirNamePrefix)) + 2*dirEntropyBytes + 1 + maxMkdirTempSuffix + 1 + len(socketName)
+}
+
 // makePrivateDir 在 parent 下创建并校验私有目录。
 func makePrivateDir(parent string, opt dirOptions) (*PrivateDir, error) {
 	var entropy [dirEntropyBytes]byte
 	if _, err := rand.Read(entropy[:]); err != nil {
 		return nil, fmt.Errorf("pluginipc: 生成目录随机名失败: %w", err)
 	}
-	path, err := os.MkdirTemp(parent, dirNamePrefix+hex.EncodeToString(entropy[:])+"-*")
+	path, err := opt.mkdirTemp(parent, dirNamePrefix+hex.EncodeToString(entropy[:])+"-*")
 	if err != nil {
 		return nil, fmt.Errorf("pluginipc: 创建私有目录: %w", err)
+	}
+	// 先确认刚建的条目确实是目录而不是符号链接，再收紧权限：os.Chmod 会跟随符号链接，
+	// 不先检查就可能把别人的目录改成 0700。
+	if err := lstatPlainDir(path); err != nil {
+		_ = os.Remove(path)
+		return nil, err
 	}
 	if err := chmodPrivate(path); err != nil {
 		_ = os.Remove(path)
@@ -133,14 +166,27 @@ func makePrivateDir(parent string, opt dirOptions) (*PrivateDir, error) {
 
 // verifyPrivateDir 用 Lstat 校验：不是符号链接、是目录；POSIX 上权限恰为 0700 且属主等于 uid。
 func verifyPrivateDir(path string, uid int) error {
-	fi, err := os.Lstat(path)
+	fi, err := lstatDir(path)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnsafeDir, err)
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return fmt.Errorf("%w: %s 不是普通目录（可能是符号链接）", ErrUnsafeDir, path)
+		return err
 	}
 	return checkPerm(path, fi, uid)
+}
+
+func lstatPlainDir(path string) error {
+	_, err := lstatDir(path)
+	return err
+}
+
+func lstatDir(path string) (os.FileInfo, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsafeDir, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return nil, fmt.Errorf("%w: %s 不是普通目录（可能是符号链接）", ErrUnsafeDir, path)
+	}
+	return fi, nil
 }
 
 // Path 是目录路径。

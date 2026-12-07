@@ -174,9 +174,3 @@ func newTestUDSSession(t *testing.T) *Session {
 	})
 	return s
 }
-
-// testsandboxSession 建立零污染沙箱并返回其临时目录。
-func testsandboxSession(t *testing.T) string {
-	t.Helper()
-	return testsandbox.New(t).Tmp
-}

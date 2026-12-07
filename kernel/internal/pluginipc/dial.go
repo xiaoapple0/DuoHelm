@@ -52,6 +52,8 @@ func Dial(cfg DialConfig) (*grpc.ClientConn, error) {
 	conn, err := grpc.NewClient(target(cfg.Endpoint),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(netguard.GRPCDialer(network)),
+		// 本机 IPC 永不读取代理环境变量（防御纵深，与 netguard.NewTransport 的 Proxy: nil 一致）。
+		grpc.WithNoProxy(),
 		grpc.WithChainUnaryInterceptor(unary),
 		grpc.WithChainStreamInterceptor(stream),
 	)
