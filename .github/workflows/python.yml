@@ -2,6 +2,7 @@ name: Python CI
 
 # Python 工具链（uv / ruff / pyright / pytest）在三平台上的静态检查与测试。仓库治理守卫（Node）在 ci.yml，
 # Go 与 buf 在 go.yml，生成物一致性（同时校验 gen/go 与 gen/python）在 go.yml 的 lint job，彼此入口独立、互不替代。
+# 纯文档 PR 的代码步骤由 changes job 跳过：矩阵腿改在 ubuntu-latest 上空跑，检查名称不变，必需检查照常报告。
 on:
   push:
     branches: [main]
@@ -23,42 +24,87 @@ env:
 
 # 第三方 action 固定到完整 commit SHA（注释为对应 tag），升级时同时更新两者。
 jobs:
+  # 判断本次是否含代码改动（与 go.yml 的 changes job 逻辑相同，两份各自独立运行）。只有 PR 且每个改动文件都是 docs/ 下或仓库根目录的 .md 时才输出 code=false。
+  # probes/ 与 .github/ 不算文档（Go 的 archtest 会读 probes/*/README.md）。拿不准一律视为代码改动（fail safe）：
+  # push、workflow_dispatch、差异取不到或为空，下游都运行全部检查。
+  changes:
+    name: Detect code changes (Python CI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+    steps:
+      # 比较 PR 基线与头提交的差异，需要完整历史
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          code=true
+          # --no-renames：重命名时旧路径也会列出，旧路径若是代码文件不会被漏掉
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] \
+            && files=$(git -c core.quotepath=off diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA") \
+            && [ -n "$files" ]; then
+            # 用 here-string 而不是管道：bash 开启 pipefail 时，grep -q 提前退出会让 printf 的 SIGPIPE 被误判为失败
+            if ! grep -Evq '^(docs/.+|[^/]+)\.md$' <<< "$files"; then
+              code=false
+            fi
+          fi
+          echo "改动文件（code=$code）："
+          printf '%s\n' "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   python:
     name: Python lint, typecheck and test (${{ matrix.os }})
+    needs: changes
+    # !cancelled()：changes 失败时仍运行（fail closed），整个运行被取消时不再启动；下面所有步骤只在 code 不为 'false' 时执行。
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # 纯文档时各腿改在 ubuntu-latest 上空跑，不占用 Windows / macOS runner；检查名称不变。
+    runs-on: ${{ needs.changes.outputs.code != 'false' && matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: needs.changes.outputs.code != 'false'
 
       # 只为经 go run 调用 task（Taskfile.yml 是 Python 任务的统一入口，本地与 CI 同一套命令）。
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: needs.changes.outputs.code != 'false'
         with:
           go-version-file: go.mod
 
       # setup-go 经 GITHUB_ENV 把 GOTOOLCHAIN 设为 local，会盖过 job 级 env；task 要求的 Go 比 go.mod 的新，
       # 必须在 setup-go 之后用步骤改回 auto（与 go.yml 同理）。
       - name: Allow newer toolchains for go run tools
+        if: needs.changes.outputs.code != 'false'
         run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
 
       - name: Read uv version from Taskfile.yml
+        if: needs.changes.outputs.code != 'false'
         run: |
           v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\r')
           test -n "$v" || { echo "Taskfile.yml 中找不到 UV_VERSION" >&2; exit 1; }
           echo "UV_VERSION=$v" >> "$GITHUB_ENV"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: needs.changes.outputs.code != 'false'
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
 
       - name: Show tool versions
+        if: needs.changes.outputs.code != 'false'
         run: |
           uv --version
           $TASK --version
@@ -66,13 +112,17 @@ jobs:
       # uv run --frozen 按 sdk/python/uv.lock 同步 .venv（含 gen/python 的 editable 安装），但不会发现锁文件已落后于
       # pyproject.toml；这一步用 uv lock --check 补上（新增依赖却忘了重新 lock 时失败，不需要联网升级任何包）。
       - name: uv.lock is up to date with pyproject.toml
+        if: needs.changes.outputs.code != 'false'
         run: uv lock --check --directory sdk/python
 
       - name: ruff check and format check
+        if: needs.changes.outputs.code != 'false'
         run: $TASK py:lint
 
       - name: pyright
+        if: needs.changes.outputs.code != 'false'
         run: $TASK py:typecheck
 
       - name: pytest
+        if: needs.changes.outputs.code != 'false'
         run: $TASK py:test
