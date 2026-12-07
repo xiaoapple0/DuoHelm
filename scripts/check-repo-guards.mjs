@@ -669,7 +669,7 @@ const TOOLCHAIN_SOURCES = [
 const TOOLCHAIN_PROSE_DOCS = ['README.md', 'AGENTS.md', 'docs/code-standards.md'];
 
 /** 去掉 TOML 行内注释：只认字符串之外的 #（基本字符串与字面量字符串），不处理多行字符串。 */
-function stripTomlComment(line) {
+export function stripTomlComment(line) {
   let quote = null;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
@@ -780,9 +780,41 @@ function checkPythonLock(rootDir, expected) {
 }
 
 /**
+ * 工作流文本里第 i 行所在的 job 的全部行（`jobs:` 下与第一个子键同缩进的键界定一个 job）。
+ * 找不到 `jobs:` 结构或 i 不在任何 job 里时返回整个文件，让后续检查退化为整文件判定。
+ */
+function jobLinesOf(lines, i) {
+  const jobsIdx = lines.findIndex((l) => /^jobs:[ \t]*$/.test(l));
+  if (jobsIdx < 0 || i <= jobsIdx) return lines;
+  let jobIndent = -1;
+  let start = -1;
+  let end = lines.length;
+  for (let j = jobsIdx + 1; j < lines.length; j++) {
+    const l = lines[j];
+    if (l.trim() === '') continue;
+    const indent = l.length - l.trimStart().length;
+    if (indent === 0) {
+      if (j <= i) return lines; // i 在 jobs 之后的顶层键下，不属于任何 job
+      end = j;
+      break;
+    }
+    if (jobIndent < 0) jobIndent = indent;
+    if (indent !== jobIndent || !/^[ \t]*[\w-]+:/.test(l)) continue;
+    if (j <= i) start = j;
+    else {
+      end = j;
+      break;
+    }
+  }
+  return start < 0 ? lines : lines.slice(start, end);
+}
+
+/**
  * 工作流里安装 uv 只能经 astral-sh/setup-uv，且 `version:` 必须是 Taskfile.yml 的 UV_VERSION：
  * 字面量等于它，或 `${{ env.UV_VERSION }}` 并且同一工作流里有从 Taskfile.yml 读出该值并写入 GITHUB_ENV 的步骤。
- * 缺少 `version:`（action 默认取最新版）、取值不同、或用 pip / 安装脚本装 uv 都是错误。
+ * 缺少 `version:`（action 默认取最新版）、取值不同、用安装脚本装 uv、或用 pip / pipx 装了不是精确 `==<UV_VERSION>` 的 uv
+ * 都是错误（pip 精确固定到该版本是允许的，探针工作流就是这样装的）。
+ * “读取 Taskfile.yml 写入 GITHUB_ENV”的步骤按 job 判定：一个 job 里的读取步骤不能替另一个 job 兜底。
  */
 function checkUvWorkflows(rootDir, uvVersion) {
   const errors = [];
@@ -793,24 +825,30 @@ function checkUvWorkflows(rootDir, uvVersion) {
     const rel = `.github/workflows/${entry.name}`;
     const text = readNormalized(path.join(wfDir, entry.name), 'yaml');
     const lines = text.split('\n');
-    const readsTaskfile =
-      /sed\b[^\n]*UV_VERSION[^\n]*Taskfile\.yml/.test(text) && /UV_VERSION=[^\n]*>>[ \t]*"?\$GITHUB_ENV/.test(text);
 
-    // 其他安装途径：安装脚本一律不允许；pip / pipx 只允许精确固定到 Taskfile.yml 的版本（探针工作流就是这样装的）。
+    // 其他安装途径：安装脚本一律不允许；pip / pipx 只允许精确固定到 Taskfile.yml 的版本。
     lines.forEach((line, i) => {
       const where = `${rel}:${i + 1}`;
       if (/astral\.sh\/uv\/(?:[^\s/]+\/)*install\.(?:sh|ps1)/.test(line)) {
         errors.push(`${where}: installs uv with the upstream install script; use astral-sh/setup-uv or pip with uv==${uvVersion}`);
       }
-      const pip = /\b(?:pip3?|pipx)\b[^\n]*\binstall\b[^\n]*?(?<![\w.-])uv(?:==([\w.]+))?(?![\w.=-])/.exec(line);
-      if (pip && pip[1] !== uvVersion) {
-        errors.push(`${where}: pip installs uv "${pip[1] ?? 'unpinned'}" but Taskfile.yml says "${uvVersion}"`);
+      // 命令串（&& || ; |）逐段看：`pip install foo && uv --version` 里的 uv 是命令而不是 pip 的参数。
+      for (const segment of line.split(/&&|\|\||[;|]/)) {
+        if (!/\b(?:pip3?|pipx)\b[^\n]*\binstall\b/.test(segment)) continue;
+        const args = segment.slice(segment.search(/\binstall\b/));
+        for (const m of args.matchAll(/(?<![\w./-])uv(?![\w.-])(?:[ \t]*(===|==|~=|>=|<=|!=|=|<|>)[ \t]*([\w.*]+))?/g)) {
+          if (m[1] === '==' && m[2] === uvVersion) continue;
+          errors.push(`${where}: pip installs uv "${m[1] ? `${m[1] === '==' ? '' : m[1]}${m[2]}` : 'unpinned'}" but Taskfile.yml says "${uvVersion}"; pin it exactly as uv==${uvVersion}`);
+        }
       }
     });
 
     lines.forEach((line, i) => {
-      const m = /^([ \t]*)(?:-[ \t]+)?uses:[ \t]*astral-sh\/setup-uv@\S+[ \t]*$/.exec(line);
+      const m = /^([ \t]*)(?:-[ \t]+)?uses:[ \t]*["']?astral-sh\/setup-uv(?:@[^\s"']*)?["']?[ \t]*$/i.exec(line);
       if (!m) return;
+      const jobText = jobLinesOf(lines, i).join('\n');
+      const readsTaskfile =
+        /sed\b[^\n]*UV_VERSION[^\n]*Taskfile\.yml/.test(jobText) && /UV_VERSION=[^\n]*>>[ \t]*"?\$GITHUB_ENV/.test(jobText);
       const keyIndent = line.length - line.replace(/^[ \t]*(?:-[ \t]+)?/, '').length;
       const versions = [];
       for (let j = i + 1; j < lines.length; j++) {

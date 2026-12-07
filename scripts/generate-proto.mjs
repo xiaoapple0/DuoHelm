@@ -24,6 +24,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { stripTomlComment } from './check-repo-guards.mjs';
+
 export const GEN_DIR = 'gen';
 export const PROTO_DIR = 'proto';
 export const SDK_DIR = 'sdk/python';
@@ -62,16 +64,40 @@ export function discoverProtos(repoRoot) {
   return out.sort();
 }
 
-/** 每个 .proto 对应的全部生成文件（相对仓库根的 POSIX 路径）。 */
-export function expectedOutputs(protos) {
+/** .proto 是否声明了 service（去掉注释后按行首 `service Name {` 判断）；只有声明了 service 的文件才有 gRPC 产物。 */
+export function declaresService(text) {
+  const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  return /^[ \t]*service[ \t]+[A-Za-z_]\w*[ \t]*\{/m.test(code);
+}
+
+/** 读取失败按“声明了 service”处理：多期望产物只会让缺失更容易被发现（unknown 不等于 none）。 */
+function readDeclaresService(repoRoot) {
+  return (proto) => {
+    try {
+      return declaresService(fs.readFileSync(path.join(repoRoot, PROTO_DIR, proto), 'utf8').replace(/\r/g, ''));
+    } catch {
+      return true;
+    }
+  };
+}
+
+/**
+ * 每个 .proto 对应的全部生成文件（相对仓库根的 POSIX 路径）。
+ * hasService(proto) 为 false 的文件（只含 message / enum）没有 *_grpc.pb.go 与 *_pb2_grpc.py；默认按“都声明了 service”。
+ */
+export function expectedOutputs(protos, hasService = () => true) {
   const files = new Set([`${GEN_DIR}/python/pyproject.toml`]);
   for (const top of new Set(protos.map((p) => p.split('/')[0]))) files.add(`${GEN_DIR}/python/${top}/py.typed`);
   for (const proto of protos) {
     const dir = path.posix.dirname(proto);
     const base = path.posix.basename(proto, '.proto');
     files.add(`${GEN_DIR}/go/${dir}/${base}.pb.go`);
-    files.add(`${GEN_DIR}/go/${dir}/${base}_grpc.pb.go`);
-    for (const suffix of ['_pb2.py', '_pb2.pyi', '_pb2_grpc.py']) files.add(`${GEN_DIR}/python/${dir}/${base}${suffix}`);
+    const suffixes = ['_pb2.py', '_pb2.pyi'];
+    if (hasService(proto)) {
+      files.add(`${GEN_DIR}/go/${dir}/${base}_grpc.pb.go`);
+      suffixes.push('_pb2_grpc.py');
+    }
+    for (const suffix of suffixes) files.add(`${GEN_DIR}/python/${dir}/${base}${suffix}`);
     const parts = dir.split('/');
     for (let i = 1; i <= parts.length; i++) files.add(`${GEN_DIR}/python/${parts.slice(0, i).join('/')}/__init__.py`);
   }
@@ -83,7 +109,7 @@ export function expectedOutputs(protos) {
  * 读取失败、输出缺项都按失败处理（unknown 不等于“已覆盖”）。
  */
 export function checkGitattributes(repoRoot, protos, run = defaultRun) {
-  const files = expectedOutputs(protos);
+  const files = expectedOutputs(protos, readDeclaresService(repoRoot));
   const r = run('git', ['check-attr', 'linguist-generated', 'eol', '--', ...files], { cwd: repoRoot });
   if (r.error || r.status !== 0) return [describeFailure('git check-attr', r)];
   const got = new Map();
@@ -109,11 +135,9 @@ export function checkGitattributes(repoRoot, protos, run = defaultRun) {
 export function readExactPin(pyprojectText, name) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
   const re = new RegExp(`["']${escaped}(?:\\[[\\w,-]+\\])?==([0-9][\\w.!+-]*)["']`, 'g');
-  // 整行注释里的固定版本不算数（行尾注释里的写法不会出现在引号内，不影响匹配）。
-  const live = pyprojectText
-    .split(/\r?\n/)
-    .filter((line) => !line.trimStart().startsWith('#'))
-    .join('\n');
+  // 注释（整行或行尾）里的固定版本不算数；与 check-repo-guards.mjs 共用同一个只认字符串之外 # 的 TOML 注释剥离，
+  // 否则 `"grpcio>=1.86.0", # 旧版 "grpcio==1.85.0"` 这类行尾注释会被当成第二个固定版本。
+  const live = pyprojectText.split(/\r?\n/).map(stripTomlComment).join('\n');
   const values = [...new Set([...live.matchAll(re)].map((m) => m[1]))];
   if (values.length !== 1) {
     throw new Error(
@@ -174,7 +198,9 @@ export function parseUvVersion(output) {
  * 执行完整生成流程，返回错误列表（空表示成功）。
  * `run` 可注入，便于测试离线验证命令序列。
  */
-export function generateProto({ repoRoot, bufCommand, uvVersion, run = defaultRun }) {
+export function generateProto({ repoRoot: givenRoot, bufCommand, uvVersion, run = defaultRun }) {
+  // 传给 `uv run --directory sdk/python` 的 -I 与 --python_out 会按 sdk/python 解析，相对路径必须先转成绝对路径。
+  const repoRoot = path.resolve(givenRoot ?? '');
   if (!Array.isArray(bufCommand) || bufCommand.length === 0) return ['缺少 buf 命令'];
   if (!/^\d+\.\d+\.\d+$/.test(uvVersion ?? '')) return [`--uv-version 必须形如 0.13.9，实际为 ${uvVersion}`];
 
@@ -235,7 +261,7 @@ export function generateProto({ repoRoot, bufCommand, uvVersion, run = defaultRu
   if (protoc.error || protoc.status !== 0) return [describeFailure('grpc_tools.protoc', protoc)];
 
   // 生成器静默少产出也是失败：期望的每个文件都必须存在。
-  const missing = expectedOutputs(protos).filter((rel) => !fs.existsSync(path.join(repoRoot, rel)));
+  const missing = expectedOutputs(protos, readDeclaresService(repoRoot)).filter((rel) => !fs.existsSync(path.join(repoRoot, rel)));
   if (missing.length > 0) return [`生成后缺少预期文件：${missing.join(', ')}`];
   return [];
 }

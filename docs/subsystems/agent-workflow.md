@@ -55,7 +55,7 @@
 ## 重要约束
 
 - **零外部依赖**：仓库级守卫脚本仅使用 Node.js 内置模块（`node:fs`、`node:path`、`node:test`、`node:assert`），避免引入脆弱的前端/脚本依赖链。
-- **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线、`main` 分支误配 `cancel-in-progress`，README 工具链表与真源（`go.mod`、`Taskfile.yml`、`sdk/python/pyproject.toml`、`uv.lock`、CI 工作流）不一致或某个真源无法识别（含 `uv` 版本在 `setup-uv` / `pip install` 中缺失、写法未知、未固定到 `Taskfile.yml` 的 `UV_VERSION`，以及 `grpcio` 与 `grpcio-tools` 版本不一致；用 `astral.sh/uv/**/install.sh|ps1` 安装脚本装 uv；其他工作流里的 `task@版本` 与 `go.yml` 不同），或 PR 中提交信息缺少 `<area>: ` subject（或其描述不含中文）/ `Not run` 披露、PR 标题不满足同一格式时，必须输出明确错误路径并以非零状态码退出。
+- **失败闭环（Fail-Closed）**：守卫脚本遇到缺失必需文档、损坏链接、未登记子系统文档、`LESSONS.md` 缺少审计水位线、`main` 分支误配 `cancel-in-progress`，README 工具链表与真源（`go.mod`、`Taskfile.yml`、`sdk/python/pyproject.toml`、`uv.lock`、CI 工作流）不一致或某个真源无法识别（含 `uv` 版本在 `setup-uv` / `pip install` 中缺失、写法未知、未固定到 `Taskfile.yml` 的 `UV_VERSION`（`pip install` 只接受精确的 `uv==<UV_VERSION>`，`uv===`、`uv=`、范围写法与同一行里任何一个不合规的 `uv` 都失败；`setup-uv` 带引号或大小写不同也照常检查；`${{ env.UV_VERSION }}` 必须在同一 job 里有读取 `Taskfile.yml` 并写入 `GITHUB_ENV` 的步骤，别的 job 里的读取步骤不算），以及 `grpcio` 与 `grpcio-tools` 版本不一致；用 `astral.sh/uv/**/install.sh|ps1` 安装脚本装 uv；其他工作流里的 `task@版本` 与 `go.yml` 不同），或 PR 中提交信息缺少 `<area>: ` subject（或其描述不含中文）/ `Not run` 披露、PR 标题不满足同一格式时，必须输出明确错误路径并以非零状态码退出。
 - **沙箱与并发安全**：守卫自测在操作系统临时目录创建隔离夹具并清理，不修改工作区文件、不访问网络。测试启动的子进程统一使用 `scripts/test-support.mjs` 构造的环境：清除全部 `GIT_*` / `DUOHELM_*` 变量，`HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`XDG_*` 与 git 全局/系统配置指向夹具；`scripts/test-isolation.test.mjs` 以指向另一座仓库的 `GIT_DIR` 运行这些测试并断言该仓库不变。`with-suite-lock` 的锁由操作系统持有（Windows 为可继承的独占文件句柄，其他系统为 `flock`；bash 与 PowerShell 两种入口使用同一把锁），被包装的命令及其子进程继承它：持有者全部退出（包括崩溃）即自动释放，只杀包装脚本不会让两套测试重叠；锁文件内容只是诊断信息，超时时打印（细则见 [Agent 运维操作手册](../agent-operations.md) 第二节）。
 
 ## 失败与兼容行为

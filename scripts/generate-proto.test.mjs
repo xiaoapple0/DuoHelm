@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   checkGitattributes,
   defaultRun,
+  declaresService,
   discoverProtos,
   expectedOutputs,
   generateProto,
@@ -32,7 +33,9 @@ function realGit(command, args, options) {
   return defaultRun(command, args, { ...options, env: isolatedEnv() });
 }
 
-function makeRepo(t, { gitattributes = fs.readFileSync(path.join(ROOT, '.gitattributes'), 'utf8'), protos = PROTOS, pyproject = PYPROJECT } = {}) {
+const WITH_SERVICE = 'syntax = "proto3";\nservice Demo {\n}\n';
+
+function makeRepo(t, { gitattributes = fs.readFileSync(path.join(ROOT, '.gitattributes'), 'utf8'), protos = PROTOS, pyproject = PYPROJECT, content = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-genproto-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const init = spawnSync('git', ['init', '-q'], { cwd: dir, encoding: 'utf8', env: isolatedEnv() });
@@ -41,7 +44,7 @@ function makeRepo(t, { gitattributes = fs.readFileSync(path.join(ROOT, '.gitattr
   for (const proto of protos) {
     const abs = path.join(dir, 'proto', proto);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, 'syntax = "proto3";\n');
+    fs.writeFileSync(abs, content[proto] ?? WITH_SERVICE);
   }
   if (pyproject !== null) {
     fs.mkdirSync(path.join(dir, 'sdk', 'python'), { recursive: true });
@@ -65,7 +68,7 @@ function makeRunner(dir, overrides = {}) {
     const custom = overrides[key]?.(args);
     if (custom) return custom;
     if (key === 'uv-version') return ok('uv 0.13.9 (abcdef 2026-12-01)\n');
-    const outputs = expectedOutputs(discoverProtos(dir));
+    const outputs = expectedOutputs(discoverProtos(dir), (p) => declaresService(fs.readFileSync(path.join(dir, 'proto', p), 'utf8')));
     const wanted = key === 'buf' ? outputs.filter((f) => f.startsWith('gen/go/')) : outputs.filter((f) => /_pb2(_grpc)?\.pyi?$/.test(f));
     for (const rel of wanted) {
       fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
@@ -344,4 +347,63 @@ test('CLI exits 2 on usage errors and 1 on generation errors, without spawning b
   const r = cli(['--uv-version', '0.13.9', '--repo-root', empty, '--', process.execPath, '-e', '0']);
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /generate-proto: proto\/ 下没有 \.proto 文件/);
+});
+
+test('readExactPin ignores pins inside trailing comments but keeps # inside strings', () => {
+  // 行尾注释里带引号的旧版本不能算第二个固定版本，也不能让“只剩注释里的固定版本”的文件被当成有固定版本。
+  assert.equal(readExactPin('x = [\n  "grpcio==1.86.0", # 旧版 "grpcio==1.85.0"\n]', 'grpcio'), '1.86.0');
+  assert.throws(() => readExactPin('x = [\n  "grpcio>=1.86.0", # 旧版 "grpcio==1.85.0"\n]', 'grpcio'), /找不到 grpcio==/);
+  assert.throws(() => readExactPin("x = [\n  'grpcio>=1.86.0', # 'grpcio==1.85.0'\n]", 'grpcio'), /找不到 grpcio==/);
+  // 字符串内的 # 不是注释
+  assert.equal(readExactPin('x = ["grpcio==1.86.0", "a#b"] # tail', 'grpcio'), '1.86.0');
+});
+
+test('declaresService and expectedOutputs only expect gRPC files for protos that declare a service', (t) => {
+  assert.equal(declaresService(WITH_SERVICE), true);
+  assert.equal(declaresService('syntax = "proto3";\nmessage M {}\n'), false);
+  assert.equal(declaresService('// service Foo {\nmessage M {}\n'), false);
+  assert.equal(declaresService('/* service Foo {\n} */\nmessage M {}\n'), false);
+  assert.equal(declaresService('  service   Foo   {'), true);
+  assert.equal(declaresService('message M { string service = 1; }\n'), false);
+
+  const outputs = expectedOutputs(['duohelm/m/v1/m.proto'], () => false);
+  assert.ok(outputs.includes('gen/go/duohelm/m/v1/m.pb.go'));
+  assert.ok(outputs.includes('gen/python/duohelm/m/v1/m_pb2.py'));
+  assert.ok(outputs.includes('gen/python/duohelm/m/v1/m_pb2.pyi'));
+  assert.ok(!outputs.some((f) => f.includes('_grpc')), 'no gRPC output for a message-only proto');
+
+  // 整条流程：message-only 的 proto 不会因为缺 *_grpc 产物而失败；声明了 service 的仍然要有。
+  const protos = ['duohelm/echo/v1/echo.proto', 'duohelm/m/v1/m.proto'];
+  const dir = makeRepo(t, { protos, content: { 'duohelm/m/v1/m.proto': 'syntax = "proto3";\nmessage M {}\n' } });
+  assert.deepEqual(generateProto({ repoRoot: dir, bufCommand: BUF, uvVersion: '0.13.9', run: makeRunner(dir).run }), []);
+  assert.ok(fs.existsSync(path.join(dir, 'gen/python/duohelm/echo/v1/echo_pb2_grpc.py')));
+  assert.ok(!fs.existsSync(path.join(dir, 'gen/python/duohelm/m/v1/m_pb2_grpc.py')));
+
+  const base = makeRunner(dir);
+  const run = (command, args, options) => {
+    const result = base.run(command, args, options);
+    if (command === 'uv' && args[0] === 'run') fs.rmSync(path.join(dir, 'gen', 'python', 'duohelm', 'echo', 'v1', 'echo_pb2_grpc.py'));
+    return result;
+  };
+  const errors = generateProto({ repoRoot: dir, bufCommand: BUF, uvVersion: '0.13.9', run });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /生成后缺少预期文件：gen\/python\/duohelm\/echo\/v1\/echo_pb2_grpc\.py$/);
+});
+
+test('generateProto hands absolute paths to uv even when repoRoot is relative', (t) => {
+  const dir = makeRepo(t);
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  process.chdir(path.dirname(dir));
+  const relative = path.basename(dir);
+  const runner = makeRunner(dir);
+  assert.deepEqual(generateProto({ repoRoot: relative, bufCommand: BUF, uvVersion: '0.13.9', run: runner.run }), []);
+
+  const protoc = runner.calls.find((c) => c.command === 'uv' && c.args[0] === 'run');
+  const include = protoc.args.find((a) => a.startsWith('-I')).slice(2);
+  const pyOut = protoc.args.find((a) => a.startsWith('--python_out=')).slice('--python_out='.length);
+  assert.ok(path.isAbsolute(include) && path.isAbsolute(pyOut), `uv 按 sdk/python 解析路径，实际 -I=${include} --python_out=${pyOut}`);
+  assert.equal(fs.realpathSync(include), path.join(fs.realpathSync(dir), 'proto'));
+  assert.equal(fs.realpathSync(pyOut), path.join(fs.realpathSync(dir), 'gen', 'python'));
+  for (const call of runner.calls) assert.ok(path.isAbsolute(call.cwd), `${call.command} 的 cwd 应为绝对路径：${call.cwd}`);
 });

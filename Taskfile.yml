@@ -10,7 +10,7 @@ vars:
   # uv 版本只在这里写一处；.github/workflows/go.yml 与 python.yml 从本行读取，scripts/generate-proto.mjs 也据此校验本机 uv。
   # ruff、pyright、pytest、grpcio 等 Python 工具与依赖的版本固定在 sdk/python/pyproject.toml 与 sdk/python/uv.lock。
   UV_VERSION: 0.13.9
-  # Python 任务统一在 sdk/python 的 .venv 里按锁文件运行（--frozen：不改 uv.lock，锁文件过期即失败）。
+  # Python 任务统一在 sdk/python 的 .venv 里按锁文件运行（--frozen：不改 uv.lock，直接按现有锁文件安装；它不会发现锁文件已落后于 pyproject.toml，那一项由 python.yml 的 uv lock --check 与 check-repo-guards.mjs 负责）。
   UV_RUN: uv run --frozen --directory sdk/python
   # buf breaking 的对比基线（Git 引用，默认远端 main）；CI 在 PR 里改为 PR 的 base sha。
   BUF_BREAKING_BASE: origin/main

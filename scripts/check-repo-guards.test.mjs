@@ -705,6 +705,62 @@ test('uv workflow guard only allows pip with an exact pin and never the install 
   assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('echo ok # pip install uv'))), []);
 });
 
+test('uv workflow guard rejects every non-exact pip spelling of uv and checks every occurrence on a line', (t) => {
+  const withRun = (line) => ({ '.github/workflows/extra.yml': ['on: pull_request', 'jobs:', '  a:', '    steps:', `      - run: ${line}`, ''].join('\n') });
+
+  // `uv===x`、`uv=x`、范围等写法都不是 `==<UV_VERSION>`；以前的正则把 `=` 排除在外而整行漏检。
+  for (const [spelling, shown] of [
+    ['uv===0.13.9', '===0.13.9'],
+    ['uv=0.13.9', '=0.13.9'],
+    ['uv>=0.13.9', '>=0.13.9'],
+    ['uv~=0.13.9', '~=0.13.9'],
+    ['"uv>=0.13"', '>=0.13'],
+    ['uv == 0.13.8', '0.13.8'],
+  ]) {
+    const errors = checkToolchainDocs(makeToolchainRepo(t, withRun(`pip install ${spelling}`)));
+    expectOneError(errors, new RegExp(`pip installs uv "${shown.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" but Taskfile\\.yml says "0\\.13\\.9"`));
+  }
+
+  // 同一行里第一个 uv 合规、第二个不合规，不能只看第一个。
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv==0.13.9 uv'))), /pip installs uv "unpinned"/);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv==0.13.9 uv==0.13.8'))), /pip installs uv "0\.13\.8"/);
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv==0.13.9 ruff==0.17.6'))), []);
+
+  // `&&` 之后的 uv 是命令不是 pip 的参数；但 `&&` 之后再来一条 pip install uv 仍要检查。
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install uv==0.13.9 && uv --version'))), []);
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install ruff==0.17.6 && uv sync'))), []);
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, withRun('pip install ruff==0.17.6 && pip install uv'))), /pip installs uv "unpinned"/);
+});
+
+test('uv workflow guard also checks setup-uv written with quotes or different case', (t) => {
+  for (const uses of ["'astral-sh/setup-uv@v5'", '"astral-sh/setup-uv@v5"', 'Astral-SH/Setup-UV@v5']) {
+    const rewrite = (version) =>
+      withGoWorkflow((text) => text.replace('- uses: astral-sh/setup-uv@v5', `- uses: ${uses}`).replace('version: ${{ env.UV_VERSION }}', `version: ${version}`));
+    assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, rewrite('0.13.9'))), [], `accepts a correct step written as ${uses}`);
+    expectOneError(checkToolchainDocs(makeToolchainRepo(t, rewrite('0.13.8'))), /setup-uv installs uv "0.13.8" but Taskfile.yml says "0.13.9"/);
+  }
+});
+
+test('uv workflow guard requires the Taskfile.yml reader in the same job as the env.UV_VERSION setup-uv', (t) => {
+  const reader = [
+    '      - name: Read uv version from Taskfile.yml',
+    '        run: |',
+    "          v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\\r')",
+    '          echo "UV_VERSION=$v" >> "$GITHUB_ENV"',
+  ];
+  const setup = ['      - uses: astral-sh/setup-uv@v5', '        with:', '          version: ${{ env.UV_VERSION }}'];
+  const workflow = (jobA, jobB) => ({ '.github/workflows/multi.yml': ['on: pull_request', 'jobs:', '  a:', '    steps:', ...jobA, '  b:', '    steps:', ...jobB, ''].join('\n') });
+
+  // 各 job 自己读取：通过。
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, workflow([...reader, ...setup], [...reader, ...setup]))), []);
+  // 读取步骤只在 job a，job b 引用 env.UV_VERSION 却没有读取：job b 必须报错（旧实现按整文件判定会放过）。
+  const errors = checkToolchainDocs(makeToolchainRepo(t, workflow([...reader, ...setup], setup)));
+  expectOneError(errors, /multi\.yml:\d+: version uses env\.UV_VERSION but the workflow has no step that reads UV_VERSION/);
+  assert.match(errors[0], /multi\.yml:14:/, 'the error must point at the setup-uv step of job b');
+  // 读取步骤写在后一个 job 里也不能给前一个 job 兜底。
+  expectOneError(checkToolchainDocs(makeToolchainRepo(t, workflow(setup, [...reader, ...setup]))), /multi\.yml:\d+: version uses env\.UV_VERSION/);
+});
+
 test('toolchain guard requires every workflow to invoke the same task version as go.yml', (t) => {
   const python = ['on: pull_request', 'env:', '  TASK: go run github.com/go-task/task/v3/cmd/task@v3.55.0', 'jobs: {}', ''].join('\n');
   assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { '.github/workflows/python.yml': python })), []);

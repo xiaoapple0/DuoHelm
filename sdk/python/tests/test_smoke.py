@@ -6,8 +6,9 @@ import sys
 from importlib import metadata
 from pathlib import Path
 
-from duohelm.echo.v1 import echo_pb2
-from duohelm.plugin.v1 import lifecycle_pb2
+from conftest import is_cleared_env_name
+from duohelm.echo.v1 import echo_pb2, echo_pb2_grpc
+from duohelm.plugin.v1 import lifecycle_pb2, lifecycle_pb2_grpc
 
 import duohelm_sdk
 
@@ -22,6 +23,15 @@ def test_generated_contracts_come_from_the_installed_duohelm_proto() -> None:
     gen_python = Path(lifecycle_pb2.__file__).resolve().parents[3]
     assert (gen_python.parent.name, gen_python.name) == ("gen", "python")
     assert Path(echo_pb2.__file__).resolve().is_relative_to(gen_python)
+
+
+def test_generated_grpc_modules_import_and_expose_the_services() -> None:
+    # *_pb2_grpc.py 在导入时就会核对运行期 grpcio 不低于生成它的 grpcio-tools；只导入 *_pb2 覆盖不到这道检查。
+    # 生成的 grpc 存根没有类型标注（pyright strict 不允许直接引用其成员），这里只按名字确认服务确实生成了。
+    assert "EchoServiceStub" in dir(echo_pb2_grpc)
+    assert "add_EchoServiceServicer_to_server" in dir(echo_pb2_grpc)
+    assert "PluginLifecycleStub" in dir(lifecycle_pb2_grpc)
+    assert "add_PluginLifecycleServicer_to_server" in dir(lifecycle_pb2_grpc)
 
 
 def test_sdk_package_is_isolated_from_generated_namespace() -> None:
@@ -78,3 +88,21 @@ def test_sandbox_redirects_home_and_clears_project_env(sandbox: Path) -> None:
     assert Path.home() == sandbox
     assert not [name for name in os.environ if name.startswith(("DUOHELM_", "GIT_"))]
     assert "HTTP_PROXY" not in os.environ
+
+
+def test_sandbox_env_name_matching_ignores_case() -> None:
+    # POSIX 的环境变量区分大小写，`git_dir`、`http_proxy` 这类小写变体同样会被工具读取，必须一起清掉。
+    cleared = (
+        "GIT_DIR",
+        "git_dir",
+        "Git_Config_Global",
+        "DUOHELM_HOME",
+        "duohelm_home",
+        "HTTP_PROXY",
+        "http_proxy",
+        "Grpc_Proxy",
+    )
+    for name in cleared:
+        assert is_cleared_env_name(name), name
+    for name in ("PATH", "GITHUB_TOKEN", "DUOHELM", "NO_PROXY_X", "HOME"):
+        assert not is_cleared_env_name(name), name

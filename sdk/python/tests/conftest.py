@@ -17,6 +17,11 @@ _CLEARED_NAMES = frozenset(
 )
 
 
+def is_cleared_env_name(name: str) -> bool:
+    """该环境变量是否要在沙箱里清掉。大小写无关：POSIX 上 `git_dir`、`http_proxy` 同样会被工具读取。"""
+    return name.upper().startswith(_CLEARED_PREFIXES) or name.lower() in _CLEARED_NAMES
+
+
 @pytest.fixture(autouse=True)
 def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     home = tmp_path / "home"
@@ -30,6 +35,6 @@ def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     for name in ("TMPDIR", "TMP", "TEMP"):
         monkeypatch.setenv(name, str(scratch))
     for name in list(os.environ):
-        if name.startswith(_CLEARED_PREFIXES) or name.lower() in _CLEARED_NAMES:
+        if is_cleared_env_name(name):
             monkeypatch.delenv(name)
     yield home

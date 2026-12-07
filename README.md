@@ -67,7 +67,7 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：只有 monorep
 
 ### 任务入口
 
-`Taskfile.yml` 是 Go 与 `buf` 任务的统一入口，Windows、macOS、Linux 上用同一套任务名。本机没有安装 `task` 时用下面的形式（以下把它简写为 `task`）：
+`Taskfile.yml` 是 Go、`buf` 与 Python（`uv`）任务的统一入口，Windows、macOS、Linux 上用同一套任务名。本机没有安装 `task` 时用下面的形式（以下把它简写为 `task`）：
 
 ```sh
 go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
@@ -97,7 +97,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
   - Linux 与 macOS 另跑 `go test -race ./...`（Windows 的 `-race` 要等 runner 的 C 工具链验证后再启用）；
   - Linux 上运行 `golangci-lint`、`buf lint`、生成物一致性检查（`gen/go` 与 `gen/python`，该 job 先安装固定版本 uv 并按 `uv.lock` 准备 `sdk/python` 依赖），PR 上还有 `buf breaking`。
 - `.github/workflows/python.yml`：Linux、Windows、macOS 三平台运行 `task py:lint`、`py:typecheck`、`py:test`，并用 `uv lock --check` 核对 `uv.lock` 没有落后于 `pyproject.toml`。
-- 守卫的 Node 入口与 Go 的 `task` 入口彼此独立，互不替代。
+- 守卫的 Node 入口、Go / `buf` 的 `task` 入口与 Python 的 `task py:*` 入口彼此独立，互不替代。
 
 ### 已约定、尚未落地
 
@@ -114,7 +114,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 
 ## 本地校验
 
-提交或推送前运行仓库级机械守卫，以及对应的 Go 检查（完整清单见 [AGENTS.md](AGENTS.md) 的“本地必跑守卫检查”）：
+提交或推送前运行仓库级机械守卫，以及对应的 Go 与 Python 检查（完整清单见 [AGENTS.md](AGENTS.md) 的“本地必跑守卫检查”）：
 
 ```sh
 node scripts/check-repo-guards.mjs
