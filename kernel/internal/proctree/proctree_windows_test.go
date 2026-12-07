@@ -5,6 +5,7 @@ package proctree
 import (
 	"context"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -46,3 +47,41 @@ func TestJobConfiguration(t *testing.T) {
 }
 
 var procIsProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+
+// 强杀后仍观察到残留时，Terminate 返回错误且必须保持 Job 句柄打开（仍然武装）：
+// 重试时才能再次 TerminateJobObject 并轮询，不能因为句柄已关闭而静默返回 nil；内核退出时 KILL_ON_JOB_CLOSE 仍兜底。
+func TestTerminateFailureKeepsJobArmedForRetry(t *testing.T) {
+	f := newFixture(t)
+	p, _ := f.startPlugin(context.Background(), modeHang)
+
+	origActive, origWait := jobActiveFn, jobEmptyWait
+	jobActiveFn = func(windows.Handle) (int, error) { return 1, nil } // 模拟 Job 里始终观察到活动进程
+	jobEmptyWait = 50 * time.Millisecond
+	t.Cleanup(func() { jobActiveFn, jobEmptyWait = origActive, origWait })
+
+	if err := p.Terminate(0); err == nil {
+		t.Fatal("仍观察到 Job 里有活动进程时 Terminate 应当返回错误")
+	}
+	p.tree.mu.Lock()
+	open := p.tree.job != 0
+	p.tree.mu.Unlock()
+	if !open {
+		t.Fatal("Terminate 失败后 Job 句柄不应被关闭：关闭后重试会静默返回 nil，掩盖残留")
+	}
+	select {
+	case <-p.tree.releasedCh():
+		t.Fatal("Terminate 失败后资源不应被标记为已释放")
+	default:
+	}
+
+	jobActiveFn = origActive // 残留消失（真实查询），重试应当成功并释放
+	if err := p.Terminate(0); err != nil {
+		t.Fatalf("重试 Terminate: %v", err)
+	}
+	f.requireNoResidue("重试 Terminate")
+	select {
+	case <-p.tree.releasedCh():
+	default:
+		t.Fatal("重试成功后应当释放资源")
+	}
+}

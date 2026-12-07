@@ -30,6 +30,13 @@ const (
 	pollInterval = 10 * time.Millisecond
 )
 
+// sysKill 是本包唯一向进程组发信号的入口；测试替换它来断言“绝不向 pgid <= 1 发信号”。
+// kill(0, sig) 会杀掉调用方自己的整个进程组，kill(-1, sig) 会杀掉当前用户能杀的所有进程。
+var sysKill = syscall.Kill
+
+// validPgid 报告 pgid 是否是一个可以安全地发信号的进程组：0 与 1 都不是。
+func validPgid(pgid int) bool { return pgid > 1 }
+
 // watchdog 的退出码，同时是 runWatchdog 的返回值。
 const (
 	wdExitDisarmed = 0 // 收到 disarm：静默退出，不向任何进程组发信号
@@ -60,14 +67,22 @@ func newTree() (*tree, error) {
 	return &tree{lifecycle: newLifecycle(), wd: wd}, nil
 }
 
-// prepare 让插件进入独立进程组（pgid 等于插件 pid）。
-func (t *tree) prepare(cmd *exec.Cmd) error {
-	attr := cmd.SysProcAttr
-	if attr == nil {
-		attr = &syscall.SysProcAttr{}
-	}
-	if attr.Setsid || attr.Setctty || attr.Foreground || attr.Pgid != 0 {
+// checkCmd 在创建 watchdog 之前校验 cmd，非法入参不会白白拉起并回收一个 watchdog 进程。
+func checkCmd(cmd *exec.Cmd) error {
+	if attr := cmd.SysProcAttr; attr != nil && (attr.Setsid || attr.Setctty || attr.Foreground || attr.Pgid != 0) {
 		return errors.New("proctree: cmd.SysProcAttr 的 Setsid / Setctty / Foreground / Pgid 与受管进程组冲突")
+	}
+	return nil
+}
+
+// prepare 让插件进入独立进程组（pgid 等于插件 pid）。SysProcAttr 先拷贝再修改，不改动调用方可能共享的结构体。
+func (t *tree) prepare(cmd *exec.Cmd) error {
+	if err := checkCmd(cmd); err != nil {
+		return err
+	}
+	attr := &syscall.SysProcAttr{}
+	if cmd.SysProcAttr != nil {
+		*attr = *cmd.SysProcAttr
 	}
 	attr.Setpgid = true
 	cmd.SysProcAttr = attr
@@ -76,7 +91,7 @@ func (t *tree) prepare(cmd *exec.Cmd) error {
 
 // attach 在插件启动后武装 watchdog。
 func (t *tree) attach(pid int) error {
-	if pid <= 1 {
+	if !validPgid(pid) {
 		return fmt.Errorf("非法的进程组 %d", pid)
 	}
 	t.mu.Lock()
@@ -97,11 +112,11 @@ func (t *tree) abort() {
 // leaderExited 在直接子进程被回收后调用：进程组已空就立刻解除武装，缩短 pgid 被复用后误杀的暴露时间。
 func (t *tree) leaderExited() {
 	t.mu.Lock()
-	if t.groupGone || t.released {
+	if t.groupGone || t.released || !validPgid(t.pgid) {
 		t.mu.Unlock()
 		return
 	}
-	gone := syscall.Kill(-t.pgid, 0) == syscall.ESRCH
+	gone := errors.Is(sysKill(-t.pgid, 0), syscall.ESRCH)
 	if gone {
 		t.groupGone = true
 	}
@@ -115,10 +130,10 @@ func (t *tree) leaderExited() {
 func (t *tree) signalGroup(sig syscall.Signal) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.groupGone || t.released {
+	if t.groupGone || t.released || !validPgid(t.pgid) {
 		return false
 	}
-	err := syscall.Kill(-t.pgid, sig)
+	err := sysKill(-t.pgid, sig)
 	if errors.Is(err, syscall.ESRCH) {
 		t.groupGone = true
 		return false
@@ -129,26 +144,22 @@ func (t *tree) signalGroup(sig syscall.Signal) bool {
 // kill 立即向整个进程组发 SIGKILL（不释放资源）。
 func (t *tree) kill() { t.signalGroup(syscall.SIGKILL) }
 
-func (t *tree) isGone() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.groupGone || t.released
-}
-
 // groupAlive：进程组里是否还有“活着”的成员。全部成员都是僵尸（已退出、等待被回收）视为已空；
 // 无法判定的情况一律按“仍有成员”处理。
 func (t *tree) groupAlive() bool {
-	if t.isGone() {
+	t.mu.Lock()
+	pgid, gone := t.pgid, t.groupGone || t.released
+	t.mu.Unlock()
+	if gone || !validPgid(pgid) { // 没有合法进程组就没有需要等待的成员
 		return false
 	}
-	err := syscall.Kill(-t.pgid, 0)
-	if errors.Is(err, syscall.ESRCH) {
+	if errors.Is(sysKill(-pgid, 0), syscall.ESRCH) {
 		t.mu.Lock()
 		t.groupGone = true
 		t.mu.Unlock()
 		return false
 	}
-	return !groupOnlyZombies(t.pgid)
+	return !groupOnlyZombies(pgid)
 }
 
 func (t *tree) waitGone(d time.Duration) bool {
@@ -166,6 +177,9 @@ func (t *tree) waitGone(d time.Duration) bool {
 
 func (t *tree) terminate(grace time.Duration, _ <-chan struct{}) error {
 	if t.isReleased() {
+		// 另一条路径（直接子进程退出且进程组已空时的 leaderExited）可能正处在 release 中途：released 已置位，
+		// 但 watchdog 还没确认退出。必须等它做完，才能兑现“返回 nil 即整棵树（含 watchdog）已确认退出”。
+		<-t.releasedCh()
 		return nil
 	}
 	if grace > 0 && t.signalGroup(syscall.SIGTERM) && t.waitGone(grace) {

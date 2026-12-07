@@ -14,8 +14,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// jobEmptyWait 是 TerminateJobObject 之后等待 Job 里的活动进程数归零的上限。
-const jobEmptyWait = 5 * time.Second
+// jobEmptyWait 是 TerminateJobObject 之后等待 Job 里的活动进程数归零的上限（变量以便测试缩短它）。
+var jobEmptyWait = 5 * time.Second
+
+// jobActiveFn 查询 Job 里的活动进程数；测试替换它来模拟“强杀后仍观察到残留”。
+var jobActiveFn = jobActive
 
 // tree 是 Windows 上的受管进程树：一个 Job Object。
 type tree struct {
@@ -42,11 +45,15 @@ func newTree() (*tree, error) {
 	return &tree{lifecycle: newLifecycle(), job: job}, nil
 }
 
+// checkCmd：Windows 上没有与 Job 冲突的 SysProcAttr 字段（CREATE_SUSPENDED 是按位或进去的）。
+func checkCmd(*exec.Cmd) error { return nil }
+
 // prepare 让进程以挂起状态创建：加入 Job 之前它没有执行过任何指令，也就不可能已经派生出会逃逸的孙进程。
 func (t *tree) prepare(cmd *exec.Cmd) error {
-	attr := cmd.SysProcAttr
-	if attr == nil {
-		attr = &syscall.SysProcAttr{}
+	// 先拷贝再修改，不改动调用方可能共享的 SysProcAttr。
+	attr := &syscall.SysProcAttr{}
+	if cmd.SysProcAttr != nil {
+		*attr = *cmd.SysProcAttr
 	}
 	attr.CreationFlags |= windows.CREATE_SUSPENDED
 	cmd.SysProcAttr = attr
@@ -111,12 +118,11 @@ func (t *tree) terminate(grace time.Duration, leaderDone <-chan struct{}) error 
 	if err := windows.TerminateJobObject(t.job, 1); err != nil {
 		return fmt.Errorf("proctree: TerminateJobObject: %w", err)
 	}
-	empty := t.waitJobEmptyLocked(jobEmptyWait)
-	// 即使没能确认清空也关闭句柄：KILL_ON_JOB_CLOSE 会再杀一次，不留一个永远打开的 Job。
-	t.closeLocked()
-	if !empty {
+	if !t.waitJobEmptyLocked(jobEmptyWait) {
+		// 保持 Job 句柄打开（仍然武装）：调用方可以按契约再次 Terminate，内核退出时 KILL_ON_JOB_CLOSE 仍会兜底清理。
 		return fmt.Errorf("proctree: TerminateJobObject 后 %v 内 Job 仍有活动进程", jobEmptyWait)
 	}
+	t.closeLocked()
 	return nil
 }
 
@@ -131,7 +137,7 @@ func (t *tree) closeLocked() {
 func (t *tree) waitJobEmptyLocked(d time.Duration) bool {
 	deadline := time.Now().Add(d)
 	for {
-		n, err := jobActive(t.job)
+		n, err := jobActiveFn(t.job)
 		if err == nil && n == 0 {
 			return true
 		}
@@ -153,9 +159,9 @@ func assignToJob(job windows.Handle, pid int) error {
 	return windows.AssignProcessToJobObject(job, h)
 }
 
-// resumeThreads 恢复以 CREATE_SUSPENDED 创建的进程。os/exec 不暴露主线程句柄，所以经线程快照找到属于该 pid 的线程；
-// 挂起进程只有主线程。必须恰好有一个线程被从“挂起计数 > 0”恢复，否则报错而不是带病运行（例如进程里被注入了别的线程，
-// 或者主线程根本没被挂起）。
+// resumeThreads 恢复以 CREATE_SUSPENDED 创建的进程。os/exec 不暴露主线程句柄，所以经线程快照找到属于该 pid 的线程。
+// 挂起的新进程只有主线程：先收集全部属于它的线程 ID，不恰好是一个就报错且不恢复任何线程，
+// 这样被注入了额外线程的进程不会执行任何指令；恰好一个时恢复它，并确认它确实处于挂起状态。
 func resumeThreads(pid int) error {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
 	if err != nil {
@@ -167,22 +173,10 @@ func resumeThreads(pid int) error {
 	if err := windows.Thread32First(snap, &te); err != nil {
 		return err
 	}
-	owned, resumed := 0, 0
+	var tids []uint32
 	for {
 		if te.OwnerProcessID == uint32(pid) {
-			owned++
-			th, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, te.ThreadID)
-			if err != nil {
-				return err
-			}
-			prev, rerr := windows.ResumeThread(th)
-			_ = windows.CloseHandle(th)
-			if rerr != nil {
-				return rerr
-			}
-			if prev > 0 {
-				resumed++
-			}
+			tids = append(tids, te.ThreadID)
 		}
 		if err := windows.Thread32Next(snap, &te); err != nil {
 			if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
@@ -191,8 +185,20 @@ func resumeThreads(pid int) error {
 			break
 		}
 	}
-	if owned != 1 || resumed != 1 {
-		return fmt.Errorf("预期恢复 1 个挂起线程，实际该进程有 %d 个线程、其中 %d 个被恢复", owned, resumed)
+	if len(tids) != 1 {
+		return fmt.Errorf("预期挂起进程恰有 1 个线程，实际有 %d 个，未恢复任何线程", len(tids))
+	}
+	th, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, tids[0])
+	if err != nil {
+		return err
+	}
+	defer func() { _ = windows.CloseHandle(th) }()
+	prev, err := windows.ResumeThread(th)
+	if err != nil {
+		return err
+	}
+	if prev == 0 {
+		return errors.New("主线程原本就没有被挂起")
 	}
 	return nil
 }

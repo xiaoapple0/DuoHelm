@@ -86,6 +86,9 @@ func Start(ctx context.Context, cmd *exec.Cmd) (*Process, error) {
 		return nil, err
 	}
 
+	if err := checkCmd(cmd); err != nil { // 先于 newTree：非法入参不应白白创建 watchdog 或 Job
+		return nil, err
+	}
 	tr, err := newTree()
 	if err != nil {
 		return nil, fmt.Errorf("proctree: 准备进程树失败: %w", err)

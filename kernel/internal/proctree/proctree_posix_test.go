@@ -96,6 +96,7 @@ func TestStartRejectsConflictingSysProcAttr(t *testing.T) {
 		"Setsid":     {Setsid: true},
 		"Pgid":       {Setpgid: true, Pgid: 12345},
 		"Foreground": {Foreground: true},
+		"Setctty":    {Setctty: true},
 	} {
 		cmd := helperCmd("exit0", f.dir, "", "")
 		cmd.SysProcAttr = attr
@@ -154,5 +155,85 @@ func TestGroupOnlyZombies(t *testing.T) {
 	f.loadRefs("sleeper")
 	if groupOnlyZombies(live.Process.Pid) {
 		t.Error("进程组里有活成员，groupOnlyZombies 应为 false")
+	}
+}
+
+// 没有合法 pgid（0 或 1）时，任何路径都不得向进程组发信号：kill(0, SIGKILL) 会杀掉内核自己的整个进程组，
+// kill(-1, sig) 会杀光当前用户的进程。这正是 attach 拒绝 pid <= 1 之后 Start 的清理路径 tr.kill() 会走到的状态。
+// 注意：本测试替换包级变量 sysKill，因此本包的测试不得使用 t.Parallel。
+func TestInvalidPgidNeverSignals(t *testing.T) {
+	var calls [][2]int
+	orig := sysKill
+	sysKill = func(pid int, sig syscall.Signal) error {
+		calls = append(calls, [2]int{pid, int(sig)})
+		return nil
+	}
+	t.Cleanup(func() { sysKill = orig })
+
+	for _, pgid := range []int{0, 1, -3} {
+		tr := &tree{lifecycle: newLifecycle(), pgid: pgid}
+		if err := tr.attach(pgid); err == nil {
+			t.Errorf("attach(%d) 应当被拒绝", pgid)
+		}
+		tr.kill()
+		if tr.signalGroup(syscall.SIGTERM) {
+			t.Errorf("pgid=%d：signalGroup 不应报告进程组存在", pgid)
+		}
+		if tr.groupAlive() {
+			t.Errorf("pgid=%d：groupAlive 应为 false", pgid)
+		}
+		tr.leaderExited() // 若越过守卫会走到 release，而这里的 watchdog 是 nil，会直接 panic
+		if tr.isReleased() {
+			t.Errorf("pgid=%d：leaderExited 不应释放一个从未武装的树", pgid)
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("pgid <= 1 时不应发出任何信号，实际发出 %v", calls)
+	}
+}
+
+// 另一条路径（leaderExited）已把 released 置位、但 disarm 还没完成时，Terminate 必须等它完成再返回 nil，
+// 否则调用方可能在 watchdog 仍武装时就退出，让它向已被复用的 pgid 发 SIGKILL。
+func TestTerminateWaitsForInFlightRelease(t *testing.T) {
+	tr := &tree{lifecycle: newLifecycle(), released: true} // 模拟 release 进行到一半
+	result := make(chan error, 1)
+	go func() { result <- tr.terminate(0, nil) }()
+
+	select {
+	case err := <-result:
+		t.Fatalf("release 尚未完成，terminate 不应返回（实际返回 %v）", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	tr.markReleased()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("release 完成后 terminate 应返回 nil: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("release 完成后 terminate 仍然阻塞")
+	}
+}
+
+// 端到端：直接子进程自行退出（进程组已空，leaderExited 随即 release）的同时调用 Terminate，
+// 返回 nil 时 watchdog 必须已经退出。多跑几轮以覆盖两条路径交错的时序。
+func TestTerminateAfterLeaderExitWaitsForWatchdog(t *testing.T) {
+	for i := 0; i < 8; i++ {
+		f := newFixture(t)
+		p, _ := f.startPlugin(context.Background(), modeBare)
+		if err := p.Wait(); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if err := p.Terminate(time.Second); err != nil {
+			t.Fatalf("Terminate: %v", err)
+		}
+		select {
+		case <-p.tree.wd.exited:
+		default:
+			t.Fatalf("第 %d 轮：Terminate 返回 nil 时 watchdog 应当已经退出", i)
+		}
+		if got := p.tree.wd.code; got != wdExitDisarmed {
+			t.Fatalf("第 %d 轮：watchdog 退出码 = %d，期望 %d", i, got, wdExitDisarmed)
+		}
 	}
 }

@@ -7,10 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -334,5 +336,24 @@ func TestStartValidation(t *testing.T) {
 	missing := exec.Command(filepath.Join(f.dir, "no-such-binary"))
 	if _, err := Start(ctx, missing); err == nil {
 		t.Error("可执行文件不存在应当报错")
+	}
+}
+
+// Start 不得改动调用方传入的 SysProcAttr（它可能被多个 cmd 共享）：受管字段加在一份拷贝上。
+func TestStartDoesNotMutateCallerSysProcAttr(t *testing.T) {
+	f := newFixture(t)
+	attr := &syscall.SysProcAttr{}
+	cmd := helperCmd("exit0", f.dir, "", "")
+	cmd.SysProcAttr = attr
+	p, err := Start(context.Background(), cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Terminate(0) })
+	if !reflect.DeepEqual(*attr, syscall.SysProcAttr{}) {
+		t.Errorf("调用方的 SysProcAttr 被改动: %+v", *attr)
+	}
+	if err := p.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
 	}
 }

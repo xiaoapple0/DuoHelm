@@ -7,7 +7,7 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：只有 monorep
 - **Go 根模块** `github.com/xiaoapple0/duohelm`（版本见下文工具链表）：
   - `kernel/cmd/duohelm`：内核、CLI、TUI 共用二进制的最小入口，目前只支持 `--version`；`kernel/cli`、`kernel/tui` 是占位包。
   - `kernel/internal/manifest`：插件清单（`duohelm.toml`）加载与 fail-closed 校验（纯 Go，无 CGO，经 `github.com/pelletier/go-toml/v2` 解析）：未知键（含大小写写错）、缺失必填项、空串、重复项、越权的 tier/权限组合、非法网络端点与契约声明、非法超时一律报错并返回 nil 清单；另提供 `CheckCompatibility`（对照内核契约表）与 `SupportsPlatform`。只实现 M1 模式，`[gateway.guard]`、`[requires]`、`[ui]` 尚未支持（出现即按未知键拒绝）；尚未接入插件监督器（M1.9）。
-  - `kernel/internal/proctree`：跨平台进程树管理原语（纯 Go，无 CGO，按构建标签拆分）：`Start` / `Terminate(grace)` / `Wait` / `PID`。Windows 用 Job Object（`CREATE_SUSPENDED` → 加入 Job → `ResumeThread`，`KILL_ON_JOB_CLOSE` 且不设 `BREAKAWAY_OK`）；Linux / macOS 用独立进程组，并以内核自身二进制重新执行出的 watchdog 子进程（P2 方案 A）在内核被强杀时清理整个进程组。`setsid` / `setpgid` 逃逸的进程不在 POSIX 保证范围内（包注释写明）；尚未接入插件监督器（M1.9）。
+  - `kernel/internal/proctree`：跨平台进程树管理原语（纯 Go，无 CGO，按构建标签拆分）：`Start` / `Terminate(grace)` / `Wait` / `PID`。Windows 用 Job Object（`CREATE_SUSPENDED` → 加入 Job → `ResumeThread`，`KILL_ON_JOB_CLOSE` 且不设 `BREAKAWAY_OK`）；Linux / macOS 用独立进程组，并以内核自身二进制重新执行出的 watchdog 子进程（P2 方案 A）在内核被强杀时清理整个进程组。`setsid` / `setpgid` 逃逸的进程不在 POSIX 保证范围内（包注释写明）；尚未接入插件监督器（M1.7）。
   - `gateway/cmd/duohelm-gateway`：独立网关宿主的最小入口，目前只支持 `--version`。
   - `proto/`、`gen/go/` 与 `gen/python/`：用 `buf` 管理的契约（`duohelm.plugin.v1` 的 `PluginLifecycle`、业务无关的 `duohelm.echo.v1` 的 `EchoService`），由 `scripts/generate-proto.mjs` 统一生成 Go 与 Python 代码并入库（`gen/` 是纯生成目录，禁止手工修改），CI 校验它与重新生成的结果一致。
   - `internal/testsandbox`：零污染测试沙箱，把用户目录与临时目录重定向到测试私有目录，清理代理、Git 与 `DUOHELM_` 环境变量，并检查测试启动的后台任务与子进程在测试结束前退出。
