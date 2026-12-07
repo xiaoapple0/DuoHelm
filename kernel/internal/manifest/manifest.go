@@ -15,9 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -114,10 +116,29 @@ func Parse(data []byte) (*Manifest, error) {
 	return &m, nil
 }
 
-// Load 读取 dir/duohelm.toml 并解析校验。清单必须是不超过 MaxFileSize 的普通文件。
+// Load 读取 dir/duohelm.toml 并解析校验。清单必须是不超过 MaxFileSize 的普通文件：
+//   - dir 为空或纯空白一律拒绝，不会退回读取当前工作目录；
+//   - 清单本身是符号链接、目录、FIFO、套接字或设备节点时，在打开之前就拒绝
+//     （os.Open 会跟随符号链接读到目录外的任意文件，打开 FIFO 还会永久阻塞）；
+//   - 经 os.Root 打开，清单路径无法借符号链接逃出插件目录。
 func Load(dir string) (*Manifest, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("manifest: 插件目录不能为空")
+	}
 	path := filepath.Join(dir, FileName)
-	f, err := os.Open(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("manifest: 打开插件目录失败：%w", err)
+	}
+	defer func() { _ = root.Close() }()
+	linfo, err := root.Lstat(FileName)
+	if err != nil {
+		return nil, fmt.Errorf("manifest: 读取清单信息失败：%w", err)
+	}
+	if err := requireRegular(path, linfo.Mode()); err != nil {
+		return nil, err
+	}
+	f, err := root.Open(FileName)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: 打开清单失败：%w", err)
 	}
@@ -126,8 +147,8 @@ func Load(dir string) (*Manifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("manifest: 读取清单信息失败：%w", err)
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("manifest: %s 不是普通文件", path)
+	if err := requireRegular(path, info.Mode()); err != nil {
+		return nil, err
 	}
 	// 多读一个字节以识别“读取期间变大”的文件，而不是静默截断后继续解析。
 	data, err := io.ReadAll(io.LimitReader(f, MaxFileSize+1))
@@ -139,6 +160,15 @@ func Load(dir string) (*Manifest, error) {
 		return nil, fmt.Errorf("%s：%w", path, err)
 	}
 	return m, nil
+}
+
+// requireRegular 只放行普通文件：符号链接、目录、FIFO、套接字、设备节点都拒绝。
+// 它既用于打开前的 Lstat（不跟随链接），也用于打开后的 Stat 二次校验。
+func requireRegular(path string, mode fs.FileMode) error {
+	if !mode.IsRegular() {
+		return fmt.Errorf("manifest: %s 不是普通文件（符号链接、目录、FIFO 等均被拒绝，类型 %v）", path, mode.Type())
+	}
+	return nil
 }
 
 // 内核对各生命周期超时的默认值与上限（毫秒）。清单省略取默认值，超过上限一律报错。
@@ -162,6 +192,14 @@ type EffectiveTimeouts struct {
 // EffectiveTimeouts 返回应用内核默认值后的超时。它假定清单已通过 Validate，
 // 对未校验的显式 <= 0 或超上限取值不做修正，而是按内核默认值回退，避免产生 0 或无限超时。
 func (m *Manifest) EffectiveTimeouts() EffectiveTimeouts {
+	if m == nil {
+		// 与包内其他方法一致：nil 清单不 panic，按内核默认值处理。
+		return EffectiveTimeouts{
+			Handshake: time.Duration(DefaultHandshakeMS) * time.Millisecond,
+			Health:    time.Duration(DefaultHealthMS) * time.Millisecond,
+			Shutdown:  time.Duration(DefaultShutdownMS) * time.Millisecond,
+		}
+	}
 	pick := func(v *int64, def, limit int64) time.Duration {
 		if v == nil || *v <= 0 || *v > limit {
 			return time.Duration(def) * time.Millisecond

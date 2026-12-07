@@ -1,9 +1,11 @@
 package manifest
 
 import (
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -242,10 +244,12 @@ func TestRuntimeAndEntrypoint(t *testing.T) {
 }
 
 func TestRequiresPython(t *testing.T) {
-	for _, ok := range []string{">=3.11", ">= 3.11", ">=3.11,<4", ">=3.11, <3.14", "==3.12.*", "~=3.11", "!=3.12.1", ">3", "<=3.13.1"} {
+	for _, ok := range []string{">=3.11", ">= 3.11", ">=3.11,<4", ">=3.11, <3.14", "==3.12.*", "~=3.11", "~=3.11.2", "!=3.12.*", "!=3.12.1", ">3", "<=3.13.1"} {
 		t.Run("合法 "+ok, func(t *testing.T) { mustParse(t, mutate(t, `">=3.11"`, `"`+ok+`"`)) })
 	}
-	for _, bad := range []string{"", "  ", "3.11", "python3.11", ">=", ">=3.x", ">=3.11,", ",>=3", ">=3.11;rm", ">=3.11 && x", "latest", `>=3.11\n`} {
+	for _, bad := range []string{"", "  ", "3.11", "python3.11", ">=", ">=3.x", ">=3.11,", ",>=3", ">=3.11;rm", ">=3.11 && x", "latest", `>=3.11\n`,
+		// .* 只允许用于 == 与 !=；~= 至少两段版本号（PEP 440）。
+		">=3.11.*", ">3.*", "<=3.*", "<3.11.*", "~=3.11.*", "~=3", "~=3.*"} {
 		t.Run("非法 "+bad, func(t *testing.T) { mustReject(t, mutate(t, `">=3.11"`, `"`+bad+`"`), "plugin.requires-python") })
 	}
 }
@@ -280,6 +284,14 @@ func TestIdentifierPermissions(t *testing.T) {
 		} {
 			t.Run(field+" "+name, func(t *testing.T) { mustReject(t, set(items), "permissions."+field) })
 		}
+	}
+}
+
+func TestEffectiveTimeoutsNilManifest(t *testing.T) {
+	want := EffectiveTimeouts{Handshake: 5 * time.Second, Health: 2 * time.Second, Shutdown: 5 * time.Second}
+	var m *Manifest
+	if got := m.EffectiveTimeouts(); got != want {
+		t.Errorf("nil 清单应回退内核默认值：得到 %+v，期望 %+v", got, want)
 	}
 }
 
@@ -389,6 +401,42 @@ func TestLoad(t *testing.T) {
 			t.Errorf("错误应带清单路径：%v", err)
 		}
 	})
+	t.Run("空目录参数不得退回当前工作目录", func(t *testing.T) {
+		// 当前工作目录放一份合法清单；若 Load("") 退回 CWD 就会读到它。
+		cwd := t.TempDir()
+		write(t, cwd, validTOML)
+		t.Chdir(cwd)
+		for _, dir := range []string{"", " ", "\t\n"} {
+			if m, err := Load(dir); err == nil || m != nil {
+				t.Errorf("Load(%q) 期望失败，实际 %+v, %v", dir, m, err)
+			}
+		}
+	})
+	t.Run("清单是指向目录外的符号链接则拒绝且不泄露目标内容", func(t *testing.T) {
+		outside := t.TempDir()
+		secret := "SECRET-TOKEN-DO-NOT-LEAK"
+		write(t, outside, "not toml "+secret+"\n")
+		dir := t.TempDir()
+		symlinkOrSkip(t, filepath.Join(outside, FileName), filepath.Join(dir, FileName))
+		m, err := Load(dir)
+		if err == nil || m != nil {
+			t.Fatalf("期望失败，实际 %+v, %v", m, err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("错误文案泄露了链接目标的内容：%v", err)
+		}
+	})
+	t.Run("清单是指向目录内合法文件的符号链接也拒绝", func(t *testing.T) {
+		// 链接目标仍在插件目录内，os.Root 不会拦它，只有打开前的 Lstat 校验能拒绝。
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "real.toml"), []byte(validTOML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symlinkOrSkip(t, "real.toml", filepath.Join(dir, FileName))
+		if m, err := Load(dir); err == nil || m != nil {
+			t.Errorf("期望失败，实际 %+v, %v", m, err)
+		}
+	})
 	t.Run("超大清单", func(t *testing.T) {
 		dir := t.TempDir()
 		write(t, dir, validTOML+"\n# "+strings.Repeat("x", MaxFileSize)+"\n")
@@ -396,4 +444,39 @@ func TestLoad(t *testing.T) {
 			t.Errorf("期望失败，实际 %+v, %v", m, err)
 		}
 	})
+}
+
+// requireRegular 是 Load 在 Open 之前拒绝非普通文件的唯一判据。符号链接、FIFO 在 Windows 本机往往无法创建，
+// 所以用文件模式位直接验证；真实符号链接的端到端用例见 TestLoad（Linux/macOS CI 上必跑）。
+func TestRequireRegular(t *testing.T) {
+	if err := requireRegular("x", 0o600); err != nil {
+		t.Errorf("普通文件应放行：%v", err)
+	}
+	for name, mode := range map[string]fs.FileMode{
+		"符号链接": fs.ModeSymlink | 0o777,
+		"目录":   fs.ModeDir | 0o700,
+		"FIFO": fs.ModeNamedPipe | 0o600,
+		"套接字":  fs.ModeSocket | 0o600,
+		"设备":   fs.ModeDevice | 0o600,
+		"字符设备": fs.ModeDevice | fs.ModeCharDevice | 0o600,
+		"不规则":  fs.ModeIrregular,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := requireRegular("x", mode); err == nil {
+				t.Errorf("%s 必须被拒绝", name)
+			}
+		})
+	}
+}
+
+// symlinkOrSkip 创建符号链接。只有 Windows（普通账户常无创建权限）允许跳过；
+// 其他平台创建失败必须让测试失败，避免 CI 在静默跳过时误报通过。
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows 当前环境不能创建符号链接（需要开发者模式或管理员权限）：%v", err)
+		}
+		t.Fatalf("创建符号链接失败：%v", err)
+	}
 }

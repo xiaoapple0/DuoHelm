@@ -25,7 +25,7 @@ func ParseNetworkEndpoint(s string) (scheme, host string, port uint16, err error
 		return "", "", 0, errors.New("不得为空串")
 	}
 	for _, r := range s {
-		if r <= 0x20 || r == 0x7f || r > 0x7e {
+		if r <= 0x20 || r > 0x7e {
 			return "", "", 0, fmt.Errorf("%q 含空白、控制字符或非 ASCII 字符", s)
 		}
 	}
@@ -136,14 +136,18 @@ func parsePort(s string) (uint16, error) {
 // checkNetwork 逐条校验 permissions.network，并按规范化后的 scheme/host/port 查重。
 func checkNetwork(items []string) []error {
 	var errs []error
-	seen := map[string]bool{}
+	type endpoint struct {
+		scheme, host string
+		port         uint16
+	}
+	seen := map[endpoint]bool{}
 	for _, it := range items {
 		scheme, host, port, err := ParseNetworkEndpoint(it)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		key := fmt.Sprintf("%s://%s:%d", scheme, host, port)
+		key := endpoint{scheme, host, port}
 		if seen[key] {
 			errs = append(errs, fmt.Errorf("含重复项 %q", it))
 		}

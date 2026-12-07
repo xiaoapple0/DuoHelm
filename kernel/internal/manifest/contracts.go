@@ -181,5 +181,9 @@ func CheckCompatibility(m *Manifest, kernelContracts map[string]SemVer) error {
 		return nil
 	}
 	sort.SliceStable(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
-	return fmt.Errorf("manifest: 插件 %s 与内核契约不兼容：%w", m.Plugin.ID, errors.Join(errs...))
+	name := "（未命名）"
+	if m.Plugin.ID != "" {
+		name = fmt.Sprintf("%q", m.Plugin.ID)
+	}
+	return fmt.Errorf("manifest: 插件 %s 与内核契约不兼容：%w", name, errors.Join(errs...))
 }

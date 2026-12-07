@@ -19,7 +19,8 @@ func checkKeys(tree map[string]any, t reflect.Type) []error {
 func walkKeys(prefix string, tree map[string]any, t reflect.Type, errs *[]error) {
 	fields := map[string]reflect.Type{}
 	for i := 0; i < t.NumField(); i++ {
-		if name, ok := t.Field(i).Tag.Lookup("toml"); ok {
+		if tag, ok := t.Field(i).Tag.Lookup("toml"); ok {
+			name, _, _ := strings.Cut(tag, ",") // 剥离 omitempty 等选项
 			fields[name] = t.Field(i).Type
 		}
 	}

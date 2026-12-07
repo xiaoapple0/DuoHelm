@@ -134,6 +134,16 @@ func TestCheckCompatibility(t *testing.T) {
 			t.Errorf("期望同时指出两份契约：%v", err)
 		}
 	})
+	t.Run("手工构造且 ID 为空的清单，文案不出现连续空格", func(t *testing.T) {
+		hand := &Manifest{Plugin: Plugin{Contracts: []string{"duohelm.plugin.v1 ^1.2"}}}
+		err := CheckCompatibility(hand, kernel(SemVer{Major: 1, Minor: 1}, SemVer{Major: 1}))
+		if err == nil {
+			t.Fatal("期望不兼容")
+		}
+		if strings.Contains(err.Error(), "  ") {
+			t.Errorf("文案出现连续空格：%q", err.Error())
+		}
+	})
 	t.Run("nil 清单", func(t *testing.T) {
 		if err := CheckCompatibility(nil, KernelContracts()); err == nil {
 			t.Error("nil 清单必须报错")

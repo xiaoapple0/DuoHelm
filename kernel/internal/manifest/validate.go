@@ -14,7 +14,7 @@ var (
 	entrypointRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$`)
 	identifierRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 	// 单条 PEP 440 版本说明符：比较符 + 点分数字版本（可带 .* 通配后缀）。
-	pySpecifierRe = regexp.MustCompile(`^(>=|<=|==|!=|~=|>|<) ?[0-9]+(\.[0-9]+)*(\.\*)?$`)
+	pySpecifierRe = regexp.MustCompile(`^(?:(?:==|!=) ?[0-9]+(?:\.[0-9]+)*(?:\.\*)?|(?:>=|<=|>|<) ?[0-9]+(?:\.[0-9]+)*|~= ?[0-9]+(?:\.[0-9]+)+)$`)
 )
 
 // maxIdentifierLen 限制 secrets / config 标识符的长度。
