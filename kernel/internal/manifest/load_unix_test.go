@@ -16,13 +16,13 @@ func TestLoadRejectsFIFO(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(dir, FileName), 0o600); err != nil {
 		t.Fatalf("创建 FIFO 失败：%v", err)
 	}
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
 		m, err := Load(dir)
 		if err == nil || m != nil {
 			t.Errorf("期望失败，实际 %+v, %v", m, err)
 		}
-		done <- err
+		close(done)
 	}()
 	select {
 	case <-done:
