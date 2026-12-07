@@ -1,6 +1,7 @@
 name: Go CI
 
 # Go 构建、测试、静态检查与 buf 检查。仓库治理守卫（Node）仍在 ci.yml，两者入口独立、互不替代。
+# 纯文档 PR 的代码步骤由 changes job 跳过：矩阵腿改在 ubuntu-latest 上空跑，检查名称不变，必需检查照常报告。
 on:
   push:
     branches: [main]
@@ -22,65 +23,116 @@ env:
 
 # 第三方 action 固定到完整 commit SHA（注释为对应 tag），升级时同时更新两者。
 jobs:
+  # 判断本次是否含代码改动。只有 PR 且每个改动文件都是 docs/ 下或仓库根目录的 .md 时才输出 code=false。
+  # probes/ 与 .github/ 不算文档（Go 的 archtest 会读 probes/*/README.md）。拿不准一律视为代码改动（fail safe）：
+  # push、workflow_dispatch、差异取不到或为空，下游都运行全部检查。
+  changes:
+    name: Detect code changes (Go CI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+    steps:
+      # 比较 PR 基线与头提交的差异，需要完整历史
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          code=true
+          # --no-renames：重命名时旧路径也会列出，旧路径若是代码文件不会被漏掉
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] \
+            && files=$(git -c core.quotepath=off diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA") \
+            && [ -n "$files" ]; then
+            # 用 here-string 而不是管道：bash 开启 pipefail 时，grep -q 提前退出会让 printf 的 SIGPIPE 被误判为失败
+            if ! grep -Evq '^(docs/.+|[^/]+)\.md$' <<< "$files"; then
+              code=false
+            fi
+          fi
+          echo "改动文件（code=$code）："
+          printf '%s\n' "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   test:
     name: Go build and test (${{ matrix.os }})
+    needs: changes
+    # !cancelled()：changes 失败时仍运行（fail closed），整个运行被取消时不再启动；下面所有步骤只在 code 不为 'false' 时执行。
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # 纯文档时各腿改在 ubuntu-latest 上空跑，不占用 Windows / macOS runner；检查名称不变。
+    runs-on: ${{ needs.changes.outputs.code != 'false' && matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: needs.changes.outputs.code != 'false'
 
       # 版本从 go.mod 读取，不另写一份。go.mod 只有 go 行没有 toolchain 行时，setup-go 精确安装该 go 行的版本。
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: needs.changes.outputs.code != 'false'
         with:
           go-version-file: go.mod
 
       - name: Build
+        if: needs.changes.outputs.code != 'false'
         run: go build ./...
 
       - name: Vet
+        if: needs.changes.outputs.code != 'false'
         run: go vet ./...
 
       # gofmt -l 发现问题时退出码仍为 0，必须判断输出。放在三平台矩阵里而不只放 Linux：Windows 的 git 默认按 CRLF
       # 检出，若 .gitattributes 里 *.go 的 eol=lf 规则被删，只有 Windows 腿会在这里变红。
       - name: Format check (gofmt -l must print nothing)
+        if: needs.changes.outputs.code != 'false'
         run: |
           out=$(gofmt -l .)
           if [ -n "$out" ]; then echo "$out"; echo "上述文件未经 gofmt 格式化（或行尾不是 LF）" >&2; exit 1; fi
 
       - name: Test
+        if: needs.changes.outputs.code != 'false'
         run: go test ./...
 
       # 内核与网关必须是纯 Go：显式关闭 CGO 构建，防止依赖悄悄引入 cgo
       - name: Build kernel and gateway without CGO
+        if: needs.changes.outputs.code != 'false'
         env:
           CGO_ENABLED: "0"
         run: go build ./kernel/... ./gateway/...
 
       # Windows 的 -race 待 runner 的 C 工具链验证后再启用（Issue #7 M0.3）
       - name: Test with race detector
-        if: runner.os != 'Windows'
+        if: needs.changes.outputs.code != 'false' && runner.os != 'Windows'
         env:
           CGO_ENABLED: "1"
         run: go test -race ./...
 
   lint:
     name: Go lint and buf (ubuntu-latest)
+    needs: changes
+    # !cancelled()：changes 失败时仍运行（fail closed），整个运行被取消时不再启动；下面所有步骤只在 code 不为 'false' 时执行。
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       # buf breaking 需要读取 PR 基线提交，必须有完整历史
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: needs.changes.outputs.code != 'false'
         with:
           fetch-depth: 0
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: needs.changes.outputs.code != 'false'
         with:
           go-version-file: go.mod
 
@@ -88,49 +140,58 @@ jobs:
       # 所以必须在 setup-go 之后用步骤改回 auto。下面 go run 调用的 buf（要求 Go 1.26.7）与 task（要求 Go 1.26.8）比 1.26.0 新，
       # local 下会直接失败；auto 只让这些工具自动取用更新的工具链。build / vet / test 在上面的 test job 里，仍严格使用 go.mod 的版本。
       - name: Allow newer toolchains for go run tools
+        if: needs.changes.outputs.code != 'false'
         run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
 
       # 生成物一致性检查（scripts/check-generated.mjs）是 Node 脚本
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: needs.changes.outputs.code != 'false'
         with:
           node-version: 22
 
       # 统一生成（scripts/generate-proto.mjs）要用固定版本的 uv 运行 grpc_tools.protoc；版本与 python.yml 同源，读自 Taskfile.yml。
       - name: Read uv version from Taskfile.yml
+        if: needs.changes.outputs.code != 'false'
         run: |
           v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\r')
           test -n "$v" || { echo "Taskfile.yml 中找不到 UV_VERSION" >&2; exit 1; }
           echo "UV_VERSION=$v" >> "$GITHUB_ENV"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: needs.changes.outputs.code != 'false'
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
 
       # 按 uv.lock 准备 sdk/python 的 .venv（含 gen/python 的 editable 安装与 grpcio-tools），generate:check 才能同时验证 Go 与 Python 生成物。
       - name: Prepare sdk/python dependencies
+        if: needs.changes.outputs.code != 'false'
         run: uv sync --frozen --directory sdk/python
 
       - name: Read golangci-lint version from Taskfile.yml
+        if: needs.changes.outputs.code != 'false'
         run: |
           v=$(sed -n 's/^  GOLANGCI_LINT_VERSION: *//p' Taskfile.yml | tr -d '\r')
           test -n "$v" || { echo "Taskfile.yml 中找不到 GOLANGCI_LINT_VERSION" >&2; exit 1; }
           echo "GOLANGCI_LINT_VERSION=$v" >> "$GITHUB_ENV"
 
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        if: needs.changes.outputs.code != 'false'
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
 
       - name: buf lint
+        if: needs.changes.outputs.code != 'false'
         run: $TASK buf:lint
 
       # 在干净目录重新生成（gen/go 与 gen/python），gen/ 必须与入库内容逐字节一致；只在 Linux 运行（Issue #7 M0.2）
       - name: Generated code is up to date
+        if: needs.changes.outputs.code != 'false'
         run: $TASK generate:check
 
       # 与 PR 的基线提交对比契约；main 上的 push 没有“基线”，不运行
       - name: buf breaking against the PR base
-        if: github.event_name == 'pull_request'
+        if: needs.changes.outputs.code != 'false' && github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: $TASK buf:breaking BUF_BREAKING_BASE="$BASE_SHA"
