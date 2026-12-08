@@ -1,14 +1,15 @@
 # p3-secret-store
 
-探针 P3（一）（[Issue #36](https://github.com/xiaoapple0/duohelm/issues/36) M2.1a）：内核 `secrets` 包要把 API Key 等密钥存进操作系统自带的密钥库（Windows 凭据管理器、macOS 钥匙串、Linux Secret Service），而发布的是 `CGO_ENABLED=0` 的纯 Go 单二进制。用哪个实现？本探针在三个平台上实测三个候选：
+探针 P3（[Issue #36](https://github.com/xiaoapple0/duohelm/issues/36) M2.1a / M2.1b）：内核 `secrets` 包要把 API Key 等密钥存进操作系统自带的密钥库（Windows 凭据管理器、macOS 钥匙串、Linux Secret Service），而发布的是 `CGO_ENABLED=0` 的纯 Go 单二进制。用哪个实现？本探针在三个平台上实测四个候选（前三个是系统密钥库，第四个是没有可用系统密钥库时的兜底）：
 
 1. **`99designs/keyring` v1.2.2**（`keyring99`）：只允许各平台的系统后端（wincred / keychain / secret-service），不让它静默退回 `file` 或 `pass`。
 2. **`zalando/go-keyring` v0.2.8**（`gokeyring`）。
 3. **自研薄封装**（`native`）：Windows 直接调 `advapi32`（`CredWriteW` / `CredReadW` / `CredDeleteW`，经 `golang.org/x/sys/windows`）；Linux 用 `godbus/dbus/v5` 直接说 Secret Service 协议；macOS 本探针只做**路径评估**、没有实现（见结论里的“macOS 自研路径评估”）。
+4. **口令加密文件**（`passfile`，P3（二））：`golang.org/x/crypto/argon2` 的 Argon2id 从口令派生 32 字节密钥，`golang.org/x/crypto/chacha20poly1305` 的 XChaCha20-Poly1305 逐条加密。三平台通用、纯本地、不碰系统密钥库；文件格式、条目 AAD、校验块与 kdf 上下限与 Issue #36 的 M2.6 规格一致，M2.6a 将按同一设计落地。目标：单次解锁 ≤ 1 秒、内存参数不低于 64 MiB。
 
-本探针只覆盖“系统密钥库”这一半。“无桌面环境时退回口令加密文件”的实测属于 P3（二）（M2.1b），本页不下结论，也**不修改** [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md)：结论经 Maintainer 确认后再回写。
+本页的**最终推荐方案**见“实测结论”末尾的“推荐方案”。本探针**不修改** [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md)：结论须经 Maintainer 确认后再回写“密钥存储”行。
 
-探针是手动运行的一次性程序：不进入默认 CI 与发布物，不使用任何真实凭证。它**只**在服务名 `DuoHelm Probe P3` 下写入条目名以 `duohelm-probe-` 开头的测试条目（值是随机标记加填充，不是凭据），结束前全部删除并回读确认；不读取、不枚举任何其他条目。唯一的例外是 `-mode locked`：它要先写哨兵条目、再把密钥库锁住，锁住后探针无法再删除它们。这只会发生在一次性 runner 上（有 `P3_ALLOW_LOCK=1` 闸门，见下）：macOS 的临时钥匙串随工作流清理一并删除，Linux 的哨兵留在一次性会话的 login 钥匙环里，随 runner 销毁。
+探针是手动运行的一次性程序：不进入默认 CI 与发布物，不使用任何真实凭证（口令文件候选的口令由进程内随机生成，不经命令行、环境变量或文件）。系统密钥库候选**只**在服务名 `DuoHelm Probe P3` 下写入条目名以 `duohelm-probe-` 开头的测试条目（值是随机标记加填充，不是凭据），结束前全部删除并回读确认；不读取、不枚举任何其他条目。唯一的例外是 `-mode locked`：它要先写哨兵条目、再把密钥库锁住，锁住后探针无法再删除它们。这只会发生在一次性 runner 上（有 `P3_ALLOW_LOCK=1` 闸门，见下）：macOS 的临时钥匙串随工作流清理一并删除，Linux 的哨兵留在一次性会话的 login 钥匙环里，随 runner 销毁。
 
 ## 运行方法
 
@@ -21,6 +22,7 @@ go run . -require gokeyring,native           # 这些候选出现任何 FAIL 就
 go run . -summary result.md                  # 同时把 Markdown 结果表追加写到文件
 go run . -op-timeout 10s                     # 单次密钥库调用的超时，超过即判“挂起”（默认 10 秒）
 go run . -mode sweep                         # 只按固定条目清单清理残留（探针崩溃后用）
+CGO_ENABLED=0 go run . -mode passfile        # 候选 4：口令加密文件的功能检查 + Argon2id 解锁耗时网格（纯本地，约半分钟）
 ```
 
 `-mode` 取值：
@@ -31,14 +33,15 @@ go run . -mode sweep                         # 只按固定条目清单清理残
 | `nobus` | 模拟没有 D-Bus 会话：去掉 `DBUS_SESSION_BUS_ADDRESS` / `DISPLAY` / `WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR` | 仅 Linux（其他平台 `SKIP`） |
 | `locked` | 先在密钥库里写一个哨兵条目、再**锁住密钥库**，然后看各候选的行为 | 仅 Linux / macOS 的一次性 runner，见下 |
 | `sweep` | 只清理残留 | 三平台 |
+| `passfile` | 候选 4：口令加密文件的功能检查与解锁耗时网格；**任何 `FAIL` 都使退出码非 0**，不接受 `-candidates` / `-require`（给出即退出码 2） | 三平台；只在临时目录里读写，不碰系统密钥库 |
 
 > **`locked` 会真的锁住密钥库，没有 UI 就解不开**，所以有硬闸门：必须设置 `P3_ALLOW_LOCK=1`，macOS 另需 `P3_KEYCHAIN` 指向**专门建的临时钥匙串**（探针不会去锁你的登录钥匙串）；Linux 上它锁的是当前会话的默认集合，所以只能在一次性会话（CI runner、容器）里用。不满足条件时探针直接以退出码 2 拒绝。Windows 没有可从外部锁定的密钥库，`locked` 在那里是 `SKIP`。**不要在开发机的真实桌面会话里设 `P3_ALLOW_LOCK=1`。**
 
 其他环境变量（一般不用设）：`P3_KEYRING99_COLLECTION`（99designs 的 Secret Service 集合名，默认 `login`）；`P3_ROLE` / `P3_CANDIDATE` / `P3_MODE` / `P3_MARKER` / `P3_OP_TIMEOUT` 是探针父子进程之间的内部约定，不要手设。
 
-退出码：`0` 通过；`1` 探针自身出错（清理失败、子进程异常退出）或 `-require` 里的候选出现 `FAIL`；`2` 参数错误或 `locked` 闸门拒绝。
+退出码：`0` 通过；`1` 探针自身出错（清理失败、子进程异常退出）、`-require` 里的候选出现 `FAIL`，或 `-mode passfile` 出现任何 `FAIL`；`2` 参数错误或 `locked` 闸门拒绝。
 
-测试（单元测试 + 端到端用例，纯本地、离线，使用内存假候选，不触碰任何真实密钥库）：
+测试（单元测试 + 端到端用例，纯本地、离线；系统密钥库候选用内存假实现，不触碰任何真实密钥库；口令文件只在 `t.TempDir` 里读写，且不断言任何墙钟耗时）：
 
 ```sh
 go test -count=1 ./...
@@ -59,8 +62,9 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 - Linux：安装 `gnome-keyring`，`dbus-run-session` 起一个临时会话总线与 Secret Service（[ci/linux-session.sh](ci/linux-session.sh)），先在已解锁的默认集合上跑全部检查项，最后锁住集合跑 `locked`；另在安装前、安装后、以及“用空 tmpfs 盖住 `/run/user/UID`”三种条件下各跑一次 `nobus`。
 - macOS：`security create-keychain` 建临时钥匙串并临时设为默认，先跑 `normal`、再锁住它跑 `locked`；结束时恢复原默认钥匙串与搜索列表并删除临时钥匙串。
 - Windows：凭据管理器随 runner 的登录会话自带，无需准备；探针结束前自行清理，工作流再用 `cmdkey /list` 核对无残留。
+- 三平台共同的一步：`-mode passfile`（口令加密文件，纯本地，放在各平台准备步骤之前；任何检查项 `FAIL` 都使该步骤失败，所以“三平台通过”由 CI 状态机械给出，不靠人读日志）。
 
-结果打印在日志与 Job Summary 里，由人工回写本页。注意：GitHub 只允许触发**默认分支上已存在**的工作流文件，所以 PR 合入前，本次实测是在一条一次性分支上用本工作流的内容覆盖已登记的 `probe-p1.yml` 后触发的（与 P2 的做法相同，那条分支不属于本 PR，实测后已删除）；合入后可直接触发 `Probe P3 (manual)`。
+结果打印在日志与 Job Summary 里，由人工回写本页。注意：GitHub 只允许触发**默认分支上已存在**的工作流文件，所以 PR 合入前，本次实测是在一条一次性分支上用本工作流的内容覆盖已登记的 `probe-p1.yml` 后触发的（与 P2 的做法相同，那条分支不属于本 PR，实测后已删除）；合入后可直接触发 `Probe P3 (manual)`。M2.1b 时该工作流已在默认分支上，所以直接用 `gh workflow run probe-p3.yml --ref <分支>` 在功能分支上触发（运行的是该分支上的工作流文件）。
 
 ### 探针做了什么
 
@@ -83,6 +87,27 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 | `cleanup` | 本进程写入过的每个条目名都已删除并回读确认不存在 |
 | `unavailable-*` / `locked` | 无 D-Bus 会话（`nobus`）、密钥库被锁（`locked`）时，打开 / 写 / 读是**快速返回错误**（5 秒内，PASS）、慢速失败（FAIL）还是**挂起**（FAIL）；`locked` 的读取另有哨兵条目：条目确实存在却被报告为“不存在”判 FAIL |
 
+#### 候选 4（`-mode passfile`）的检查项
+
+`passfile` 不起子进程、没有“挂起”问题，所以在本进程内运行；复用上表中的 `cgo-off`、`avail`、`get-missing`、`crud`、`size-*`、`name-*`、`value-*`、`cleanup`、`leak-errors`，另有：
+
+| 检查项 | 内容 |
+|---|---|
+| `roundtrip` | 写入、关闭、用同一口令重新打开（重新派生密钥）、读回一致 |
+| `wrong-passphrase` / `-empty` / `-empty-pass` | 含条目的文件、**空库（只有校验块）**用错误口令被拒；含条目的文件用空口令被拒 |
+| `tamper-ciphertext` / `-tag` / `-nonce` | 翻转条目密文、认证标签、nonce 的一个比特：读取被拒，且不返回任何数据 |
+| `tamper-nonce-length` / `tamper-check-nonce-length` | nonce 被截短：必须报“损坏”而不是 panic（`chacha20poly1305` 的 `Open` 对错误长度的 nonce 会 panic） |
+| `tamper-swap-id` | 把条目 b 的密文整条挪到 id a 下被拒（AAD 是条目 id） |
+| `tamper-check-block` / `-salt` / `-time` / `-memory` / `-threads` | 校验块被改，或盐 / `kdf` 参数在合法范围内被改：按口令错误拒绝（密码学上与错口令无法区分） |
+| `tamper-version` / `tamper-alg` | `version` 不是 1、`alg` 不是 `argon2id`：按“损坏”拒绝 |
+| `bounds` / `bounds-before-argon2` | `memory_kib`、`time`、`threads`、盐长度越界：按“损坏”拒绝，且**拒绝发生在运行 Argon2 之前**（用 Argon2 调用计数证明，不靠墙钟；`threads=0` 时 `argon2.IDKey` 本身会 panic） |
+| `malformed` | 空文件、非 JSON、被截断、缺 `kdf`、`null`：按“损坏”报错，不 panic、不当成空库 |
+| `perm-0600` | POSIX：新建文件权限为 0600，改成 0644 后打开被拒；Windows 没有 POSIX 权限位，`SKIP` 并写明原因 |
+| `leak-file` / `leak-tamper-errors` | 落盘的字节与全部错误文本里没有口令与条目值（原文 / base64 / 十六进制） |
+| `kdf-m<内存>-t<time>-p<threads>` | 解锁耗时网格：内存 64 / 128 / 256 MiB × time 1 / 2 / 3 × threads 1 / 2 / 4，每个组合预热 1 次再计 5 次，报告最小 / 中位 / 最大；“解锁”是读文件 + Argon2id 派生 + 校验块解密的整个 `openPassFile`。只记 `INFO` |
+| `kdf-target` | 推荐参数（代码里的 `recommendedKDF`）在本平台的最大解锁耗时 ≤ 1 秒才 `PASS` |
+| `known-limits` | `INFO`：已知且不防护的项（见“没有覆盖的内容”） |
+
 ## 通过标准
 
 一个候选在一个平台上“通过”，要求下面各条都成立（对应 `PASS` / `FAIL` 判定；`INFO` 只记录数据、不判定）：
@@ -95,11 +120,29 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 6. **清理干净**：探针写入的每个条目都已删除并确认不存在（`cleanup` 与 `sweep` 为 PASS）。
 7. **故障时快速失败**：没有 D-Bus 会话或密钥库被锁时，每个调用在 5 秒内返回错误，**不挂起**、也**不把“被锁定”误报成“条目不存在”**（`unavailable-*` 为 PASS）。
 
+口令加密文件（`passfile`）在一个平台上“通过”，要求：
+
+- 写入 / 读取 / 覆盖 / 删除 / 读不存在 / 2 KiB 与 4 KiB / 条目名 / 重新打开往返全部 `PASS`；
+- **错误口令被拒**（含空库与空口令）、**密文被篡改被拒**（密文、标签、nonce、nonce 截短、挪到别的 id、校验块、盐与 `kdf` 参数、`version` / `alg`），被拒时不返回部分数据、不 panic；
+- 越界的 `kdf` 参数在运行 Argon2 之前被拒；残缺文件按“损坏”报错；POSIX 上权限比 0600 更宽被拒（Windows 带原因 `SKIP`）；
+- 落盘字节与错误文本里没有口令与条目值；
+- 推荐的 Argon2id 参数：内存 ≥ 64 MiB，且本平台最大单次解锁耗时 ≤ 1 秒（`kdf-target` 为 `PASS`）。
+
 整体判断：某平台上至少要有一个候选满足第 1–7 条（第 3 条的上限差异需结合真实用途判断），该平台才算有可用的系统密钥库方案。
 
 ## 实测结论
 
 ### 实测环境
+
+系统密钥库三个候选的数据取自 CI 运行 48013463222（M2.1a）；**口令加密文件（候选 4）的数据取自 CI 运行 [48019503898](https://github.com/xiaoapple0/DuoHelm/actions/runs/48019503898)**（`workflow_dispatch`，分支 `task/issue-36-m2.1b-20261208-161104`，代码提交 `439870b`，三平台全部成功，每个平台的“口令加密文件（候选 4，三平台）”步骤与单元测试步骤均为成功）。下表补充了 runner 的镜像与核数（Argon2id 的耗时与核数直接相关）：
+
+| 平台 | runner 镜像 | 架构 / 核数 | Go（CI） |
+|---|---|---|---|
+| Linux | `ubuntu26` 20261129.15.1 | amd64 / `NumCPU=4` | 1.26.0 |
+| macOS | `macos-26-arm64` 20261130.0538.1 | arm64 / `NumCPU=5` | 1.26.0 |
+| Windows | `win25-vs2026` 20261129.326.1 | amd64 / `NumCPU=4` | 1.26.0 |
+
+下面“系统密钥库”各表的环境如下（含 M2.1a 当时的细节）：
 
 | 平台 | 环境 | Go |
 |---|---|---|
@@ -183,9 +226,72 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 - `go-keyring` 与 `99designs/keyring` 在 Windows 上走 `CredWriteW`，在 Linux 上走 D-Bus，都不起子进程。
 - 自研封装在 Windows / Linux 上同理；macOS 方案 1 沿用 stdin 的做法。
 
-### 选型结论（暂定，待 Maintainer 确认）
+### 口令加密文件（候选 4）
 
-本页只记录探针结论，**未修改** [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md)；下面是供 Maintainer 决策的建议。
+**功能检查：三平台全部通过。** CI 运行 48019503898 的 `-mode passfile`：Linux 与 macOS 为 PASS 58 / FAIL 0 / SKIP 0，Windows 为 PASS 57 / FAIL 0 / SKIP 1（`perm-0600`：Windows 没有 POSIX 权限位，探针写明原因后跳过）。该步骤任何 FAIL 都会使其退出码非 0，所以三个平台的 job 成功即等于全部通过。
+
+| 验收项 | Windows | Linux | macOS |
+|---|---|---|---|
+| `CGO_ENABLED=0` 构建并运行（`cgo-off`、`avail`） | ✓ | ✓ | ✓ |
+| 写入 / 读取 / 覆盖 / 删除 / 读不存在得到可区分的错误（`crud`、`get-missing`） | ✓ | ✓ | ✓ |
+| 写入后关闭、同口令重新打开读回（`roundtrip`） | ✓ | ✓ | ✓ |
+| **错误口令被拒**（含空库、空口令） | ✓ | ✓ | ✓ |
+| **密文被篡改被拒**（密文 / 标签 / nonce / nonce 截短 / 挪到别的 id） | ✓ | ✓ | ✓ |
+| 校验块、盐、`kdf` 参数被改按口令错误拒绝；`version` / `alg` 不符按损坏拒绝 | ✓ | ✓ | ✓ |
+| 越界 `kdf` 参数在 Argon2 之前被拒（9 个用例，Argon2 调用计数增量为 0） | ✓ | ✓ | ✓ |
+| 残缺文件按损坏报错、不 panic（`malformed`） | ✓ | ✓ | ✓ |
+| POSIX 权限 0600，0644 被拒（`perm-0600`） | SKIP（无 POSIX 权限位） | ✓ | ✓ |
+| 值大小：2 KiB、4 KiB、到 64 KiB 阶梯（`size-*`） | ✓（至少到 64 KiB 无上限；对比系统凭据管理器的 2560 字节） | ✓ | ✓ |
+| 中文与 13 类特殊字符条目名、200 字符长名 | 全部 ✓ | 全部 ✓ | 全部 ✓ |
+| 条目名大小写 | 区分 | 区分 | 区分 |
+| 落盘字节、错误文本无口令与条目值 | ✓ | ✓ | ✓ |
+
+与系统密钥库方案相比：口令文件**没有 2560 / 3003 字节的值上限**、条目名不受后端转义限制、不依赖桌面会话、不会因“被锁”而挂起；代价是要有一个口令（M2.6a 经 `Options.PassphraseFile` 读取），且解锁要付出一次 Argon2id 派生的耗时（见下）。
+
+**Argon2id 解锁耗时**（“解锁”= 读文件 + Argon2id 派生 + 校验块解密；每个组合预热 1 次、计时 5 次，下表为 CI 运行 48019503898 的 中位 / 最大；`threads` 为并行度，runner 为 4–5 核）：
+
+| 内存 | time | threads | Linux（中位 / 最大） | macOS（中位 / 最大） | Windows（中位 / 最大） |
+|---|---|---|---|---|---|
+| 64 MiB | 1 | 1 | 35 / 36 ms | 50 / 51 ms | 35 / 38 ms |
+| 64 MiB | 1 | 2 | 23 / 25 ms | 25 / 25 ms | 18 / 22 ms |
+| 64 MiB | 1 | 4 | 15 / 16 ms | 13 / 14 ms | 14 / 15 ms |
+| 64 MiB | 2 | 1 | 70 / 71 ms | 94 / 97 ms | 68 / 69 ms |
+| 64 MiB | 2 | 2 | 40 / 45 ms | 50 / 52 ms | 39 / 39 ms |
+| 64 MiB | 2 | 4 | 30 / 30 ms | 28 / 29 ms | 27 / 29 ms |
+| 64 MiB | 3 | 1 | 105 / 122 ms | 149 / 156 ms | 102 / 107 ms |
+| 64 MiB | 3 | 2 | 57 / 57 ms | 80 / 80 ms | 56 / 64 ms |
+| 64 MiB | 3 | 4 | 44 / 44 ms | 45 / 48 ms | 40 / 41 ms |
+| 128 MiB | 1 | 1 | 75 / 99 ms | 108 / 109 ms | 74 / 75 ms |
+| 128 MiB | 1 | 2 | 42 / 45 ms | 55 / 57 ms | 41 / 44 ms |
+| 128 MiB | 1 | 4 | 32 / 33 ms | 31 / 34 ms | 30 / 30 ms |
+| 128 MiB | 2 | 1 | 151 / 153 ms | 214 / 221 ms | 148 / 170 ms |
+| 128 MiB | 2 | 2 | 81 / 85 ms | 129 / 136 ms | 81 / 83 ms |
+| 128 MiB | 2 | 4 | 62 / 70 ms | 83 / 86 ms | 59 / 61 ms |
+| 128 MiB | 3 | 1 | 222 / 224 ms | 336 / 339 ms | 226 / 228 ms |
+| 128 MiB | 3 | 2 | 127 / 133 ms | 164 / 173 ms | 125 / 130 ms |
+| **128 MiB** | 3 | 4 | 94 / 96 ms | 87 / 105 ms | 90 / 104 ms |
+| 256 MiB | 1 | 1 | 158 / 205 ms | 204 / 234 ms | 155 / 160 ms |
+| 256 MiB | 1 | 2 | 88 / 94 ms | 108 / 127 ms | 89 / 97 ms |
+| 256 MiB | 1 | 4 | 67 / 69 ms | 57 / 81 ms | 74 / 85 ms |
+| 256 MiB | 2 | 1 | 328 / 332 ms | 435 / 483 ms | 306 / 314 ms |
+| 256 MiB | 2 | 2 | 169 / 170 ms | 217 / 225 ms | 166 / 179 ms |
+| 256 MiB | 2 | 4 | 127 / 131 ms | 109 / 110 ms | 118 / 135 ms |
+| 256 MiB | 3 | 1 | 480 / 492 ms | 685 / 710 ms | 462 / 464 ms |
+| 256 MiB | 3 | 2 | 251 / 258 ms | 347 / 362 ms | 260 / 275 ms |
+| 256 MiB | 3 | 4 | 191 / 194 ms | 173 / 232 ms | 177 / 193 ms |
+
+读数：
+
+- **27 个组合在三个 runner 上都低于 1 秒**；最慢的是 256 MiB / time 3 / threads 1（Linux 492 ms、Windows 464 ms、macOS 710 ms，最大值）。1 秒目标不构成约束，真正的取舍是“内存硬度 vs 小内存机器与慢机器”。
+- 耗时与线程数近似反比：`threads` 从 1 增到 4，耗时降到约 1/2.5–1/4（核数 ≥ 4 时）；在核数少于 `threads` 的机器上会退化，但 `threads` 不影响正确性，只影响耗时与攻击者的并行成本。
+- 内存与 `time` 各自线性放大耗时。macOS arm64 在单线程时比两个 amd64 runner 慢约 1.5 倍。
+- 测的是 runner 级硬件；真实用户机器（低功耗笔记本、小内存 VPS、容器 cgroup 限制）**没有测**，所以选了相对 1 秒预算留有约 9 倍 runner 余量的组合（见推荐方案）。
+
+**已知且不防护**（探针 `known-limits` 输出）：删除条目 / 把整个文件回滚到旧版本不会被发现（只有条目级与校验块认证，没有整文件版本号或链）；口令错误与“`kdf` 在合法范围内被篡改”在密码学上无法区分，都报口令错误；探针未做目录 `fsync`，也不处理多进程并发写。这些是 M2.6a 的设计取舍，须在 `docs/subsystems/secrets.md` 里写明。
+
+### 系统密钥库选型（暂定，待 Maintainer 确认）
+
+本节是 M2.1a 的系统密钥库建议；最终推荐方案（含口令文件的 Argon2id 参数）见下一节。本页只记录探针结论，**未修改** [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md)。
 
 | 平台 | 建议 | 理由 |
 |---|---|---|
@@ -198,12 +304,36 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 - **`99designs/keyring` 不建议采用**：macOS 在 `CGO_ENABLED=0` 下不可用（唯一的硬伤）；Linux / Windows 上实测没有问题，但既然 macOS 要另写，三平台用同一层自研封装更统一，还能避开它依赖旧 godbus v0 与 `init()` 隐式连接 D-Bus。
 - **值长度上限按最小平台取**：Windows 2560 字节、macOS（`security -i`）3003 字节、Linux 无实际限制。M2.6 的密钥值长度校验应取 **2560 字节** 作为统一上限（API Key 通常只有几十到几百字节，余量充足）；4 KiB 级别的值（如证书、长令牌）不能存进 Windows 凭据管理器，要么拆分、要么存加密文件。
 - **条目名规范化**：Windows 不区分大小写，macOS（经 `security`）里 `\`、`'` 有问题，所以密钥条目名应限定为 `[a-z0-9._-]` 一类的安全字符集，不要依赖中文名或特殊字符，也不要靠大小写区分。
-- **每次调用都要有超时**，且超时后要能放弃（macOS 被锁时 `security` 子进程要杀掉）；“库不可用 / 被锁 / 条目不存在”三者必须分成三个不同的错误，由上层决定是提示用户解锁，还是退回口令加密文件（P3（二）负责实测那条退路）。
+- **每次调用都要有超时**，且超时后要能放弃（macOS 被锁时 `security` 子进程要杀掉）；“库不可用 / 被锁 / 条目不存在”三者必须分成三个不同的错误，由上层决定是提示用户解锁，还是由用户显式改用口令加密文件（退路的实测见上一节“口令加密文件（候选 4）”；M2.6 规定不静默退回）。
+
+### 推荐方案（最终，**须经 Maintainer 确认后回写** [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“密钥存储”行）
+
+内核 `secrets` 包提供两个**显式选择**的后端（M2.6 规定不静默退回）：
+
+| 平台 | 系统密钥库后端 | Go 库 | 口令加密文件后端（用户显式选择，无桌面 / 无系统密钥库时） |
+|---|---|---|---|
+| Windows | 凭据管理器 | 自研薄封装：`golang.org/x/sys/windows` 调 `advapi32` 的 `CredWriteW` / `CredReadW` / `CredDeleteW`（约 120 行）；`zalando/go-keyring` 行为一致、可作备选 | `golang.org/x/crypto/argon2` + `golang.org/x/crypto/chacha20poly1305`（`NewX`） |
+| Linux | Secret Service（gnome-keyring 等） | 自研薄封装：`github.com/godbus/dbus/v5` 直接说 Secret Service 协议（约 225 行，每个调用带超时、Prompt 有界等待）；`zalando/go-keyring` 可作备选 | 同上 |
+| macOS | 钥匙串 | 自研薄封装：调 `/usr/bin/security -i`，命令经 stdin（值不进命令行）、自己做条目名转义、每次调用带超时并杀掉子进程；真有需要再评估 purego + Security.framework（**本探针未实现、未实测**，工作量明显大于前者） | 同上 |
+
+- **不采用 `99designs/keyring`**：macOS 在 `CGO_ENABLED=0` 下没有钥匙串后端（唯一硬伤），既然 macOS 要另写，三平台用同一层自研封装更统一，并避开它依赖旧 godbus v0 与 `init()` 里隐式连接 D-Bus。
+- **`zalando/go-keyring` 不直接用于 macOS**：值上限 3003 字节、条目名含 `\` 或 `'` 会被静默改名 / 写失败、密钥库被锁时读写挂起 10 秒以上。
+- **口令加密文件的 Argon2id 参数建议：内存 128 MiB（`memory_kib = 131072`）、`time = 3`、`threads = 4`，盐 32 字节随机，派生 32 字节密钥。** 依据：
+  - 目标是单次解锁 ≤ 1 秒、内存 ≥ 64 MiB：该组合在三个 runner 上最大解锁耗时为 Linux 96–97 ms、Windows 94–104 ms、macOS 105–115 ms（网格与 `kdf-target` 两次独立计时；`kdf-target` 三平台 PASS），相对 1 秒预算约有 9 倍余量（runner 数据）；
+  - 比 RFC 9106 的低内存档（64 MiB / 3 / 4）多一倍内存硬度，又比 256 MiB 更适合小内存机器（256 MiB / 3 / 4 在 runner 上最大 193–232 ms，也满足目标，若 Maintainer 更看重抗破解硬度可上调；256 MiB / 3 / 1 最慢 710 ms，已接近预算，不建议单线程配 256 MiB）；
+  - 参数写在文件的 `kdf` 里并绑定进校验块 AAD，以后可以调整而不改格式；打开时按 M2.6 规格的上下限（`time` 1–10、`memory_kib` 65536–1048576、`threads` 1–16、盐 16–64 字节）在运行 Argon2 之前校验，实测越界参数被拒时 Argon2 调用数为 0。
+- **文件格式与 M2.6 规格一致且已实测**：JSON，`version` / `kdf` / `check`（首次创建即写入，空库也能发现错误口令）/ `entries`；条目 XChaCha20-Poly1305，AAD 为条目 id；校验块 AAD 按固定字段顺序拼出，绑定 `version` 与 `kdf` 全部参数；写入用“同目录临时文件 + `fsync` + 原子重命名”，POSIX 权限 0600。M2.6a 落地时还要处理的实测发现：`chacha20poly1305.Open` 对错误长度的 nonce 会 panic、`argon2.IDKey` 对 `threads=0` 会 panic，都必须在调用前先校验；Windows 上没有 0600，需另行决定 ACL 策略。
+- **值长度上限（两个后端统一）**：系统密钥库里 Windows 2560 字节、macOS（`security -i`）3003 字节、Linux 无实际限制；口令文件无限制。内核对所有后端取 **2560 字节** 作统一上限，使同一份密钥在两个后端间可互换（API Key 通常只有几十到几百字节）。
+- **条目名**：限定为 `[a-z0-9._-]` 一类的安全字符集（与 `manifest.ValidateIdentifier` 的格式兼容即可），不依赖中文名 / 特殊字符 / 大小写区分（Windows 凭据名不区分大小写，macOS 经 `security` 的 `\` 与 `'` 有问题）。
+- **每个系统密钥库调用必须带超时并能放弃**；“库不可用 / 被锁 / 条目不存在”必须是三个不同的错误。
 
 ### 没有覆盖的内容（诚实披露）
 
 - **只在一次性 runner 上实测**：没有 GUI 登录会话，所以真实桌面上的解锁 / 授权弹窗、Touch ID、KWallet / KeePassXC 等其他 Secret Service 实现、macOS 登录钥匙串首次访问的行为都**没有测**。
 - Linux 只测了 Ubuntu 26.04 + gnome-keyring 50.0；macOS 只测了 arm64（macOS 26.7.2）；没有测 Intel Mac、旧版 Windows、其他发行版。装有 `dbus-x11`（有 `dbus-launch`）的机器上“无会话总线”的自动拉起行为**没有测**。
 - macOS 自研封装**只做了路径评估，没有实现，也没有实测**；purego + Security.framework 的可行性只是判断，没有验证。
-- “无桌面环境时退回口令加密文件”**不在本探针范围**（P3（二）/ M2.1b）。
+- 口令加密文件只在 CI runner（Linux amd64 4 核、macOS arm64 5 核、Windows amd64 4 核）上测了耗时，**没有**在更慢 / 更少核数 / 受内存限制（cgroup、小内存 VPS）的机器上测；“约 9 倍余量”是 runner 数据，对更慢机器只是外推，不是实测。
+- 口令文件的整文件回滚 / 删除条目不被发现、目录 `fsync`、多进程并发写、Windows ACL 都**没有**防护或实测（`known-limits`）；POSIX 0600 检查只在 Linux 与 macOS 的 CI 上跑过，Windows 为 `SKIP`。
+- 口令只在进程内随机生成：真实使用时口令从 `PassphraseFile` 读取的流程（权限检查、去掉末尾换行、清零）属于 M2.6a，本探针**没有**覆盖。
+- Argon2id 的内存峰值（派生时分配 `memory_kib` KiB）没有单独测量，只按参数理论值推断。
 - 命令行泄漏的采样是佐证（进程表轮询可能漏掉极短命的进程）；结论以源码证据为准。
