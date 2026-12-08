@@ -15,7 +15,7 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0，以及 Issue #20 �
   - `internal/testsandbox`：零污染测试沙箱，把用户目录与临时目录重定向到测试私有目录，清理代理、Git 与 `DUOHELM_` 环境变量，并检查测试启动的后台任务与子进程在测试结束前退出。
   - `internal/netguard`：受控拨号入口，项目自己的网络客户端经它拨号时只能连接本机回环，非回环目标在拨号前即被拒绝（不是整个进程的断网）。
   - `kernel/archtest`：用测试锁定包依赖方向（`kernel/cli`、`kernel/tui`、`gateway` 不得依赖 `kernel/internal`，根 `internal` 不得依赖 `kernel`、`gateway`，生产代码不得依赖 `probes/`）、M1 运行时层的依赖方向（R6–R8：`manifest` 不得依赖 `supervisor` / `proctree` / `pluginipc`，`proctree` 与 `pluginipc` 互不依赖且不得依赖 `supervisor`，除 `supervisor` 外的 `kernel/internal` 包不得直接依赖 `proctree`）以及 `probes/` 约定。
-  - `probes/`：技术可行性探针目录，每个探针是独立 Go 模块，约定见 [probes/README.md](probes/README.md)；目前有探针 P1（[probes/p1-local-ipc](probes/p1-local-ipc/README.md)，本地通信）与探针 P2（[probes/p2-process-tree](probes/p2-process-tree/README.md)，进程树清理）。
+  - `probes/`：技术可行性探针目录，每个探针是独立 Go 模块，约定见 [probes/README.md](probes/README.md)；目前有探针 P1（[probes/p1-local-ipc](probes/p1-local-ipc/README.md)，本地通信）、探针 P2（[probes/p2-process-tree](probes/p2-process-tree/README.md)，进程树清理）与探针 P3（[probes/p3-secret-store](probes/p3-secret-store/README.md)，系统密钥库三平台对比）。
   - `sdk/python/`：Python 工具链（`uv` / `ruff` / `pyright` / `pytest`，三平台 CI）与 `duohelm_sdk` 插件运行时（M1.8：读取 `DUOHELM_*` 环境变量、仅回环绑定、Bearer Token 拦截器、内置 `PluginLifecycle`、信号与异步 Shutdown、就绪文件原子发布），经本地路径依赖把 `gen/python`（包名 `duohelm-proto`）装进自己的 `.venv`。
   - `plugins/sim-echo/`：第一个插件，模拟回声（`duohelm.echo.v1.EchoService` 与 `PluginLifecycle`），带延迟响应、主动崩溃、拉起长阻塞孙进程三种测试模式，是 supervisor 端到端测试的真实被测对象；自带 `duohelm.toml`、`pyproject.toml` 与 `uv.lock`。
 - **Agent 协作基础设施**（只需 Node.js 与 Git）：

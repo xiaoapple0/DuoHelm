@@ -1,0 +1,184 @@
+name: Probe P3 (manual)
+
+# 探针 P3（系统密钥库三平台对比）的三平台手动实测。只允许手动触发（workflow_dispatch）：
+# 探针不是产品代码，绝不挂 push / pull_request，不进入默认 CI（约定见 probes/README.md）。
+# 结果打印在日志与 Job Summary 里，由人工回写 probes/p3-secret-store/README.md 的“实测结论”。
+#
+# 探针只在服务名 "DuoHelm Probe P3" 下写入条目名以 "duohelm-probe-" 开头的测试条目，结束前全部删除。
+# runner 是一次性机器，但仍按真实使用的方式准备与清理临时密钥库：
+#   - Linux：dbus-run-session + gnome-keyring 起一个临时 Secret Service（准备脚本 ci/linux-session.sh）；
+#   - macOS：security create-keychain 建临时钥匙串（并临时设为默认），结束时恢复原默认与搜索列表并删除；
+#   - Windows：凭据管理器无需准备（runner 的登录会话自带），探针结束前自行清理，工作流再核对无残留。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  p3:
+    name: P3 secret store (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: probes/p3-secret-store
+    env:
+      CGO_ENABLED: "0" # 机械锁定纯 Go（无 CGO）；探针自身还会校验 debug.ReadBuildInfo 里的 CGO_ENABLED
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 版本取自探针自己的 go.mod，与根模块同为 Go 1.26.0。
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: probes/p3-secret-store/go.mod
+
+      - name: Runner info
+        run: |
+          {
+            echo "### Runner"
+            echo "- $RUNNER_OS $RUNNER_ARCH（image ${ImageOS:-?} ${ImageVersion:-?}）"
+            echo "- $(go version)"
+            echo "- go env CGO_ENABLED=$(go env CGO_ENABLED)"
+            uname -a || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$RUNNER_OS" = "macOS" ]; then sw_vers | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then grep PRETTY_NAME /etc/os-release | tee -a "$GITHUB_STEP_SUMMARY"; fi
+
+      # 单元测试：纯离线，使用内存假候选，不触碰任何真实密钥库。
+      - name: Unit tests
+        run: go test -count=1 ./...
+
+      - name: Build probe (CGO_ENABLED=0)
+        run: |
+          EXE=''
+          if [ "$RUNNER_OS" = "Windows" ]; then EXE='.exe'; fi
+          go build -o "$RUNNER_TEMP/p3$EXE" .
+          echo "P3_BIN=$RUNNER_TEMP/p3$EXE" >> "$GITHUB_ENV"
+          go version -m "$RUNNER_TEMP/p3$EXE" | grep -E 'CGO_ENABLED|path|mod' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # ---------------- Linux ----------------
+      # 无 D-Bus 会话场景必须在安装 gnome-keyring 之前先测一次：安装它可能顺带装上 dbus-launch，
+      # 而 godbus 在没有会话总线地址时会尝试 autolaunch，结果会变。安装后再测一次作对照。
+      - name: Linux 环境探测（安装前）
+        if: runner.os == 'Linux'
+        run: |
+          for c in dbus-launch dbus-run-session gnome-keyring-daemon secret-tool; do
+            echo "$c: $(command -v $c || echo 未安装)"
+          done
+          env | grep -E '^(DBUS|DISPLAY|WAYLAND|XDG_)' || echo "（没有 DBUS / DISPLAY / WAYLAND / XDG 变量）"
+
+      - name: Linux 无 D-Bus 会话（安装前）
+        if: runner.os == 'Linux'
+        run: timeout 300 "$P3_BIN" -mode nobus -summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Linux 安装 gnome-keyring
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gnome-keyring dbus > "$RUNNER_TEMP/apt.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/apt.log"; exit 1; }
+          for c in dbus-launch dbus-run-session gnome-keyring-daemon; do
+            echo "$c: $(command -v $c || echo 未安装)"
+          done
+          gnome-keyring-daemon --version || true
+
+      - name: Linux 无 D-Bus 会话（安装后，对照）
+        if: runner.os == 'Linux'
+        run: timeout 300 "$P3_BIN" -mode nobus -summary "$GITHUB_STEP_SUMMARY"
+
+      # 环境变量清理并不等于“真的没有总线”：godbus 会回退到 /run/user/UID/bus。
+      # 这里在独立的挂载命名空间里用空 tmpfs 盖住 /run/user/UID，再以原用户身份运行，才是真正没有会话总线。
+      - name: Linux 真·无会话总线（空 tmpfs 盖住 /run/user/UID，对照）
+        if: runner.os == 'Linux'
+        run: |
+          echo "#### Linux：空 tmpfs 盖住 /run/user/$(id -u) 后的无会话总线场景" >> "$GITHUB_STEP_SUMMARY"
+          ls -la "/run/user/$(id -u)" 2>&1 | head -n 8 || true
+          sudo unshare -m bash -c '
+            set -e
+            mkdir -p "/run/user/$1"
+            mount -t tmpfs -o mode=0700,uid=$1,gid=$2 tmpfs "/run/user/$1"
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups \
+              env -i PATH="$PATH" HOME="$HOME" timeout 300 "$3" -mode nobus -summary "$4"
+          ' _ "$(id -u)" "$(id -g)" "$P3_BIN" "$GITHUB_STEP_SUMMARY"
+
+      # 一次性会话：准备脚本起临时 Secret Service，先在已解锁的默认集合上跑全部检查项，
+      # 再锁住默认集合跑 locked 场景（锁住后无法解锁，所以放最后）。
+      - name: Linux 探针（临时 Secret Service：normal 与 locked）
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- bash ci/linux-session.sh "$P3_BIN" "$GITHUB_STEP_SUMMARY"
+
+      - name: Linux 清理
+        if: always() && runner.os == 'Linux'
+        run: |
+          pkill -u "$(id -u)" gnome-keyring-daemon || true
+          pkill -u "$(id -u)" -f "dbus-daemon.*--session" || true
+
+      # ---------------- Windows ----------------
+      - name: Windows 探针（凭据管理器）
+        if: runner.os == 'Windows'
+        run: |
+          rc=0
+          "$P3_BIN" -mode normal -summary "$GITHUB_STEP_SUMMARY" || rc=$?
+          "$P3_BIN" -mode locked -summary "$GITHUB_STEP_SUMMARY" || rc=$((rc | $?))
+          "$P3_BIN" -mode nobus -summary "$GITHUB_STEP_SUMMARY" || rc=$((rc | $?))
+          exit $rc
+
+      - name: Windows 清理（兜底 sweep 与残留核对）
+        if: always() && runner.os == 'Windows'
+        run: |
+          "$P3_BIN" -mode sweep
+          if cmdkey /list | grep -i "DuoHelm Probe P3"; then echo "凭据管理器里仍有探针条目"; exit 1; fi
+          echo "凭据管理器里没有探针条目"
+
+      # ---------------- macOS ----------------
+      - name: macOS 准备临时钥匙串
+        if: runner.os == 'macOS'
+        run: |
+          KC="$RUNNER_TEMP/duohelm-probe-p3.keychain-db"
+          PW="$(uuidgen)"
+          echo "::add-mask::$PW"
+          # 记下原来的默认钥匙串与搜索列表，结束时恢复。
+          ORIG_DEFAULT="$(security default-keychain -d user | tr -d ' "')"
+          ORIG_LIST="$(security list-keychains -d user | tr -d ' "' | tr '\n' ' ')"
+          security create-keychain -p "$PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$PW" "$KC"
+          security list-keychains -d user -s "$KC" $ORIG_LIST
+          security default-keychain -d user -s "$KC"
+          {
+            echo "P3_KEYCHAIN=$KC"
+            echo "P3_ORIG_DEFAULT=$ORIG_DEFAULT"
+            echo "P3_ORIG_LIST=$ORIG_LIST"
+          } >> "$GITHUB_ENV"
+          echo "临时钥匙串：$KC；原默认：$ORIG_DEFAULT；原列表：$ORIG_LIST"
+          security default-keychain -d user
+          security list-keychains -d user
+
+      # 先在已解锁的临时钥匙串上跑全部检查项，再锁住它跑 locked 场景。
+      - name: macOS 探针（临时钥匙串：normal 与 locked）
+        if: runner.os == 'macOS'
+        env:
+          P3_ALLOW_LOCK: "1"
+        run: |
+          rc=0
+          "$P3_BIN" -mode normal -summary "$GITHUB_STEP_SUMMARY" || rc=$?
+          "$P3_BIN" -mode locked -summary "$GITHUB_STEP_SUMMARY" || rc=$((rc | $?))
+          "$P3_BIN" -mode nobus -summary "$GITHUB_STEP_SUMMARY" || rc=$((rc | $?))
+          exit $rc
+
+      - name: macOS 清理（恢复原默认钥匙串与搜索列表，删除临时钥匙串）
+        if: always() && runner.os == 'macOS'
+        run: |
+          pkill -f '/usr/bin/security' || true # locked 场景里挂起的 security 子进程
+          if [ -n "${P3_ORIG_DEFAULT:-}" ]; then security default-keychain -d user -s "$P3_ORIG_DEFAULT" || true; fi
+          if [ -n "${P3_ORIG_LIST:-}" ]; then security list-keychains -d user -s $P3_ORIG_LIST || true; fi
+          if [ -n "${P3_KEYCHAIN:-}" ]; then security delete-keychain "$P3_KEYCHAIN" || true; fi
+          security default-keychain -d user
+          security list-keychains -d user
+          if ls "$RUNNER_TEMP"/duohelm-probe-p3.keychain-db 2>/dev/null; then echo "临时钥匙串文件仍在"; exit 1; fi
+          echo "临时钥匙串已删除"
