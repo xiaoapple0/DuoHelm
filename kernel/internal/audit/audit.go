@@ -1,6 +1,6 @@
 // Package audit 是 DuoHelm 内核的只追加审计日志：SQLite 里的 audit_log 表，每条记录带上一条的哈希，
-// 构成哈希链。本包（M2.4a）负责表结构约定、字段校验、payload 脱敏、哈希定义与追加写入；
-// 链校验与链尾锚点（Verify / Head）由 M2.4b 加入。
+// 构成哈希链。本包负责表结构约定、字段校验、payload 脱敏、哈希定义、追加写入（M2.4a），
+// 以及链校验 [Log.Verify] 与链尾锚点 [Log.Head]（M2.4b）。
 //
 // # 字段约定
 //
@@ -22,6 +22,18 @@
 //
 // 校验时使用数据库里存储的 payload 原始字节，不重新序列化。固定向量测试锁定该定义。
 //
+// # 校验与链尾锚点
+//
+// [Log.Verify] 在读池的一个快照里从头流式校验整条链，对每一行按固定顺序检查：seq 是否等于期望值（从 1 起严格 +1）、
+// 各列是否是预期的存储类型、prev_hash 是否等于上一行的 hash（第一行为 32 个零字节）、hash 是否等于用该行原始字节重算的结果。
+// 遇到第一个问题即停止，返回 [*VerifyError]（errors.Is(err, [ErrChainInvalid]) 为真），带该行的 seq 与原因
+// （[ReasonSeqGap]、[ReasonMalformedRow]、[ReasonPrevHashMismatch]、[ReasonHashMismatch]）；顺序固定，所以同一种篡改总是报告同一个原因。
+// 读取失败或 ctx 取消返回普通错误，绝不当作“校验通过”；出错时返回的 [VerifyResult] 为零值，不得当作锚点使用。
+// 校验通过时返回记录数与链尾 (seq, hash)。ts_ns 不做单调性检查（时钟可以回拨）。
+//
+// [Log.Head] 只读取链尾 (seq, hash)，不校验整条链（开销与链长无关）；空链返回 (0, 32 个零字节)，即创世锚点。
+// 需要“已校验”的锚点时用 Verify 返回的链尾，Head 用于廉价地读取当前链尾以便外部保存或比对。
+//
 // # 并发与事务
 //
 // 写入只经 [store.Store.WithWriteTx]（进程内串行 + 开始即取 SQLite 写锁），seq 与 prev_hash 在该写事务内
@@ -38,9 +50,11 @@
 //
 //   - audit_log 上的触发器拒绝 UPDATE、DELETE 与对已存在 seq 的 INSERT（后者堵住 INSERT OR REPLACE：
 //     SQLite 默认不为它隐式删除旧行触发 DELETE 触发器），但这只是纵深防御：它不能防止直接改写数据库文件，
-//     也不拦截 DROP TRIGGER / DROP TABLE，这些由哈希链发现。写入口只有 [store.Store.WithWriteTx]，
+//     也不拦截 DROP TRIGGER / DROP TABLE；直接改写单行内容会被 Verify 发现（下一条所述的“整段后缀一致重算”除外）。写入口只有 [store.Store.WithWriteTx]，
 //     本包之外不应写 audit_log。
-//   - 只靠库内哈希链无法发现“末尾若干条被整体删除”，需要外部保存的链尾锚点比对；锚点导出属后续里程碑。
+//   - 只靠库内哈希链无法发现“末尾若干条被整体删除”：删除后剩下的前缀仍是一条合法的链，Verify 照常通过，
+//     只有把此前保存的链尾锚点（[Log.Head] 的 seq 与 hash）与当前链尾比对才能发现。哈希不含密钥，所以能改写数据库文件的人
+//     从某行起把其后的整段后缀一致地重算，库内同样发现不了，也要靠外部锚点比对。M2 只提供 Head，锚点的导出与保存属后续里程碑。
 //   - 本包不依赖 config、secrets、scheduler、eventbus 与插件运行时层。
 package audit
 
@@ -93,6 +107,9 @@ type Record struct {
 type Log struct {
 	st    *store.Store
 	clock Clock
+
+	// verifyRowHook 仅供测试：Verify 每读到一行（校验该行之前）调用一次，用来在流式读取中途注入 ctx 取消等事件。
+	verifyRowHook func(seq int64)
 }
 
 // New 构造绑定到 st 的 Log。clock 为 nil 时使用 [SystemClock]；st 为 nil 属编程错误，panic。
@@ -183,12 +200,18 @@ func (l *Log) appendPrepared(ctx context.Context, tx *store.WriteTx, p prepared)
 	return rec, nil
 }
 
-// readTail 在写事务内读取链尾：没有记录时返回 (0, 32 个零字节)。读取失败或链尾不可信都是错误，
+// rowQuerier 由 *sql.DB（读池，供 Head）与 *store.WriteTx（写事务，供追加）共同满足，
+// 使两处读取链尾使用同一个口径。
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// readTail 读取链尾：没有记录时返回 (0, 32 个零字节)。读取失败或链尾不可信都是错误，
 // 绝不当作“空链”。
-func readTail(ctx context.Context, tx *store.WriteTx) (int64, []byte, error) {
+func readTail(ctx context.Context, q rowQuerier) (int64, []byte, error) {
 	var seq int64
 	var hash []byte
-	err := tx.QueryRowContext(ctx, `SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1`).Scan(&seq, &hash)
+	err := q.QueryRowContext(ctx, `SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1`).Scan(&seq, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, make([]byte, HashSize), nil
 	}
