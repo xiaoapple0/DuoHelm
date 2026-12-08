@@ -2,8 +2,8 @@
 
 与 Go 侧 internal/testsandbox 同一口径：把 HOME / USERPROFILE / XDG_* / APPDATA / LOCALAPPDATA 与临时目录
 重定向到测试私有目录，清理代理与 DUOHELM_* / GIT_* 变量。它通过修改本进程环境变量生效，只约束按环境变量取路径的代码；
-它不是进程级断网，所以测试仍然不得依赖真实外网。SDK 与插件的测试都在各自 conftest.py 里
-`from duohelm_sdk.testing import sandbox` 复用同一份实现，避免各写一份后口径分叉。
+它不是进程级断网，所以测试仍然不得依赖真实外网。SDK 与插件的测试都经 pytest 的 `-p duohelm_sdk.testing`
+（见 sdk/python/pyproject.toml 的 addopts）把它作为 autouse 插件挂上，复用同一份实现，避免各写一份后口径分叉。
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def is_cleared_env_name(name: str) -> bool:
 
 @pytest.fixture(autouse=True)
 def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """返回沙箱里的 HOME 目录。conftest 导入后自动对每个测试生效。"""
+    """返回沙箱里的 HOME 目录。作为 autouse 插件加载后自动对每个测试生效。"""
     home = tmp_path / "home"
     home.mkdir()
     for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):

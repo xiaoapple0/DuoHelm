@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import grpc
@@ -98,6 +99,42 @@ def test_client_deadline_interrupts_a_delayed_call_and_frees_the_worker(channel:
     started = time.monotonic()
     assert echo(channel, "after").message == "after"
     assert time.monotonic() - started < 5
+
+
+def test_cancelled_call_does_not_run_test_mode_side_effects(
+    channel: grpc.Channel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 客户端超时后，等待被取消回调唤醒；此时不能再执行 @sim:crash / @sim:grandchild 的副作用。
+    monkeypatch.setenv(ENV_TEST_MODES, "1")
+    waited = threading.Event()
+    replies: list[str] = []
+    original_wait = service._wait_or_cancel  # pyright: ignore[reportPrivateUsage]
+
+    def spy_wait(context: grpc.ServicerContext, delay_ms: int) -> None:
+        original_wait(context, delay_ms)
+        waited.set()
+
+    def spy_reply(message: str) -> str:
+        replies.append(message)
+        return message
+
+    monkeypatch.setattr(service, "_wait_or_cancel", spy_wait)
+    monkeypatch.setattr(service, "_reply", spy_reply)
+    with pytest.raises(grpc.RpcError):
+        echo(channel, service.GRANDCHILD_COMMAND, delay_ms=60_000, timeout=0.3)
+    assert waited.wait(5), "取消后处理函数应被唤醒"
+    time.sleep(0.3)  # 给“等待之后的代码”留出执行时间：有副作用的话早已发生
+    assert replies == []
+
+
+def test_wait_returns_at_once_when_the_rpc_has_already_ended() -> None:
+    class EndedContext:
+        def add_callback(self, callback: Callable[[], None]) -> bool:
+            return False  # grpc：RPC 已结束，回调不会再被调用
+
+    started = time.monotonic()
+    service._wait_or_cancel(EndedContext(), 3000)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    assert time.monotonic() - started < 1
 
 
 def test_test_commands_are_plain_text_unless_the_gate_is_open(

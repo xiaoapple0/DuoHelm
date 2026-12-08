@@ -105,19 +105,25 @@ class PluginRuntime:
         self._ready = False
         self._shutdown = threading.Event()
         self._grace: float | None = None
+        # 终止信号只在信号处理函数里置位这个无锁标志；真正登记退出由 wait() 在普通上下文里完成。
+        self._signaled = False
         self.endpoint = ""
 
     # -- LifecycleHost ---------------------------------------------------------------------------------
 
     def health(self) -> tuple[bool, str]:
-        if self._shutdown.is_set():
+        if self._shutdown.is_set() or self._signaled:
             return False, "正在退出"
         if not self._ready:
             return False, "尚未就绪"
         return True, "就绪"
 
     def request_shutdown(self, grace_seconds: float | None) -> None:
-        """登记退出请求并立即返回；首次请求决定宽限期，之后的重复请求被忽略。线程与信号处理函数里都可安全调用。"""
+        """登记退出请求并立即返回；首次请求决定宽限期，之后的重复请求被忽略。
+
+        会取非可重入的 self._lock 并操作 threading.Event，所以只能在普通线程里调用，不能在信号处理函数里调用
+        （信号处理函数运行在主线程，可能恰好打断持有同一把锁的代码而自死锁）；信号路径走 _on_signal 的无锁标志。
+        """
         with self._lock:
             if self._shutdown.is_set():
                 return
@@ -135,25 +141,47 @@ class PluginRuntime:
             interceptors=[BearerTokenInterceptor(self._env.token)],
             options=[("grpc.so_reuseport", 0)],
         )
+        bound = False  # 只清理本进程真正绑定出来的 UDS 文件，注册阶段就失败时不去碰那个路径
         try:
             lifecycle_pb2_grpc.add_PluginLifecycleServicer_to_server(LifecycleService(self._info, self), server)  # pyright: ignore[reportUnknownMemberType]
             for register in self._registrars:
                 register(server)
             self.endpoint = bind_server(server, self._env)
+            bound = True
             server.start()
             self._server, self._executor = server, executor
             self._ready = True
-            publish_ready_file(self._env.ready_file, self.endpoint)
+            try:
+                publish_ready_file(self._env.ready_file, self.endpoint)
+            except OSError as exc:
+                raise PluginStartupError(f"发布就绪文件失败: {exc}") from exc
         except BaseException:
+            self._ready = False
             server.stop(None).wait()
             executor.shutdown(wait=False, cancel_futures=True)
             self._server = self._executor = None
+            if bound:
+                self._unlink_uds()
             raise
         logger.info("插件就绪 plugin_id=%s endpoint=%s", self._info.plugin_id, self.endpoint)
 
     def wait(self) -> None:
-        """阻塞直到有人请求退出。带超时轮询而不是一次长阻塞：Windows 上无超时的等待不会被信号打断。"""
-        while not self._shutdown.wait(_WAIT_POLL_SECONDS):
+        """阻塞直到有人请求退出。带超时轮询而不是一次长阻塞：Windows 上无超时的等待不会被信号打断。
+
+        终止信号只置位 _signaled，这里每轮检查并在普通上下文里转成退出请求，所以信号到退出登记最多延迟一个轮询周期。
+        """
+        while True:
+            if self._signaled:
+                self.request_shutdown(None)
+            if self._shutdown.wait(_WAIT_POLL_SECONDS):
+                return
+
+    def _unlink_uds(self) -> None:
+        if self._env.transport != "uds":
+            return
+        try:
+            os.unlink(self._env.endpoint)
+        except OSError:
             pass
 
     def stop(self) -> None:
@@ -168,11 +196,7 @@ class PluginRuntime:
         server.stop(grace).wait(grace + 1.0)
         executor.shutdown(wait=False, cancel_futures=True)
         self._server = self._executor = None
-        if self._env.transport == "uds":
-            try:
-                os.unlink(self._env.endpoint)
-            except OSError:
-                pass
+        self._unlink_uds()
 
     def run(self, *, install_signal_handlers: bool = True) -> int:
         """启动并阻塞到退出，返回进程退出码。信号处理函数只能在主线程安装。"""
@@ -192,7 +216,8 @@ class PluginRuntime:
         return EXIT_OK
 
     def _on_signal(self, signum: int, frame: FrameType | None) -> None:
-        self.request_shutdown(None)
+        # 只做一次无锁的属性赋值：不取任何锁、不碰 Event，避免打断主线程里持锁代码（如 stop）时自死锁。
+        self._signaled = True
 
 
 def run_plugin(

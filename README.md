@@ -102,6 +102,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
   - Linux 与 macOS 另跑 `go test -race ./...`（Windows 的 `-race` 要等 runner 的 C 工具链验证后再启用）；
   - Linux 上运行 `golangci-lint`、`buf lint`、生成物一致性检查（`gen/go` 与 `gen/python`，该 job 先安装固定版本 uv 并按 `uv.lock` 准备 `sdk/python` 依赖），PR 上还有 `buf breaking`。
 - `.github/workflows/python.yml`：Linux、Windows、macOS 三平台运行 `task py:lint`、`py:typecheck`、`py:test`，并用 `uv lock --check` 核对 `sdk/python` 与 `plugins/sim-echo` 的 `uv.lock` 没有落后于各自的 `pyproject.toml`。
+- **插件的独立虚拟环境**（已落地，M1.8）：插件用 `uv` 管理自己的 `.venv`（`pyproject.toml` + `uv.lock`，同样经本地路径依赖装入 `gen/python`），首个插件是 `plugins/sim-echo/`（M1.8）：它的 `.venv` 与 `sdk/python` 的 `.venv` 相互独立，但 ruff / pyright / pytest 复用 `sdk/python` 固定的工具链，经 `task py:*` 一并检查；`python.yml` 另对它运行 `uv lock --check`，`go.yml` 的 `test` 作业先 `uv sync --frozen --directory plugins/sim-echo` 再跑 `go test`。
 - 守卫的 Node 入口、Go / `buf` 的 `task` 入口与 Python 的 `task py:*` 入口彼此独立，互不替代。
 
 ### 已约定、尚未落地
@@ -109,7 +110,6 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 下面几项是已确定的约定，但仓库里还没有对应的代码或 CI，**现在不要求遵守，也没有机械守卫**；首批相关代码引入时再落地并移出本节：
 
 - **日志**：内核与网关用标准库 `log/slog`（目前没有任何日志代码）。
-- **每个插件一个独立虚拟环境**：插件用 `uv` 管理自己的 `.venv`（`pyproject.toml` + `uv.lock`，同样经本地路径依赖装入 `gen/python`），首个插件是 `plugins/sim-echo/`（M1.8）：它的 `.venv` 与 `sdk/python` 的 `.venv` 相互独立，但 ruff / pyright / pytest 复用 `sdk/python` 固定的工具链，经 `task py:*` 一并检查；`python.yml` 另对它运行 `uv lock --check`，`go.yml` 的 `test` 作业先 `uv sync --frozen --directory plugins/sim-echo` 再跑 `go test`。
 
 ## 无人值守边界
 

@@ -56,7 +56,8 @@ def _wait_or_cancel(context: grpc.ServicerContext, delay_ms: int) -> None:
     if delay_ms <= 0:
         return
     done = threading.Event()
-    context.add_callback(done.set)
+    if not context.add_callback(done.set):
+        return  # RPC 在注册回调前就已结束：回调永远不会触发，不能再等满 delay_ms
     done.wait(delay_ms / 1000)
 
 
@@ -94,6 +95,9 @@ class EchoService:
         self, request: echo_pb2.EchoRequest, context: grpc.ServicerContext
     ) -> echo_pb2.EchoResponse:
         _wait_or_cancel(context, request.delay_ms)
+        if not context.is_active():
+            # 客户端已超时 / 断开：不再执行 @sim:crash、@sim:grandchild 的副作用（与 EchoStream 同口径）；响应无人接收。
+            return echo_pb2.EchoResponse()
         return echo_pb2.EchoResponse(message=_reply(request.message), pid=os.getpid())
 
     def EchoStream(  # noqa: N802

@@ -195,13 +195,40 @@ def test_failed_publish_stops_the_server(work: Path, monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(server_mod, "publish_ready_file", boom)
     rt = PluginRuntime(INFO, [register_echo], tcp_env(work))
-    with pytest.raises(OSError, match="磁盘错误"):
+    # 发布失败要包装成 PluginStartupError（run_plugin 据此返回 EXIT_STARTUP_FAILED），而不是漏出原始 OSError。
+    with pytest.raises(PluginStartupError, match="发布就绪文件失败.*磁盘错误"):
         rt.start()
+    assert rt.health() == (False, "尚未就绪"), "启动失败后不得继续宣称就绪"
     with grpc.insecure_channel(endpoints[0]) as channel:
         with pytest.raises(grpc.RpcError) as info:
             LifecycleClient(channel).health()
         assert isinstance(info.value, grpc.Call)
         assert info.value.code() == grpc.StatusCode.UNAVAILABLE
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="仅 POSIX 的 UDS 路径")
+def test_failed_publish_removes_the_uds_socket_file(short_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(path: str, endpoint: str) -> None:
+        raise OSError("磁盘错误")
+
+    monkeypatch.setattr(server_mod, "publish_ready_file", boom)
+    sock = short_dir / "s"
+    rt = PluginRuntime(INFO, [register_echo], uds_env(sock))
+    with pytest.raises(PluginStartupError):
+        rt.start()
+    assert not sock.exists(), "启动失败不得遗留 UDS socket 文件"
+
+
+def test_run_plugin_maps_a_ready_file_failure_to_the_startup_exit_code(
+    work: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(path: str, endpoint: str) -> None:
+        raise OSError("磁盘错误")
+
+    monkeypatch.setattr(server_mod, "publish_ready_file", boom)
+    with caplog.at_level(logging.INFO):
+        assert run_plugin(INFO, [register_echo], environ=good_environ(work)) == EXIT_STARTUP_FAILED
+    assert TOKEN not in caplog.text
 
 
 def test_request_shutdown_is_idempotent_and_first_grace_wins(runtime: PluginRuntime) -> None:
@@ -309,6 +336,28 @@ def test_termination_signal_triggers_graceful_exit_and_restores_handlers(sig: si
     assert code == EXIT_OK
     assert time.monotonic() < deadline
     assert {s: signal.getsignal(s) for s in _term_signals()} == previous
+
+
+def test_signal_handler_takes_no_lock_and_wait_turns_it_into_a_shutdown(work: Path) -> None:
+    # 信号处理函数运行在主线程，可能恰好打断持有 self._lock 的代码（如 stop）；它必须不取这把非可重入锁。
+    rt = PluginRuntime(INFO, [], tcp_env(work))
+    returned = threading.Event()
+
+    def deliver() -> None:
+        rt._on_signal(signal.SIGINT, None)  # pyright: ignore[reportPrivateUsage]
+        returned.set()
+
+    thread = threading.Thread(target=deliver, daemon=True)
+    with rt._lock:  # pyright: ignore[reportPrivateUsage]
+        thread.start()
+        handler_finished = returned.wait(2)
+    thread.join(5)  # 锁已释放：即使上面失败，也让线程收尾
+    assert handler_finished, "信号处理函数在别处持锁时不得阻塞"
+    assert rt.health() == (False, "正在退出")
+    started = time.monotonic()
+    rt.wait()  # 信号只置标志，wait 在普通上下文里把它登记成退出请求
+    assert time.monotonic() - started < 5
+    assert rt._grace is None  # pyright: ignore[reportPrivateUsage]
 
 
 def test_termination_signal_set_matches_the_platform() -> None:

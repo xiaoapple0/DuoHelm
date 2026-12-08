@@ -38,7 +38,10 @@ class LifecycleHost(Protocol):
         ...
 
     def request_shutdown(self, grace_seconds: float | None) -> None:
-        """登记退出请求并立即返回（不得在调用线程里同步停止服务器）；None 表示由插件自行决定宽限期。"""
+        """登记退出请求并立即返回（不得在调用线程里同步停止服务器）；None 表示由插件自行决定宽限期。
+
+        实现可能取锁，因此只在普通线程（如 gRPC 工作线程）里调用，不得在信号处理函数里调用。
+        """
         ...
 
 
