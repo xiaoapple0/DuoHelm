@@ -6,7 +6,8 @@ require (
 	github.com/99designs/keyring v1.2.2
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/zalando/go-keyring v0.2.8
-	golang.org/x/sys v0.48.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/sys v0.50.0
 )
 
 require (
@@ -16,5 +17,5 @@ require (
 	github.com/godbus/dbus v0.0.0-20190726142602-4481cbc300e2 // indirect
 	github.com/gsterjov/go-libsecret v0.0.0-20161001094733-a6f4afe4910c // indirect
 	github.com/mtibben/percent v0.2.1 // indirect
-	golang.org/x/term v0.3.0 // indirect
+	golang.org/x/term v0.48.0 // indirect
 )

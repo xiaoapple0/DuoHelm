@@ -37,7 +37,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("p3-secret-store", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cands := fs.String("candidates", "keyring99,gokeyring,native", "要实测的候选，逗号分隔")
-	mode := fs.String("mode", "normal", "normal=全部检查项；nobus=无 D-Bus 会话（仅 Linux）；locked=密钥库被锁定（仅 Linux / macOS 的一次性 runner）；sweep=只清理残留")
+	mode := fs.String("mode", "normal", "normal=全部检查项；nobus=无 D-Bus 会话（仅 Linux）；locked=密钥库被锁定（仅 Linux / macOS 的一次性 runner）；sweep=只清理残留；passfile=候选 4 口令加密文件（三平台通用，纯本地，不碰系统密钥库；任何 FAIL 都非 0 退出）")
 	require := fs.String("require", "", "这些候选（逗号分隔）不得出现任何 FAIL，否则非 0 退出")
 	summary := fs.String("summary", "", "把 Markdown 结果表追加写到该文件（可选）")
 	opTimeout := fs.Duration("op-timeout", defaultOpTimeout, "单次密钥库调用的超时")
@@ -61,10 +61,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	switch *mode {
-	case "normal", "nobus", "locked", "sweep":
+	case "normal", "nobus", "locked", "sweep", "passfile":
 	default:
 		say(stderr, "-mode：未知模式 %q\n", *mode)
 		return 2
+	}
+	if *mode == "passfile" {
+		explicit := false
+		fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "candidates" || f.Name == "require" })
+		if explicit {
+			say(stderr, "-mode passfile 只运行口令加密文件候选，不接受 -candidates / -require（它的任何 FAIL 一律非 0 退出）\n")
+			return 2
+		}
 	}
 	self, err := os.Executable()
 	if err != nil {
@@ -78,6 +86,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	say(stdout, "探针 P3：%s/%s，%s，CGO_ENABLED=%s，模式 %s，服务名 %q\n", runtime.GOOS, runtime.GOARCH, runtime.Version(), buildCGO(), *mode, Service)
+
+	if *mode == "passfile" {
+		res := runPassfile(marker, timingRuns)
+		return finish(stdout, *summary, res, map[string]bool{passfileID: true})
+	}
 
 	var results []Result
 	add := func(rs ...Result) { results = append(results, rs...) }
