@@ -44,10 +44,8 @@ func (m *Manifest) Validate() error {
 	}
 
 	p := &m.Plugin
-	if p.ID == "" {
-		add("plugin.id 必填且不能为空")
-	} else if !pluginIDRe.MatchString(p.ID) {
-		add("plugin.id %q 不是反向域名格式 %s", p.ID, pluginIDRe)
+	if err := ValidatePluginID(p.ID); err != nil {
+		add("plugin.id：%v", err)
 	}
 	if strings.TrimSpace(p.Name) == "" {
 		add("plugin.name 必填且不能为空白")
@@ -146,17 +144,40 @@ func checkNative(native []string, add func(string, ...any)) {
 	}
 }
 
-// checkIdentifiers 校验 secrets / config：每项是非空标识符，且不重复。
+// ValidatePluginID 校验插件 ID（清单 plugin.id）：非空，且是反向域名格式
+// ^[a-z0-9]+(\.[a-z0-9-]+)+$（只含小写 ASCII 字母、数字、点与连字符，至少两段）。
+// 不设长度上限。Go 的 "$" 只匹配文本末尾，末尾换行同样被拒绝。
+// 它是 plugin.id 格式的唯一真相源：清单校验与其他包（配置命名空间、调度任务等）都应调用它，不得复制正则。
+func ValidatePluginID(id string) error {
+	if id == "" {
+		return errors.New("必填且不能为空")
+	}
+	if !pluginIDRe.MatchString(id) {
+		return fmt.Errorf("%q 不是反向域名格式 %s", id, pluginIDRe)
+	}
+	return nil
+}
+
+// ValidateIdentifier 校验通用标识符（清单 permissions.secrets / permissions.config 的单项）：
+// 非空，匹配 ^[A-Za-z0-9_][A-Za-z0-9_.-]*$，最长 maxIdentifierLen（128）字节。
+// 它是该格式的唯一真相源：密钥 id、配置 key、调度任务 id 等应调用它，不得复制正则。
+func ValidateIdentifier(s string) error {
+	if s == "" {
+		return errors.New("不得为空串")
+	}
+	if len(s) > maxIdentifierLen || !identifierRe.MatchString(s) {
+		return fmt.Errorf("%q 不是合法标识符（%s，最长 %d）", s, identifierRe, maxIdentifierLen)
+	}
+	return nil
+}
+
+// checkIdentifiers 校验 secrets / config：每项是合法标识符（ValidateIdentifier），且不重复。
 func checkIdentifiers(items []string) []error {
 	var errs []error
 	seen := map[string]bool{}
 	for _, it := range items {
-		switch {
-		case it == "":
-			errs = append(errs, errors.New("不得包含空串"))
-			continue
-		case len(it) > maxIdentifierLen || !identifierRe.MatchString(it):
-			errs = append(errs, fmt.Errorf("%q 不是合法标识符（%s，最长 %d）", it, identifierRe, maxIdentifierLen))
+		if err := ValidateIdentifier(it); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		if seen[it] {

@@ -53,6 +53,8 @@
 | `[permissions]` | `network`、`secrets`、`config` | 声明式权限，见下文“Tier 2 白名单只做静态校验” |
 | `[timeouts]` | `handshake_ms`、`health_ms`、`shutdown_ms` | 省略取默认，显式写 ≤ 0 或超过上限报错，取值见“超时与退避策略” |
 
+**共享格式校验**：上述格式由 `manifest.ValidatePluginID`（`plugin.id`：反向域名 `^[a-z0-9]+(\.[a-z0-9-]+)+$`，不设长度上限）与 `manifest.ValidateIdentifier`（`permissions.secrets` / `permissions.config` 的单项：`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`，最长 128）导出，供其他包复用；两者都拒绝空串与末尾换行。正则在 `validate.go` 里只保留这一份，`Manifest.Validate` 与重复项检查都调用它们，其他包不得复制正则。重复项检测不属于单项校验，仍留在清单校验内。
+
 **临时语义（M1）**：`platform.native` 不含当前平台一律判 `incompatible（platform）`，即使 `gateway = true`。这是 M1 的临时规则；M4 引入独立网关与 capability 后，“非原生平台但 `gateway = true`”将交由 capability 判定，届时本文与 `SupportsPlatform` 必须一并修改。
 
 ### Tier 2 白名单只做静态校验
