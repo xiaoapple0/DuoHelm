@@ -21,8 +21,8 @@ const passfileID = "passfile"
 // 参数建议与耗时实测见 timingGrid 与 recommendedKDF。
 var funcParams = kdfParams{Time: 1, MemoryKiB: 64 * 1024, Threads: 1}
 
-// recommendedKDF 是本探针给出的 Argon2id 参数建议（依据见 README 的实测结论）；kdf-target 检查在每个平台上验证它满足“解锁 ≤ 1 秒”。
-var recommendedKDF = kdfParams{Time: 3, MemoryKiB: 64 * 1024, Threads: 4}
+// recommendedKDF 是本探针给出的 Argon2id 参数建议（128 MiB、time 3、threads 4；依据见 README 的实测结论）；kdf-target 检查在每个平台上验证它满足“解锁 ≤ 1 秒”。
+var recommendedKDF = kdfParams{Time: 3, MemoryKiB: 128 * 1024, Threads: 4}
 
 // unlockBudget 是 Issue 要求的单次解锁耗时目标。
 const unlockBudget = time.Second
