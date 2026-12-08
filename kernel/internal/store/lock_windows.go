@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 
 	"golang.org/x/sys/windows"
 )
@@ -20,6 +21,7 @@ func lockFile(f *os.File) error {
 	ol := new(windows.Overlapped)
 	err := windows.LockFileEx(windows.Handle(f.Fd()),
 		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, lockRange, 0, ol)
+	runtime.KeepAlive(f) // Fd() 返回的是裸句柄，保证系统调用期间 f 不被终结器提前关闭
 	switch {
 	case err == nil:
 		return nil
@@ -32,7 +34,9 @@ func lockFile(f *os.File) error {
 
 func unlockFile(f *os.File) error {
 	ol := new(windows.Overlapped)
-	if err := windows.UnlockFileEx(windows.Handle(f.Fd()), 0, lockRange, 0, ol); err != nil {
+	err := windows.UnlockFileEx(windows.Handle(f.Fd()), 0, lockRange, 0, ol)
+	runtime.KeepAlive(f)
+	if err != nil {
 		return fmt.Errorf("UnlockFileEx: %w", err)
 	}
 	return nil

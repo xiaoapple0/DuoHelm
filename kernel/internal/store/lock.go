@@ -45,7 +45,7 @@ func acquireDirLock(dataDir string) (*dirLock, error) {
 	if err := lockFile(f); err != nil {
 		closeErr := f.Close()
 		if errors.Is(err, errWouldBlock) {
-			return nil, fmt.Errorf("%w（锁文件 %s）", ErrLocked, path)
+			return nil, errors.Join(fmt.Errorf("%w（锁文件 %s）", ErrLocked, path), closeErr)
 		}
 		return nil, errors.Join(fmt.Errorf("store: 锁定 %s: %w", path, err), closeErr)
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
@@ -16,12 +17,13 @@ import (
 func lockFile(f *os.File) error {
 	for {
 		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		runtime.KeepAlive(f) // Fd() 返回的是裸描述符，保证系统调用期间 f 不被终结器提前关闭
 		switch {
 		case err == nil:
 			return nil
 		case errors.Is(err, unix.EINTR):
 			continue
-		case errors.Is(err, unix.EWOULDBLOCK): // 与 EAGAIN 同值
+		case errors.Is(err, unix.EWOULDBLOCK), errors.Is(err, unix.EAGAIN): // 多数平台同值，显式并列
 			return errWouldBlock
 		default:
 			return fmt.Errorf("flock: %w", err)
@@ -32,6 +34,7 @@ func lockFile(f *os.File) error {
 func unlockFile(f *os.File) error {
 	for {
 		err := unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		runtime.KeepAlive(f)
 		if !errors.Is(err, unix.EINTR) {
 			if err != nil {
 				return fmt.Errorf("flock 解锁: %w", err)
