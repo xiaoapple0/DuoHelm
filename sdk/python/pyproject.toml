@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "duohelm-sdk"
-version = "0.0.0"
-description = "DuoHelm Python 插件 SDK（M1.3 仅含冒烟骨架，完整实现在 M1.8）"
+version = "0.1.0"
+description = "DuoHelm Python 插件 SDK：环境读取、本机绑定、Token 鉴权、内置生命周期与优雅退出"
 requires-python = ">=3.11"
 # 运行期依赖在此精确固定；gen/python/pyproject.toml 的下限由 scripts/generate-proto.mjs 从这里读取。
 dependencies = [
@@ -33,15 +33,21 @@ duohelm-proto = { path = "../../gen/python", editable = true }
 [tool.ruff]
 line-length = 120
 target-version = "py311"
+# 插件包（plugins/sim-echo）与 SDK 同属本工具链：它们的导入按第一方排序。
+src = [".", "../../plugins/sim-echo"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 
+# 插件的 lint、类型检查与单元测试也在这条工具链下运行（plugins/sim-echo 不声明 dev 依赖，避免把工具版本固定两份）。
 [tool.pyright]
-include = ["duohelm_sdk", "tests"]
+include = ["duohelm_sdk", "tests", "../../plugins/sim-echo/duohelm_sim_echo", "../../plugins/sim-echo/tests"]
+extraPaths = ["../../plugins/sim-echo"]
 pythonVersion = "3.11"
 typeCheckingMode = "strict"
 
+# -p duohelm_sdk.testing：把零污染沙箱作为 autouse 插件挂到所有测试（含插件目录的测试），不依赖各目录各写一份 conftest。
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-ra --strict-markers"
+testpaths = ["tests", "../../plugins/sim-echo/tests"]
+pythonpath = ["../../plugins/sim-echo"]
+addopts = "-ra --strict-markers -p duohelm_sdk.testing"

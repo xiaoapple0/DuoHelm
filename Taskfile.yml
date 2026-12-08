@@ -71,18 +71,23 @@ tasks:
     cmds:
       - '{{.BUF}} breaking proto --against ".git#ref={{.BUF_BREAKING_BASE}},subdir=proto"'
 
-  py:lint:
-    desc: 运行 ruff check 与 ruff format --check（sdk/python，固定版本见 sdk/python/pyproject.toml）
+  py:sync-plugins:
+    desc: 按 uv.lock 准备 plugins/sim-echo 的 .venv（supervisor 的 sim-echo 端到端 Go 测试直接启动它；需要联网下载依赖，测试本身离线）
     cmds:
-      - '{{.UV_RUN}} ruff check .'
-      - '{{.UV_RUN}} ruff format --check .'
+      - 'uv sync --frozen --directory plugins/sim-echo'
+
+  py:lint:
+    desc: 运行 ruff check 与 ruff format --check（sdk/python 与 plugins/sim-echo，固定版本见 sdk/python/pyproject.toml）
+    cmds:
+      - '{{.UV_RUN}} ruff check . ../../plugins/sim-echo'
+      - '{{.UV_RUN}} ruff format --check . ../../plugins/sim-echo'
 
   py:typecheck:
-    desc: 运行 pyright（sdk/python）
+    desc: 运行 pyright（sdk/python 与 plugins/sim-echo）
     cmds:
       - '{{.UV_RUN}} pyright'
 
   py:test:
-    desc: 运行 pytest（sdk/python；没有收集到用例时 pytest 以退出码 5 失败，不会静默通过）
+    desc: 运行 pytest（sdk/python 与 plugins/sim-echo/tests；没有收集到用例时 pytest 以退出码 5 失败，不会静默通过）
     cmds:
       - '{{.UV_RUN}} pytest'

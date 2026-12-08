@@ -232,6 +232,9 @@ func (s *Supervisor) attempt(ctx context.Context, m *manifest.Manifest, launch i
 	if err := in.handshake(ctx, m, start); err != nil {
 		return attemptResult{err: err}
 	}
+	if cb := cfg.onActive; cb != nil {
+		cb(in.sess, in.conn)
+	}
 	s.update(func(st *Status) { st.State, st.Reason = StateActive, "握手成功" })
 	err = in.serve(ctx)
 	if errors.Is(err, errStopped) {

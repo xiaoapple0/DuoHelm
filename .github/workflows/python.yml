@@ -115,6 +115,11 @@ jobs:
         if: needs.changes.outputs.code != 'false'
         run: uv lock --check --directory sdk/python
 
+      # plugins/sim-echo 有自己的 pyproject.toml 与 uv.lock（每个插件一个独立虚拟环境），同样不得落后。
+      - name: plugins/sim-echo uv.lock is up to date
+        if: needs.changes.outputs.code != 'false'
+        run: uv lock --check --directory plugins/sim-echo
+
       - name: ruff check and format check
         if: needs.changes.outputs.code != 'false'
         run: $TASK py:lint

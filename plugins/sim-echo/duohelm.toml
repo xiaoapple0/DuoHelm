@@ -1,0 +1,26 @@
+# 模拟回声插件（M1.8）：内核插件托管的端到端夹具，不是生产插件。
+# 它用 Python SDK 实现 PluginLifecycle 与 duohelm.echo.v1.EchoService，并提供受环境变量门控的测试模式
+# （延迟响应、主动崩溃、拉起长期阻塞的孙进程），供 kernel/internal/supervisor 的离线三平台 E2E 使用。
+
+[plugin]
+id = "cn.duohelm.sim.echo"
+name = "模拟回声插件"
+version = "0.1.0"
+kind = "infrastructure"
+tier = 2
+contracts = [
+  "duohelm.plugin.v1 ^1.0",
+  "duohelm.echo.v1 ^1.0",
+]
+runtime = "python"
+entrypoint = "duohelm_sim_echo"
+requires-python = ">=3.11"
+
+[platform]
+native = ["windows", "macos", "linux"]
+gateway = false
+
+[permissions]
+network = []
+secrets = []
+config = []
