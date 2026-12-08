@@ -145,6 +145,8 @@ CI 数据来自 [运行 47741069678](https://github.com/xiaoapple0/DuoHelm/actio
 
 ### 选型结论（暂定，待 Maintainer 确认）
 
+> 后续（补注，探针实测记录本身不变）：本选型已由 Maintainer 合入的 M1.5（PR #30，`kernel/internal/proctree`）落地并经 M1.7 的 supervisor 使用，契约见 [插件进程托管引擎](../../docs/subsystems/plugin-supervisor.md)。
+
 | 平台 | 选型 | 理由 |
 | --- | --- | --- |
 | Windows | **Job Object**：`CREATE_SUSPENDED` → `AssignProcessToJobObject`（`KILL_ON_JOB_CLOSE`，不设 `BREAKAWAY_OK`，句柄不可继承）→ `ResumeThread`；正常停用先应用层 `Shutdown`，超时则 `TerminateJobObject` | 内核崩溃 / 被强杀 / 插件先死 / 插件卡死都零残留；不需要额外进程；嵌套 Job 在 runner 与外层 Job 里都可用；不 Assign 就有逃逸窗口（对照已证实），所以必须先挂起后放入 |

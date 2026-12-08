@@ -4,12 +4,20 @@
 // 检查“来源包不得（直接或经其他项目内包间接）依赖目标包”，违规时输出完整依赖链。规则表见 rules_test.go 的
 // importRules，M1 起追加内核内部单向依赖时只需在表里加一行。
 //
-// 首批 4 条规则（Issue #7 M0.5）：
+// 首批 4 条规则（Issue #7 M0.5，编号 R1–R4）：
 //  1. kernel/cli/...、kernel/tui/... 不得依赖 kernel/internal/...（与内核交互走生成的契约 gen/go/...，本规则只禁止依赖 kernel/internal，不限制其他包）；
 //  2. gateway/... 不得依赖 kernel/internal/...；
 //  3. 根 internal/... 不得依赖 kernel/...、gateway/...；
 //  4. kernel/...、gateway/...、gen/...、根 internal/... 不得依赖 probes/...，
 //     根 go.mod 也不得 require / replace 任何 probes/ 模块。
+//
+// M1 内核运行时层追加 3 条规则（Issue #20 M1.9，设计见 docs/subsystems/plugin-supervisor.md）：
+//   - R6：kernel/internal/manifest/... 不得（直接或间接）依赖 supervisor、proctree、pluginipc（清单解析层不得依赖运行时层）；
+//   - R7：proctree 与 pluginipc 互不（直接或间接）依赖，且都不得依赖 supervisor（两个底层原语只在 supervisor 汇合）；
+//   - R8：除 supervisor 与 proctree 自己外，kernel/internal/... 下的包不得直接依赖 proctree。R8 只检查直接 import
+//     （含来源包自己的测试文件，不展开传递依赖）：经 supervisor 间接依赖 proctree 是合法的，经其他中间包依赖则由那个
+//     中间包自己的直接 import 被抓到。R8 只覆盖 kernel/internal，不覆盖 kernel/cmd（cmd 经 supervisor 使用进程树，
+//     其不直接依赖 proctree 由 kernel/cmd/duohelm 的实现与评审保证，本规则不检查它）。
 //
 // probes/ 约定（Issue #7 M0.6，约定文档见 probes/README.md，实现见 probes_test.go）在规则 4 之上追加：
 //   - 规则 4（续）：probes/<名称>/ 必须自带 go.mod 且模块路径为 <根模块>/probes/<名称>；

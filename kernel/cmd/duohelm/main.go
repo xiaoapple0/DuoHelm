@@ -1,28 +1,53 @@
 // Command duohelm 是 DuoHelm 内核、CLI 与 TUI 共用的二进制入口。
+//
+// 目前支持两种调用：
+//
+//	duohelm --version
+//	duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>]
+//
+// daemon 是 M1 的最小插件托管入口：启用插件目录下的全部插件，收到 SIGINT / SIGTERM 后并发有序停用并清理进程树。
+// 正式的 CLI 子命令（cobra）、Connect API 与 TUI 属于后续里程碑，这里刻意不引入。
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 )
 
 // version 由 M4 打包阶段用 -ldflags -X 注入真实版本，此前固定为 dev。
 var version = "dev"
 
-// run 执行一次命令行调用；args 不含程序名。目前只支持 --version，
-// 其余输入一律返回错误且不向 stdout 写任何内容。
-func run(args []string, stdout io.Writer) error {
+// run 执行一次命令行调用；args 不含程序名。ctx 被取消表示收到停止请求（只有 daemon 会等待它）。
+// 不认识的输入一律返回 usageError 且不向 stdout 写任何内容。
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 1 && args[0] == "--version" {
 		_, err := fmt.Fprintf(stdout, "duohelm %s\n", version)
 		return err
 	}
-	return fmt.Errorf("不支持的参数 %q（目前只支持 --version）", args)
+	if len(args) > 0 && args[0] == "daemon" {
+		cfg, err := parseDaemonArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		return runDaemon(ctx, cfg, slog.New(slog.NewTextHandler(stderr, nil)))
+	}
+	return usagef("不支持的参数 %q（目前支持 --version 与 daemon 子命令）", args)
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
+	ctx, stop := notifyShutdown(context.Background())
+	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "duohelm:", err)
-		os.Exit(2)
+		var u *usageError
+		if errors.As(err, &u) {
+			os.Exit(2)
+		}
+		os.Exit(1)
 	}
 }
