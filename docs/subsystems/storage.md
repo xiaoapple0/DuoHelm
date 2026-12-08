@@ -1,6 +1,6 @@
 # 本地存储（Storage）
 
-本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b；审计日志的写入侧 M2.4a 与校验 / 链尾锚点 M2.4b 见文末“审计日志”一节）；配置存储（M2.5）落地时在本文扩写自己的章节，在此之前它不属于已交付内容。
+本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b；审计日志的写入侧 M2.4a 与校验 / 链尾锚点 M2.4b 见“审计日志”一节；配置存储 M2.5 见文末“配置存储”一节）。
 
 ## 职责与边界
 
@@ -11,7 +11,7 @@
   - 迁移器：嵌入的 `migrations/NNNN_<名称>.sql`、`schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
   - 数据目录单实例锁：同一目录同一时刻只允许一个 `Store`（见下文“单实例锁”）；
 - **不负责**：
-  - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度各自在自己的包里带迁移文件（审计的 `audit_log` 见“审计日志”一节），编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
+  - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度各自在自己的包里带迁移文件（审计的 `audit_log` 见“审计日志”一节，配置的 `config_kv` 见“配置存储”一节），编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
   - 备份、降级迁移、跨进程并发写入（有意不支持：一个数据目录一个内核进程）。
 
 ## 单一真相源（Source of Truth）
@@ -28,6 +28,8 @@
 | 审计表结构与触发器 | [`kernel/internal/store/migrations/0010_audit.sql`](../../kernel/internal/store/migrations/0010_audit.sql) |
 | 审计日志的字段校验、脱敏、哈希定义与追加写入 | [`kernel/internal/audit/audit.go`](../../kernel/internal/audit/audit.go)（包注释与 `Append` / `AppendTx`）、[`payload.go`](../../kernel/internal/audit/payload.go)、[`hash.go`](../../kernel/internal/audit/hash.go) |
 | 审计链校验（`Verify`、`VerifyError` 与原因常量）与链尾锚点（`Head`） | [`kernel/internal/audit/verify.go`](../../kernel/internal/audit/verify.go) |
+| 配置表结构 | [`kernel/internal/store/migrations/0020_config.sql`](../../kernel/internal/store/migrations/0020_config.sql) |
+| 配置存储的命名与值校验、`Get` / `Set` / `Delete` / `List`、同事务审计、`ErrNotFound` / `ErrInvalid` | [`kernel/internal/config/config.go`](../../kernel/internal/config/config.go)（包注释与全部实现）、[`guard_test.go`](../../kernel/internal/config/guard_test.go)（禁止复制正则与直接读系统时间） |
 
 ## 数据目录
 
@@ -205,3 +207,59 @@ CGO_ENABLED=1 go test -race ./kernel/internal/audit/   # Linux / macOS
 测试覆盖：哈希固定向量与“每个字段都参与哈希”；`Append` 端到端复现向量并核对落库行；触发器拒绝 `UPDATE` / `DELETE` / `INSERT OR REPLACE`；脱敏（嵌套 map、数组内的 map、六个子串、大小写、值为 map 的敏感键、`keyring_backend` 不被误伤）；入参 map 不被修改；`int64(1<<62 + 1)` 精度保留；字段与大小边界；`MarshalJSON` 错误不泄露；`AppendTx` 提交、外层错误与 panic 回滚后不留记录且链接续；业务写入与审计的原子性；链尾损坏拒绝续写；并发 `Append` / `AppendTx` 加并发读与并发 `Verify`（写入期间每次校验都通过、链尾不回退，结束后记录数与链尾和落库内容、`Head` 一致）。
 
 `Verify` / `Head`（M2.4b）：空链与正常链（`Verify` 链尾等于 `Head`，并与独立实现的校验循环交叉确认）；分别篡改 `payload`、`actor`、`action`、`ts_ns`、`hash`、`prev_hash`（含长度不对、首条非全零）与列类型被改写，以及删除中间 / 首行、链尾 `seq` 跳号、首行 `seq` 为负、多处篡改时只报最小 `seq`，均断言精确的 `Seq`、`ExpectedSeq` 与原因，且 `VerifyResult` 为零值；改写单行并重算该行 `hash` 在下一行被发现；错误文案不回显列的值；已知边界（末尾截断、整段后缀一致重算时 `Verify` 通过而 `Head` 与旧锚点不同）；链尾损坏时 `Head` 返回 `ErrCorruptTail`；调用前与流式读取中途取消 `ctx` 都返回普通错误。
+
+## 配置存储（M2.5：config_kv 与同事务审计）
+
+`kernel/internal/config` 在 `store` 与 `audit` 之上提供按命名空间分组的 JSON 键值配置，每次变更与一条审计记录在**同一个写事务**里提交。它依赖 `store`、`audit` 与 `manifest`（只用 `manifest` 导出的校验函数），不依赖 `secrets`、`scheduler`、`eventbus` 与插件运行时层；目前没有调用方接入（daemon 装配属 M2.8b）。
+
+> **严禁在配置存储里存放密钥。** 值以明文保存在 `duohelm.db` 里，会随数据库文件被备份与拷贝。密钥、口令、令牌、私钥一律走密钥库（`secrets`，M2.6），不得写入配置。审计只记值的 SHA-256 摘要而不记原值，是避免误存的敏感配置再被复制进审计日志的兜底，不是许可；本包无法也不尝试识别值是否敏感。
+
+### 表结构（迁移 `0020_config.sql`）
+
+```sql
+CREATE TABLE config_kv (
+  namespace      TEXT    NOT NULL,   -- "kernel" 或插件 id
+  key            TEXT    NOT NULL,   -- manifest.ValidateIdentifier 的格式
+  value          BLOB    NOT NULL,   -- 合法 JSON 的原始字节，不超过 64 KiB
+  updated_at_ns  INTEGER NOT NULL,   -- UTC 纳秒时间戳
+  PRIMARY KEY (namespace, key)
+);
+```
+
+### 命名与值约定
+
+- `namespace`：字面量 `kernel`，或经 `manifest.ValidatePluginID` 校验的插件 id（`kernel` 不满足插件 id 的“至少两段”格式，两类命名空间不冲突）。
+- `key`：经 `manifest.ValidateIdentifier` 校验（与清单 `permissions.config` 单项的口径一致，最长 128 字节）。**格式只以 `manifest` 为唯一真相源，不复制正则**；`guard_test.go` 禁止本包的非测试代码导入 `regexp`。
+- `value`：必须是合法 JSON（`encoding/json.Valid`，空串不合法；`null` 与标量合法），不超过 **64 KiB**（恰好 65536 字节可写，多 1 字节拒绝）；按调用方给出的原始字节原样保存与返回，不重新格式化。校验失败的错误文案不回显值。
+
+### 接口与错误
+
+| 操作 | 行为 |
+| --- | --- |
+| `Get(ctx, ns, key)` | 返回 JSON 原始字节的副本；不存在返回 `ErrNotFound` |
+| `Set(ctx, actor, ns, key, value)` | 新建或覆盖；对相同的值再次 `Set` 同样写审计并更新 `updated_at_ns` |
+| `Delete(ctx, actor, ns, key)` | 删除；目标不存在返回 `ErrNotFound`（没有变更，不写审计） |
+| `List(ctx, ns)` | 命名空间下的全部条目，按 `key` 的字节序排序；没有条目时返回空切片 |
+
+参数不合规（`namespace` / `key` / `value`）返回满足 `errors.Is(err, ErrInvalid)` 的错误，没有发生任何读写。读取失败一律是错误，绝不当作“不存在”或“空”。`updated_at_ns` 经可注入的 `audit.Clock` 在写事务内读取（`nil` 时用 `audit.SystemClock`），本包不直接读系统时间。
+
+### 同事务审计
+
+`Set` / `Delete` 在同一个 `store.WithWriteTx` 里依次：读取旧值 → 写 `config_kv` → 调用 `audit.AppendTx`。**任一步失败（含审计失败、非法 `actor`）整个事务回滚，配置与审计都不落库**，也不消耗审计 `seq`。审计记录：
+
+- `action = "config.change"`，`actor` 由调用方传入（`kernel`、`plugin:<插件 id>`，按审计日志的字段约定校验）；
+- `payload` **只含**五个字段：`namespace`、`key`、`op`（`"set"` 或 `"delete"`）、`old_sha256`、`new_sha256`。两个摘要是值原始字节的 SHA-256 小写十六进制；首次 `Set`（没有旧值）时 `old_sha256` 为 `null`，`delete` 时 `new_sha256` 为 `null`。**不记原值**。这五个键名都不含审计脱敏的敏感子串，不会被替换成 `"[REDACTED]"`。
+
+### 已知限制
+
+- 不识别敏感值、不限制键的数量、不做 JSON 语义或模式校验；单个值 ≤ 64 KiB。
+- `config_kv` 只应经 `config` 包写入（写入口是 `WithWriteTx`）；直接改写数据库文件不会留下审计，也不会被 `audit.Verify` 发现（它只校验审计链本身）。
+
+### 验证命令
+
+```sh
+go test ./kernel/internal/config/ -count=1
+CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
+```
+
+测试覆盖：命名空间与键的格式正反例（含空串、大小写、末尾换行、超长 129 字节、非 ASCII，对 `Get` / `Set` / `Delete` 全部拒绝且不落配置与审计）；值的合法与非法 JSON、恰好 64 KiB 与超 1 字节、值原样返回且调用方改切片不影响存储、错误文案不回显值；覆盖、命名空间隔离、`updated_at_ns` 取自假时钟；`List` 按字节序排序与命名空间隔离；`Delete` 不存在返回 `ErrNotFound` 且不写审计；审计 `payload` 逐字节比对（含首次 `Set`、覆盖、`delete`、插件 actor，且不含原值）；**审计失败的原子性**（在 `audit_log` 上建 `BEFORE INSERT` 触发器注入真实失败，`Set` 新键 / 覆盖与 `Delete` 后配置与审计都未变化，移除触发器后同样操作成功且链无空洞）与非法 `actor` 回滚；多次 `Set` / `Delete` 后 `audit.Verify` 通过且记录数吻合；并发写加并发读后配置与审计一致；读取失败（表被删）不被当作“不存在”；`config_kv` 的列定义与迁移版本。

@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | — | （`store` 自身不建业务表） | `kernel/internal/store` |
 | `0010` | `0010_audit.sql`（已落地） | `audit`（M2.4a） |
-| `0020` | `0020_config.sql` | `config`（M2.5） |
+| `0020` | `0020_config.sql`（已落地） | `config`（M2.5） |
 | `0030` | `0030_scheduler.sql` | `scheduler`（M2.7b） |
 
 ## 规则
