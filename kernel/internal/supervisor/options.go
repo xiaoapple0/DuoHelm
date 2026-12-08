@@ -1,9 +1,11 @@
 package supervisor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
+	"github.com/xiaoapple0/duohelm/kernel/internal/proctree"
 )
 
 // 默认值：与 Issue #20 M1.7 规格一致。Options 里对应字段为 0 表示取这些默认值。
@@ -29,6 +32,9 @@ const (
 
 // LaunchSpec 是交给 [CommandBuilder] 的一次拉起的上下文。
 type LaunchSpec struct {
+	// Ctx 在 Stop / Pause 时被取消。耗时的环境准备（例如 uv sync）应监听它以便及时中断；
+	// 即使构造器忽略它，supervisor 在构造器返回后也会检查取消，不会再拉起进程。
+	Ctx       context.Context
 	PluginDir string
 	Manifest  *manifest.Manifest
 	// Launch 是该 Supervisor 的第几次拉起（从 1 开始，含失败的尝试），便于测试按次数注入不同的 mock 行为。
@@ -84,6 +90,18 @@ type Options struct {
 	// LogLineMax 是单行输出的最大字节数（默认 64KB）；DrainTimeout 见 [DefaultDrainTimeout]。
 	LogLineMax   int
 	DrainTimeout time.Duration
+
+	// startProc 仅供包内测试注入（例如让 Terminate 失败）；nil 取 [proctree.Start]。
+	startProc func(ctx context.Context, cmd *exec.Cmd) (procHandle, error)
+}
+
+// startProctree 是 startProc 的默认实现。出错时返回真正的 nil 接口，避免“带类型的 nil”。
+func startProctree(ctx context.Context, cmd *exec.Cmd) (procHandle, error) {
+	p, err := proctree.Start(ctx, cmd)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // config 是应用默认值并校验后的不可变配置。
@@ -91,6 +109,7 @@ type config struct {
 	Options
 	builder CommandBuilder
 	logger  *slog.Logger
+	start   func(ctx context.Context, cmd *exec.Cmd) (procHandle, error)
 }
 
 func newConfig(o Options) (*config, error) {
@@ -114,7 +133,10 @@ func newConfig(o Options) (*config, error) {
 		}
 	}
 
-	c := &config{Options: o, builder: o.CommandBuilder, logger: o.Logger}
+	c := &config{Options: o, builder: o.CommandBuilder, logger: o.Logger, start: o.startProc}
+	if c.start == nil {
+		c.start = startProctree
+	}
 	if c.Transport == "" {
 		c.Transport = pluginipc.TransportTCP
 	}
@@ -132,6 +154,9 @@ func newConfig(o Options) (*config, error) {
 	}
 	if c.KernelContracts == nil {
 		c.KernelContracts = manifest.KernelContracts()
+	} else {
+		// 克隆：调用方在 New 之后修改自己的 map，不能与后台协程的读取形成数据竞争或改变已创建的 Supervisor 的行为。
+		c.KernelContracts = maps.Clone(c.KernelContracts)
 	}
 	if c.GOOS == "" {
 		c.GOOS = runtime.GOOS

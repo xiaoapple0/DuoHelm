@@ -109,6 +109,19 @@ func redact(s, secret string) string {
 	return strings.ReplaceAll(s, secret, redacted)
 }
 
+// maxStatusText 是插件可控的状态 / 错误文本进入日志与 Status.Reason 前的长度上限（字节）。
+const maxStatusText = 1024
+
+// sanitizeText 净化插件可控的文本：先整串脱敏 Token，再在 UTF-8 字符边界截到 maxStatusText 字节。
+// 先脱敏后截断，保证 Token 不会因为截断位置而残留前半截。
+func sanitizeText(s, secret string) string {
+	out, truncated := finishLine(s, maxStatusText, secret, false)
+	if truncated {
+		return out + truncatedMark
+	}
+	return out
+}
+
 // logEmitter 返回把一行输出转发到 logger 的 emit 函数：附 stream，被截断的行附 truncated=true。
 // plugin_id 由调用方在 logger 上预先附加。
 func logEmitter(logger *slog.Logger, stream string) func(string, bool) {

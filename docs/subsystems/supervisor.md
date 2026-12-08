@@ -57,7 +57,8 @@
 | starting / active | 连续失败达上限 | paused（`AutoPaused=true`） |
 | starting / active | `Pause` | paused（`AutoPaused=false`） |
 | 任意 | `Stop` | off |
-| 任意 | 停用时进程树清理失败 | failed，`Stop` / `Pause` 返回错误（可重试） |
+| 任意 | 停用时进程树清理失败 | failed，`Stop` / `Pause` 返回错误；进程树句柄保留，可重试 |
+| failed（清理未完成） | `Start` | 先重试清理；仍失败则拒绝拉起（`ErrNotStarted`），不会在旧进程树存活时拉起第二个实例 |
 
 永久错误包括：构建器报错或返回 nil 命令、命令预设了 Stdin / Stdout / Stderr / SysProcAttr、`.venv` 解释器缺失、可执行文件不存在或无权限、握手返回的 `plugin_id` / `plugin_version` / 契约与清单不符、握手被 `UNAUTHENTICATED` 拒绝、supervisor 内部 panic。
 
@@ -65,7 +66,7 @@
 
 - **契约不兼容 ≠ 平台不兼容**：`Status.Incompatible` 区分二者。平台不兼容是 M1 临时语义，M4 引入独立网关与 capability 后，“非原生平台但 `gateway=true`”将交由 capability 判定，届时需同步修改本文档。
 - **不假设 Windows 启动器 PID 等于插件 `os.getpid()`**：venv 的 `python.exe` 是转发器，`Status.LauncherPID` 只是内核直接拉起的子进程。
-- **Token 不落日志**：会话 Token 仅经环境变量传给插件；转发的每行输出先脱敏再截断（含跨截断边界的前缀），状态与错误文本不含 Token。每次重启重新生成 Token。
+- **Token 不落日志**：会话 Token 仅经环境变量传给插件；转发的每行输出先脱敏再截断（含跨截断边界的前缀），状态与错误文本不含 Token。每次重启重新生成 Token。插件可控的文本（Health `status_message`、gRPC 错误、Shutdown 错误、握手字段、就绪文件错误）进入日志与 `Status.Reason` 前统一整串脱敏并限制在 1024 字节内（UTF-8 字符边界截断并带截断标记）；被净化的错误保持原始错误链，永久错误 / 停用判定不受影响。
 - **日志读取有界**：单行上限 `LogLineMax`（默认 64KB），超长部分截断并继续消费到行尾；按 UTF-8 字符边界截断，不产生非法序列。stdout 与 stderr 各由独立协程并发读取，避免管道写满导致插件阻塞。
 - **并发模型**：`ctl` 互斥串行化 `Start` / `Stop` / `Pause`；`mu` 保护状态且不跨阻塞 I/O 持有；每次拉起创建的协程都在清理步骤中被等待，`Stop` 返回时无协程残留。
 - **故障隔离**：每个插件有独立 `Supervisor`、会话与协程；运行协程内的 panic 被捕获并转为该插件的 `failed`，不影响其他插件。
@@ -75,7 +76,9 @@
 
 - 默认参数：Health 间隔 5s、探活超时取清单值（默认 2s）、连续 3 次失败重启；退避 1s→2s→4s→…，上限 30s；稳定窗口 60s；连续 5 次失败转 `paused`。三个生命周期超时取清单声明且不超过 `manifest.Max*MS`。
 - 负数选项在 `New` 阶段报错，不被静默改成默认值。
-- 停用时 Shutdown RPC 超时或失败不阻止强杀（有测试覆盖）；`Terminate` 失败时保留 `failed` 状态与错误，可再次 `Stop` 重试（该路径由代码保证，**目前没有自动化测试覆盖**：`proctree.Process` 是具体类型，没有可注入的失败接缝）。
+- 停用时 Shutdown RPC 超时或失败不阻止强杀（有测试覆盖）；`Terminate` 失败时保留 `failed` 状态与错误，**并保留进程树句柄**：再次 `Stop` / `Start` 会真正重试终止，成功后才转 `off` / 继续拉起（经未导出的 `Options.startProc` 注入失败，有测试覆盖）。
+- 构造命令（`CommandBuilder`，可能耗时）期间被停用：构造器返回后不创建会话、不拉起进程；`LaunchSpec.Ctx` 在 `Stop` 时取消，供构造器提前放弃。
+- `New` 会克隆 `Options.KernelContracts`，调用方之后修改自己的表不影响已创建的 Supervisor。
 - 契约不兼容与平台不兼容都在拉起之前判定，不会产生任何子进程或会话目录。
 - 仅 Linux / macOS 在 CI 上运行 `-race`；Windows 暂不运行（见仓库验证约定）。
 
@@ -88,4 +91,4 @@ task lint
 task test
 ```
 
-测试以 `TestHelperProcess` 重入自身作为轻量 mock 插件（经 `CommandBuilder` 注入），全部离线、在 `internal/testsandbox` 沙箱内运行，覆盖六种状态、永久错误不重试、退避中 `Stop`、稳定窗口重置、并发 `StopAll`、双管道不死锁与 Token 脱敏。
+测试以 `TestHelperProcess` 重入自身作为轻量 mock 插件（经 `CommandBuilder` 注入），全部离线、在 `internal/testsandbox` 沙箱内运行，覆盖六种状态、永久错误不重试、退避中 `Stop`、稳定窗口重置、并发 `StopAll`、双管道不死锁、Token 脱敏（含 Health / RPC / 握手等插件可控文本）、`Terminate` 失败后的 `Stop` / `Start` 重试、构造命令期间 `Stop` 不拉起、非连续 Health 失败不重启与 `KernelContracts` 克隆。

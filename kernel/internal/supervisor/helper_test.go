@@ -12,8 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
@@ -45,6 +49,9 @@ const (
 	modeHangAll       = "hang-all"        // 握手成功；Shutdown RPC 本身永远阻塞
 	modeChatty        = "chatty"          // 握手成功；并发向 stdout / stderr 各写大量输出，含 Token
 	modeHealthHang    = "health-hang"     // 握手成功；Health 永远阻塞（只能靠内核的 RPC 时限）
+	modeHealthFlap    = "health-flap"     // 握手成功；Health 第 1、2、4、5 次失败，其余成功（失败不连续）
+	modeLeakHealth    = "leak-health"     // 握手成功；Health 的状态消息与 gRPC 错误、Shutdown 错误都回显会话 Token
+	modeLeakHandshake = "leak-handshake"  // Handshake 把会话 Token 当作 plugin_id 回显
 )
 
 const (
@@ -70,6 +77,8 @@ type fakePlugin struct {
 	n    string
 	stop chan struct{}
 	once sync.Once
+	tok  string // 本次会话 Token 明文：泄漏类模式用它构造回显文本
+	hn   atomic.Int32
 }
 
 func (f *fakePlugin) Handshake(_ context.Context, _ *pluginv1.HandshakeRequest) (*pluginv1.HandshakeResponse, error) {
@@ -83,6 +92,8 @@ func (f *fakePlugin) Handshake(_ context.Context, _ *pluginv1.HandshakeRequest) 
 		},
 	}
 	switch f.mode {
+	case modeLeakHandshake:
+		resp.PluginId = f.tok
 	case modeBadID:
 		resp.PluginId = "cn.evil.other"
 	case modeBadVersion:
@@ -103,6 +114,17 @@ func (f *fakePlugin) Health(ctx context.Context, _ *pluginv1.HealthRequest) (*pl
 	case modeHealthHang:
 		<-ctx.Done()
 		return nil, ctx.Err()
+	case modeHealthFlap:
+		i := f.hn.Add(1)
+		writeMarker(f.dir, "health-"+f.n+"-"+strconv.Itoa(int(i)), "1")
+		if i == 1 || i == 2 || i == 4 || i == 5 {
+			return &pluginv1.HealthResponse{Ready: false, StatusMessage: "抖动"}, nil
+		}
+	case modeLeakHealth:
+		if f.hn.Add(1)%2 == 1 {
+			return &pluginv1.HealthResponse{Ready: false, StatusMessage: "token=" + f.tok}, nil
+		}
+		return nil, status.Error(codes.Internal, "token="+f.tok)
 	}
 	return &pluginv1.HealthResponse{Ready: true}, nil
 }
@@ -115,6 +137,8 @@ func (f *fakePlugin) Shutdown(ctx context.Context, _ *pluginv1.ShutdownRequest) 
 		return nil, ctx.Err()
 	case modeHangShutdown:
 		return &pluginv1.ShutdownResponse{}, nil // 假装接受，但不退出
+	case modeLeakHealth:
+		return nil, status.Error(codes.Internal, "token="+f.tok)
 	}
 	f.once.Do(func() { close(f.stop) })
 	return &pluginv1.ShutdownResponse{}, nil
@@ -148,7 +172,7 @@ func pluginMain(mode, dir string) int {
 	if err != nil {
 		return 13
 	}
-	fp := &fakePlugin{mode: mode, dir: dir, n: n, stop: make(chan struct{})}
+	fp := &fakePlugin{mode: mode, dir: dir, n: n, stop: make(chan struct{}), tok: tok.Reveal()}
 	pluginv1.RegisterPluginLifecycleServer(srv, fp)
 	go func() { _ = srv.Serve(l) }()
 

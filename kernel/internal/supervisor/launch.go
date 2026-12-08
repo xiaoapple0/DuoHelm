@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // venvPython 返回插件 .venv 内的解释器路径：Windows 是 .venv\Scripts\python.exe，其他系统是 .venv/bin/python。
@@ -31,14 +32,17 @@ func DefaultCommandBuilder(spec LaunchSpec) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, permanent(fmt.Errorf("supervisor: 解析解释器路径: %w", err))
 	}
-	info, err := os.Stat(py)
+	if strings.TrimSpace(spec.Manifest.Plugin.Entrypoint) == "" {
+		return nil, permanent(errors.New("supervisor: 清单 entrypoint 为空"))
+	}
+	info, err := os.Stat(py) // 跟随符号链接：POSIX 上 .venv/bin/python 通常是指向系统解释器的链接
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, permanent(fmt.Errorf("supervisor: 插件 .venv 解释器不存在（%s）：请先在插件目录执行 uv sync --frozen 准备环境", py))
 	case err != nil:
 		return nil, permanent(fmt.Errorf("supervisor: 检查解释器 %s: %w", py, err))
-	case info.IsDir():
-		return nil, permanent(fmt.Errorf("supervisor: 解释器路径 %s 是目录", py))
+	case !info.Mode().IsRegular():
+		return nil, permanent(fmt.Errorf("supervisor: 解释器路径 %s 不是普通文件（%v）", py, info.Mode().Type()))
 	}
 	cmd := exec.Command(py, "-m", spec.Manifest.Plugin.Entrypoint)
 	cmd.Dir = spec.PluginDir

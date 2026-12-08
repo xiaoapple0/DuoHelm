@@ -247,7 +247,7 @@ func TestValidateHandshake(t *testing.T) {
 		{"契约版本不是 SemVer", func(r *pluginv1.HandshakeResponse) { r.ContractVersions["duohelm.echo.v1"] = "latest" }, "不合法"},
 		{"契约版本为空串", func(r *pluginv1.HandshakeResponse) { r.ContractVersions["duohelm.echo.v1"] = "" }, "不合法"},
 		{"契约大版本不符", func(r *pluginv1.HandshakeResponse) { r.ContractVersions["duohelm.echo.v1"] = "2.0.0" }, "大版本"},
-		{"契约次版本低于清单要求", func(r *pluginv1.HandshakeResponse) { r.ContractVersions["duohelm.echo.v1"] = "0.9.0" }, "大版本"},
+		{"契约大版本低于清单要求（0.9.0）", func(r *pluginv1.HandshakeResponse) { r.ContractVersions["duohelm.echo.v1"] = "0.9.0" }, "大版本"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -31,6 +31,9 @@ type Supervisor struct {
 
 	ctl sync.Mutex // 串行化 Start / Stop / Pause；可能在其内等待运行协程退出
 	run *runHandle // 受 ctl 保护：当前（或最近一次）运行协程
+	// orphan 受 ctl 保护：清理失败、尚未确认退出的进程树。非 nil 时状态是 failed；
+	// Stop / Start 都先重试清理，成功才继续，所以不会在旧进程树还活着时拉起第二个实例，也不会泄漏句柄。
+	orphan *orphan
 
 	mu      sync.Mutex // 保护 st 与 changed；持有期间不做阻塞 I/O
 	st      Status
@@ -41,8 +44,8 @@ type Supervisor struct {
 type runHandle struct {
 	cancel context.CancelFunc
 	done   chan struct{} // 运行协程退出（且已释放全部资源）后关闭
-	// cleanupErr 在 done 关闭前写入：非 nil 表示进程树清理失败，状态已被置为 failed。
-	cleanupErr error
+	// orphan 在 done 关闭前写入：非 nil 表示进程树清理失败（状态已被置为 failed），由 Supervisor 接管并重试。
+	orphan *orphan
 }
 
 // New 校验 opts 并创建 Supervisor，初始状态为 off。它不读清单、不拉起进程。
@@ -128,6 +131,13 @@ func (s *Supervisor) Start() error {
 	if h := s.run; h != nil {
 		<-h.done
 		s.run = nil
+		if h.orphan != nil {
+			s.orphan = h.orphan
+		}
+	}
+	// 上一次留下了没清理干净的进程树：先重试清理，失败就拒绝拉起（fail-closed），避免重复拉起。
+	if err := s.reapOrphan(); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotStarted, err)
 	}
 
 	m, err := manifest.Load(s.cfg.PluginDir)
@@ -163,7 +173,8 @@ func (s *Supervisor) reject(state State, kind IncompatibleKind, pluginID string,
 
 // Stop 停用插件：取消退避或进行中的拉起，向 active 的插件发 Shutdown RPC，超时后强杀整棵进程树，清理会话目录，
 // 最终状态为 off。返回时运行协程与日志读取协程都已退出。任何状态下都可调用（已是 off 时什么都不做）。
-// 进程树清理失败时状态为 failed 并返回错误（可再次 Stop 重试）。
+// 进程树清理失败时状态为 failed 并返回错误；Supervisor 保留那棵进程树的句柄，再次 Stop（或 Start）会真正重试清理，
+// 只有清理成功才转为 off。
 func (s *Supervisor) Stop() error {
 	s.ctl.Lock()
 	defer s.ctl.Unlock()
@@ -193,19 +204,34 @@ func (s *Supervisor) Pause() error {
 	return nil
 }
 
-// halt 取消运行协程并等待它退出；调用方持有 ctl。进程树清理失败时返回错误（状态已是 failed）。
+// halt 取消运行协程并等待它退出，再确保没有遗留的进程树；调用方持有 ctl。
+// 进程树清理失败时返回错误（状态保持 failed，句柄保留供下次重试）。
 func (s *Supervisor) halt() error {
-	h := s.run
-	if h == nil {
+	if h := s.run; h != nil {
+		h.cancel()
+		<-h.done
+		s.run = nil
+		if h.orphan != nil {
+			s.orphan = h.orphan
+		}
+	}
+	return s.reapOrphan()
+}
+
+// reapOrphan 重试终止遗留的进程树；调用方持有 ctl。没有遗留时什么都不做。
+// 失败时状态保持（或置为）failed 并返回错误，句柄不丢；成功后清除遗留。
+func (s *Supervisor) reapOrphan() error {
+	o := s.orphan
+	if o == nil {
 		return nil
 	}
-	h.cancel()
-	<-h.done
-	s.run = nil
-	if h.cleanupErr != nil {
-		// 状态保持 failed；清理失败只报告一次，之后再 Stop 就是普通的停用。
-		return fmt.Errorf("supervisor: 清理进程树失败: %w", h.cleanupErr)
+	if err := o.reap(); err != nil {
+		s.update(func(st *Status) {
+			st.State, st.Reason, st.InBackoff, st.BackoffDelay, st.LauncherPID = StateFailed, "进程树清理失败: "+err.Error(), false, 0, 0
+		})
+		return fmt.Errorf("supervisor: 清理进程树失败: %w", err)
 	}
+	s.orphan = nil
 	return nil
 }
 

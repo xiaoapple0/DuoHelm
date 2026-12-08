@@ -17,7 +17,6 @@ import (
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
-	"github.com/xiaoapple0/duohelm/kernel/internal/proctree"
 )
 
 // attemptResult 是一次拉起尝试的结局。
@@ -27,7 +26,43 @@ type attemptResult struct {
 	err error
 	// cleanupErr 非 nil 表示进程树清理失败：无论 err 是什么，状态都转 failed。
 	cleanupErr error
+	// orphan 与 cleanupErr 同时出现：清理失败、尚未确认退出的进程树，交给 Supervisor 保留并在 Stop / Start 时重试。
+	orphan *orphan
 }
+
+// procHandle 是 finish 与 orphan 需要的进程树操作，由 *proctree.Process 实现；
+// 抽成接口是为了让测试能注入 Terminate 失败。
+type procHandle interface {
+	PID() int
+	Wait() error
+	Terminate(grace time.Duration) error
+}
+
+// orphan 是清理失败、尚未确认退出的进程树。丢弃它会泄漏进程树、Wait 协程与 watchdog / Job 句柄，
+// 所以 Supervisor 一直保留到某次 Terminate 成功为止。
+type orphan struct {
+	proc   procHandle
+	exited <-chan struct{} // 直接子进程退出（Wait 协程结束）后关闭
+}
+
+// reap 再次尝试终止整棵进程树；成功才等待 Wait 协程结束。失败时句柄仍有效，可再次调用。
+func (o *orphan) reap() error {
+	if err := o.proc.Terminate(0); err != nil {
+		return err
+	}
+	<-o.exited
+	return nil
+}
+
+// scrubbedError 是带 Token 脱敏与长度上限的错误：Error() 返回净化后的文本，Unwrap 保留原始错误链，
+// 所以 errors.Is / errors.As（permanent、errStopped 等判定）不受影响。
+type scrubbedError struct {
+	msg string
+	err error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.err }
 
 // loop 是运行协程：反复尝试拉起，直到停用、永久失败或连续失败达上限。它退出前已设好终态（Stop / Pause 的目标状态除外，
 // 由调用方在 <-h.done 之后设置）并释放全部资源。
@@ -43,12 +78,15 @@ func (s *Supervisor) loop(ctx context.Context, h *runHandle, m *manifest.Manifes
 	}()
 
 	for launch := s.Status().Launches + 1; ; launch++ {
+		if ctx.Err() != nil {
+			return // Start 之后、调度到这里之前就被停用：不要再拉起
+		}
 		s.update(func(st *Status) {
 			st.State, st.Reason, st.InBackoff, st.BackoffDelay, st.Launches = StateStarting, "正在启动", false, 0, launch
 		})
 		res := s.attempt(ctx, m, launch)
 		if res.cleanupErr != nil {
-			h.cleanupErr = res.cleanupErr
+			h.orphan = res.orphan
 			s.update(func(st *Status) {
 				st.State, st.Reason, st.LauncherPID = StateFailed, "进程树清理失败: "+res.cleanupErr.Error(), 0
 			})
@@ -62,20 +100,27 @@ func (s *Supervisor) loop(ctx context.Context, h *runHandle, m *manifest.Manifes
 			return
 		}
 
+		// 失败计数、状态与原因在同一次更新里落定，WaitFor 不会观察到“active 但已计失败”的中间快照。
 		var failures int
-		s.update(func(st *Status) { st.ConsecutiveFailures++; failures = st.ConsecutiveFailures })
-		if failures >= s.cfg.MaxConsecutiveFailures {
-			s.update(func(st *Status) {
-				st.State, st.AutoPaused, st.LauncherPID = StatePaused, true, 0
-				st.Reason = fmt.Sprintf("连续失败 %d 次，已自动暂停（最后一次：%v）", failures, res.err)
-			})
-			return
-		}
-		delay := s.cfg.backoffDelay(failures)
+		var delay time.Duration
+		var paused bool
 		s.update(func(st *Status) {
-			st.State, st.InBackoff, st.BackoffDelay, st.LauncherPID = StateStarting, true, delay, 0
+			st.ConsecutiveFailures++
+			failures = st.ConsecutiveFailures
+			st.LauncherPID = 0
+			if failures >= s.cfg.MaxConsecutiveFailures {
+				paused = true
+				st.State, st.AutoPaused = StatePaused, true
+				st.Reason = fmt.Sprintf("连续失败 %d 次，已自动暂停（最后一次：%v）", failures, res.err)
+				return
+			}
+			delay = s.cfg.backoffDelay(failures)
+			st.State, st.InBackoff, st.BackoffDelay = StateStarting, true, delay
 			st.Reason = fmt.Sprintf("第 %d 次失败，%v 后重试：%v", failures, delay, res.err)
 		})
+		if paused {
+			return
+		}
 		t := time.NewTimer(delay)
 		select {
 		case <-t.C:
@@ -91,7 +136,9 @@ type instance struct {
 	s    *Supervisor
 	tm   timeouts
 	sess *pluginipc.Session
-	proc *proctree.Process
+	proc procHandle
+
+	secret string // 本次会话的 Token：插件可控的文本在进入日志与 Status 前都要脱敏
 
 	rOut, rErr *os.File
 	pumps      sync.WaitGroup
@@ -110,7 +157,11 @@ type instance struct {
 // 返回时本次拉起的全部资源（进程树、会话目录、连接、读取协程）都已释放。
 func (s *Supervisor) attempt(ctx context.Context, m *manifest.Manifest, launch int) (res attemptResult) {
 	cfg := s.cfg
-	cmd, err := cfg.builder(LaunchSpec{PluginDir: cfg.PluginDir, Manifest: m, Launch: launch})
+	cmd, err := cfg.builder(LaunchSpec{Ctx: ctx, PluginDir: cfg.PluginDir, Manifest: m, Launch: launch})
+	if ctx.Err() != nil {
+		// 构造期间（可能耗时的环境准备）被停用：不创建会话、不拉起进程，无论构造器返回了什么。
+		return attemptResult{err: errStopped}
+	}
 	switch {
 	case err != nil:
 		return attemptResult{err: permanent(fmt.Errorf("构造启动命令: %w", err))}
@@ -125,7 +176,8 @@ func (s *Supervisor) attempt(ctx context.Context, m *manifest.Manifest, launch i
 	if err != nil {
 		return attemptResult{err: fmt.Errorf("创建通信会话: %w", err)}
 	}
-	secret := in.sess.Token().Reveal()
+	in.secret = in.sess.Token().Reveal()
+	secret := in.secret
 	base := cmd.Env
 	if base == nil {
 		base = os.Environ()
@@ -144,7 +196,7 @@ func (s *Supervisor) attempt(ctx context.Context, m *manifest.Manifest, launch i
 	// 进程树的生命周期不绑定 ctx：Stop 要先走优雅的 Shutdown，不能在 ctx 取消时被 proctree 立即强杀。
 	// 清理由 finish 负责，它总是会调用 Terminate。
 	start := time.Now()
-	in.proc, err = proctree.Start(context.Background(), cmd)
+	in.proc, err = cfg.start(context.Background(), cmd)
 	_ = wOut.Close() // 子进程已持有自己的副本；父进程不关闭写端就读不到 EOF
 	_ = wErr.Close()
 	if err != nil {
@@ -154,21 +206,27 @@ func (s *Supervisor) attempt(ctx context.Context, m *manifest.Manifest, launch i
 		}
 		return attemptResult{err: fmt.Errorf("拉起插件进程: %w", err)}
 	}
+	// Wait 协程先于 defer 启动：finish 里的 <-in.exited 因此总有人会关闭它，即使后面的代码 panic。
+	go func() {
+		in.waitErr = in.proc.Wait()
+		close(in.exited)
+	}()
 	defer func() {
 		// 无论从哪条路径返回（含 panic），都保证进程树被收尾。
 		in.finish(false)
 		if in.cleanupErr != nil {
 			res.cleanupErr = in.cleanupErr
+			res.orphan = &orphan{proc: in.proc, exited: in.exited}
+		}
+		// 插件可控的文本（RPC 错误、状态消息、握手字段、就绪文件内容）可能回显 Token：错误离开这里前统一净化。
+		if res.err != nil {
+			res.err = &scrubbedError{msg: in.clean(res.err.Error()), err: res.err}
 		}
 	}()
 
 	log := s.logger()
 	in.pumps.Go(func() { pump(in.rOut, cfg.LogLineMax, secret, logEmitter(log, "stdout")) })
 	in.pumps.Go(func() { pump(in.rErr, cfg.LogLineMax, secret, logEmitter(log, "stderr")) })
-	go func() {
-		in.waitErr = in.proc.Wait()
-		close(in.exited)
-	}()
 	s.update(func(st *Status) { st.LauncherPID = in.proc.PID() })
 
 	if err := in.handshake(ctx, m, start); err != nil {
@@ -177,11 +235,8 @@ func (s *Supervisor) attempt(ctx context.Context, m *manifest.Manifest, launch i
 	s.update(func(st *Status) { st.State, st.Reason = StateActive, "握手成功" })
 	err = in.serve(ctx)
 	if errors.Is(err, errStopped) {
-		in.finish(true) // 停用：先 Shutdown RPC，再强杀兜底
-		if in.cleanupErr != nil {
-			res.cleanupErr = in.cleanupErr
-		}
-		return attemptResult{err: errStopped, cleanupErr: in.cleanupErr}
+		in.finish(true) // 停用：先 Shutdown RPC，再强杀兜底；清理失败由上面的 defer 填入 res
+		return attemptResult{err: errStopped}
 	}
 	return attemptResult{err: err}
 }
@@ -302,9 +357,9 @@ func (in *instance) serve(ctx context.Context) error {
 				continue
 			}
 			fails++
-			reason := "未就绪: " + resp.GetStatusMessage()
+			reason := "未就绪: " + in.clean(resp.GetStatusMessage())
 			if err != nil {
-				reason = err.Error()
+				reason = in.clean(err.Error())
 			}
 			in.s.logger().Warn("Health 探活失败", "consecutive", fails, "threshold", cfg.HealthFailureThreshold, "reason", reason)
 			if fails >= cfg.HealthFailureThreshold {
@@ -314,9 +369,13 @@ func (in *instance) serve(ctx context.Context) error {
 	}
 }
 
+// clean 净化插件可控的文本：整串 Token 替换为 [REDACTED]，再限制长度（防止故障插件放大日志与内存）。
+func (in *instance) clean(s string) string { return sanitizeText(s, in.secret) }
+
 // finish 释放本次拉起的全部资源，只执行一次：
 //  1. graceful 且已握手：发 Shutdown RPC，并在 Shutdown 时限内等进程退出；
 //  2. proctree.Terminate(0) 无条件收尾：回收残余子孙进程、释放 watchdog / Job（失败重试一次）；
+//     仍失败则记 cleanupErr，由 attempt 把进程树句柄作为 orphan 交给 Supervisor 保留，之后 Stop / Start 继续重试；
 //  3. 关闭连接，等日志读取协程读完管道尾部（有上限），删除会话目录。
 func (in *instance) finish(graceful bool) {
 	in.once.Do(func() {
@@ -348,8 +407,8 @@ func (in *instance) finish(graceful bool) {
 func (in *instance) shutdown() {
 	sctx, cancel := context.WithTimeout(context.Background(), in.tm.shutdown)
 	defer cancel()
-	if _, err := in.client.Shutdown(sctx, &pluginv1.ShutdownRequest{GracePeriodMs: in.tm.shutdown.Milliseconds()}); err != nil {
-		in.s.logger().Warn("Shutdown RPC 失败，将强制终止进程树", "error", err)
+	if _, err := in.client.Shutdown(sctx, &pluginv1.ShutdownRequest{GracePeriodMs: graceMillis(in.tm.shutdown)}); err != nil {
+		in.s.logger().Warn("Shutdown RPC 失败，将强制终止进程树", "error", in.clean(err.Error()))
 		return
 	}
 	select {
@@ -357,6 +416,12 @@ func (in *instance) shutdown() {
 	case <-sctx.Done():
 		in.s.logger().Warn("插件未在 Shutdown 时限内退出，将强制终止进程树", "timeout", in.tm.shutdown)
 	}
+}
+
+// graceMillis 把 Shutdown 时限换算成 ShutdownRequest.grace_period_ms：向上取整到毫秒、至少 1。
+// lifecycle.proto 里 0 表示“由插件自行决定”，不能让亚毫秒的正时限被截成 0。
+func graceMillis(d time.Duration) int64 {
+	return max(int64(1), int64((d+time.Millisecond-1)/time.Millisecond))
 }
 
 // drain 等日志读取协程读到管道 EOF（进程树已回收，写端都已关闭，通常立刻返回）。
