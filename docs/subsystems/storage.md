@@ -1,0 +1,102 @@
+# 本地存储（Storage）
+
+本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a）；单实例锁（M2.2b）、审计日志（M2.4）与配置存储（M2.5）落地时在本文扩写各自的章节，在此之前它们不属于已交付内容。
+
+## 职责与边界
+
+- **负责**：
+  - 数据目录的初始化与安全校验，数据库文件 `<数据目录>/duohelm.db` 的打开与关闭；
+  - 每个连接都生效的 PRAGMA，以及 `Open` 时对它们的读回核对；
+  - 唯一的写入口 `Store.WithWriteTx`（进程内串行 + 开始即取 SQLite 写锁 + 出错 / panic 回滚）与只读的 `Store.DB()`；
+  - 迁移器：嵌入的 `migrations/NNNN_<名称>.sql`、`schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
+- **不负责**：
+  - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度各自在自己的包里带迁移文件，编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
+  - 单实例锁（M2.2b，尚未实现）：在它落地之前，同一数据目录同一时刻只能由一个进程 `Open`，调用方必须自己保证；
+  - 备份、降级迁移、跨进程并发写入（有意不支持：一个数据目录一个内核进程）。
+
+## 单一真相源（Source of Truth）
+
+| 领域 | 真相源 |
+| --- | --- |
+| 包契约、PRAGMA、读写池设计、已知限制 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) 的包注释 |
+| `Open` / `Close` / `DB()`、PRAGMA 读回核对 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) |
+| `WriteTx` 与 `WithWriteTx` | [`kernel/internal/store/tx.go`](../../kernel/internal/store/tx.go) |
+| 数据目录创建与校验 | [`kernel/internal/store/datadir.go`](../../kernel/internal/store/datadir.go)、[`perm_unix.go`](../../kernel/internal/store/perm_unix.go)、[`perm_windows.go`](../../kernel/internal/store/perm_windows.go) |
+| 迁移器与错误哨兵 | [`kernel/internal/store/migrate.go`](../../kernel/internal/store/migrate.go) |
+| 迁移文件命名与编号分配 | [`kernel/internal/store/migrations/README.md`](../../kernel/internal/store/migrations/README.md) |
+
+## 数据目录
+
+- 由调用方传入**绝对路径**（M2.8b 起由 `duohelm daemon --data-dir` 提供）；相对路径与含 `?` 的路径被拒绝（驱动按第一个 `?` 切分 DSN）。
+- 不存在则创建（上级目录一并创建），新建目录显式 `chmod 0700`，不依赖 umask。
+- 已存在时必须是普通目录——**符号链接一律拒绝**（`Lstat`，与 `pluginipc` 私有目录同口径）；POSIX 上权限必须**恰为 `0700`**且属主是当前用户，更宽（或更窄）都返回 `ErrDataDir`，**不自动修改权限**。`Lstat` 返回“不存在”以外的错误（如上级不可搜索）表示状态未知，原样报错，不当作“不存在”去创建。
+- 数据库文件固定为 `duohelm.db`；SQLite 在 WAL 模式下还会在同目录产生 `duohelm.db-wal` 与 `duohelm.db-shm`，正常 `Close` 后消失。文件本身由 SQLite 以默认权限创建，隔离依赖 `0700` 的目录。
+- **Windows**：`os.Chmod` 与 umask 都不设置 NTFS DACL，本包在 Windows 上不校验权限位与属主，访问控制依赖用户私有目录，没有 POSIX 下 `0700` 提供的额外隔离。
+- `--data-dir` 的默认值与平台取舍（`os.UserConfigDir`）在 M2.8b 接入 daemon 时补充到本节。
+
+## 主运行时路径
+
+`Open(ctx, dataDir)`：
+
+1. 校验 / 创建数据目录；
+2. 打开两个 `database/sql` 池，指向同一数据库文件：**写池**（最多 1 个连接）与**读池**（最多 8 个连接，每个连接带 `query_only=ON`）；
+3. 在写连接上读回 `journal_mode=wal`、`foreign_keys=1`、`busy_timeout=5000`、`synchronous=2`（FULL）并核对，不一致即打开失败；
+4. 迁移（见下）；
+5. 返回 `Store`。任一步失败都会关闭已打开的句柄。
+
+## 写事务约定
+
+- **所有写入必须经 `Store.WithWriteTx(ctx, fn)`**；`Store.DB()` 只用于读（读池的 `query_only` 使经它写入被 SQLite 拒绝）。**不提供普通 `WithTx`**：DEFERRED 事务里先读后写，会在 WAL 读快照上算出重复序号，或升级写锁时返回 `SQLITE_BUSY`。
+- 契约：
+  1. 同一 `Store` 的写事务在进程内串行（信号量，等待期间尊重 `ctx` 取消）；
+  2. 事务**在开始时就取得 SQLite 写锁**（显式 `BEGIN IMMEDIATE`）；
+  3. `fn` 返回 `nil` 才提交；`fn` 返回错误或 panic 都回滚（panic 回滚后继续向上抛）；`fn` 返回后若 `ctx` 已结束，宁可回滚也不提交；
+  4. `WriteTx` 只能由 `WithWriteTx` 构造，只提供 `ExecContext` / `QueryContext` / `QueryRowContext`，不暴露 `Commit` / `Rollback`；`fn` 返回后再使用它得到 `sql.ErrConnDone`。下游需要“在调用方事务里写”的接口（如 M2.4a 的 `audit.AppendTx`）一律以 `*store.WriteTx` 为参数，而不是裸 `*sql.Tx`。
+- **不可重入**：在 `fn` 里再调用 `WithWriteTx` 或 `Close` 会等待自己（`WithWriteTx` 在 `ctx` 取消时返回，`Close` 会一直等待）。需要在同一事务里完成的多步写入，应通过 `*WriteTx` 传递，而不是各自开事务。
+- 实现上写事务不用 `database/sql` 的 `Tx`，而是固定一个 `*sql.Conn` 手动 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`：`COMMIT` 或 `ROLLBACK` 失败时连接会被整个丢弃，不会让还开着事务的连接回到池里。`COMMIT` 不受 `ctx` 取消打断（否则无法判断它是否已生效）。
+- 读者与写者在 WAL 下互不阻塞；读池的读取看到的是已提交的快照。
+
+## 迁移规则与编号分配
+
+- 迁移文件在 `kernel/internal/store/migrations/`，命名 `NNNN_<名称>.sql`（四位数字 `0001`–`9999`、名称为小写字母 / 数字 / 下划线），用 `//go:embed migrations` **整目录嵌入**（不是 `migrations/*.sql`：没有匹配文件时编译失败；目录里放 `README.md` 保证始终有可嵌入文件，不要用 `.gitkeep`，以 `.` 或 `_` 开头的文件不会被嵌入）。
+- 迁移器只加载扩展名为 `.sql`（不区分大小写）的条目，`README.md` 等其他文件被忽略；**凡扩展名是 `.sql` 的条目**，文件名不合规、版本重复、版本为 `0000`、是目录或内容为空，`Open` 一律报错（`ErrInvalidMigration`），不会因拼错大小写之类被静默忽略。版本严格唯一、按数字升序应用，不要求连续。
+- 版本表 `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)` 由迁移器自己创建。
+- **每个迁移一个写事务**：任何一条语句失败，整个迁移回滚、不记入版本表，`Open` 返回错误（带迁移名），后续迁移不再执行。因此迁移文件里不要写 `BEGIN` / `COMMIT` / `ROLLBACK`；`PRAGMA foreign_keys` 在事务内是空操作，`VACUUM` 不能在事务内执行。
+- 编号预先分配（避免并行 PR 冲突）：`store` 不建业务表；`audit` 用 `0010_audit.sql`，`config` 用 `0020_config.sql`，`scheduler` 用 `0030_scheduler.sql`。**迁移只增不改**：已合入 `main` 的迁移文件禁止修改或改名，需要调整时新增更大编号的迁移。
+- 编号预先分配意味着合入顺序不一定递增：低于数据库已应用最高版本、但尚未应用的迁移**同样会被应用**（按版本升序）。
+
+## 状态转换
+
+迁移器对每个库的判定（在应用任何迁移**之前**完成）：
+
+| 数据库里已应用的版本 | 结果 |
+| --- | --- |
+| 都在本程序迁移集中且名称一致 | 应用其余未应用的迁移 |
+| 存在比本程序已知最高版本更高的版本（被更新版本的内核迁移过） | 拒绝打开，`ErrSchemaTooNew`（Fail-Closed，不做降级，不应用任何迁移） |
+| 存在本程序迁移集里没有的较低版本 | 拒绝打开，`ErrMigrationConflict` |
+| 同一版本的名称与本程序不同 | 拒绝打开，`ErrMigrationConflict`（迁移禁止改名） |
+
+## 重要约束
+
+- **纯 Go、无 CGO**：驱动是 `modernc.org/sqlite`，禁止引入 `mattn/go-sqlite3` 等 CGO 驱动；`CGO_ENABLED=0 go build ./kernel/... ./gateway/...` 必须在三平台通过。全仓只有 `kernel/internal/store` 应当导入该驱动（对应的 `archtest` 规则由 M2.8c 添加，此前靠审查把关）。
+- **读取、解析或校验失败意味着“未知”**：PRAGMA 读不回、`Lstat` 非“不存在”错误、迁移集无法解析都使 `Open` 失败，而不是退回默认值。
+- **敏感值不落日志**：本包错误信息只含路径、迁移名与版本号，不含 SQL 参数值。
+- 测试全部经 `internal/testsandbox` 在私有目录运行，不触碰真实用户数据目录。
+
+## 失败与兼容行为
+
+- `Open` 失败返回的哨兵错误：`ErrDataDir`、`ErrInvalidMigration`、`ErrSchemaTooNew`、`ErrMigrationConflict`；`Close` 之后的 `WithWriteTx` 返回 `ErrClosed`。
+- 迁移失败的错误带迁移名并包装底层 SQLite 错误；失败的迁移已整体回滚。
+- `Close` 可重复调用，会等待在途写事务结束。
+
+## 验证命令
+
+```sh
+go test ./kernel/internal/store/ -count=1
+CGO_ENABLED=0 go build ./kernel/... ./gateway/...
+CGO_ENABLED=1 go test -race ./kernel/internal/store/   # Linux / macOS
+task lint
+task test
+```
+
+测试覆盖：数据目录创建 / 拒绝（相对路径、含 `?`、普通文件、符号链接；POSIX 上的权限过宽、过窄、属主不符、状态未知）；多连接下 PRAGMA 逐个读回（读池与写池各同时持有 4 个连接）；`DB()` 只读；`WithWriteTx` 提交、出错回滚、panic 回滚并继续向上抛、`fn` 返回后不可再用、开始即取写锁（另一连接此时 `BEGIN IMMEDIATE` 必须得到 `SQLITE_BUSY`）、进程内互斥（写池多连接且 `busy_timeout=0` 时第二个写事务只会因 `ctx` 超时返回）、并发写加并发读无 `SQLITE_BUSY` 且无重复值；迁移器用 `fstest.MapFS` 注入迁移集（按序应用与记录、多语句迁移、忽略非 `.sql` 文件、非法迁移集一律报错、中途失败回滚并停止、高版本 / 未知版本 / 改名拒开、迟到的较低版本被应用、迁移内外键生效）。
