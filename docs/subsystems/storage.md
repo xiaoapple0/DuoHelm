@@ -1,6 +1,6 @@
 # 本地存储（Storage）
 
-本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a）；单实例锁（M2.2b）、审计日志（M2.4）与配置存储（M2.5）落地时在本文扩写各自的章节，在此之前它们不属于已交付内容。
+本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b）；审计日志（M2.4）与配置存储（M2.5）落地时在本文扩写各自的章节，在此之前它们不属于已交付内容。
 
 ## 职责与边界
 
@@ -9,9 +9,9 @@
   - 每个连接都生效的 PRAGMA，以及 `Open` 时对它们的读回核对；
   - 唯一的写入口 `Store.WithWriteTx`（进程内串行 + 开始即取 SQLite 写锁 + 出错 / panic 回滚）与只读的 `Store.DB()`；
   - 迁移器：嵌入的 `migrations/NNNN_<名称>.sql`、`schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
+  - 数据目录单实例锁：同一目录同一时刻只允许一个 `Store`（见下文“单实例锁”）；
 - **不负责**：
   - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度各自在自己的包里带迁移文件，编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
-  - 单实例锁（M2.2b，尚未实现）：在它落地之前，同一数据目录同一时刻只能由一个进程 `Open`，调用方必须自己保证；
   - 备份、降级迁移、跨进程并发写入（有意不支持：一个数据目录一个内核进程）。
 
 ## 单一真相源（Source of Truth）
@@ -19,9 +19,10 @@
 | 领域 | 真相源 |
 | --- | --- |
 | 包契约、PRAGMA、读写池设计、已知限制 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) 的包注释 |
-| `Open` / `Close` / `DB()`、PRAGMA 读回核对 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) |
+| `Open` / `Close` / `DB()`、PRAGMA 读回核对、锁的获取与释放顺序 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) |
 | `WriteTx` 与 `WithWriteTx` | [`kernel/internal/store/tx.go`](../../kernel/internal/store/tx.go) |
 | 数据目录创建与校验 | [`kernel/internal/store/datadir.go`](../../kernel/internal/store/datadir.go)、[`perm_unix.go`](../../kernel/internal/store/perm_unix.go)、[`perm_windows.go`](../../kernel/internal/store/perm_windows.go) |
+| 单实例锁（`ErrLocked`、锁文件校验） | [`kernel/internal/store/lock.go`](../../kernel/internal/store/lock.go)、[`lock_unix.go`](../../kernel/internal/store/lock_unix.go)、[`lock_windows.go`](../../kernel/internal/store/lock_windows.go) |
 | 迁移器与错误哨兵 | [`kernel/internal/store/migrate.go`](../../kernel/internal/store/migrate.go) |
 | 迁移文件命名与编号分配 | [`kernel/internal/store/migrations/README.md`](../../kernel/internal/store/migrations/README.md) |
 
@@ -39,10 +40,24 @@
 `Open(ctx, dataDir)`：
 
 1. 校验 / 创建数据目录；
-2. 打开两个 `database/sql` 池，指向同一数据库文件：**写池**（最多 1 个连接）与**读池**（最多 8 个连接，每个连接带 `query_only=ON`）；
-3. 在写连接上读回 `journal_mode=wal`、`foreign_keys=1`、`busy_timeout=5000`、`synchronous=2`（FULL）并核对，不一致即打开失败；
-4. 迁移（见下）；
-5. 返回 `Store`。任一步失败都会关闭已打开的句柄。
+2. 取单实例锁（见下节），取不到立即失败，此时尚未触碰数据库文件；
+3. 打开两个 `database/sql` 池，指向同一数据库文件：**写池**（最多 1 个连接）与**读池**（最多 8 个连接，每个连接带 `query_only=ON`）；
+4. 在写连接上读回 `journal_mode=wal`、`foreign_keys=1`、`busy_timeout=5000`、`synchronous=2`（FULL）并核对，不一致即打开失败；
+5. 迁移（见下）；
+6. 返回 `Store`。任一步失败都会关闭已打开的句柄并释放锁。
+
+## 单实例锁
+
+同一数据目录同一时刻只允许一个内核进程打开：多个进程同时写同一个 WAL 库不是受支持的用法，审计哈希链（M2.4）的序号与链尾也只在“单写者”前提下成立。
+
+- **锁文件与机制**：`<数据目录>/duohelm.lock`，在打开的文件句柄上取**排他、非阻塞**的操作系统文件锁——POSIX 用 `golang.org/x/sys/unix.Flock(LOCK_EX|LOCK_NB)`，Windows 用 `golang.org/x/sys/windows.LockFileEx(LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY)`（锁文件起始 1 字节）。不使用 `fcntl` 记录锁（同进程内不互斥，且任一句柄关闭就会丢锁）。锁文件里不写入任何内容，是否被占用只由操作系统的锁决定。
+- **时机**：`Open` 在数据目录校验通过之后、打开数据库之前取锁，所以被拒绝的进程不会创建 `-wal` / `-shm`，也不会执行迁移；`Close` 在两个连接池都关闭**之后**才释放锁；`Open` 在取锁之后的任何一步失败，都会先关闭已打开的句柄再释放锁。
+- **同进程也互斥**：flock 属于“打开文件描述”、`LockFileEx` 属于“文件句柄”，同一进程里对同一目录第二次 `Open` 同样得到 `ErrLocked`。
+- **取不到锁立即失败**：确认锁被别人持有时返回 `ErrLocked`（“数据目录已被另一个 duohelm 进程使用”），不等待、不重试。取锁遇到的**其他**错误（文件系统不支持文件锁、权限等）表示状态未知，原样报错，既不冒充“已被占用”，也不退化为“不加锁继续打开”。
+- **崩溃与强杀**：进程退出（含被强杀、崩溃）时操作系统关闭句柄并释放锁，不需要清理残留。锁文件在释放后**有意保留**、不删除：删除会与“另一个进程刚打开旧文件、尚未加锁”的窗口竞态，使两个进程各锁一个不同的文件。
+- **句柄不被子进程继承**：锁文件由 `os.OpenFile` 打开（POSIX 上带 `O_CLOEXEC`，Windows 上句柄不可继承），内核启动的插件子进程不会因继承句柄而在内核退出后继续持锁。
+- **锁文件必须是普通文件**：用 `Lstat` 检查，符号链接、目录等返回 `ErrDataDir`（与数据目录拒绝符号链接同口径）；`Lstat` 返回“不存在”以外的错误同样原样报错。
+- **范围限制**：它只防止两个 duohelm 进程同时使用同一个数据目录。NFS 等不可靠支持文件锁的网络文件系统不在支持范围内（取锁失败时按上一条报错，不会静默放行）；它不防御有意绕过 duohelm、直接打开 `duohelm.db` 的外部程序。
 
 ## 写事务约定
 
@@ -85,7 +100,7 @@
 
 ## 失败与兼容行为
 
-- `Open` 失败返回的哨兵错误：`ErrDataDir`、`ErrInvalidMigration`、`ErrSchemaTooNew`、`ErrMigrationConflict`；`Close` 之后的 `WithWriteTx` 返回 `ErrClosed`。
+- `Open` 失败返回的哨兵错误：`ErrLocked`（数据目录已被占用）、`ErrDataDir`、`ErrInvalidMigration`、`ErrSchemaTooNew`、`ErrMigrationConflict`；`Close` 之后的 `WithWriteTx` 返回 `ErrClosed`。
 - 迁移失败的错误带迁移名并包装底层 SQLite 错误；失败的迁移已整体回滚。
 - `Close` 可重复调用，会等待在途写事务结束。
 
@@ -99,4 +114,4 @@ task lint
 task test
 ```
 
-测试覆盖：数据目录创建 / 拒绝（相对路径、含 `?`、普通文件、符号链接；POSIX 上的权限过宽、过窄、属主不符、状态未知）；多连接下 PRAGMA 逐个读回（读池与写池各同时持有 4 个连接）；`DB()` 只读；`WithWriteTx` 提交、出错回滚、panic 回滚并继续向上抛、`fn` 返回后不可再用、开始即取写锁（另一连接此时 `BEGIN IMMEDIATE` 必须得到 `SQLITE_BUSY`）、进程内互斥（写池多连接且 `busy_timeout=0` 时第二个写事务只会因 `ctx` 超时返回）、并发写加并发读无 `SQLITE_BUSY` 且无重复值；迁移器用 `fstest.MapFS` 注入迁移集（按序应用与记录、多语句迁移、忽略非 `.sql` 文件、非法迁移集一律报错、中途失败回滚并停止、高版本 / 未知版本 / 改名拒开、迟到的较低版本被应用、迁移内外键生效）。
+测试覆盖：单实例锁（同进程二次 `Open` 被拒且不影响已打开的 `Store`；测试二进制自身作辅助子进程持锁时本进程被拒，子进程正常退出与被强杀后都可重新 `Open`；`Close` 与 `Open` 中途失败后锁已释放且锁文件保留；锁文件是目录 / 符号链接被拒）；数据目录创建 / 拒绝（相对路径、含 `?`、普通文件、符号链接；POSIX 上的权限过宽、过窄、属主不符、状态未知）；多连接下 PRAGMA 逐个读回（读池与写池各同时持有 4 个连接）；`DB()` 只读；`WithWriteTx` 提交、出错回滚、panic 回滚并继续向上抛、`fn` 返回后不可再用、开始即取写锁（另一连接此时 `BEGIN IMMEDIATE` 必须得到 `SQLITE_BUSY`）、进程内互斥（写池多连接且 `busy_timeout=0` 时第二个写事务只会因 `ctx` 超时返回）、并发写加并发读无 `SQLITE_BUSY` 且无重复值；迁移器用 `fstest.MapFS` 注入迁移集（按序应用与记录、多语句迁移、忽略非 `.sql` 文件、非法迁移集一律报错、中途失败回滚并停止、高版本 / 未知版本 / 改名拒开、迟到的较低版本被应用、迁移内外键生效）。

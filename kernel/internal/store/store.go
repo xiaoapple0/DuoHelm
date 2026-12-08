@@ -24,8 +24,14 @@
 //   - Windows 上 os.Chmod 与 umask 都不设置 NTFS DACL，数据目录的访问控制依赖用户私有目录
 //     （默认在用户配置目录下），没有 POSIX 下 0700 提供的额外隔离；本包在 Windows 上不校验权限位。
 //   - 数据目录路径不得含 '?'（驱动按第一个 '?' 切分 DSN）。
-//   - 同一数据目录同一时刻只允许一个内核进程打开的单实例锁由后续的 M2.2b 接入；在此之前，
-//     调用方必须自己保证不会有两个进程同时 [Open] 同一目录。
+//
+// # 单实例锁
+//
+// [Open] 在数据目录校验通过后、打开数据库之前，在 <数据目录>/duohelm.lock 上取排他、非阻塞的操作系统文件锁
+// （POSIX 用 flock，Windows 用 LockFileEx），[Store.Close] 在数据库关闭之后释放。取不到锁立即返回 [ErrLocked]，
+// 不等待；同一进程里第二次 Open 同一目录同样被拒。进程退出（含被强杀）时锁由操作系统自动释放，
+// 锁文件本身保留在目录里，不参与“是否被占用”的判断。取锁遇到的其他错误（如文件系统不支持文件锁）
+// 表示状态未知，原样报错，不会退化为“不加锁继续打开”。
 package store
 
 import (
@@ -63,6 +69,8 @@ type Store struct {
 	rdb *sql.DB // 只读池
 	wdb *sql.DB // 写连接池（默认 1 个连接）
 	sem chan struct{}
+	// lock 是数据目录的单实例锁：Open 成功起持有，Close 在两个池都关闭之后才释放。
+	lock *dirLock
 
 	closeMu sync.Mutex
 	closed  atomic.Bool
@@ -101,7 +109,8 @@ func (o options) withDefaults() options {
 
 // Open 初始化数据目录（不存在则创建；POSIX 上权限必须是 0700，更宽即报错，不自动修改），
 // 打开 <dataDir>/duohelm.db 并按版本顺序应用全部未应用的迁移。dataDir 必须是绝对路径。
-// 失败时已打开的句柄都会关闭。
+// 同一数据目录同一时刻只允许一个 Store：取不到单实例锁返回 [ErrLocked]（见包文档“单实例锁”）。
+// 失败时已打开的句柄与锁都会释放。
 func Open(ctx context.Context, dataDir string) (*Store, error) {
 	return open(ctx, dataDir, options{})
 }
@@ -111,21 +120,25 @@ func open(ctx context.Context, dataDir string, opt options) (*Store, error) {
 	if err := prepareDataDir(dataDir, opt.getuid()); err != nil {
 		return nil, err
 	}
+	// 必须先拿到单实例锁，再碰数据库文件：另一个进程持有时，本进程不得创建 -wal / -shm 或执行迁移。
+	lock, err := acquireDirLock(filepath.Clean(dataDir))
+	if err != nil {
+		return nil, err
+	}
 	dbPath := filepath.Join(dataDir, DBFileName)
 
 	wdb, err := sql.Open("sqlite", dsn(dbPath, opt, false))
 	if err != nil {
-		return nil, fmt.Errorf("store: 打开写连接池: %w", err)
+		return nil, errors.Join(fmt.Errorf("store: 打开写连接池: %w", err), lock.release())
 	}
 	wdb.SetMaxOpenConns(opt.writerConns)
 	rdb, err := sql.Open("sqlite", dsn(dbPath, opt, true))
 	if err != nil {
-		_ = wdb.Close()
-		return nil, fmt.Errorf("store: 打开读连接池: %w", err)
+		return nil, errors.Join(fmt.Errorf("store: 打开读连接池: %w", err), wdb.Close(), lock.release())
 	}
 	rdb.SetMaxOpenConns(readMaxConns)
 
-	s := &Store{rdb: rdb, wdb: wdb, sem: make(chan struct{}, 1)}
+	s := &Store{rdb: rdb, wdb: wdb, sem: make(chan struct{}, 1), lock: lock}
 	fail := func(err error) (*Store, error) {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -167,7 +180,8 @@ func (s *Store) Close() error {
 	s.sem <- struct{}{} // 等在途写事务结束，并阻止之后的写事务（它们会在拿到信号量后看到 closed）
 	defer func() { <-s.sem }()
 	s.closed.Store(true)
-	s.closeEr = errors.Join(s.wdb.Close(), s.rdb.Close())
+	// 先关数据库再放锁：锁释放之后另一个进程才可能开始使用同一个数据库文件。
+	s.closeEr = errors.Join(s.wdb.Close(), s.rdb.Close(), s.lock.release())
 	return s.closeEr
 }
 
