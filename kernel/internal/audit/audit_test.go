@@ -114,7 +114,7 @@ func loadRows(t *testing.T, db *sql.DB) []Record {
 }
 
 // checkChain 用与实现无关的循环重新校验链：seq 从 1 严格 +1、prev_hash 连续、hash 与重算一致。
-// （正式的 Verify 属于 M2.4b；这里只是测试自用的最小校验。）
+// 它与正式的 [Log.Verify] 互为独立实现，供测试交叉确认。
 func checkChain(t *testing.T, rows []Record) {
 	t.Helper()
 	prev := make([]byte, HashSize)
@@ -660,10 +660,11 @@ func TestConcurrentAppendAndAppendTxWithReaders(t *testing.T) {
 		appenders = 6
 		perWorker = 25
 		readers   = 3
+		verifiers = 2
 	)
 	var wg sync.WaitGroup
 	var committed atomic.Int64
-	errc := make(chan error, appenders*perWorker+readers*4)
+	errc := make(chan error, appenders*perWorker+(readers+verifiers)*4)
 
 	stop := make(chan struct{})
 	var rwg sync.WaitGroup
@@ -688,6 +689,32 @@ func TestConcurrentAppendAndAppendTxWithReaders(t *testing.T) {
 					return
 				}
 				lastMax = mx
+			}
+		}()
+	}
+
+	// 校验者：写入期间反复 Verify，每次都必须通过（读池快照里的链永远是自洽的前缀），且链尾不回退。
+	for v := 0; v < verifiers; v++ {
+		rwg.Add(1)
+		go func() {
+			defer rwg.Done()
+			var last int64
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				res, err := l.Verify(ctx)
+				if err != nil {
+					errc <- fmt.Errorf("并发 Verify: %w", err)
+					return
+				}
+				if res.Records != res.HeadSeq || res.HeadSeq < last {
+					errc <- fmt.Errorf("并发 Verify 结果不一致: %+v last=%d", res, last)
+					return
+				}
+				last = res.HeadSeq
 			}
 		}()
 	}
@@ -750,6 +777,19 @@ func TestConcurrentAppendAndAppendTxWithReaders(t *testing.T) {
 		seen[r.Seq] = true
 	}
 	checkChain(t, rows)
+
+	// 并发写入结束后：整条链校验通过，记录数与链尾和落库内容、Head 一致。
+	res, err := l.Verify(ctx)
+	if err != nil {
+		t.Fatalf("并发写入后 Verify: %v", err)
+	}
+	last := rows[len(rows)-1]
+	if res.Records != committed.Load() || res.HeadSeq != last.Seq || !bytes.Equal(res.HeadHash, last.Hash) {
+		t.Fatalf("Verify 结果 = %+v，期望 %d 条、链尾 (%d, %x)", res, committed.Load(), last.Seq, last.Hash)
+	}
+	if seq, hash, err := l.Head(ctx); err != nil || seq != res.HeadSeq || !bytes.Equal(hash, res.HeadHash) {
+		t.Fatalf("Head = (%d, %x, %v)，期望 (%d, %x)", seq, hash, err, res.HeadSeq, res.HeadHash)
+	}
 }
 
 var errRollback = errors.New("rollback requested")

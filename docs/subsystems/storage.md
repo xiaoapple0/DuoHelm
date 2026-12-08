@@ -1,6 +1,6 @@
 # 本地存储（Storage）
 
-本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b；审计日志的写入侧 M2.4a 见文末“审计日志”一节）；审计日志的校验与链尾锚点（M2.4b）与配置存储（M2.5）落地时在本文扩写各自的章节，在此之前它们不属于已交付内容。
+本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b；审计日志的写入侧 M2.4a 与校验 / 链尾锚点 M2.4b 见文末“审计日志”一节）；配置存储（M2.5）落地时在本文扩写自己的章节，在此之前它不属于已交付内容。
 
 ## 职责与边界
 
@@ -27,6 +27,7 @@
 | 迁移文件命名与编号分配 | [`kernel/internal/store/migrations/README.md`](../../kernel/internal/store/migrations/README.md) |
 | 审计表结构与触发器 | [`kernel/internal/store/migrations/0010_audit.sql`](../../kernel/internal/store/migrations/0010_audit.sql) |
 | 审计日志的字段校验、脱敏、哈希定义与追加写入 | [`kernel/internal/audit/audit.go`](../../kernel/internal/audit/audit.go)（包注释与 `Append` / `AppendTx`）、[`payload.go`](../../kernel/internal/audit/payload.go)、[`hash.go`](../../kernel/internal/audit/hash.go) |
+| 审计链校验（`Verify`、`VerifyError` 与原因常量）与链尾锚点（`Head`） | [`kernel/internal/audit/verify.go`](../../kernel/internal/audit/verify.go) |
 
 ## 数据目录
 
@@ -118,9 +119,9 @@ task test
 
 测试覆盖：单实例锁（同进程二次 `Open` 被拒且不影响已打开的 `Store`；测试二进制自身作辅助子进程持锁时本进程被拒，子进程正常退出与被强杀后都可重新 `Open`；`Close` 与 `Open` 中途失败后锁已释放且锁文件保留；锁文件是目录 / 符号链接（含悬空链接）被拒）；数据目录创建 / 拒绝（相对路径、含 `?`、普通文件、符号链接；POSIX 上的权限过宽、过窄、属主不符、状态未知）；多连接下 PRAGMA 逐个读回（读池与写池各同时持有 4 个连接）；`DB()` 只读；`WithWriteTx` 提交、出错回滚、panic 回滚并继续向上抛、`fn` 返回后不可再用、开始即取写锁（另一连接此时 `BEGIN IMMEDIATE` 必须得到 `SQLITE_BUSY`）、进程内互斥（写池多连接且 `busy_timeout=0` 时第二个写事务只会因 `ctx` 超时返回）、并发写加并发读无 `SQLITE_BUSY` 且无重复值；迁移器用 `fstest.MapFS` 注入迁移集（按序应用与记录、多语句迁移、忽略非 `.sql` 文件、非法迁移集一律报错、中途失败回滚并停止、高版本 / 未知版本 / 改名拒开、迟到的较低版本被应用、迁移内外键生效）。
 
-## 审计日志（M2.4a：表结构、哈希、脱敏与追加写入）
+## 审计日志（M2.4a：表结构、哈希、脱敏与追加写入；M2.4b：链校验与链尾锚点）
 
-`kernel/internal/audit` 在 `store` 之上实现只追加的审计哈希链：`audit_log` 表里每条记录带上一条的哈希。本节描述 M2.4a 已落地的写入侧；`Verify` / `Head`（链校验与链尾锚点）与篡改检测属 M2.4b，落地后在本节扩写，在此之前它们不是已交付内容。`audit` 不依赖 `config`、`secrets`、`scheduler`、`eventbus` 与插件运行时层。
+`kernel/internal/audit` 在 `store` 之上实现只追加的审计哈希链：`audit_log` 表里每条记录带上一条的哈希。本节描述 M2.4a 的写入侧与 M2.4b 的 `Verify` / `Head`。`audit` 不依赖 `config`、`secrets`、`scheduler`、`eventbus` 与插件运行时层。
 
 ### 表结构（迁移 `0010_audit.sql`）
 
@@ -136,7 +137,7 @@ CREATE TABLE audit_log (
 );
 ```
 
-三个触发器（纵深防御，**不能**防止直接改写数据库文件，也不拦截 `DROP TRIGGER` / `DROP TABLE`，这些由哈希链发现）：
+三个触发器（纵深防御，**不能**防止直接改写数据库文件，也不拦截 `DROP TRIGGER` / `DROP TABLE`；直接改写**单行**内容会被 `Verify` 发现，但从某行起一致重算整段后缀则连 `Verify` 也发现不了，见“已知边界”）：
 
 - `audit_log_no_update`：任何 `UPDATE` 以 `RAISE(ABORT, 'audit_log is append-only')` 拒绝；
 - `audit_log_no_delete`：任何 `DELETE` 同样拒绝；
@@ -172,10 +173,26 @@ CREATE TABLE audit_log (
 - `seq` 与 `prev_hash` 在**写事务内**读取链尾（`ORDER BY seq DESC LIMIT 1`）后计算；没有记录时从 `seq = 1` 与全零 `prev_hash` 开始。链尾读取失败或链尾不可信（`seq < 1`、`hash` 不是 32 字节）返回错误（`ErrCorruptTail`），**绝不当作空链**去续写。
 - 并发安全完全依赖 `store.WithWriteTx`（进程内互斥 + 开始即取写锁），`audit` 不另设锁；并发 `Append` / `AppendTx`（含会回滚的事务）加并发读者的测试证明：无重复 `seq`、无 `SQLITE_BUSY`、链完整、读者的每个快照都是 `1..n` 的连续前缀。
 
+### 链校验与链尾锚点（M2.4b）
+
+`Log.Verify(ctx) (VerifyResult, error)` 在**读池的一个快照**里从头**流式**校验整条链（不整表载入内存；并发写入不会让它看到半条链，也不阻塞写者），用数据库里存储的原始字节逐行检查，**顺序固定**：
+
+1. **seq**：必须等于期望值（从 1 起严格 +1）→ 否则 `ReasonSeqGap`；
+2. **列类型**：`ts_ns` 必须是整数，`actor` / `action` / `payload` / `prev_hash` / `hash` 必须是 TEXT 或 BLOB（同样的字节无论怎样存储哈希输入都相同；`NULL` 或别的类型无法按哈希定义校验）→ 否则 `ReasonMalformedRow`；
+3. **prev_hash**：必须等于上一行的 `hash`（第一行为 32 个零字节）→ 否则 `ReasonPrevHashMismatch`；
+4. **hash**：必须等于用该行 `seq`、`ts_ns`、`actor`、`action`、`payload` 原始字节与 `prev_hash` 重算的结果 → 否则 `ReasonHashMismatch`。
+
+遇到第一个问题即停止。顺序固定使同一种篡改总是报告同一个原因：缺一行会同时让下一行的 `prev_hash` 对不上，所以 seq 检查在前；改 `prev_hash` 也会让该行 `hash` 不符，所以 `prev_hash` 在 `hash` 之前。`ts_ns` 不做单调性检查（系统时钟可以回拨）。
+
+- **返回值**：通过时返回 `VerifyResult{Records, HeadSeq, HeadHash}`（空链为 `0, 0, 32 个零字节`）。发现问题时返回 `*VerifyError{Seq, ExpectedSeq, Reason}`，`errors.Is(err, ErrChainInvalid)` 成立、用 `errors.As` 取细节，此时 `VerifyResult` 是**零值**，不得当作锚点。错误文案只含 seq 与原因，不回显任何列的值。
+- **`Seq` 的口径**：出错那一行**存储的** seq。`ReasonSeqGap` 时它是第一个“不在期望位置上”的行：删除中间的第 3 行报 `Seq=4, ExpectedSeq=3`，删除首行报 `Seq=2, ExpectedSeq=1`，把链尾 seq 5 改成 9 报 `Seq=9, ExpectedSeq=5`；其余原因 `ExpectedSeq == Seq`。
+- **读取失败不是“通过”**：查询、`Scan`、`rows.Err()` 失败或 `ctx` 被取消（含流式读取中途）都返回普通错误（不满足 `ErrChainInvalid`），绝不拿着部分计数报成功。
+- `Log.Head(ctx) (seq, hash, err)`：读取当前链尾，作为可由外部保存与比对的锚点；空链返回 `(0, 32 个零字节)`。它**不校验整条链**（开销与链长无关），与追加路径共用同一个链尾读取：链尾不可信（`seq < 1` 或 `hash` 不是 32 字节）返回 `ErrCorruptTail`，读取失败返回错误，绝不当作空链。需要“已校验”的锚点时使用 `Verify` 返回的链尾；无并发写入时两者一致。
+
 ### 已知边界
 
-- 只靠库内哈希链无法发现“末尾若干条被整体删除”，需要外部保存的链尾锚点比对；M2 只提供 `Head`（M2.4b），锚点导出属后续里程碑。
-- 触发器只是纵深防御，见上；哈希链在 M2.4b 的 `Verify` 落地之前没有校验入口，现阶段只有测试里的最小校验。
+- **库内哈希链无法发现“末尾若干条被整体删除”**：删除后剩下的前缀仍是一条合法的链，`Verify` 照常通过，只有把此前保存的链尾锚点（`Head` 的 `seq` 与 `hash`）与当前链尾比对才能发现。同理，哈希不含密钥，能改写数据库文件的人从某行起把其后的**整段后缀一致地重算**，库内同样发现不了，也要靠外部锚点比对（改写**单行**并重算该行自己的 `hash` 则会在下一行因 `prev_hash` 对不上被发现）。这两种情形都有测试固定（`TestVerifyKnownBoundaryTruncationAndSuffixRewrite`），M2 只提供 `Head`，锚点的导出与保存属后续里程碑。
+- 触发器只是纵深防御，见上；它们不防直接改写数据库文件，也不拦截 `DROP TRIGGER` / `DROP TABLE`。直接改写**单行**内容、删除头部或中间的行、破坏 `seq` 连续性都会被 `Verify` 发现，但对上一条所述的整段后缀重算无能为力。
 - 本包的写入口只有 `WithWriteTx`；`audit_log` 不应被本包之外的代码写入。
 
 ### 验证命令
@@ -185,4 +202,6 @@ go test ./kernel/internal/audit/ -count=1
 CGO_ENABLED=1 go test -race ./kernel/internal/audit/   # Linux / macOS
 ```
 
-测试覆盖：哈希固定向量与“每个字段都参与哈希”；`Append` 端到端复现向量并核对落库行；触发器拒绝 `UPDATE` / `DELETE` / `INSERT OR REPLACE`；脱敏（嵌套 map、数组内的 map、六个子串、大小写、值为 map 的敏感键、`keyring_backend` 不被误伤）；入参 map 不被修改；`int64(1<<62 + 1)` 精度保留；字段与大小边界；`MarshalJSON` 错误不泄露；`AppendTx` 提交、外层错误与 panic 回滚后不留记录且链接续；业务写入与审计的原子性；链尾损坏拒绝续写；并发 `Append` / `AppendTx` 加并发读。
+测试覆盖：哈希固定向量与“每个字段都参与哈希”；`Append` 端到端复现向量并核对落库行；触发器拒绝 `UPDATE` / `DELETE` / `INSERT OR REPLACE`；脱敏（嵌套 map、数组内的 map、六个子串、大小写、值为 map 的敏感键、`keyring_backend` 不被误伤）；入参 map 不被修改；`int64(1<<62 + 1)` 精度保留；字段与大小边界；`MarshalJSON` 错误不泄露；`AppendTx` 提交、外层错误与 panic 回滚后不留记录且链接续；业务写入与审计的原子性；链尾损坏拒绝续写；并发 `Append` / `AppendTx` 加并发读与并发 `Verify`（写入期间每次校验都通过、链尾不回退，结束后记录数与链尾和落库内容、`Head` 一致）。
+
+`Verify` / `Head`（M2.4b）：空链与正常链（`Verify` 链尾等于 `Head`，并与独立实现的校验循环交叉确认）；分别篡改 `payload`、`actor`、`action`、`ts_ns`、`hash`、`prev_hash`（含长度不对、首条非全零）与列类型被改写，以及删除中间 / 首行、链尾 `seq` 跳号、首行 `seq` 为负、多处篡改时只报最小 `seq`，均断言精确的 `Seq`、`ExpectedSeq` 与原因，且 `VerifyResult` 为零值；改写单行并重算该行 `hash` 在下一行被发现；错误文案不回显列的值；已知边界（末尾截断、整段后缀一致重算时 `Verify` 通过而 `Head` 与旧锚点不同）；链尾损坏时 `Head` 返回 `ErrCorruptTail`；调用前与流式读取中途取消 `ctx` 都返回普通错误。
