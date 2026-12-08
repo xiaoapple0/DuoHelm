@@ -1,6 +1,6 @@
 name: Probe P3 (manual)
 
-# 探针 P3（系统密钥库三平台对比）的三平台手动实测。只允许手动触发（workflow_dispatch）：
+# 探针 P3（系统密钥库三平台对比 + 口令加密文件兜底方案）的三平台手动实测。只允许手动触发（workflow_dispatch）：
 # 探针不是产品代码，绝不挂 push / pull_request，不进入默认 CI（约定见 probes/README.md）。
 # 结果打印在日志与 Job Summary 里，由人工回写 probes/p3-secret-store/README.md 的“实测结论”。
 #
@@ -61,6 +61,12 @@ jobs:
           go build -o "$RUNNER_TEMP/p3$EXE" .
           echo "P3_BIN=$RUNNER_TEMP/p3$EXE" >> "$GITHUB_ENV"
           go version -m "$RUNNER_TEMP/p3$EXE" | grep -E 'CGO_ENABLED|path|mod' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # 候选 4：口令加密文件（Argon2id + XChaCha20-Poly1305）。三平台同一步骤：功能检查（写 / 读 / 错口令被拒 / 密文篡改被拒 / kdf 上下限）与解锁耗时网格；
+      # 纯本地、只用临时目录，与系统密钥库准备无关，所以放在各平台准备步骤之前；耗时数据在 Job Summary 里。
+      - name: 口令加密文件（候选 4，三平台）
+        run: |
+          "$P3_BIN" -mode passfile -summary "$GITHUB_STEP_SUMMARY"
 
       # ---------------- Linux ----------------
       # 无 D-Bus 会话场景必须在安装 gnome-keyring 之前先测一次：安装它可能顺带装上 dbus-launch，
