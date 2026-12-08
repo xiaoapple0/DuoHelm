@@ -142,7 +142,7 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 | macOS | `macos-26-arm64` 20261130.0538.1 | arm64 / `NumCPU=5` | 1.26.0 |
 | Windows | `win25-vs2026` 20261129.326.1 | amd64 / `NumCPU=4` | 1.26.0 |
 
-下面“系统密钥库”各表的环境如下（含 M2.1a 当时的细节）：
+**依赖已升级、系统密钥库结论已复核**：M2.1b 新增 `golang.org/x/crypto` 使探针模块的 `golang.org/x/sys`（v0.48.0 → v0.50.0）与 `golang.org/x/term`（v0.3.0 → v0.48.0）随之升级，而自研封装与 99designs 用到它们。为确认 M2.1a 的结论不受影响，把运行 48013463222 与 48019503898 中三个系统密钥库候选的全部 289 行（候选 / 模式 / 检查项 / 判定）逐行比对：**判定列完全一致**（PASS 210、FAIL 10、INFO 54、SKIP 15，FAIL 均为 M2.1a 已记录的发现）；耗时等数值以 48013463222 为准。下面“系统密钥库”各表的环境如下（含 M2.1a 当时的细节）：
 
 | 平台 | 环境 | Go |
 |---|---|---|
@@ -150,7 +150,7 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 | Linux | CI：Ubuntu 26.04.1 LTS（`ubuntu-latest`，amd64），`gnome-keyring-daemon` 50.0，`dbus-run-session` 起的临时会话 | 1.26.0 |
 | macOS | CI：macOS 26.7.2（`macos-latest`，镜像 `macos-26-arm64` 20261130.0538，arm64），`security create-keychain` 建的临时钥匙串 | 1.26.0 |
 
-全部以 `CGO_ENABLED=0` 构建。CI 运行：[48013463222](https://github.com/xiaoapple0/DuoHelm/actions/runs/48013463222)（三平台全部成功；这是最终代码的一轮，下表与下文数据都取自它，Windows 另与本机运行一致）。此前三轮不作数据来源：48008753877、48009826331 暴露的是工作流与探针自身的问题（`p3.exe` 路径、Linux 无 UI 时建不出 login 钥匙环）；48010841481 曾得出“99designs/keyring 被锁时把已存在的条目报告为不存在”，后来查明那是探针的错：哨兵条目由自研封装的属性（service / account）写入，而 99designs 按自己的 profile 属性查找，本来就看不到它。改为让每个候选经自己的接口写哨兵后（本轮），该项为 PASS——这个结论已撤回。
+全部以 `CGO_ENABLED=0` 构建。CI 运行：[48013463222](https://github.com/xiaoapple0/DuoHelm/actions/runs/48013463222)（三平台全部成功；这是 M2.1a 最终代码的一轮，下表与下文系统密钥库的数据都取自它，Windows 另与本机运行一致）。此前三轮不作数据来源：48008753877、48009826331 暴露的是工作流与探针自身的问题（`p3.exe` 路径、Linux 无 UI 时建不出 login 钥匙环）；48010841481 曾得出“99designs/keyring 被锁时把已存在的条目报告为不存在”，后来查明那是探针的错：哨兵条目由自研封装的属性（service / account）写入，而 99designs 按自己的 profile 属性查找，本来就看不到它。改为让每个候选经自己的接口写哨兵后（本轮），该项为 PASS——这个结论已撤回。
 
 ### 对比总表
 
@@ -322,9 +322,9 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
   - 目标是单次解锁 ≤ 1 秒、内存 ≥ 64 MiB：该组合在三个 runner 上最大解锁耗时为 Linux 96–97 ms、Windows 94–104 ms、macOS 105–115 ms（网格与 `kdf-target` 两次独立计时；`kdf-target` 三平台 PASS），相对 1 秒预算约有 9 倍余量（runner 数据）；
   - 比 RFC 9106 的低内存档（64 MiB / 3 / 4）多一倍内存硬度，又比 256 MiB 更适合小内存机器（256 MiB / 3 / 4 在 runner 上最大 193–232 ms，也满足目标，若 Maintainer 更看重抗破解硬度可上调；256 MiB / 3 / 1 最慢 710 ms，已接近预算，不建议单线程配 256 MiB）；
   - 参数写在文件的 `kdf` 里并绑定进校验块 AAD，以后可以调整而不改格式；打开时按 M2.6 规格的上下限（`time` 1–10、`memory_kib` 65536–1048576、`threads` 1–16、盐 16–64 字节）在运行 Argon2 之前校验，实测越界参数被拒时 Argon2 调用数为 0。
-- **文件格式与 M2.6 规格一致且已实测**：JSON，`version` / `kdf` / `check`（首次创建即写入，空库也能发现错误口令）/ `entries`；条目 XChaCha20-Poly1305，AAD 为条目 id；校验块 AAD 按固定字段顺序拼出，绑定 `version` 与 `kdf` 全部参数；写入用“同目录临时文件 + `fsync` + 原子重命名”，POSIX 权限 0600。M2.6a 落地时还要处理的实测发现：`chacha20poly1305.Open` 对错误长度的 nonce 会 panic、`argon2.IDKey` 对 `threads=0` 会 panic，都必须在调用前先校验；Windows 上没有 0600，需另行决定 ACL 策略。
+- **文件格式与 M2.6 规格一致且已实测**：JSON，`version` / `kdf` / `check`（首次创建即写入，空库也能发现错误口令）/ `entries`；条目 XChaCha20-Poly1305，AAD 为条目 id；校验块 AAD 按固定字段顺序拼出，绑定 `version` 与 `kdf` 全部参数；探针的实现按“同目录临时文件 + `fsync` + 原子重命名”写入、POSIX 权限 0600（**崩溃一致性与原子性本身未实测**，只测了权限与读写往返）。M2.6a 落地时还要处理的实测发现：`chacha20poly1305.Open` 对错误长度的 nonce 会 panic、`argon2.IDKey` 对 `threads=0` 会 panic，都必须在调用前先校验；Windows 上没有 0600，需另行决定 ACL 策略。
 - **值长度上限（两个后端统一）**：系统密钥库里 Windows 2560 字节、macOS（`security -i`）3003 字节、Linux 无实际限制；口令文件无限制。内核对所有后端取 **2560 字节** 作统一上限，使同一份密钥在两个后端间可互换（API Key 通常只有几十到几百字节）。
-- **条目名**：限定为 `[a-z0-9._-]` 一类的安全字符集（与 `manifest.ValidateIdentifier` 的格式兼容即可），不依赖中文名 / 特殊字符 / 大小写区分（Windows 凭据名不区分大小写，macOS 经 `security` 的 `\` 与 `'` 有问题）。
+- **条目名（待 Maintainer 决定）**：系统密钥库里应只用 `[a-z0-9._-]` 一类的安全字符，不依赖中文名 / 特殊字符 / 大小写区分（Windows 凭据名不区分大小写，macOS 经 `security` 的 `\` 与 `'` 有问题）。**但这与 M2.6 规定的校验冲突**：`manifest.ValidateIdentifier`（`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`）接受大写，于是只差大小写的两个 id（如 `OpenAI` 与 `openai`）按规格都合法，在 Windows 系统密钥库里会互相覆盖，在口令文件里却是两个条目，两个后端的行为不一致。M2.6a / M2.6b 需要 Maintainer 在“落盘前统一小写化”“拒绝只差大小写的 id”“接受差异并写进文档”中选一个。
 - **每个系统密钥库调用必须带超时并能放弃**；“库不可用 / 被锁 / 条目不存在”必须是三个不同的错误。
 
 ### 没有覆盖的内容（诚实披露）
