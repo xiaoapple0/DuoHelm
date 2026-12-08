@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import signal
 import socket
 import stat
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -29,6 +31,16 @@ from duohelm_sdk.server import (
     bind_server,
     run_plugin,
 )
+
+
+@pytest.fixture
+def short_dir() -> Iterator[Path]:
+    """路径很短的私有目录：macOS 的 sun_path 上限只有 104 字节，pytest 的 tmp_path 在 CI 上会超长。"""
+    directory = Path(tempfile.mkdtemp(prefix="dh", dir="/tmp"))
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 @pytest.fixture
@@ -76,8 +88,8 @@ def test_bind_failure_is_a_startup_error(failure: int | Exception, work: Path) -
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows 上 grpcio 不支持 UDS 监听")
-def test_uds_socket_is_private_and_umask_is_restored(tmp_path: Path) -> None:
-    sock = tmp_path / "s"  # 路径短：sun_path 有长度上限
+def test_uds_socket_is_private_and_umask_is_restored(short_dir: Path) -> None:
+    sock = short_dir / "s"  # 路径短：sun_path 有长度上限
     server = grpc.server(futures_pool())
     before = os.umask(0o022)
     try:
@@ -305,8 +317,8 @@ def test_termination_signal_set_matches_the_platform() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="仅 POSIX 的 UDS 路径")
-def test_uds_socket_file_is_removed_on_stop(tmp_path: Path) -> None:
-    sock = tmp_path / "s"
+def test_uds_socket_file_is_removed_on_stop(short_dir: Path) -> None:
+    sock = short_dir / "s"
     rt = PluginRuntime(INFO, [register_echo], uds_env(sock), default_grace_seconds=1.0)
     rt.start()
     assert sock.exists()

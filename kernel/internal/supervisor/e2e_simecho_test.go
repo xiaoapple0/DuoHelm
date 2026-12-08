@@ -423,8 +423,12 @@ func TestSimEchoCrashRestartsWithBackoffAndANewToken(t *testing.T) {
 	if st.ConsecutiveFailures != 1 {
 		t.Errorf("崩溃应计 1 次连续失败，实际 %+v", st)
 	}
-	if !strings.Contains(e.logsText(), "第 1 次失败") || !strings.Contains(e.logsText(), "运行期间插件进程退出") {
-		t.Errorf("日志里应有“运行期间插件进程退出”与“第 1 次失败…后重试”的记录：\n%s", e.logsText())
+	// 崩溃有两条检测路径：直接子进程退出（“运行期间插件进程退出”），或 Health 连续失败。POSIX 上 proctree 在
+	// 报告进程退出之前要先等 watchdog 解除武装（-race 下最长 2 秒），Health 可能先走到阈值；两条路径都走同一个
+	// 退避重启，这里不把“哪条先到”当作被测行为，只要求记录了第 1 次失败及其原因。
+	if logs := e.logsText(); !strings.Contains(logs, "第 1 次失败") ||
+		(!strings.Contains(logs, "运行期间插件进程退出") && !strings.Contains(logs, "Health 连续 3 次失败")) {
+		t.Errorf("日志里应有“第 1 次失败…后重试”及其原因（进程退出或 Health 连续失败）：\n%s", logs)
 	}
 
 	// 旧进程已不存在；新实例正常服务（用新 Token 的连接）。
@@ -506,11 +510,12 @@ func TestSimEchoShutdownResponseIsDeliveredBeforeTheProcessExits(t *testing.T) {
 	if !waitPIDDead(pluginPID, 15*time.Second) {
 		t.Fatalf("收到 Shutdown 响应后插件进程 %d 应自行退出", pluginPID)
 	}
-	// 进程是自己退出的（退出码 0），不是被内核强杀：Supervisor 观察到“运行期间插件进程退出（退出码 0）”。
-	e.waitWithin(15*time.Second, "观察到插件自行退出", func(st Status) bool {
-		return strings.Contains(e.logsText(), "运行期间插件进程退出（退出码 0）") || st.Launches >= 2
-	})
-	if !strings.Contains(e.logsText(), "运行期间插件进程退出（退出码 0）") {
-		t.Errorf("插件应以退出码 0 自行退出：\n%s", e.logsText())
+	// 进程是自己退出的，不是被内核强杀：等 Supervisor 重新拉起（说明它已处理完这次退出）。
+	// 若它经“进程退出”路径观察到，退出信息必须是“退出码 0”，而不是“exit status N”或“signal: killed”；
+	// 与崩溃用例同理，POSIX 上 Health 失败可能先于进程退出被观察到，所以不强求走哪条路径。
+	e.waitWithin(30*time.Second, "插件被重新拉起", func(st Status) bool { return st.Launches >= 2 })
+	logs := e.logsText()
+	if i := strings.Index(logs, "运行期间插件进程退出（"); i >= 0 && !strings.HasPrefix(logs[i:], "运行期间插件进程退出（退出码 0）") {
+		t.Errorf("插件应以退出码 0 自行退出，实际：\n%s", logs[i:min(len(logs), i+200)])
 	}
 }
