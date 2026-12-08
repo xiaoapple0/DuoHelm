@@ -14,7 +14,8 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：只有 monorep
   - `internal/netguard`：受控拨号入口，项目自己的网络客户端经它拨号时只能连接本机回环，非回环目标在拨号前即被拒绝（不是整个进程的断网）。
   - `kernel/archtest`：用测试锁定包依赖方向（`kernel/cli`、`kernel/tui`、`gateway` 不得依赖 `kernel/internal`，根 `internal` 不得依赖 `kernel`、`gateway`，生产代码不得依赖 `probes/`）以及 `probes/` 约定。
   - `probes/`：技术可行性探针目录，每个探针是独立 Go 模块，约定见 [probes/README.md](probes/README.md)；目前有探针 P1（[probes/p1-local-ipc](probes/p1-local-ipc/README.md)，本地通信）与探针 P2（[probes/p2-process-tree](probes/p2-process-tree/README.md)，进程树清理）。
-  - `sdk/python/`：Python 工具链（`uv` / `ruff` / `pyright` / `pytest`，三平台 CI）与 `duohelm_sdk` 最小冒烟骨架，经本地路径依赖把 `gen/python`（包名 `duohelm-proto`）装进自己的 `.venv`；完整 SDK 属 M1.8。
+  - `sdk/python/`：Python 工具链（`uv` / `ruff` / `pyright` / `pytest`，三平台 CI）与 `duohelm_sdk` 插件运行时（M1.8：读取 `DUOHELM_*` 环境变量、仅回环绑定、Bearer Token 拦截器、内置 `PluginLifecycle`、信号与异步 Shutdown、就绪文件原子发布），经本地路径依赖把 `gen/python`（包名 `duohelm-proto`）装进自己的 `.venv`。
+  - `plugins/sim-echo/`：第一个插件，模拟回声（`duohelm.echo.v1.EchoService` 与 `PluginLifecycle`），带延迟响应、主动崩溃、拉起长阻塞孙进程三种测试模式，是 supervisor 端到端测试的真实被测对象；自带 `duohelm.toml`、`pyproject.toml` 与 `uv.lock`。
 - **Agent 协作基础设施**（只需 Node.js 与 Git）：
   - Agent 入口与规范：`CLAUDE.md` → `AGENTS.md`、`LESSONS.md`。
   - 仓库守卫与提交信息守卫：`scripts/check-*.mjs`，PR CI 会运行。
@@ -87,18 +88,20 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 | `buf:breaking` | 对比 `BUF_BREAKING_BASE`（默认 `origin/main`）上的契约，检查是否引入破坏性变更 |
 | `generate` | 由 `proto/` 重新生成 `gen/go/` 与 `gen/python/`（统一入口 `scripts/generate-proto.mjs`：先 `buf generate`，再经 `uv run` 调 `grpc_tools.protoc`） |
 | `generate:check` | 校验入库的 `gen/`（Go 与 Python）与干净目录重新生成的结果一致 |
-| `py:lint` | `ruff check` 与 `ruff format --check`（`sdk/python`） |
-| `py:typecheck` | `pyright`（`sdk/python`） |
-| `py:test` | `pytest`（`sdk/python`；没有收集到用例即失败） |
+| `py:sync-plugins` | 按 `uv.lock` 准备 `plugins/sim-echo/.venv`；`task test` 里的 sim-echo 端到端测试直接启动它，必须先执行（`.venv` 缺失时该测试失败而不是跳过；测试本身离线） |
+| `py:lint` | `ruff check` 与 `ruff format --check`（`sdk/python` 与 `plugins/sim-echo`） |
+| `py:typecheck` | `pyright`（`sdk/python` 与 `plugins/sim-echo`） |
+| `py:test` | `pytest`（`sdk/python` 与 `plugins/sim-echo/tests`；没有收集到用例即失败） |
 
 ### 持续集成
 
 - `.github/workflows/ci.yml`：仓库治理守卫（Node），在 Linux 与 Windows 上运行，另有 PR 提交信息守卫。
 - `.github/workflows/go.yml`：
   - Linux、Windows、macOS 三平台运行 `go build`、`go vet`、`gofmt -l`、`go test`，以及 `CGO_ENABLED=0` 的内核与网关构建；
+  - 三平台在 `go test` 之前先装固定版本 uv 并执行 `uv sync --frozen --directory plugins/sim-echo`（supervisor 的 sim-echo 端到端测试直接启动该 `.venv`，测试本身不联网）；
   - Linux 与 macOS 另跑 `go test -race ./...`（Windows 的 `-race` 要等 runner 的 C 工具链验证后再启用）；
   - Linux 上运行 `golangci-lint`、`buf lint`、生成物一致性检查（`gen/go` 与 `gen/python`，该 job 先安装固定版本 uv 并按 `uv.lock` 准备 `sdk/python` 依赖），PR 上还有 `buf breaking`。
-- `.github/workflows/python.yml`：Linux、Windows、macOS 三平台运行 `task py:lint`、`py:typecheck`、`py:test`，并用 `uv lock --check` 核对 `uv.lock` 没有落后于 `pyproject.toml`。
+- `.github/workflows/python.yml`：Linux、Windows、macOS 三平台运行 `task py:lint`、`py:typecheck`、`py:test`，并用 `uv lock --check` 核对 `sdk/python` 与 `plugins/sim-echo` 的 `uv.lock` 没有落后于各自的 `pyproject.toml`。
 - 守卫的 Node 入口、Go / `buf` 的 `task` 入口与 Python 的 `task py:*` 入口彼此独立，互不替代。
 
 ### 已约定、尚未落地
@@ -106,7 +109,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 下面几项是已确定的约定，但仓库里还没有对应的代码或 CI，**现在不要求遵守，也没有机械守卫**；首批相关代码引入时再落地并移出本节：
 
 - **日志**：内核与网关用标准库 `log/slog`（目前没有任何日志代码）。
-- **每个插件一个独立虚拟环境**：插件用 `uv` 管理自己的 `.venv`（`pyproject.toml` + `uv.lock`，同样经本地路径依赖装入 `gen/python`），随首个插件（M1.8 的 `sim-echo`）落地；`sdk/python/` 目前只是 SDK 自身的冒烟骨架，插件的 Python 检查接入 CI 也在那时扩展。
+- **每个插件一个独立虚拟环境**：插件用 `uv` 管理自己的 `.venv`（`pyproject.toml` + `uv.lock`，同样经本地路径依赖装入 `gen/python`），首个插件是 `plugins/sim-echo/`（M1.8）：它的 `.venv` 与 `sdk/python` 的 `.venv` 相互独立，但 ruff / pyright / pytest 复用 `sdk/python` 固定的工具链，经 `task py:*` 一并检查；`python.yml` 另对它运行 `uv lock --check`，`go.yml` 的 `test` 作业先 `uv sync --frozen --directory plugins/sim-echo` 再跑 `go test`。
 
 ## 无人值守边界
 

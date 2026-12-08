@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "duohelm-sim-echo"
+version = "0.1.0"
+description = "DuoHelm 模拟回声插件（M1.8 端到端夹具）"
+requires-python = ">=3.11"
+# 运行期依赖只有 SDK 与生成契约（grpcio / protobuf 的精确版本由 sdk/python/pyproject.toml 固定并经 SDK 传递进来）。
+# duohelm-proto 必须直接声明：uv 只对直接依赖应用 [tool.uv.sources]，不会沿用 SDK 里的路径来源。
+# 本目录不声明 dev 依赖：lint、类型检查与单元测试统一在 sdk/python 的工具链下运行（见 sdk/python/pyproject.toml），
+# 避免把 ruff / pyright / pytest 的版本在两处各固定一遍。
+dependencies = ["duohelm-sdk", "duohelm-proto"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["duohelm_sim_echo"]
+
+# 两个本地包都以 editable 路径依赖装进本目录 .venv：内核 E2E 直接启动这个 .venv，不联网下载。
+[tool.uv.sources]
+duohelm-sdk = { path = "../../sdk/python", editable = true }
+duohelm-proto = { path = "../../gen/python", editable = true }
+
+# lint 规则与 SDK 共用同一份（工具与版本固定在 sdk/python/pyproject.toml）。
+[tool.ruff]
+extend = "../../sdk/python/pyproject.toml"

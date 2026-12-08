@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
 	"github.com/xiaoapple0/duohelm/kernel/internal/proctree"
@@ -93,6 +95,10 @@ type Options struct {
 
 	// startProc 仅供包内测试注入（例如让 Terminate 失败）；nil 取 [proctree.Start]。
 	startProc func(ctx context.Context, cmd *exec.Cmd) (procHandle, error)
+	// onActive 仅供包内测试注入：每次握手校验通过、状态即将转为 active 时调用一次，交出本次拉起的会话与已鉴权的连接，
+	// 让端到端测试能直接对插件发业务 RPC（Echo 等）并校验“无 Token / 错 Token 被拒”。回调必须立即返回
+	// （它在运行协程里同步执行，不持有任何锁）；conn 与 sess 只在本次拉起存活期间有效，进程重启后会收到新的一份。
+	onActive func(sess *pluginipc.Session, conn *grpc.ClientConn)
 }
 
 // startProctree 是 startProc 的默认实现。出错时返回真正的 nil 接口，避免“带类型的 nil”。

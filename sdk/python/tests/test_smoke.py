@@ -6,11 +6,11 @@ import sys
 from importlib import metadata
 from pathlib import Path
 
-from conftest import is_cleared_env_name
 from duohelm.echo.v1 import echo_pb2, echo_pb2_grpc
 from duohelm.plugin.v1 import lifecycle_pb2, lifecycle_pb2_grpc
 
 import duohelm_sdk
+from duohelm_sdk.testing import is_cleared_env_name
 
 
 def test_generated_contracts_come_from_the_installed_duohelm_proto() -> None:
@@ -82,7 +82,7 @@ def test_echo_messages_round_trip() -> None:
 
 
 def test_sandbox_redirects_home_and_clears_project_env(sandbox: Path) -> None:
-    # conftest.py 的 autouse 沙箱：HOME 等指向测试私有目录，DUOHELM_* / GIT_* / 代理变量被清理。
+    # autouse 沙箱（duohelm_sdk.testing）：HOME 等指向测试私有目录，DUOHELM_* / GIT_* / 代理变量被清理。
     assert Path(os.environ["HOME"]) == sandbox
     assert Path(os.environ["USERPROFILE"]) == sandbox
     assert Path.home() == sandbox
