@@ -82,7 +82,7 @@
 - 迁移器只加载扩展名为 `.sql`（不区分大小写）的条目，`README.md` 等其他文件被忽略；**凡扩展名是 `.sql` 的条目**，文件名不合规、版本重复、版本为 `0000`、是目录或内容为空，`Open` 一律报错（`ErrInvalidMigration`），不会因拼错大小写之类被静默忽略。版本严格唯一、按数字升序应用，不要求连续。
 - 版本表 `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)` 由迁移器自己创建。
 - **每个迁移一个写事务**：任何一条语句失败，整个迁移回滚、不记入版本表，`Open` 返回错误（带迁移名），后续迁移不再执行。因此迁移文件里不要写 `BEGIN` / `COMMIT` / `ROLLBACK`；`PRAGMA foreign_keys` 在事务内是空操作，`VACUUM` 不能在事务内执行。
-- 编号预先分配（避免并行 PR 冲突）：`store` 不建业务表；`audit` 用 `0010_audit.sql`，`config` 用 `0020_config.sql`，`scheduler` 用 `0030_scheduler.sql`。**迁移只增不改**：已合入 `main` 的迁移文件禁止修改或改名，需要调整时新增更大编号的迁移。
+- 编号预先分配（避免并行 PR 冲突）：`store` 不建业务表；`audit` 用 `0010_audit.sql`，`config` 用 `0020_config.sql`，`scheduler` 用 `0030_scheduler.sql`（三者均已落地；`sched_task` / `sched_run` 的契约见 [scheduler.md](scheduler.md)）。**迁移只增不改**：已合入 `main` 的迁移文件禁止修改或改名，需要调整时新增更大编号的迁移。
 - 编号预先分配意味着合入顺序不一定递增：低于数据库已应用最高版本、但尚未应用的迁移**同样会被应用**（按版本升序）。
 
 ## 状态转换
