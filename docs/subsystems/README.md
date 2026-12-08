@@ -5,7 +5,7 @@
 | 子系统 | 设计参考 |
 | --- | --- |
 | Agent 自动化开发治理、演进闭环与仓库级机械守卫 | [Agent 自动化开发与守卫体系](agent-workflow.md) |
-| 本地存储（数据目录、SQLite WAL 与 PRAGMA、唯一写事务入口 `WithWriteTx`、自研迁移器与编号分配、数据目录单实例锁；审计与配置存储随后续里程碑扩写） | [本地存储](storage.md) |
+| 本地存储（数据目录、SQLite WAL 与 PRAGMA、唯一写事务入口 `WithWriteTx`、自研迁移器与编号分配、数据目录单实例锁、审计日志的表结构 / 哈希链定义 / payload 脱敏 / `Append`·`AppendTx`；审计校验与配置存储随后续里程碑扩写） | [本地存储](storage.md) |
 | 进程内事件总线（Topic 语法与 `.` 边界前缀匹配、`Publish` 永不阻塞与满缓冲丢弃计数、全序保序、可注入时钟填写 `TsNs`、关闭语义） | [进程内事件总线](eventbus.md) |
 | 插件进程托管引擎（清单、本机 IPC 与鉴权、六状态机、握手校验、Health 探活、退避重启、进程树清理、优雅停用、日志转发与 daemon 信号停机） | [插件进程托管引擎](plugin-supervisor.md) |
 

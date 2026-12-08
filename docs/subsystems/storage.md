@@ -1,6 +1,6 @@
 # 本地存储（Storage）
 
-本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b）；审计日志（M2.4）与配置存储（M2.5）落地时在本文扩写各自的章节，在此之前它们不属于已交付内容。
+本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b；审计日志的写入侧 M2.4a 见文末“审计日志”一节）；审计日志的校验与链尾锚点（M2.4b）与配置存储（M2.5）落地时在本文扩写各自的章节，在此之前它们不属于已交付内容。
 
 ## 职责与边界
 
@@ -11,7 +11,7 @@
   - 迁移器：嵌入的 `migrations/NNNN_<名称>.sql`、`schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
   - 数据目录单实例锁：同一目录同一时刻只允许一个 `Store`（见下文“单实例锁”）；
 - **不负责**：
-  - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度各自在自己的包里带迁移文件，编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
+  - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度各自在自己的包里带迁移文件（审计的 `audit_log` 见“审计日志”一节），编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
   - 备份、降级迁移、跨进程并发写入（有意不支持：一个数据目录一个内核进程）。
 
 ## 单一真相源（Source of Truth）
@@ -25,6 +25,8 @@
 | 单实例锁（`ErrLocked`、锁文件校验） | [`kernel/internal/store/lock.go`](../../kernel/internal/store/lock.go)、[`lock_unix.go`](../../kernel/internal/store/lock_unix.go)、[`lock_windows.go`](../../kernel/internal/store/lock_windows.go) |
 | 迁移器与错误哨兵 | [`kernel/internal/store/migrate.go`](../../kernel/internal/store/migrate.go) |
 | 迁移文件命名与编号分配 | [`kernel/internal/store/migrations/README.md`](../../kernel/internal/store/migrations/README.md) |
+| 审计表结构与触发器 | [`kernel/internal/store/migrations/0010_audit.sql`](../../kernel/internal/store/migrations/0010_audit.sql) |
+| 审计日志的字段校验、脱敏、哈希定义与追加写入 | [`kernel/internal/audit/audit.go`](../../kernel/internal/audit/audit.go)（包注释与 `Append` / `AppendTx`）、[`payload.go`](../../kernel/internal/audit/payload.go)、[`hash.go`](../../kernel/internal/audit/hash.go) |
 
 ## 数据目录
 
@@ -66,7 +68,7 @@
   1. 同一 `Store` 的写事务在进程内串行（信号量，等待期间尊重 `ctx` 取消）；
   2. 事务**在开始时就取得 SQLite 写锁**（显式 `BEGIN IMMEDIATE`）；
   3. `fn` 返回 `nil` 才提交；`fn` 返回错误或 panic 都回滚（panic 回滚后继续向上抛）；`fn` 返回后若 `ctx` 已结束，宁可回滚也不提交；
-  4. `WriteTx` 只能由 `WithWriteTx` 构造，只提供 `ExecContext` / `QueryContext` / `QueryRowContext`，不暴露 `Commit` / `Rollback`；`fn` 返回后再使用它得到 `sql.ErrConnDone`。下游需要“在调用方事务里写”的接口（如 M2.4a 的 `audit.AppendTx`）一律以 `*store.WriteTx` 为参数，而不是裸 `*sql.Tx`。
+  4. `WriteTx` 只能由 `WithWriteTx` 构造，只提供 `ExecContext` / `QueryContext` / `QueryRowContext`，不暴露 `Commit` / `Rollback`；`fn` 返回后再使用它得到 `sql.ErrConnDone`。下游需要“在调用方事务里写”的接口（如 `audit.AppendTx`）一律以 `*store.WriteTx` 为参数，而不是裸 `*sql.Tx`。
 - **不可重入**：在 `fn` 里再调用 `WithWriteTx` 或 `Close` 会等待自己（`WithWriteTx` 在 `ctx` 取消时返回，`Close` 会一直等待）。需要在同一事务里完成的多步写入，应通过 `*WriteTx` 传递，而不是各自开事务。
 - 实现上写事务不用 `database/sql` 的 `Tx`，而是固定一个 `*sql.Conn` 手动 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`：`COMMIT` 或 `ROLLBACK` 失败时连接会被整个丢弃，不会让还开着事务的连接回到池里。`COMMIT` 不受 `ctx` 取消打断（否则无法判断它是否已生效）。
 - 读者与写者在 WAL 下互不阻塞；读池的读取看到的是已提交的快照。
@@ -115,3 +117,72 @@ task test
 ```
 
 测试覆盖：单实例锁（同进程二次 `Open` 被拒且不影响已打开的 `Store`；测试二进制自身作辅助子进程持锁时本进程被拒，子进程正常退出与被强杀后都可重新 `Open`；`Close` 与 `Open` 中途失败后锁已释放且锁文件保留；锁文件是目录 / 符号链接（含悬空链接）被拒）；数据目录创建 / 拒绝（相对路径、含 `?`、普通文件、符号链接；POSIX 上的权限过宽、过窄、属主不符、状态未知）；多连接下 PRAGMA 逐个读回（读池与写池各同时持有 4 个连接）；`DB()` 只读；`WithWriteTx` 提交、出错回滚、panic 回滚并继续向上抛、`fn` 返回后不可再用、开始即取写锁（另一连接此时 `BEGIN IMMEDIATE` 必须得到 `SQLITE_BUSY`）、进程内互斥（写池多连接且 `busy_timeout=0` 时第二个写事务只会因 `ctx` 超时返回）、并发写加并发读无 `SQLITE_BUSY` 且无重复值；迁移器用 `fstest.MapFS` 注入迁移集（按序应用与记录、多语句迁移、忽略非 `.sql` 文件、非法迁移集一律报错、中途失败回滚并停止、高版本 / 未知版本 / 改名拒开、迟到的较低版本被应用、迁移内外键生效）。
+
+## 审计日志（M2.4a：表结构、哈希、脱敏与追加写入）
+
+`kernel/internal/audit` 在 `store` 之上实现只追加的审计哈希链：`audit_log` 表里每条记录带上一条的哈希。本节描述 M2.4a 已落地的写入侧；`Verify` / `Head`（链校验与链尾锚点）与篡改检测属 M2.4b，落地后在本节扩写，在此之前它们不是已交付内容。`audit` 不依赖 `config`、`secrets`、`scheduler`、`eventbus` 与插件运行时层。
+
+### 表结构（迁移 `0010_audit.sql`）
+
+```sql
+CREATE TABLE audit_log (
+  seq        INTEGER PRIMARY KEY,   -- 从 1 开始，严格 +1 递增
+  ts_ns      INTEGER NOT NULL,      -- UTC 纳秒时间戳
+  actor      TEXT    NOT NULL,
+  action     TEXT    NOT NULL,
+  payload    BLOB    NOT NULL,      -- 规范化、脱敏后的 JSON 字节，原样参与哈希
+  prev_hash  BLOB    NOT NULL,      -- 32 字节
+  hash       BLOB    NOT NULL       -- 32 字节
+);
+```
+
+三个触发器（纵深防御，**不能**防止直接改写数据库文件，也不拦截 `DROP TRIGGER` / `DROP TABLE`，这些由哈希链发现）：
+
+- `audit_log_no_update`：任何 `UPDATE` 以 `RAISE(ABORT, 'audit_log is append-only')` 拒绝；
+- `audit_log_no_delete`：任何 `DELETE` 同样拒绝；
+- `audit_log_no_overwrite`：对已存在 `seq` 的 `INSERT` 同样拒绝。它堵住 `INSERT OR REPLACE` / `REPLACE INTO`：SQLite 默认（`recursive_triggers` 关闭）不为这种隐式删除旧行触发 `DELETE` 触发器，只靠前两个触发器会被绕过（有回归测试）。
+
+### 字段约定
+
+- `actor`：非空、不超过 256 字节、合法 UTF-8 且不含控制字符（含 NUL、换行与 C1 控制字符）。M2 只会写入 `kernel` 与 `plugin:<插件 id>`，`user` 等留给 M3。
+- `action`：点分小写标识（每段以小写 ASCII 字母开头，其后只含小写字母、数字与下划线；不允许空段），不超过 256 字节，如 `kernel.start`、`config.change`、`plugin.state`、`scheduler.task.upsert`。
+- 时间戳：`ts_ns` 是可注入 `Clock` 的 Unix 纳秒（UTC），在写事务内取得写锁之后读取；时钟值超出 int64 纳秒可表示范围时拒绝写入。`audit` 的非测试代码不得直接使用系统时间（`guard_test.go` 机械检查）。
+- 不合规字段返回 `ErrInvalidEntry`，没有记录落库，也不消耗 `seq`。
+
+### payload 处理（固定三步）
+
+调用方传入 `map[string]any`（`nil` 与空 map 都规范化为 `{}`）：
+
+1. **规范化**：先 `json.Marshal`，再用开启 `UseNumber()` 的 `json.Decoder` 解码成只含 `map[string]any`、`[]any`、`string`、`json.Number`、`bool`、`nil` 的新值。不能用默认解码：`float64` 会让超过 2^53 的 int64（如纳秒时间戳 `1<<62 + 1`）丢精度。无法序列化的值（channel、函数等）返回 `ErrInvalidEntry`；错误信息不含任何 payload 值（自定义 `MarshalJSON` 的错误文本也不回显，只报类型）。
+2. **脱敏**：在这份**副本**上递归处理（含数组里的 map，数组嵌套数组同样）：键名**不区分大小写**包含 `secret`、`token`、`password`、`passphrase`、`credential`、`private_key` 之一的键，其值（不论是字符串、数字、map 还是数组）整体替换为字符串 `"[REDACTED]"`。调用方传入的 map 不会被修改。只按键名脱敏，不检查值内容。
+3. **序列化**：再次 `json.Marshal`（`encoding/json` 对 map 的键按字节序排序，输出确定），结果超过 64 KiB（65536 字节，恰好 65536 接受）返回 `ErrPayloadTooLarge`（同时满足 `errors.Is(err, ErrInvalidEntry)`）。上限按**规范化脱敏之后**的字节计。
+
+> 调用方注意：脱敏按键名子串匹配，**非敏感字段不要起含上述子串的键名**。例如密钥库后端名用 `keyring_backend`，不要用 `secrets_backend`，否则它会被替换成 `"[REDACTED]"`。
+
+### 哈希定义（`duohelm.audit.v1`，逐字节）
+
+- 第一条记录的 `prev_hash` 为 32 个零字节；之后每条的 `prev_hash` 等于上一条的 `hash`。
+- `hash = SHA-256( "duohelm.audit.v1" ‖ 0x00 ‖ u64be(seq) ‖ i64be(ts_ns) ‖ u32be(len(actor)) ‖ actor ‖ u32be(len(action)) ‖ action ‖ u32be(len(payload)) ‖ payload ‖ prev_hash )`，其中 `‖` 是字节拼接，`u64be` / `i64be` / `u32be` 是大端定长整数（`i64be` 为补码），字符串按 UTF-8 字节。
+- 校验时使用数据库里存储的 `payload` 原始字节，**不重新序列化**。
+- 固定向量测试（`TestComputeHashVectors`、`TestAppendReproducesHashVectors`）锁定该定义；向量由与实现无关的独立实现（Node.js `crypto`）算出，覆盖首条全零 `prev_hash`、非 ASCII `actor`、大于 2^53 的数字与负时间戳。格式要变就换新的版本前缀，不得改动 `v1` 的字节定义。
+
+### 写入与并发
+
+- `Log.Append(ctx, Entry)` 经 `store.WithWriteTx` 开自己的写事务；`Log.AppendTx(ctx, tx *store.WriteTx, Entry)` 在调用方的写事务里写入，供 M2.5、M2.7b 的“业务写入与审计同事务提交”使用。参数类型是 `*store.WriteTx`，所以只能在 `WithWriteTx` 里调用；外层事务回滚（返回错误或 panic）时审计记录一并回滚，不留记录，也不破坏链（`seq` 不会被消耗）。`AppendTx` 返回的 `Record` 只有在外层事务提交后才算已落库。
+- `seq` 与 `prev_hash` 在**写事务内**读取链尾（`ORDER BY seq DESC LIMIT 1`）后计算；没有记录时从 `seq = 1` 与全零 `prev_hash` 开始。链尾读取失败或链尾不可信（`seq < 1`、`hash` 不是 32 字节）返回错误（`ErrCorruptTail`），**绝不当作空链**去续写。
+- 并发安全完全依赖 `store.WithWriteTx`（进程内互斥 + 开始即取写锁），`audit` 不另设锁；并发 `Append` / `AppendTx`（含会回滚的事务）加并发读者的测试证明：无重复 `seq`、无 `SQLITE_BUSY`、链完整、读者的每个快照都是 `1..n` 的连续前缀。
+
+### 已知边界
+
+- 只靠库内哈希链无法发现“末尾若干条被整体删除”，需要外部保存的链尾锚点比对；M2 只提供 `Head`（M2.4b），锚点导出属后续里程碑。
+- 触发器只是纵深防御，见上；哈希链在 M2.4b 的 `Verify` 落地之前没有校验入口，现阶段只有测试里的最小校验。
+- 本包的写入口只有 `WithWriteTx`；`audit_log` 不应被本包之外的代码写入。
+
+### 验证命令
+
+```sh
+go test ./kernel/internal/audit/ -count=1
+CGO_ENABLED=1 go test -race ./kernel/internal/audit/   # Linux / macOS
+```
+
+测试覆盖：哈希固定向量与“每个字段都参与哈希”；`Append` 端到端复现向量并核对落库行；触发器拒绝 `UPDATE` / `DELETE` / `INSERT OR REPLACE`；脱敏（嵌套 map、数组内的 map、六个子串、大小写、值为 map 的敏感键、`keyring_backend` 不被误伤）；入参 map 不被修改；`int64(1<<62 + 1)` 精度保留；字段与大小边界；`MarshalJSON` 错误不泄露；`AppendTx` 提交、外层错误与 panic 回滚后不留记录且链接续；业务写入与审计的原子性；链尾损坏拒绝续写；并发 `Append` / `AppendTx` 加并发读。
