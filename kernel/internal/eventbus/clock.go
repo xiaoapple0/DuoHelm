@@ -13,5 +13,5 @@ type systemClock struct{}
 func (systemClock) Now() time.Time { return time.Now() }
 
 // SystemClock 是使用系统时间的 [Clock]，[Options.Clock] 为空时的默认值。
-// 本包里只有这一处允许直接读取系统时间（由 guard_test.go 机械检查）。
+// 本包里只有 clock.go 这个文件允许直接读取系统时间（guard_test.go 整文件豁免，其余文件机械检查）。
 var SystemClock Clock = systemClock{}
