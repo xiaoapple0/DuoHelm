@@ -108,7 +108,7 @@ func newSimEcho(t *testing.T) *simEcho {
 			return cmd, nil
 		},
 		Logger:                 slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		HandshakeTimeout:       90 * time.Second, // 慢 CI 上冷启动解释器并导入 grpc 可能要数秒
+		HandshakeTimeout:       30 * time.Second, // 慢 CI 上冷启动解释器并导入 grpc 可能要数秒；30s 是清单允许的握手时限上限，再大会被截断
 		HealthInterval:         200 * time.Millisecond,
 		HealthTimeout:          10 * time.Second,
 		ShutdownTimeout:        10 * time.Second,

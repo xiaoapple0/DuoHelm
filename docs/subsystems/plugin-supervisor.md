@@ -1,0 +1,181 @@
+# 插件进程托管引擎（Plugin Supervisor）
+
+本参考文档描述内核如何把一个插件目录托管成“六状态机 + 受监督的进程”：清单与兼容判定、拉起前静态判定、本机 IPC 与鉴权、握手校验、Health 探活、退避重启、进程树清理、优雅停用与日志转发，以及把它们装配起来的 `duohelm daemon` 入口。它整合 `manifest`（清单与兼容判定）、`proctree`（进程树）、`pluginipc`（本机传输与会话 Token）与 `gen/go/duohelm/plugin/v1`（Lifecycle gRPC），只描述当前已落地的实现。
+
+文档结构：先是职责与源码真相源，接着依次是清单（manifest）、本机 IPC 与鉴权（pluginipc）、进程树清理（proctree）三个构件各自的契约，然后是主运行时路径、超时与退避策略、状态转换、daemon 装配与信号停机、包依赖方向（archtest R6–R8），最后是约束、失败行为与验证命令。
+
+## 职责与边界
+
+- **负责**：
+  - 单个插件的生命周期：`Start` / `Stop` / `Pause`，以及 `off / starting / active / paused / failed / incompatible` 六种状态的唯一权威；
+  - 拉起前的静态判定，区分“契约不兼容”与“M1 临时的平台不兼容”；
+  - 拉起 `.venv` 内的 `python -m <entrypoint>`，经一次性会话 Token + 就绪文件完成 Handshake，并校验插件自报的 `plugin_id` / `plugin_version` / `contract_versions`；
+  - active 期间的 Health 探活、连续失败重启，以及有界的各类 RPC 超时；
+  - 永久错误与瞬态错误的分类、指数退避、稳定窗口、连续失败上限自动暂停；
+  - 停用：Shutdown RPC → 超时后 `proctree.Terminate` 强杀整棵进程树 → 清理会话目录；
+  - 并发消费插件 stdout / stderr，逐行脱敏会话 Token 后转发到 `log/slog`；
+  - `Manager`：一组插件的批量启动 / 并发停用与单插件故障隔离。
+- **不负责**：
+  - 创建或修复插件的 `.venv`：**M1 的 daemon 不会自动创建 `.venv`**，插件目录里没有可用的解释器时，该插件直接进入 `failed`（原因里带 `uv sync --frozen` 提示），不重试；环境必须由人在启动 daemon 之前准备好（`task py:sync-plugins` 只为仓库内的 `plugins/sim-echo` 准备）。自动安装依赖留待后续里程碑；
+  - 依赖安装（`uv sync` 等）本身：引擎不内置安装逻辑。环境准备与拉起分离的边界是 `CommandBuilder`——它在进程拉起**之前**被调用，任何环境准备（包括由调用方注入的 `uv sync`）都应放在构建器内或 `Start` 之前，其耗时不计入握手时限；握手时钟从构建器返回、进程被拉起的那一刻才开始；默认构建器只检查 `.venv` 解释器是否存在（缺失为永久错误，提示先执行 `uv sync`）；
+  - 插件间通信、Ingress、工具注册与 M4 之后的 capability / 独立网关判定（M1 的平台不兼容只是临时语义）；
+  - 持久化状态：状态只存在于内核进程内存，内核重启后从 `off` 开始。
+
+## 单一真相源（Source of Truth）
+
+| 领域 | 真相源 |
+| --- | --- |
+| 状态值、`Status` 字段语义、错误哨兵 | [`kernel/internal/supervisor/state.go`](../../kernel/internal/supervisor/state.go) |
+| 选项、默认值、超时取值与退避序列 | [`kernel/internal/supervisor/options.go`](../../kernel/internal/supervisor/options.go) |
+| `Start` / `Stop` / `Pause` 与静态判定 | [`kernel/internal/supervisor/supervisor.go`](../../kernel/internal/supervisor/supervisor.go) |
+| 运行协程：拉起、握手、探活、退避、清理 | [`kernel/internal/supervisor/run.go`](../../kernel/internal/supervisor/run.go) |
+| 握手身份与契约校验 | [`kernel/internal/supervisor/handshake.go`](../../kernel/internal/supervisor/handshake.go) |
+| 默认命令构建（`.venv` 解释器） | [`kernel/internal/supervisor/launch.go`](../../kernel/internal/supervisor/launch.go) |
+| stdout / stderr 转发与脱敏 | [`kernel/internal/supervisor/logpipe.go`](../../kernel/internal/supervisor/logpipe.go) |
+| 多插件管理 | [`kernel/internal/supervisor/manager.go`](../../kernel/internal/supervisor/manager.go) |
+| 清单 Schema、校验与兼容判定（依赖） | [`kernel/internal/manifest`](../../kernel/internal/manifest)：Schema 与默认值见 [`manifest.go`](../../kernel/internal/manifest/manifest.go)，校验规则见 [`validate.go`](../../kernel/internal/manifest/validate.go)，网络端点见 [`network.go`](../../kernel/internal/manifest/network.go) |
+| 进程树管理与已知边界（依赖） | [`kernel/internal/proctree`](../../kernel/internal/proctree)：包注释 [`proctree.go`](../../kernel/internal/proctree/proctree.go) 是各平台机制与已知边界的权威描述 |
+| 本机传输、环境变量注入契约与会话 Token（依赖） | [`kernel/internal/pluginipc`](../../kernel/internal/pluginipc)：包注释 [`pluginipc.go`](../../kernel/internal/pluginipc/pluginipc.go) 是传输与安全边界的权威描述 |
+| `duohelm daemon`：插件发现、装配与信号停机 | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`main.go`](../../kernel/cmd/duohelm/main.go) |
+| 包依赖方向（R6–R8） | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules`，规则说明见 [`kernel/archtest/doc.go`](../../kernel/archtest/doc.go) |
+
+## 清单（manifest）
+
+插件目录根下的 `duohelm.toml` 是插件的唯一声明，由 `manifest.Load` 读取并 fail-closed 校验：未知键（含大小写写错）、重复键、缺必填、空串、非法格式、超过 `MaxFileSize` 的文件一律报错并返回 nil 清单，拿到非 nil 清单就意味着通过了全部规则。M1 只实现下列四张表，`[gateway.guard]`、`[requires]`、`[ui]` 出现即按未知键拒绝。字段的精确规则以 `validate.go` 为准，下面只列语义：
+
+| 表 | 键 | 语义 |
+| --- | --- | --- |
+| `[plugin]` | `id`、`name`、`version` | 反向域名 ID、展示名、SemVer 版本；握手时插件自报的 `plugin_id` / `plugin_version` 必须与之相符 |
+| | `kind`、`tier` | `infrastructure`（tier 1 或 2）或 `feature`（tier 2 或 3）；`feature` 不得声明 `secrets` 与 `network`，也不得 `gateway = true` |
+| | `contracts` | 插件实现的契约及版本范围（如 `duohelm.plugin.v1 ^1.0`），拉起前与内核契约表比对 |
+| | `runtime`、`entrypoint`、`requires-python` | M1 只允许 `python`；`entrypoint` 是受限的 Python 模块名（不是 shell 命令），内核以 `<插件目录>/.venv` 的解释器执行 `python -m <entrypoint>` |
+| `[platform]` | `native`、`gateway` | 原生支持的平台（`windows` / `macos` / `linux`）与是否可由独立网关承载 |
+| `[permissions]` | `network`、`secrets`、`config` | 声明式权限，见下文“Tier 2 白名单只做静态校验” |
+| `[timeouts]` | `handshake_ms`、`health_ms`、`shutdown_ms` | 省略取默认，显式写 ≤ 0 或超过上限报错，取值见“超时与退避策略” |
+
+**临时语义（M1）**：`platform.native` 不含当前平台一律判 `incompatible（platform）`，即使 `gateway = true`。这是 M1 的临时规则；M4 引入独立网关与 capability 后，“非原生平台但 `gateway = true`”将交由 capability 判定，届时本文与 `SupportsPlatform` 必须一并修改。
+
+### Tier 2 白名单只做静态校验
+
+`permissions.network` 声明插件需要访问的出站端点（`<scheme>://<host>:<port>`，scheme 限 `tcp` / `http` / `https` / `ws` / `wss`），`manifest` 只**静态校验**其格式：拒绝 userinfo、path、通配符、CIDR、未指定地址、带 zone 的 IPv6 与越界端口。M1 **不在运行期拦截**插件的实际出站连接，进程之外没有任何沙箱；因此这份声明目前既不是安全边界，也不能作为“插件只会访问这些地址”的保证。`secrets` 与 `config` 同样只校验标识符格式，内核尚不据此注入或限制任何内容。运行期出站拦截与权限执行属于后续里程碑，落地时本节必须同步修改。
+
+## 本机 IPC 与鉴权（pluginipc）
+
+内核是 gRPC Client，插件是 gRPC Server；M1 只有“内核 → 插件”这一个方向。传输与鉴权的完整契约和安全边界以 `pluginipc.go` 包注释为准，这里只记录监督器依赖的要点：
+
+- **默认传输是回环 TCP**（探针 P1 的结论，已由 M1.6 落地）：插件绑定 `127.0.0.1:0`，把实际端口写入就绪文件；UDS 是已实测的备选，经 `Options.Transport` 选择。传输是明文，不提供机密性与对端身份认证。
+- **每次拉起创建一次性会话**：私有目录（POSIX 权限 0700）、`crypto/rand` 生成的 256-bit 会话 Token 与就绪文件路径，经环境变量 `DUOHELM_PLUGIN_TRANSPORT`、`DUOHELM_PLUGIN_ENDPOINT`、`DUOHELM_READY_FILE`、`DUOHELM_SESSION_TOKEN` 注入插件。每次重启都轮换 Token，旧 Token 随即作废。
+- **鉴权完全依赖会话 Token**：回环端口同机任何进程都能连，插件侧拦截器拒绝缺失或错误的 Token（`UNAUTHENTICATED`），内核侧握手被它拒绝按永久错误处理。端点在拨号前经严格校验（TCP 必须严格是 `127.0.0.1:<端口>`），校验失败不会发出任何数据，包括 Token。
+- **Token 不落日志与错误**：见下文“重要约束”。服务端被强杀后 socket 与就绪文件会残留，内核在每次运行结束时关闭会话以删除整个私有目录，不依赖插件清理。
+
+## 进程树清理（proctree）
+
+监督器只经 `proctree.Start` / `Terminate` / `Wait` 拉起与收尾插件，各平台机制与保证范围以 `proctree.go` 包注释为准：Windows 用 Job Object（`KILL_ON_JOB_CLOSE`，不设 `BREAKAWAY_OK`），Linux / macOS 用独立进程组加由内核自身二进制重入的 watchdog，内核崩溃或被强杀后由它们清理整树。
+
+**已知边界**（不夸大保证；细节与证据见包注释与 `probes/p2-process-tree`）：
+
+- POSIX 的进程组是协作式边界：插件的子孙主动 `setsid()` / `setpgid(0, 0)` 脱离进程组后，正常停用和内核被强杀后都无法清理它们；保护依赖“子孙不得脱离进程组”的 SDK 约定。Windows 的 Job 不受此限。
+- POSIX 存在一个极窄的 arm 窗口（内核恰好在插件 fork 之后、watchdog 武装之前崩溃，树会残留）；pgid 理论上可能被无关进程组复用，实现只在进程组仍有成员时才发信号。
+- Windows 没有可靠的“只通知整树”的优雅信号：优雅退出只靠应用层 Shutdown RPC，之后（或超时）`TerminateJobObject` 立即清理子孙，孙进程得不到优雅退出的机会。
+- Windows 上 venv 的 `python.exe` 是转发器，`Status.LauncherPID` 不等于插件里 `os.getpid()`，两层都在同一个 Job 内统一回收。
+- 本机制不是沙箱：不限制网络、文件与资源。
+
+## 主运行时路径
+
+1. `Start`：`manifest.Load` → `SupportsPlatform` → `CheckCompatibility`，三者任一失败都在**拉起进程之前**落到终态并返回包装了 `ErrNotStarted` 的错误；通过后进入 `starting` 并启动运行协程，立即返回。
+2. 每次尝试（`attempt`）：创建 `pluginipc.Session`（轮换的一次性 Token）→ `CommandBuilder` 构建命令（默认 `cmd.Dir=pluginDir`，`.venv` 的 python `-m <entrypoint>`）→ `proctree.Start`（以 `context.Background()` 启动，使 `Stop` 能先走优雅关闭）→ 并发消费两条管道 → 等待就绪文件 → 建连 → `Handshake` 并校验。握手时限从 `CommandBuilder` 返回、进程拉起之后起算（环境准备不计入），覆盖就绪等待、建连与 RPC。
+3. 握手通过进入 `active`：按 `HealthInterval` 周期 `Health`，连续 `HealthFailureThreshold` 次失败或进程退出即结束本次运行；持续 active 满 `StableWindow` 后连续失败计数清零。
+4. 结束一次运行（`finish`）：仅当已握手且为优雅停用时发 Shutdown RPC；超时或不适用则 `Terminate` 强杀进程树；等待进程退出、关闭连接、在 `DrainTimeout` 内收尽日志协程、关闭会话。
+5. 瞬态失败（拉起失败、握手超时、运行期崩溃、探活失败）计入连续失败并退避重启；达到 `MaxConsecutiveFailures` 转 `paused`（`AutoPaused=true`）。永久错误直接转 `failed`。`Stop` / `Pause` 在任何阶段（含退避等待）立即取消并等待运行协程退出。
+
+## 超时与退避策略
+
+默认值与取值上限的真相源是 [`options.go`](../../kernel/internal/supervisor/options.go) 与 [`manifest.go`](../../kernel/internal/manifest/manifest.go)，下面是它们的语义摘要：
+
+| 项 | 取值 | 说明 |
+| --- | --- | --- |
+| 握手时限 | 清单 `handshake_ms`，默认 5s，上限 30s | 从 `CommandBuilder` 返回、进程被拉起起算，覆盖就绪文件等待、建连与 Handshake RPC；环境准备不计入。超时是瞬态错误，计入连续失败并退避重试 |
+| Health 探活 | 间隔 5s；单次超时取清单 `health_ms`（默认 2s，上限 10s）；连续 3 次失败视为不健康并重启 | 非连续的失败不触发重启 |
+| 停用时限 | 清单 `shutdown_ms`，默认 5s，上限 30s | Shutdown RPC 与优雅等待的上限；超时或失败不阻止强杀整棵进程树 |
+| 退避 | 1s 起每次翻倍，上限 30s | 两次尝试之间的等待也算 `starting`（`InBackoff = true`）；`Stop` / `Pause` 可随时打断 |
+| 稳定窗口 | 60s | 持续 `active` 满窗口后连续失败计数清零 |
+| 连续失败上限 | 5 次 | 达到上限转 `paused`（`AutoPaused = true`），等待人工 `Start` |
+| 日志收尾 | `DrainTimeout` 2s | 进程树清理后等待 stdout / stderr 读取协程退出的上限 |
+
+瞬态错误（拉起失败、握手超时、运行期崩溃、探活失败）退避重试；永久错误（见“状态转换”末尾的清单）不重试，直接 `failed`。`daemon` 不覆盖这些默认值（它只经 `KernelVersion` 等选项装配），测试经 `Options` 缩短时限。
+
+## 状态转换
+
+| 当前 | 事件 | 之后 |
+| --- | --- | --- |
+| off / paused / failed / incompatible | `Start` 静态判定通过 | starting（连续失败计数清零） |
+| off / paused / failed / incompatible | `Start` 清单损坏 | failed |
+| off / paused / failed / incompatible | `Start` 平台或契约不满足 | incompatible（`Incompatible` 为 `platform` / `contract`） |
+| starting / active | `Start` | 返回 `ErrAlreadyRunning`，状态不变 |
+| starting | 握手通过 | active |
+| starting | 瞬态失败（计数未达上限） | starting（`InBackoff=true`，退避后重试，Token 重新生成） |
+| starting | 永久错误 | failed |
+| active | 进程崩溃 / 连续探活失败 | starting（退避后重启） |
+| starting / active | 连续失败达上限 | paused（`AutoPaused=true`） |
+| starting / active | `Pause` | paused（`AutoPaused=false`） |
+| 任意 | `Stop` | off |
+| 任意 | 停用时进程树清理失败 | failed，`Stop` / `Pause` 返回错误；进程树句柄保留，可重试 |
+| failed（清理未完成） | `Start` | 先重试清理；仍失败则拒绝拉起（`ErrNotStarted`），不会在旧进程树存活时拉起第二个实例 |
+
+永久错误包括：构建器报错或返回 nil 命令、命令预设了 Stdin / Stdout / Stderr / SysProcAttr、`.venv` 解释器缺失、可执行文件不存在或无权限、握手返回的 `plugin_id` / `plugin_version` / 契约与清单不符、握手被 `UNAUTHENTICATED` 拒绝、supervisor 内部 panic。
+
+## daemon 装配与信号停机
+
+`duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>]` 是 M1 的最小托管入口，只负责把上面的构件装配起来；它刻意不引入 cobra、Connect API 与 TUI（属于后续里程碑），`duohelm --version` 的行为不变。
+
+- **参数**：`--plugins-dir` 必填；`--runtime-dir` 可选，省略取系统临时目录，显式给空白值是用法错误。未知参数、多余的位置参数、缺 `--plugins-dir` 是用法错误（退出码 2，stdout 为空）；目录不存在或不是目录是运行期错误（退出码 1）。两个目录都转成绝对路径，因为插件以 `cmd.Dir = 插件目录` 拉起，相对路径会被再解析一次。
+- **插件发现**：`--plugins-dir` 的**直接子目录**（符号链接按目标判断），名字以 `.` 开头的跳过；含 `duohelm.toml` 的才是插件（按 `Lstat` 判断“存在”：符号链接清单，包括悬空链接，也算存在，由 `manifest.Load` 拒绝后让该插件进入 `failed`，不被当作非插件目录静默跳过），没有清单的子目录记一条警告后忽略，读取清单状态失败（权限等）是启动错误，不当作“没有”。两个目录声明了同一个插件 ID 是启动错误（状态、配置与密钥都按 ID 区分，二义性必须在启动前拒绝）。清单本身损坏**不**在发现阶段拒绝：该插件在 `Start` 时进入 `failed`，不影响其他插件。目录为空时记警告并空转，直到收到停止信号。Manager 以目录名登记插件（目录内唯一，且清单损坏的插件也有稳定名字）。
+- **不自动创建 `.venv`**：daemon 不执行 `uv sync`，缺环境的插件直接 `failed`（见“职责与边界”），其余插件照常运行，daemon 也不因此退出。
+- **启动**：`Manager.StartAll` 逐个启用；个别插件启动失败只记日志，不致命。
+- **信号停机**：`SIGINT` / `SIGTERM` 经 `signal.NotifyContext` 转成上下文取消（Windows 上 Ctrl+C / Ctrl+Break 对应 `os.Interrupt`，控制台关闭、注销与关机事件对应 `SIGTERM`）。取消后 daemon 调用 `Manager.StopAll`：**并发**停用全部插件（总耗时取决于最慢的一个），每个插件依次经 Shutdown RPC → 超时后强杀整棵进程树 → 清理会话目录，全部完成后才返回。信号处理在 `run` 返回前一直保持注册，停机过程中再来的信号只是重复取消，不会打断有序停用；总耗时由各插件的 Shutdown 超时与进程树强杀兜底，是有界的。任何插件清理失败，daemon 返回的错误里会包含它（退出码 1）。
+- **进程树只经 supervisor**：`kernel/cmd/duohelm` 不直接依赖 `proctree`；`proctree` 的 watchdog 重入由链接进二进制的 `init` 钩子完成。
+- **未覆盖**：内核被强杀（SIGKILL / `TerminateProcess`）时没有优雅停机，由 `proctree` 的 Job / watchdog 清理进程树；Windows 无法向自身进程发送真实信号，因此信号到上下文取消的映射只在 Linux / macOS 的测试里用真实信号覆盖，Windows 的停机路径经注入的上下文覆盖。
+
+## 包依赖方向（archtest R6–R8）
+
+运行时层的单向依赖由 [`kernel/archtest`](../../kernel/archtest) 机械锁定（每条规则都有会真正失败的反例测试，规则表见 `rules_test.go` 的 `importRules`）：
+
+| 规则 | 约束 |
+| --- | --- |
+| R6 | `manifest` 不得（直接或间接）依赖 `supervisor`、`proctree`、`pluginipc`：清单解析层不得依赖运行时层 |
+| R7 | `proctree` 与 `pluginipc` 互不依赖，且都不得依赖 `supervisor`：两个底层原语只在 `supervisor` 汇合 |
+| R8 | 除 `supervisor`（及 `proctree` 自己）外，`kernel/internal` 下的包不得**直接**依赖 `proctree`：进程树管理统一收口在 `supervisor`。只检查直接 import，经 `supervisor` 间接依赖是合法的；`kernel/cmd` 不在 R8 范围内 |
+
+## 重要约束
+
+- **契约不兼容 ≠ 平台不兼容**：`Status.Incompatible` 区分二者。平台不兼容是 M1 临时语义（见“清单”一节）。
+- **不假设 Windows 启动器 PID 等于插件 `os.getpid()`**：venv 的 `python.exe` 是转发器，`Status.LauncherPID` 只是内核直接拉起的子进程。
+- **Token 不落日志**：会话 Token 仅经环境变量传给插件；转发的每行输出先脱敏再截断（含跨截断边界的前缀），状态与错误文本不含 Token。每次重启重新生成 Token。插件可控的文本（Health `status_message`、gRPC 错误、Shutdown 错误、握手字段、就绪文件错误）进入日志与 `Status.Reason` 前统一整串脱敏并限制在 1024 字节内（UTF-8 字符边界截断并带截断标记）；被净化的错误保持原始错误链，永久错误 / 停用判定不受影响。
+- **日志读取有界**：单行上限 `LogLineMax`（默认 64KB），超长部分截断并继续消费到行尾；按 UTF-8 字符边界截断，不产生非法序列。stdout 与 stderr 各由独立协程并发读取，避免管道写满导致插件阻塞。
+- **并发模型**：`ctl` 互斥串行化 `Start` / `Stop` / `Pause`；`mu` 保护状态且不跨阻塞 I/O 持有；每次拉起创建的协程都在清理步骤中被等待，`Stop` 返回时无协程残留。
+- **故障隔离**：每个插件有独立 `Supervisor`、会话与协程；运行协程内的 panic 被捕获并转为该插件的 `failed`，不影响其他插件。
+- **校验 fail-closed**：握手响应缺字段、版本不可解析或契约缺失都视为不匹配，不当作“空”或“兼容”。
+
+## 失败与兼容行为
+
+- 默认参数：Health 间隔 5s、探活超时取清单值（默认 2s）、连续 3 次失败重启；退避 1s→2s→4s→…，上限 30s；稳定窗口 60s；连续 5 次失败转 `paused`。三个生命周期超时取清单声明且不超过 `manifest.Max*MS`。
+- 负数选项在 `New` 阶段报错，不被静默改成默认值。
+- 停用时 Shutdown RPC 超时或失败不阻止强杀（有测试覆盖）；`Terminate` 失败时保留 `failed` 状态与错误，**并保留进程树句柄**：再次 `Stop` / `Start` 会真正重试终止，成功后才转 `off` / 继续拉起（经未导出的 `Options.startProc` 注入失败，有测试覆盖）。
+- 构造命令（`CommandBuilder`，可能耗时）期间被停用：构造器返回后不创建会话、不拉起进程；`LaunchSpec.Ctx` 在 `Stop` 时取消，供构造器提前放弃。
+- `New` 会克隆 `Options.KernelContracts`，调用方之后修改自己的表不影响已创建的 Supervisor。
+- 契约不兼容与平台不兼容都在拉起之前判定，不会产生任何子进程或会话目录。
+- 仅 Linux / macOS 在 CI 上运行 `-race`；Windows 暂不运行（见仓库验证约定）。
+
+## 验证命令
+
+```sh
+go test ./kernel/internal/supervisor/ -count=1
+go test ./kernel/cmd/... ./kernel/archtest/... -count=1
+CGO_ENABLED=1 go test -race ./kernel/internal/supervisor/   # Linux / macOS
+task lint
+task test
+```
+
+测试以 `TestHelperProcess` 重入自身作为轻量 mock 插件（经 `CommandBuilder` 注入），全部离线、在 `internal/testsandbox` 沙箱内运行，覆盖六种状态、永久错误不重试、退避中 `Stop`、稳定窗口重置、并发 `StopAll`、双管道不死锁、Token 脱敏（含 Health / RPC / 握手等插件可控文本）、`Terminate` 失败后的 `Stop` / `Start` 重试、构造命令期间 `Stop` 不拉起、非连续 Health 失败不重启与 `KernelContracts` 克隆。
+
+daemon 的测试在 `kernel/cmd/duohelm`：参数与目录错误、插件发现（隐藏目录 / 无清单 / 重复 ID）、缺 `.venv` 直接 `failed` 且不自动创建、空插件目录空转，以及用真实的 `plugins/sim-echo` 验证取消上下文后全部插件转 `off` 且插件进程已消失（`.venv` 缺失时失败而不是跳过，先执行 `task py:sync-plugins`）；Linux / macOS 另有向本进程发送真实 SIGINT / SIGTERM 的映射测试。archtest 的 R6–R8 各有违规反例与合法依赖的正向对照。

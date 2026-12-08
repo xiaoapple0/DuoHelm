@@ -69,8 +69,15 @@ func cleanFiles() map[string]string {
 		"kernel/cli/cli.go":         "package cli\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
 		"kernel/tui/tui.go":         "package tui\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
 		"kernel/internal/core/c.go": "package core\n",
-		"kernel/cmd/app/main.go":    "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
-		"gateway/cmd/gw/main.go":    "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
+		// M1 的运行时层包（R6–R8）：supervisor 汇合 manifest、proctree、pluginipc；consumer 只依赖 supervisor
+		// （它经 supervisor 间接依赖 proctree，必须不被 R8 误报）。
+		"kernel/internal/manifest/m.go":   "package manifest\n",
+		"kernel/internal/proctree/p.go":   "package proctree\n",
+		"kernel/internal/pluginipc/i.go":  "package pluginipc\n",
+		"kernel/internal/supervisor/s.go": "package supervisor\n\nimport (\n\t_ \"" + realModule + "/kernel/internal/manifest\"\n\t_ \"" + realModule + "/kernel/internal/pluginipc\"\n\t_ \"" + realModule + "/kernel/internal/proctree\"\n)\n",
+		"kernel/internal/consumer/c.go":   imp("kernel/internal/supervisor"),
+		"kernel/cmd/app/main.go":          "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
+		"gateway/cmd/gw/main.go":          "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
 		// 独立模块的探针：不属于根模块，根模块的包扫描不会进入（模块路径固定在 probes/ 下，README 三个小节齐全）
 		"probes/p1/go.mod":    "module " + realModule + "/probes/p1\n\ngo 1.26\n",
 		"probes/p1/p.go":      "package p1\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
@@ -115,12 +122,19 @@ func ruleIDs(vs []violation) []string {
 	return sortedKeys(set)
 }
 
-func imp(path string) string {
-	return "package bad\n\nimport _ \"" + realModule + "/" + path + "\"\n"
+func imp(path string) string { return impAs("bad", path) }
+
+// impAs 生成属于指定包名的、只 import 一个包的源文件（同目录的 _test.go 必须与被测包同名）。
+func impAs(pkg, path string) string {
+	return "package " + pkg + "\n\nimport _ \"" + realModule + "/" + path + "\"\n"
 }
 
 // violationCases 为每条规则（以及规则 4 的 go.mod 部分）构造独立的反例：
 // 在干净模块上增改文件后，必须恰好只有该规则报错，并且报错信息里带上期望的依赖链或 go.mod 线索。
+//
+// rule 是期望报错的规则；一处违规同时违反多条规则时（例如 manifest 直接依赖 proctree 同时违反 R6 与 R8）
+// 用 "+" 连接全部期望的规则并按字典序排列（"R6+R8"）。每条规则至少要有一个只触发它自己的反例才算被覆盖
+// （见 TestEveryRuleHasViolationCase）。
 var violationCases = []struct {
 	name    string
 	rule    string
@@ -206,6 +220,35 @@ var violationCases = []struct {
 	{"R5 README 的小节是空的", "R5", map[string]string{"probes/p1/README.md": "# p1\n\n## 运行方法\n\n手动运行\n\n## 通过标准\n\n## 实测结论\n\n尚未实测\n"}, "「## 通过标准」小节是空的"},
 	{"R5 README 的标题只出现在代码块里", "R5", map[string]string{"probes/p1/README.md": "# p1\n\n## 运行方法\n\n手动运行\n\n## 通过标准\n\n退出码为 0\n\n```markdown\n## 实测结论\n\n示例\n```\n"}, "缺少「## 实测结论」"},
 	{"R5 README 的标题是三级标题", "R5", map[string]string{"probes/p1/README.md": "# p1\n\n## 运行方法\n\n手动运行\n\n## 通过标准\n\n退出码为 0\n\n### 实测结论\n\n尚未实测\n"}, "缺少「## 实测结论」"},
+
+	// R6：清单解析层不依赖运行时层
+	{"R6 manifest 依赖 supervisor", "R6", map[string]string{"kernel/internal/manifest/bad/bad.go": imp("kernel/internal/supervisor")}, "kernel/internal/manifest/bad → kernel/internal/supervisor"},
+	{"R6 manifest 依赖 pluginipc", "R6", map[string]string{"kernel/internal/manifest/bad/bad.go": imp("kernel/internal/pluginipc")}, "kernel/internal/manifest/bad → kernel/internal/pluginipc"},
+	{"R6 manifest 依赖 proctree（同时违反 R8）", "R6+R8", map[string]string{"kernel/internal/manifest/m.go": imp("kernel/internal/proctree")}, "kernel/internal/manifest → kernel/internal/proctree"},
+	{"R6 manifest 的测试文件依赖 supervisor", "R6", map[string]string{"kernel/internal/manifest/m_test.go": impAs("manifest", "kernel/internal/supervisor")}, "kernel/internal/manifest → kernel/internal/supervisor"},
+	{"R6 manifest 的外部测试包依赖 pluginipc", "R6", map[string]string{"kernel/internal/manifest/m_x_test.go": "package manifest_test\n\nimport _ \"" + realModule + "/kernel/internal/pluginipc\"\n"}, "kernel/internal/manifest → kernel/internal/pluginipc"},
+	{"R6 manifest 经中间包间接依赖 pluginipc", "R6", map[string]string{
+		"kernel/internal/manifest/m.go": imp("kernel/internal/mid"),
+		"kernel/internal/mid/mid.go":    imp("kernel/internal/pluginipc"),
+	}, "kernel/internal/manifest → kernel/internal/mid → kernel/internal/pluginipc"},
+
+	// R7：proctree 与 pluginipc 互不依赖，且都不依赖 supervisor
+	{"R7 proctree 依赖 pluginipc", "R7", map[string]string{"kernel/internal/proctree/p.go": imp("kernel/internal/pluginipc")}, "kernel/internal/proctree → kernel/internal/pluginipc"},
+	{"R7 pluginipc 依赖 proctree（同时违反 R8）", "R7+R8", map[string]string{"kernel/internal/pluginipc/i.go": imp("kernel/internal/proctree")}, "kernel/internal/pluginipc → kernel/internal/proctree"},
+	{"R7 proctree 依赖 supervisor", "R7", map[string]string{"kernel/internal/proctree/p.go": imp("kernel/internal/supervisor")}, "kernel/internal/proctree → kernel/internal/supervisor"},
+	{"R7 pluginipc 依赖 supervisor", "R7", map[string]string{"kernel/internal/pluginipc/i.go": imp("kernel/internal/supervisor")}, "kernel/internal/pluginipc → kernel/internal/supervisor"},
+	{"R7 pluginipc 的子包依赖 supervisor", "R7", map[string]string{"kernel/internal/pluginipc/sub/s.go": imp("kernel/internal/supervisor")}, "kernel/internal/pluginipc/sub → kernel/internal/supervisor"},
+	{"R7 proctree 的测试文件依赖 pluginipc", "R7", map[string]string{"kernel/internal/proctree/p_test.go": impAs("proctree", "kernel/internal/pluginipc")}, "kernel/internal/proctree → kernel/internal/pluginipc"},
+	{"R7 proctree 经中间包间接依赖 supervisor", "R7", map[string]string{
+		"kernel/internal/proctree/p.go": imp("kernel/internal/mid"),
+		"kernel/internal/mid/mid.go":    imp("kernel/internal/supervisor"),
+	}, "kernel/internal/proctree → kernel/internal/mid → kernel/internal/supervisor"},
+
+	// R8：除 supervisor 外不得直接依赖 proctree
+	{"R8 其他内部包依赖 proctree", "R8", map[string]string{"kernel/internal/core/c.go": imp("kernel/internal/proctree")}, "kernel/internal/core → kernel/internal/proctree"},
+	{"R8 其他内部包的子包依赖 proctree", "R8", map[string]string{"kernel/internal/core/sub/s.go": imp("kernel/internal/proctree")}, "kernel/internal/core/sub → kernel/internal/proctree"},
+	{"R8 其他内部包的测试文件依赖 proctree", "R8", map[string]string{"kernel/internal/core/c_test.go": impAs("core", "kernel/internal/proctree")}, "kernel/internal/core → kernel/internal/proctree"},
+	{"R8 经 supervisor 的消费者另外直接依赖 proctree", "R8", map[string]string{"kernel/internal/consumer/c2.go": imp("kernel/internal/proctree")}, "kernel/internal/consumer → kernel/internal/proctree"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
@@ -230,8 +273,8 @@ func TestRulesRejectViolations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := ruleIDs(vs); len(got) != 1 || got[0] != tc.rule {
-				t.Fatalf("期望只有规则 %s 报错，实际 %v: %v", tc.rule, got, vs)
+			if got := strings.Join(ruleIDs(vs), "+"); got != tc.rule {
+				t.Fatalf("期望报错的规则恰好是 %s，实际 %s: %v", tc.rule, got, vs)
 			}
 			var joined []string
 			for _, v := range vs {
@@ -239,6 +282,36 @@ func TestRulesRejectViolations(t *testing.T) {
 			}
 			if !strings.Contains(strings.Join(joined, "\n"), tc.mention) {
 				t.Fatalf("报错应包含 %q，实际: %v", tc.mention, vs)
+			}
+		})
+	}
+}
+
+// TestAllowedRuntimeEdgesAreNotFlagged 是 R6–R8 的正向对照：合法的依赖边不能被误报。
+// 反例只证明“违规会被抓到”；这里证明规则没有宽到把 supervisor 汇合底层原语、
+// 或 proctree 的子包依赖 proctree 本身也当成违规（那样规则会逼人删掉合法代码或在规则里开洞）。
+func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
+	cases := []struct {
+		name  string
+		files map[string]string
+	}{
+		{"supervisor 的子包直接依赖 proctree", map[string]string{"kernel/internal/supervisor/sub/s.go": impAs("sub", "kernel/internal/proctree")}},
+		{"supervisor 的测试文件直接依赖 proctree", map[string]string{"kernel/internal/supervisor/s_test.go": impAs("supervisor", "kernel/internal/proctree")}},
+		{"proctree 子包依赖 proctree 本身", map[string]string{"kernel/internal/proctree/sub/p.go": impAs("sub", "kernel/internal/proctree")}},
+		{"消费者只经 supervisor 间接依赖 proctree", map[string]string{"kernel/internal/consumer/c3.go": imp("kernel/internal/supervisor")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := cleanFiles()
+			for k, v := range tc.files {
+				files[k] = v
+			}
+			vs, err := checkRepo(writeModule(t, files))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(vs) != 0 {
+				t.Fatalf("合法依赖不应报错: %v", vs)
 			}
 		})
 	}
@@ -255,7 +328,9 @@ func TestEveryRuleHasViolationCase(t *testing.T) {
 	}
 	covered := map[string]bool{}
 	for _, tc := range violationCases {
-		covered[tc.rule] = true
+		if !strings.Contains(tc.rule, "+") { // 同时触发多条规则的反例不能证明其中任何一条单独有效
+			covered[tc.rule] = true
+		}
 	}
 	var missing []string
 	for _, r := range importRules {

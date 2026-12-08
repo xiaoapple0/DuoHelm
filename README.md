@@ -1,18 +1,20 @@
 # DuoHelm
 
-DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：只有 monorepo 骨架、构建与静态检查的工程护栏和 Agent 协作基础设施，**没有任何业务功能或运行时逻辑**（插件托管、调度、事件总线等属于 M1 及以后）。
+DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0，以及 Issue #20 的 M1 内核与插件托管）**：已有 monorepo 骨架、构建与静态检查的工程护栏、Agent 协作基础设施，以及 M1 的**最小插件托管**（`duohelm daemon` 拉起插件目录下的插件并在收到信号时停用），**没有任何业务功能**（调度、事件总线、CLI/TUI 与 Connect API 等属于后续里程碑）。
 
 ## 当前交付内容
 
 - **Go 根模块** `github.com/xiaoapple0/duohelm`（版本见下文工具链表）：
-  - `kernel/cmd/duohelm`：内核、CLI、TUI 共用二进制的最小入口，目前只支持 `--version`；`kernel/cli`、`kernel/tui` 是占位包。
-  - `kernel/internal/manifest`：插件清单（`duohelm.toml`）加载与 fail-closed 校验（纯 Go，无 CGO，经 `github.com/pelletier/go-toml/v2` 解析）：未知键（含大小写写错）、缺失必填项、空串、重复项、越权的 tier/权限组合、非法网络端点与契约声明、非法超时一律报错并返回 nil 清单；另提供 `CheckCompatibility`（对照内核契约表）与 `SupportsPlatform`。只实现 M1 模式，`[gateway.guard]`、`[requires]`、`[ui]` 尚未支持（出现即按未知键拒绝）；尚未接入插件监督器（M1.9）。
-  - `kernel/internal/proctree`：跨平台进程树管理原语（纯 Go，无 CGO，按构建标签拆分）：`Start` / `Terminate(grace)` / `Wait` / `PID`。Windows 用 Job Object（`CREATE_SUSPENDED` → 加入 Job → `ResumeThread`，`KILL_ON_JOB_CLOSE` 且不设 `BREAKAWAY_OK`）；Linux / macOS 用独立进程组，并以内核自身二进制重新执行出的 watchdog 子进程（P2 方案 A）在内核被强杀时清理整个进程组。`setsid` / `setpgid` 逃逸的进程不在 POSIX 保证范围内（包注释写明）；尚未接入插件监督器（M1.7）。
+  - `kernel/cmd/duohelm`：内核、CLI、TUI 共用二进制的最小入口，支持 `--version` 与最小的 `daemon --plugins-dir <目录> [--runtime-dir <目录>]` 子命令（M1.9：启用插件目录下的全部插件，收到 SIGINT / SIGTERM 后并发有序停用并清理进程树；没有 cobra、Connect API 与 TUI）；M1 的 daemon 不自动创建插件的 `.venv`，缺环境的插件直接进入 `failed`；`kernel/cli`、`kernel/tui` 是占位包。
+  - `kernel/internal/manifest`：插件清单（`duohelm.toml`）加载与 fail-closed 校验（纯 Go，无 CGO，经 `github.com/pelletier/go-toml/v2` 解析）：未知键（含大小写写错）、缺失必填项、空串、重复项、越权的 tier/权限组合、非法网络端点与契约声明、非法超时一律报错并返回 nil 清单；另提供 `CheckCompatibility`（对照内核契约表）与 `SupportsPlatform`。只实现 M1 模式，`[gateway.guard]`、`[requires]`、`[ui]` 尚未支持（出现即按未知键拒绝）；由 `supervisor` 在拉起前调用。
+  - `kernel/internal/proctree`：跨平台进程树管理原语（纯 Go，无 CGO，按构建标签拆分）：`Start` / `Terminate(grace)` / `Wait` / `PID`。Windows 用 Job Object（`CREATE_SUSPENDED` → 加入 Job → `ResumeThread`，`KILL_ON_JOB_CLOSE` 且不设 `BREAKAWAY_OK`）；Linux / macOS 用独立进程组，并以内核自身二进制重新执行出的 watchdog 子进程（P2 方案 A）在内核被强杀时清理整个进程组。`setsid` / `setpgid` 逃逸的进程不在 POSIX 保证范围内（包注释写明）；由 `supervisor` 统一收口调用（`archtest` R8 禁止其他内部包直接依赖它）。
+  - `kernel/internal/pluginipc`：内核与插件的本机通信传输（默认回环 TCP，UDS 备选）、环境变量注入契约、一次性会话 Token 与就绪文件（M1.6）。
+  - `kernel/internal/supervisor`：插件进程托管引擎（M1.7）：六状态机、握手校验、Health 探活、退避重启、优雅停用、日志转发与多插件 `Manager`；内核日志用标准库 `log/slog`（插件 stdout / stderr 经它转发，`duohelm daemon` 亦用它记录发现与停机）；契约见 [插件进程托管引擎](docs/subsystems/plugin-supervisor.md)。
   - `gateway/cmd/duohelm-gateway`：独立网关宿主的最小入口，目前只支持 `--version`。
   - `proto/`、`gen/go/` 与 `gen/python/`：用 `buf` 管理的契约（`duohelm.plugin.v1` 的 `PluginLifecycle`、业务无关的 `duohelm.echo.v1` 的 `EchoService`），由 `scripts/generate-proto.mjs` 统一生成 Go 与 Python 代码并入库（`gen/` 是纯生成目录，禁止手工修改），CI 校验它与重新生成的结果一致。
   - `internal/testsandbox`：零污染测试沙箱，把用户目录与临时目录重定向到测试私有目录，清理代理、Git 与 `DUOHELM_` 环境变量，并检查测试启动的后台任务与子进程在测试结束前退出。
   - `internal/netguard`：受控拨号入口，项目自己的网络客户端经它拨号时只能连接本机回环，非回环目标在拨号前即被拒绝（不是整个进程的断网）。
-  - `kernel/archtest`：用测试锁定包依赖方向（`kernel/cli`、`kernel/tui`、`gateway` 不得依赖 `kernel/internal`，根 `internal` 不得依赖 `kernel`、`gateway`，生产代码不得依赖 `probes/`）以及 `probes/` 约定。
+  - `kernel/archtest`：用测试锁定包依赖方向（`kernel/cli`、`kernel/tui`、`gateway` 不得依赖 `kernel/internal`，根 `internal` 不得依赖 `kernel`、`gateway`，生产代码不得依赖 `probes/`）、M1 运行时层的依赖方向（R6–R8：`manifest` 不得依赖 `supervisor` / `proctree` / `pluginipc`，`proctree` 与 `pluginipc` 互不依赖且不得依赖 `supervisor`，除 `supervisor` 外的 `kernel/internal` 包不得直接依赖 `proctree`）以及 `probes/` 约定。
   - `probes/`：技术可行性探针目录，每个探针是独立 Go 模块，约定见 [probes/README.md](probes/README.md)；目前有探针 P1（[probes/p1-local-ipc](probes/p1-local-ipc/README.md)，本地通信）与探针 P2（[probes/p2-process-tree](probes/p2-process-tree/README.md)，进程树清理）。
   - `sdk/python/`：Python 工具链（`uv` / `ruff` / `pyright` / `pytest`，三平台 CI）与 `duohelm_sdk` 插件运行时（M1.8：读取 `DUOHELM_*` 环境变量、仅回环绑定、Bearer Token 拦截器、内置 `PluginLifecycle`、信号与异步 Shutdown、就绪文件原子发布），经本地路径依赖把 `gen/python`（包名 `duohelm-proto`）装进自己的 `.venv`。
   - `plugins/sim-echo/`：第一个插件，模拟回声（`duohelm.echo.v1.EchoService` 与 `PluginLifecycle`），带延迟响应、主动崩溃、拉起长阻塞孙进程三种测试模式，是 supervisor 端到端测试的真实被测对象；自带 `duohelm.toml`、`pyproject.toml` 与 `uv.lock`。
@@ -109,7 +111,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 
 下面几项是已确定的约定，但仓库里还没有对应的代码或 CI，**现在不要求遵守，也没有机械守卫**；首批相关代码引入时再落地并移出本节：
 
-- **日志**：内核与网关用标准库 `log/slog`（目前没有任何日志代码）。
+- **日志（网关）**：网关用标准库 `log/slog`（目前网关没有任何日志代码；内核侧已落地，见上文 `kernel/internal/supervisor`）。
 
 ## 无人值守边界
 
