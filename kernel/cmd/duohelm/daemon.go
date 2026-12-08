@@ -80,6 +80,7 @@ func resolveDir(flagName, dir string) (string, error) {
 //
 //   - 只看直接子目录（符号链接按它指向的目标判断）；名字以 "." 开头的（.git、.venv 之类）跳过。
 //   - 没有 duohelm.toml 的子目录不是插件，记一条警告后跳过；duohelm.toml 的状态读取失败（权限等）是错误，不当作“没有”。
+//     存在即算数（含符号链接与悬空链接）：它是否合法由 manifest.Load 判断。
 //   - 清单本身是否合法不在这里判断：损坏的清单让该插件在 Start 时进入 failed，不影响其他插件。
 //   - 两个目录里的清单声明同一个插件 ID 是错误：后续状态、配置与密钥都按 ID 区分，二义性必须在启动前拒绝。
 func discoverPlugins(pluginsDir string, logger *slog.Logger) ([]string, error) {
@@ -102,7 +103,8 @@ func discoverPlugins(pluginsDir string, logger *slog.Logger) ([]string, error) {
 		if !fi.IsDir() {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(dir, manifest.FileName)); err != nil {
+		// 用 Lstat 而非 Stat：manifest.Load 拒绝符号链接清单，悬空的链接也必须交给它判 failed，而不是当作“没有清单”跳过。
+		if _, err := os.Lstat(filepath.Join(dir, manifest.FileName)); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				logger.Warn("子目录没有清单文件，不是插件，已忽略", "dir", name, "manifest", manifest.FileName)
 				continue

@@ -1,6 +1,6 @@
 # DuoHelm
 
-DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：已有 monorepo 骨架、构建与静态检查的工程护栏、Agent 协作基础设施，以及 M1 的**最小插件托管**（`duohelm daemon` 拉起插件目录下的插件并在收到信号时停用），**没有任何业务功能**（调度、事件总线、CLI/TUI 与 Connect API 等属于后续里程碑）。
+DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0，以及 Issue #20 的 M1 内核与插件托管）**：已有 monorepo 骨架、构建与静态检查的工程护栏、Agent 协作基础设施，以及 M1 的**最小插件托管**（`duohelm daemon` 拉起插件目录下的插件并在收到信号时停用），**没有任何业务功能**（调度、事件总线、CLI/TUI 与 Connect API 等属于后续里程碑）。
 
 ## 当前交付内容
 
@@ -9,7 +9,7 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0）**：已有 monorep
   - `kernel/internal/manifest`：插件清单（`duohelm.toml`）加载与 fail-closed 校验（纯 Go，无 CGO，经 `github.com/pelletier/go-toml/v2` 解析）：未知键（含大小写写错）、缺失必填项、空串、重复项、越权的 tier/权限组合、非法网络端点与契约声明、非法超时一律报错并返回 nil 清单；另提供 `CheckCompatibility`（对照内核契约表）与 `SupportsPlatform`。只实现 M1 模式，`[gateway.guard]`、`[requires]`、`[ui]` 尚未支持（出现即按未知键拒绝）；由 `supervisor` 在拉起前调用。
   - `kernel/internal/proctree`：跨平台进程树管理原语（纯 Go，无 CGO，按构建标签拆分）：`Start` / `Terminate(grace)` / `Wait` / `PID`。Windows 用 Job Object（`CREATE_SUSPENDED` → 加入 Job → `ResumeThread`，`KILL_ON_JOB_CLOSE` 且不设 `BREAKAWAY_OK`）；Linux / macOS 用独立进程组，并以内核自身二进制重新执行出的 watchdog 子进程（P2 方案 A）在内核被强杀时清理整个进程组。`setsid` / `setpgid` 逃逸的进程不在 POSIX 保证范围内（包注释写明）；由 `supervisor` 统一收口调用（`archtest` R8 禁止其他内部包直接依赖它）。
   - `kernel/internal/pluginipc`：内核与插件的本机通信传输（默认回环 TCP，UDS 备选）、环境变量注入契约、一次性会话 Token 与就绪文件（M1.6）。
-  - `kernel/internal/supervisor`：插件进程托管引擎（M1.7）：六状态机、握手校验、Health 探活、退避重启、优雅停用、日志转发与多插件 `Manager`；契约见 [插件进程托管引擎](docs/subsystems/plugin-supervisor.md)。
+  - `kernel/internal/supervisor`：插件进程托管引擎（M1.7）：六状态机、握手校验、Health 探活、退避重启、优雅停用、日志转发与多插件 `Manager`；内核日志用标准库 `log/slog`（插件 stdout / stderr 经它转发，`duohelm daemon` 亦用它记录发现与停机）；契约见 [插件进程托管引擎](docs/subsystems/plugin-supervisor.md)。
   - `gateway/cmd/duohelm-gateway`：独立网关宿主的最小入口，目前只支持 `--version`。
   - `proto/`、`gen/go/` 与 `gen/python/`：用 `buf` 管理的契约（`duohelm.plugin.v1` 的 `PluginLifecycle`、业务无关的 `duohelm.echo.v1` 的 `EchoService`），由 `scripts/generate-proto.mjs` 统一生成 Go 与 Python 代码并入库（`gen/` 是纯生成目录，禁止手工修改），CI 校验它与重新生成的结果一致。
   - `internal/testsandbox`：零污染测试沙箱，把用户目录与临时目录重定向到测试私有目录，清理代理、Git 与 `DUOHELM_` 环境变量，并检查测试启动的后台任务与子进程在测试结束前退出。
@@ -111,7 +111,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 
 下面几项是已确定的约定，但仓库里还没有对应的代码或 CI，**现在不要求遵守，也没有机械守卫**；首批相关代码引入时再落地并移出本节：
 
-- **日志**：内核与网关用标准库 `log/slog`（目前没有任何日志代码）。
+- **日志（网关）**：网关用标准库 `log/slog`（目前网关没有任何日志代码；内核侧已落地，见上文 `kernel/internal/supervisor`）。
 
 ## 无人值守边界
 

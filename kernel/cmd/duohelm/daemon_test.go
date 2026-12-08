@@ -155,6 +155,26 @@ func TestDiscoverPluginsRejectsDuplicateID(t *testing.T) {
 	}
 }
 
+// 悬空的符号链接 duohelm.toml 不是“没有清单”：manifest.Load 用 Lstat 拒绝符号链接，
+// 这样的目录必须被发现并交给 Start 进入 failed，而不是被静默当作非插件目录跳过。
+func TestDiscoverPluginsKeepsDanglingManifestSymlink(t *testing.T) {
+	root := t.TempDir()
+	dir := writePlugin(t, root, "dangling", "")
+	if err := os.Symlink("no-such-target.toml", filepath.Join(dir, "duohelm.toml")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows 当前环境不能创建符号链接（需要开发者模式或管理员权限）：%v", err)
+		}
+		t.Fatalf("创建符号链接失败: %v", err)
+	}
+	got, err := discoverPlugins(root, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != dir {
+		t.Fatalf("悬空符号链接清单的目录必须被发现（交给 Start 判 failed），实际 %q", got)
+	}
+}
+
 // daemonHarness 在后台运行 runDaemon，ready 回调交出 Manager。
 type daemonHarness struct {
 	cancel context.CancelFunc
@@ -272,7 +292,7 @@ func TestDaemonStopsAllPluginsOnShutdown(t *testing.T) {
 		PluginsDir: pluginsDir,
 		RuntimeDir: sb.Tmp,
 		tune: func(o *supervisor.Options) {
-			o.HandshakeTimeout = 90 * time.Second // 慢 CI 上冷启动解释器并导入 grpc 可能要数秒
+			o.HandshakeTimeout = 30 * time.Second // 慢 CI 上冷启动解释器并导入 grpc 可能要数秒；30s 是清单允许的握手时限上限，再大会被截断
 		},
 	})
 
