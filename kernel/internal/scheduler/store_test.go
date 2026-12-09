@@ -17,10 +17,13 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/store"
 )
 
-// fakeClock 是可手动推进的假时钟（并发安全）。
+// fakeClock 是可手动推进的假时钟（并发安全）。它同时实现 audit.Clock 与 scheduler.Clock：
+// 定时器见 engine_helpers_test.go，Advance 会让到点的定时器触发。
 type fakeClock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu      sync.Mutex
+	t       time.Time
+	timers  []*fakeTimer
+	changed chan struct{} // 定时器集合变化时关闭并重建；WaitTimerAt 等据此阻塞而不是轮询
 }
 
 func (c *fakeClock) Now() time.Time {
@@ -33,6 +36,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
+	c.fireDueLocked()
 }
 
 const baseNs = 1_700_000_000_000_000_000

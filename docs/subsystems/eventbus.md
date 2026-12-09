@@ -1,6 +1,6 @@
 # 进程内事件总线（Eventbus）
 
-本参考文档描述内核的进程内发布订阅事件总线 `kernel/internal/eventbus`（M2.3）。它只描述**当前已落地**的实现：总线本身尚无任何发布者或订阅者接入——调度器发布事件（M2.7c）与 `duohelm daemon` 的装配、插件状态变化事件（M2.8b）落地时再在本文补充各自的 Topic 清单与启停顺序。
+本参考文档描述内核的进程内发布订阅事件总线 `kernel/internal/eventbus`（M2.3）。它描述当前已落地的实现：总线本身，以及调度器（M2.7c）发布的运行事件（见下文“Topic 清单”）；没有订阅者接入。`duohelm daemon` 的装配与插件状态变化事件（M2.8b）落地时再在本文补充各自的 Topic 与启停顺序。
 
 ## 职责与边界
 
@@ -12,7 +12,7 @@
 - **不负责**：
   - 持久化、回放、跨进程或跨机器投递（Issue #36 明确排除；需要可靠留痕的信息走审计与存储，不走事件）；
   - 事件内容的 schema：`Payload` 是 `any`，各发布者自己约定并写进自己的文档；
-  - 具体业务 Topic 的清单（随发布者落地时记录）。
+  - 各发布者 Topic 的 Payload 约定（由发布者自己记录，本文只登记 Topic 清单）。
 - 它是**叶子包**：不依赖任何 `kernel/internal` 包，调用它的包（`scheduler`、daemon）单向依赖它。该依赖方向的 `archtest` 规则在 M2.8c 统一补充，当前由包本身没有内部导入保证。
 
 ## 单一真相源（Source of Truth）
@@ -48,6 +48,12 @@
 - **关闭后的行为**：`Subscription.Close` 之后不再投递，也不再累加 `Dropped`；`Bus.Close` 之后 `Publish` 是空操作，`Subscribe` 返回通道已关闭的订阅（不是永远等不到事件的通道）；`Dropped()` 在关闭后仍可读。
 - **并发**：`Publish`、`Subscribe`、两种 `Close` 可由多个 goroutine 同时调用。发送与关闭通道都在总线锁下，不会向已关闭的通道发送。
 - **订阅者不得因总线而泄漏**：持有订阅的模块必须在停机时 `Close` 它（或由 `Bus.Close` 统一关闭）；总线不为订阅者启动任何 goroutine。
+
+## Topic 清单
+
+| Topic | 发布者 | Payload | 说明 |
+| --- | --- | --- | --- |
+| `scheduler.run.started` / `scheduler.run.finished` / `scheduler.run.skipped` / `scheduler.run.missed` | `scheduler.Engine`（M2.7c） | `scheduler.RunEvent`（按值） | 运行记录每次状态变化、在 `sched_run` 提交之后发布；字段与时机见 [scheduler.md](scheduler.md) 的“事件”一节 |
 
 ## 失败与兼容行为
 

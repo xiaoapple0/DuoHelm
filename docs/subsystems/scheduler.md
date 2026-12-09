@@ -1,10 +1,10 @@
 # 交易日感知的调度引擎（Scheduler）
 
-本参考文档描述内核的调度引擎 `kernel/internal/scheduler`。它只描述**当前已落地**的部分：M2.7a 的纯逻辑与类型、M2.7b 的任务持久化与审计、运行记录读写与进程内回调注册。
+本参考文档描述内核的调度引擎 `kernel/internal/scheduler`。它描述 M2.7a 的纯逻辑与类型、M2.7b 的任务持久化与审计、运行记录读写与进程内回调注册，以及 M2.7c 的运行引擎、放行检查、事件发布与重启恢复。
 
 > **M2 只是骨架**：交易日历只有模拟实现（`WeekdayCalendar` 只按周一至周五判断，**不含节假日，不可用于真实交易**）与测试实现（`FixedCalendar`）；没有任何生产环境的 handler；调度器不调用插件（调度目标只会是内核进程内注册的 Go 回调）。真实交易日历数据属业务启动阶段。
 >
-> **尚未落地**：运行引擎、放行检查、事件发布、`sched_run` 状态流转与重启恢复（M2.7c）。本文只在它们落地时补充；当前没有定时器，也没有任何调用方接入（daemon 装配属 M2.8b）。
+> **尚未接入**：运行引擎已实现，但还没有任何调用方——daemon 装配（创建引擎、使用 `WeekdayCalendar`、默认 `Gate`、停机顺序）属 M2.8b；M2 不注册任何任务。
 
 ## 职责与边界
 
@@ -19,8 +19,15 @@
   - `Store`：任务 `Upsert` / `Delete` / `Get` / `List`（写操作与审计同事务）、运行记录 `InsertRun` / `GetRun` / `FindRun` / `ListRuns`；
   - 任务规格 JSON 的编码与严格解码；
   - `Registry`：进程内回调注册 `RegisterHandler`，以及回调类型 `HandlerFunc` 与 `RunInfo`。
-- **不负责**：真实交易日历数据与更新、“交易日内偏移”与条件触发、定时器与运行引擎（含 `sched_run` 的状态流转、run_id 生成、重启恢复）、事件发布、调用插件。
-- 依赖方向：依赖 [`manifest`](../../kernel/internal/manifest/validate.go) 的 `ValidateIdentifier`（任务 ID、Handler、Exchange、run_id 的格式）、[`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）与 [`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`、`Clock`）；不读取系统时间（时间经 `audit.Clock` 注入）。该依赖方向的 `archtest` 规则在 M2.8c 统一补充。
+- **负责**（M2.7c）：
+  - `Clock` / `Timer` 可注入时钟接口与 `SystemClock`；
+  - `Engine`（`NewEngine` / `Start` / `Stop` / `Reload`）：触发循环、检查链、同任务防重叠、handler 的超时与 panic 处理、`sched_run` 的状态流转、`run_id` 生成；
+  - 放行检查接口 `Gate` 与默认实现 `AllowAll`；
+  - 事件发布（`scheduler.run.{started,finished,skipped,missed}`，Payload 为 `RunEvent`）；
+  - 内核重启恢复（遗留 `running` → `failed / kernel_restarted`，错过触发的补跑或 `missed`）；
+  - `Store.FinishRun` / `Store.FailRunning`（运行记录的状态流转）。
+- **不负责**：真实交易日历数据与更新、“交易日内偏移”与条件触发、调用插件、daemon 装配与停机顺序（M2.8b）、`archtest` 规则（M2.8c）。
+- 依赖方向：依赖 [`manifest`](../../kernel/internal/manifest/validate.go) 的 `ValidateIdentifier`（任务 ID、Handler、Exchange、run_id 的格式）、[`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`、`Clock`）与 [`eventbus`](../../kernel/internal/eventbus/bus.go)（发布事件，叶子包）；不读取系统时间（时间经 `Clock` / `audit.Clock` 注入，只有 `clock.go` 例外）。该依赖方向的 `archtest` 规则在 M2.8c 统一补充。
 
 ## 单一真相源（Source of Truth）
 
@@ -35,30 +42,44 @@
 | `Store`（`Upsert` / `Delete` / `Get` / `List`、运行记录读写）、`Run`、`RunStatus`、错误值、审计 action | [`kernel/internal/scheduler/store.go`](../../kernel/internal/scheduler/store.go) |
 | 任务规格 JSON 的格式、编码与严格解码 | [`kernel/internal/scheduler/spec.go`](../../kernel/internal/scheduler/spec.go) |
 | `Registry`、`RegisterHandler`、`HandlerFunc`、`RunInfo`、`ErrHandlerExists` | [`kernel/internal/scheduler/handler.go`](../../kernel/internal/scheduler/handler.go) |
+| `Clock`、`Timer`、`SystemClock`（唯一允许读取系统时间与创建定时器的文件） | [`kernel/internal/scheduler/clock.go`](../../kernel/internal/scheduler/clock.go) |
+| `Engine`、`Options`、`Gate`、`AllowAll`、触发循环、检查链、handler 执行与超时、`Start` / `Stop` / `Reload` | [`kernel/internal/scheduler/engine.go`](../../kernel/internal/scheduler/engine.go) |
+| 重启恢复（遗留 `running`、最近一次错过的触发与 `Misfire` 处理） | [`kernel/internal/scheduler/recover.go`](../../kernel/internal/scheduler/recover.go) |
+| 事件 Topic、`RunEvent`、`reason` 取值与截断 | [`kernel/internal/scheduler/events.go`](../../kernel/internal/scheduler/events.go) |
+| 运行记录状态流转（`FinishRun`、`FailRunning`） | [`kernel/internal/scheduler/store.go`](../../kernel/internal/scheduler/store.go) |
 | 表结构（`sched_task`、`sched_run`）与约束 | [`kernel/internal/store/migrations/0030_scheduler.sql`](../../kernel/internal/store/migrations/0030_scheduler.sql) |
 
 ## 主运行时路径
 
-目前没有后台协程，也没有调用方接入。可观察的行为是两个纯函数与一组同步的持久化调用：
+纯函数与同步的持久化调用（M2.7a / M2.7b）：
 
 1. `Next(cal, task, after)`：校验触发器 → 取 `Asia/Shanghai` → 按触发器类型计算：
    - `Once`：`At` 严格晚于 `after` 则返回它，否则 `ErrNoOccurrence`；**不查询日历**（`cal` 可为 nil）；
    - `TradingDayAt`：从 `after` 所在的上海自然日起逐日检查，只检查触发时刻严格晚于 `after` 的日子，把交易日的触发时刻返回，见下文“重要约束”。
-2. `Prev(cal, task, notAfter)`：与 `Next` 对称，向过去逐日扫描，返回触发时刻**不晚于** `notAfter` 的最近一次（供 M2.7c 的重启恢复使用）。
+2. `Prev(cal, task, notAfter)`：与 `Next` 对称，向过去逐日扫描，返回触发时刻**不晚于** `notAfter` 的最近一次（供重启恢复使用）。
 
 3. `Store.Upsert(ctx, Task)`：先 `Task.Validate`（不合法返回 `ErrInvalid`，不写库、不写审计）→ 编码规格 JSON → 在一个 `store.WithWriteTx` 里写 `sched_task`（`ON CONFLICT (id) DO UPDATE`）并 `audit.AppendTx` 追加 `scheduler.task.upsert`。
 4. `Store.Delete(ctx, id)`：同一个写事务里读取旧行 → 删除 → `audit.AppendTx` 追加 `scheduler.task.delete`；任务不存在返回 `ErrNotFound`，不写审计。
 5. `Store.InsertRun`：校验后 `INSERT ... ON CONFLICT (task_id, scheduled_for_ns) DO NOTHING`，未写入任何行即返回 `ErrRunExists`。
 6. `Registry.RegisterHandler(name, fn)`：注册进程内回调。
 
+运行引擎的路径见下文“运行引擎（M2.7c）”。
+
 **与 Issue #36 草案写法的差异**：
 
+- 任务级超时：草案写“任务级可配置，默认 5 分钟”，但任务规格 JSON 已固化为 v1，不为超时新增字段；因此用 `Options.DefaultTimeout`（默认 5 分钟）与可选的 `Options.TaskTimeout func(Task) time.Duration`（每次运行先问它，返回值大于 0 则覆盖默认值）实现。
+- 引擎方法 `Reload`：草案没有。`Store.Upsert` / `Delete` 不通知引擎，所以 `Start` 之后任务有变更时调用 `Reload`（触发时仍会重新读取任务，见下文）；M2 的 daemon 不注册任务，M2.8b 按需使用。
+- 放行检查接口 `Allow(ctx, task) (bool, reason string)` 按草案实现；引擎构造是 `NewEngine(Options)`，`Options` 必填 `Store`、`Registry`、`Calendar`。
 - `Next` / `Prev` 比草案多一个 `cal Calendar` 参数（`Next(cal, task, after)`），因为纯函数没有其他途径取得交易日历。
 - 持久化入口是 `Store` 的方法（`NewStore(st, log, clock)`），`RegisterHandler` 是 `Registry` 的方法而不是包级函数：注册表按实例隔离，测试之间不共享已注册的名字。`Upsert` / `Delete` 没有 actor 参数，审计 actor 固定为 `kernel`。
 
 ## 状态转换
 
-纯函数，无状态：本包没有可变的全局状态（只有缓存的时区对象），`Next` / `Prev` 的结果完全由入参决定。
+`Next` / `Prev` 是纯函数，无状态：本包没有可变的全局状态（只有缓存的时区对象），结果完全由入参决定。
+
+**`Engine`**：`new` →（`Start`）→ `running` →（`Stop`）→ `stopped`，不可逆；`new` 也可直接 `Stop` 进入 `stopped`；`Start` 失败（读取 / 恢复出错）或 `Start` 期间被 `Stop` 同样进入 `stopped`。只能 `Start` 一次：重复 `Start` 返回 `ErrAlreadyStarted`，`Stop` 之后 `Start` 返回 `ErrEngineStopped`；`Stop` 幂等。
+
+**运行记录**：`running` →（handler 返回或超时）→ `succeeded` / `failed`；`skipped` 与 `missed` 一经写入即终态，从不经过 `running`。`FinishRun` 只作用于 `running` 的记录，绝不覆盖已结束的记录。
 
 ## 重要约束
 
@@ -69,7 +90,7 @@
 - **边界**：`Next` 严格晚于 `after`；`Prev` 不晚于 `notAfter`；`WeekdayCalendar` 的起止日期都含在范围内，范围外与非法 / 零值范围返回包装了 `ErrOutOfRange` 的错误。
 - **模拟日历的限制**：`WeekdayCalendar` 忽略 `exchange`（只要求非空）；`FixedCalendar` 按交易所列出交易日，未列出的交易所返回错误（未知不等于非交易日），已列出交易所的集合之外是非交易日。
 - **`Task.Validate`**：合并报告全部问题。`ID`、`Handler`、`Exchange` 都用 `manifest.ValidateIdentifier`；`Trigger`、`Misfire` 必填且只接受 `TradingDayAt` / `Once`、`MisfireSkip` / `MisfireRunUntil` 的**值**（指针、typed nil 与其他实现被拒绝）；时刻须在 `00:00:00` 至 `23:59:59`；`Once.At` 不得为零值；`MisfireRunUntil.Deadline` 必须**严格晚于**同一上海自然日内的触发时刻（`Once` 按上海日期与时刻比较，含小数秒）。M2.7b 的 `Upsert` 必须先调用它。
-- **不读取系统时间**：本包与 `civil` 的非测试代码不得使用 `time.Now`、`time.After`、定时器等，由 [`guard_test.go`](../../kernel/internal/scheduler/guard_test.go) 机械检查（目前没有豁免文件）。
+- **不读取系统时间**：本包与 `civil` 的非测试代码不得使用 `time.Now`、`time.After`、定时器等，也不得使用基于墙钟的 `context.WithTimeout` / `WithDeadline`（含 `Cause` 变体），由 [`guard_test.go`](../../kernel/internal/scheduler/guard_test.go) 机械检查；唯一的豁免是整个 `clock.go` 文件（口径是文件级，点导入一律判违规）。
 
 ## 持久化与审计（M2.7b）
 
@@ -98,16 +119,86 @@
 
 `enabled` 在 payload 里，所以启用 / 停用也会留下审计。payload 的键名都不含审计脱敏的子串（`secret`、`token` 等）。
 
-**运行记录**：`InsertRun` 校验 `RunID` / `TaskID`（`manifest.ValidateIdentifier`）、`Status` 是五个已知值之一、`Reason` ≤ `MaxReasonBytes`（1 KiB），并要求状态与时间戳一致：`running` 有 `StartedAtNs` 无 `FinishedAtNs`；`succeeded` / `failed` 两者都有；`skipped` / `missed` 无 `StartedAtNs`、有 `FinishedAtNs`。`run_id`（128 位随机数的十六进制）由 M2.7c 的运行引擎生成并传入。`GetRun` / `FindRun` / `ListRuns` 对格式不合规的 `run_id` / `task_id` 返回 `ErrInvalid`（与 `Get` / `Delete` 同一口径，不当作“不存在”或空列表）。运行记录**不写审计**；本阶段只有写入与读取（`GetRun`、`FindRun`、`ListRuns`），状态流转与启动时把遗留的 `running` 改为 `failed` 属 M2.7c。
+**运行记录**：`InsertRun` 校验 `RunID` / `TaskID`（`manifest.ValidateIdentifier`）、`Status` 是五个已知值之一、`Reason` ≤ `MaxReasonBytes`（1 KiB），并要求状态与时间戳一致：`running` 有 `StartedAtNs` 无 `FinishedAtNs`；`succeeded` / `failed` 两者都有；`skipped` / `missed` 无 `StartedAtNs`、有 `FinishedAtNs`。`run_id`（128 位随机数的十六进制，32 个小写字符）由运行引擎生成并传入。`GetRun` / `FindRun` / `ListRuns` 对格式不合规的 `run_id` / `task_id` 返回 `ErrInvalid`（与 `Get` / `Delete` 同一口径，不当作“不存在”或空列表）。运行记录**不写审计**。读取是 `GetRun`、`FindRun`、`ListRuns`；状态流转是 `FinishRun`（`running` → `succeeded` / `failed`，记录不存在或已不在 `running` 返回包装了 `ErrNotFound` 的错误，不覆盖）与 `FailRunning`（把全部遗留的 `running` 在一个写事务里改为 `failed` 并返回它们）。
 
-**回调注册**：`Registry.RegisterHandler(name, fn)` 的 `name` 与 `Task.Handler` 用同一个校验（`manifest.ValidateIdentifier`），`fn` 不得为 nil，重复注册返回 `ErrHandlerExists` 且**不覆盖**原回调；`Registry` 零值可用、并发安全。`Upsert` **不检查** `Handler` 是否已注册（启动时任务可能先于回调就绪；M2 没有任何生产 handler），未注册的 `Handler` 如何处理由 M2.7c 在触发时决定。
+**回调注册**：`Registry.RegisterHandler(name, fn)` 的 `name` 与 `Task.Handler` 用同一个校验（`manifest.ValidateIdentifier`），`fn` 不得为 nil，重复注册返回 `ErrHandlerExists` 且**不覆盖**原回调；`Registry` 零值可用、并发安全。`Upsert` **不检查** `Handler` 是否已注册（启动时任务可能先于回调就绪；M2 没有任何生产 handler）；引擎在触发时发现未注册的 `Handler` 按 fail-closed 处理：记 `skipped / handler_not_registered`，不运行。
+
+## 运行引擎（M2.7c）
+
+**构造与生命周期**：`NewEngine(Options)`——`Store`、`Registry`、`Calendar` 必填；`Bus`（为空则不发布事件）、`Clock`（默认 `SystemClock`）、`Gate`（默认 `AllowAll`）、`DefaultTimeout`（默认 5 分钟，负数非法）、`TaskTimeout`、`Logger`（默认 `slog.Default()`）可选。`Start(ctx)` 的 `ctx` **只管启动阶段**（读写存储、恢复），返回后引擎的生命周期由 `Stop` 决定，与 `ctx` 无关。`Stop(ctx)`：先把引擎置为 `stopped` 并取消触发循环的定时器，再等待触发循环退出和运行中的 handler 返回；`ctx` 到期时取消这些 handler 的 ctx 并返回包装了 `ctx.Err()` 的错误（仍在运行的记录在下次启动时改为 `failed / kernel_restarted`）。在 `Start` 返回之后调用的 `Stop`，返回 nil 之后不会再有触发、写入或事件（`Start` 与 `Stop` 并发时，`Start` 内的恢复阶段可能在 `Stop` 返回之后仍写入记录与发布事件；调用方应先等 `Start` 返回，daemon 装配的停机顺序天然满足）。
+
+**触发循环**：一个协程，只有一个定时器（指向所有计划里最早的触发时刻，经 `Clock.NewTimer(绝对时刻)` 创建）。没有任何计划时只等 `Reload` 或 `Stop`，不轮询、不空转。到点后循环取出全部不晚于当前时间的触发（时刻相同按任务 ID 顺序），先把该任务的计划推进到 `Next(after=该触发时刻)`，再处理这次触发——所以日历范围外的每个自然日都会在该日 `At` 醒来记一条 `skipped`，而不是静默或空转；时钟长时间跳变（如机器休眠）时每个到点的触发时刻各记一条，不丢也不合并。`Next` 失败（`ErrScanLimit`、日历为 nil 等）只记日志并让该任务退出计划，`Reload` 后重试；`Once` 触发后自然退出计划。**触发循环从不等待 handler**。
+
+**触发时重新读取任务**：每次触发都 `Store.Get` 当前的任务，启用状态与 `Handler` 以触发那一刻库里的值为准（触发**时刻**仍由计划时读到的规格决定，规格里的触发器改了要 `Reload`）。任务已被删除：静默丢弃并退出计划（不留记录）；读取失败：只记日志并放弃本次触发——**不确定能不能跑时绝不调用 handler**。
+
+**检查链**（顺序固定，任一不满足记 `skipped` 及原因，不调用 handler；`(task_id, scheduled_for_ns)` 已有记录则什么都不做）：
+
+| 顺序 | 检查 | 不满足时的 `skipped` reason |
+| --- | --- | --- |
+| 1 | 任务启用 | `task_disabled` |
+| 2 | `Occurrence.CalendarErr` 为空（日历可用） | `calendar_unavailable`（fail-closed，错误本身只进日志） |
+| 3 | `Gate.Allow` 放行（panic 按拒绝） | `gate_denied`；`Gate` 给了原因时为 `gate_denied: <原因>`（`Gate` panic 为 `gate_denied: gate_panic`） |
+| 4 | `Handler` 已注册 | `handler_not_registered` |
+| 5 | 同任务没有上一轮仍在运行 | `previous_still_running` |
+
+**同任务防重叠**用进程内的“运行中”登记（不读 DB）：登记发生在写 `running` 记录之前，与“引擎仍在运行”的判断在同一把锁内，所以 `Stop` 返回后不会再有新运行。登记在 handler **真正返回之后**才清除；正常结束时先清除登记、再发 `finished` 事件（收到 `finished` 时同任务的新触发已可运行）。
+
+**运行**：通过检查链后生成 `run_id`（`crypto/rand` 的 128 位、32 个小写十六进制字符；**每条运行记录都有 `run_id`**，包括 `skipped` / `missed`），写 `running` 记录（它同时是“同一次触发只跑一次”的占位：写入失败或该触发时刻已有记录都**不调用 handler**），用 `Clock` 的定时器创建超时，发布 `started`，在独立协程里调用 handler。`ctx` 由 `context.WithCancelCause` 创建，超时由注入时钟的定时器触发取消（不使用 `context.WithTimeout`，所以假时钟可推进）。结束后写 `succeeded` / `failed`（错误文本规整为合法 UTF-8 并按 **rune 边界**截断到 1 KiB）。结果的落盘不随 `Stop` 的取消而取消：结果必须写下。
+
+- **超时**：到点即取消 handler 的 `ctx` 并记 `failed`（`reason` 以 `handler_timeout` 开头，含超时时长）。handler 可能不理会 `ctx`、仍在运行，此时登记保留到它真正返回，期间同任务的新触发仍记 `previous_still_running`，`Stop` 也会等它（这就是 handler 必须尊重 `ctx` 的原因）。
+- **panic**：被捕获，记 `failed`（`reason` 以 `handler_panic: ` 开头），堆栈进日志，不影响触发循环与其他任务。
+- **写入失败**：`running` 写不进去 → 不调用 handler；结果写不进去 → 记录保持 `running` 直到下次启动（改为 `failed / kernel_restarted`），不发布 `finished`。
+
+## 事件（M2.7c）
+
+Topic 与 Payload（`RunEvent`，按值发布，发布后不再修改）：
+
+| Topic | 何时发布 | `Status` | `Reason` |
+| --- | --- | --- | --- |
+| `scheduler.run.started` | `running` 记录写入之后 | `running` | 空 |
+| `scheduler.run.finished` | `succeeded` / `failed` 写入之后（含启动时遗留 `running` 改为 `failed`） | `succeeded` / `failed` | 空 / 错误文本、`handler_timeout…`、`handler_panic…`、`kernel_restarted` |
+| `scheduler.run.skipped` | `skipped` 记录写入之后 | `skipped` | 检查链的原因 |
+| `scheduler.run.missed` | `missed` 记录写入之后 | `missed` | `misfire_skip` / `misfire_deadline_passed` |
+
+字段：`TaskID`、`RunID`、`Status`、`Reason`、`ScheduledFor`（本应触发的时刻，`Asia/Shanghai`）。事件**在数据库提交之后**发布，并且遵守总线的“至多一次”语义（订阅者缓冲区满则丢弃，见 [eventbus.md](eventbus.md)）：需要可靠结果请读 `sched_run`。
+
+## 重启恢复（M2.7c）
+
+`Start` 在启动循环之前按下列顺序恢复（读取任务失败——任一行损坏——则 `Start` 返回错误且引擎不可再用；读取失败是“未知”，不是“没有任务”）：
+
+1. `FailRunning`：把所有遗留的 `running` 记录在一个写事务里改为 `failed / kernel_restarted`（结束时刻为启动时刻），并为每条发布 `finished` 事件；
+2. 对每个**启用**的任务，用 `Prev(now)` 只考虑**最近一次**不晚于 `now` 的触发（更早的不补），仅当它同时满足下列条件才算“错过”：
+   - 该时刻**不早于**任务最后一次写入的时刻（`sched_task.updated_at_ns`）：任务创建或修改之前，这个任务（这份规格）并不存在，不是错过；时刻**恰等于** `updated_at` 算错过（边界归“任务已存在”一侧）；
+   - `sched_run` 里没有该时刻的记录；读取记录失败是“未知”，只记日志，不补跑也不记 `missed`；
+3. 错过的触发按下表处理：
+
+| 情形 | 处理 |
+| --- | --- |
+| 该时刻 `CalendarErr` 非空 | `skipped / calendar_unavailable`，**不补跑**（即使是 `MisfireRunUntil`） |
+| `MisfireSkip` | `missed / misfire_skip` |
+| `MisfireRunUntil`，当前时间**严格早于**本应触发时刻所在上海自然日的 `Deadline` | 走与正常触发**完全相同的检查链**补跑一次（所以 `Gate` 仍然生效，拒绝则记 `skipped`），`ScheduledFor` 是本应触发的时刻 |
+| `MisfireRunUntil`，已到或过了 `Deadline`（恰等于也算过） | `missed / misfire_deadline_passed` |
+
+4. 为每个启用的任务建立初始计划（`Next(after=now)`；`Prev` 含 `now`、`Next` 不含，所以恰好落在 `now` 的触发归恢复路径处理，不会重复也不会遗漏）。
+
+被停用的任务不做恢复。`Once` 错过按同一规则处理。
 
 ## 失败与兼容行为
 
 - `Next` / `Prev` 对非法触发器（nil、指针、非法时刻、空 `Exchange`、零值 `Once`）、`TradingDayAt` 配 nil 日历、时区加载失败一律返回错误，不猜测、不 panic。
-- 错过补偿策略（`MisfirePolicy`）目前只有类型与校验，没有被任何代码执行；其语义（`missed` / 补执行）由 M2.7c 落地。
+- 错过补偿策略（`MisfirePolicy`）只在重启恢复里执行，见下文“重启恢复”。
 - 任务规格 JSON 带版本号；读到不认识的版本、字段或类型标签一律报错而不是忽略。本包没有从旧版本迁移规格的逻辑（目前只有 v1）。
 - `Upsert` / `Delete` 的任一步（含审计）失败，整个写事务回滚：`sched_task` 与 `audit_log` 都不留下变更。
+- 引擎的 `Start` 在读取 / 恢复失败时返回错误并进入 `stopped`；运行期间的存储错误（读任务、写记录）只记日志，对应的那次触发被放弃或保持 `running` 到下次启动，**不会**因为不确定而调用 handler。
+- 触发循环只在日志里报告无法计算下一次触发的任务（`ErrScanLimit` 等），不会热循环；`Reload` 会重试。
+
+## 已知限制（M2.7c）
+
+- **没有生产调用方**：daemon 装配属 M2.8b；M2 没有生产 handler，只有测试注册的回调，调度器不调用插件。
+- **`Store` 变更不会通知引擎**：`Start` 之后 `Upsert` / `Delete` 需要调用 `Reload` 才会改变计划；触发时刻之外的字段（启用状态、`Handler`）每次触发时重新读取。
+- **恢复只看最近一次**：停机期间错过多个触发，只处理最近一次，更早的没有记录（`Misfire` 策略的设计语义）。
+- **handler 必须尊重 `ctx`**：不理会 `ctx` 的 handler 在超时后仍占着同任务的登记，且让 `Stop` 等到它返回或期限到。
+- **事件至多一次**：见上文“事件”。
 
 ## 验证命令
 
@@ -119,3 +210,5 @@ task test
 ```
 
 测试全部离线、在 `internal/testsandbox` 沙箱内运行，不靠 `sleep`，覆盖 M2.7b：任务 CRUD 与 JSON 往返（含 `Once.At` 的纳秒与非 UTC 时区）、`Upsert` 拒绝只能被 `Validate` 拦住的非法规格且 `sched_task` / `audit_log` 行数不变、审计 payload 的精确内容、用 `BEFORE INSERT` 触发器注入审计失败后新建 / 覆盖 / 删除都整体回滚（反向：任务写入失败不留审计，`Verify` 通过）、十余种损坏规格的 `Get` / `List` 失败与损坏行可删除、`CHECK` 约束、`(task_id, scheduled_for_ns)` 唯一（含并发抢同一次触发与 `run_id` 主键冲突不被误报为 `ErrRunExists`）、运行记录的状态与时间戳一致性、删除任务保留运行记录、`RegisterHandler` 的重复 / 非法名 / nil / 并发；以及 M2.7a：`ZONEINFO` / `GOROOT` 指向空目录时 `Asia/Shanghai` 仍可加载（子进程）与 `time/tzdata` 导入的静态检查；`Next` / `Prev` 在触发时刻两侧 1ns、跨周末、UTC 输入、跨 UTC 日界的上海自然日、日历范围起止边界与范围外每个自然日都带 `CalendarErr`；扫描上限两侧各一例；`Once` 不查询日历（间谍日历与 nil 日历）；非法触发器；`Task.Validate` 的正反例（含 `Deadline` 等于 / 早于 `At`、UTC 输入的 `Once`）；以及禁止直接读取系统时间的静态守卫及其夹具。
+
+M2.7c 的引擎测试用带定时器的假时钟（`Advance` 让到点的定时器触发；`WaitTimerAt` 等“引擎已经在等某个时刻”，事件订阅作为结果的同步点），没有墙钟 `sleep`：交易日触发 / 周末不触发 / 日历范围外每个自然日一条 `skipped`（逐日与一次跳多天）/ 放行拒绝与 `Gate` panic / 同任务不重叠（含 `finished` 事件发布时登记已清除）/ handler 超时（默认与任务级覆盖，差 1ns 不超时）/ handler 忽略 `ctx` / panic 隔离 / 错误文本按 rune 边界截断 / 未注册 handler / 触发时重新读取（停用、删除）/ `Reload` / `Once` / `Stop` 之后不再触发、等待 handler 与期限到期 / 重启恢复（`kernel_restarted`、`MisfireSkip`、`RunUntil` 的截止边界、周末、已有记录、任务创建在触发之后、日历不可用、`Gate` 仍生效）；以及 `FinishRun` / `FailRunning` 的存储测试，静态守卫新增 `context.WithTimeout` 等的检查与 `clock.go` 的文件级豁免。

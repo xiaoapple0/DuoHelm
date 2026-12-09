@@ -1,11 +1,11 @@
-// Package scheduler 是交易日感知的调度引擎骨架。目前含两部分：
+// Package scheduler 是交易日感知的调度引擎骨架。含三部分：
 //
 //   - M2.7a 的纯逻辑与类型：交易所时区、交易日历接口与模拟实现、任务规格与校验、“下一次 / 最近一次应触发时刻”
 //     的纯函数计算；
 //   - M2.7b 的持久化：迁移 0030_scheduler.sql 的 sched_task / sched_run 两张表、[Store]（任务 Upsert / Delete /
-//     Get / List 与运行记录的写入与读取）、进程内回调注册 [Registry]。
-//
-// 不含定时器与运行引擎（运行引擎、放行检查、sched_run 状态流转与重启恢复见后续 M2.7c，尚未落地）。
+//     Get / List 与运行记录的写入、读取与状态流转）、进程内回调注册 [Registry]；
+//   - M2.7c 的运行引擎 [Engine]：由可注入的 [Clock] 驱动的触发循环、放行检查 [Gate]、handler 的超时 / panic 处理、
+//     sched_run 的状态流转、事件发布与重启恢复。
 //
 // # 只是骨架（不可用于真实交易）
 //
@@ -27,18 +27,29 @@
 // 任务规格以版本化 JSON 存在 sched_task.spec：id 与 enabled 只存在于表的列里，不进 JSON；读取时严格解码并重新
 // 校验，损坏的行让 Get / List 返回错误（List 整体失败，不跳过），绝不当作“不存在”。
 // sched_run 的 (task_id, scheduled_for_ns) 唯一，保证同一次触发只记一条：重复写入返回 [ErrRunExists]。
-// 不设外键，删除任务保留历史运行记录。M2.7b 只提供运行记录的写入与读取，状态流转属 M2.7c。
+// 不设外键，删除任务保留历史运行记录。运行记录的状态流转由 [Engine] 通过 [Store.FinishRun] / [Store.FailRunning] 完成。
 //
 // # 回调注册
 //
 // [Registry.RegisterHandler] 注册进程内回调（名字与 Task.Handler 用同一个校验，重复注册返回错误且不覆盖）。
-// M2 没有任何生产环境的 handler，只有测试注册的回调；调度器不调用插件。Upsert 不检查 Handler 是否已注册。
+// M2 没有任何生产环境的 handler，只有测试注册的回调；调度器不调用插件。Upsert 不检查 Handler 是否已注册，
+// 触发时未注册的 Handler 记 skipped / handler_not_registered（fail-closed）。
+//
+// # 运行引擎
+//
+// [Engine.Start] 先做重启恢复，再启动触发循环；[Engine.Stop] 取消定时器并等待运行中的 handler。到点的触发依次检查
+// 启用状态 → 日历（[Occurrence.CalendarErr] 非空即 skipped / calendar_unavailable）→ [Gate] → handler 是否已注册 →
+// 同任务是否仍在运行（skipped / previous_still_running），全部通过才写 running 记录并在独立协程里带超时调用 handler。
+// 每次状态变化在 sched_run 提交之后经事件总线发布 scheduler.run.{started,finished,skipped,missed}（Payload 为 [RunEvent]）。
+// 完整语义见 docs/subsystems/scheduler.md。
 //
 // # 纯函数与时钟
 //
-// Next / Prev 是纯函数：当前时间由调用方作为参数传入。本包的非测试代码不得直接读取系统时间或使用定时器
-// （由 guard_test.go 机械检查）：持久化的时间戳经可注入的 audit.Clock 取得（生产用 audit.SystemClock，
-// 它定义在 audit 包里），运行引擎引入后同样经可注入时钟取时间。
+// Next / Prev 是纯函数：当前时间由调用方作为参数传入。本包的非测试代码不得直接读取系统时间、使用定时器或基于墙钟的
+// context 超时（time.Now / time.After / context.WithTimeout 等，由 guard_test.go 机械检查），唯一例外是 clock.go
+// （[SystemClock]）：持久化的时间戳经可注入的 audit.Clock 取得，运行引擎的当前时间与等待经可注入的 [Clock]
+// （它包含 audit.Clock 的 Now，所以同一个假时钟可以同时注入两处），handler 超时用 Clock 的定时器配合
+// context.WithCancelCause 实现。
 //
 // # 已知限制
 //

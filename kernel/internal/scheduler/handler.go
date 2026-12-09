@@ -11,7 +11,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 )
 
-// RunInfo 描述一次被触发的运行，传给 handler。M2.7c 引入运行引擎时可能追加字段；handler 应按字段名使用。
+// RunInfo 描述一次被触发的运行，传给 handler。后续可能追加字段；handler 应按字段名使用。
 type RunInfo struct {
 	TaskID string
 	RunID  string
@@ -36,7 +36,8 @@ func NewRegistry() *Registry { return &Registry{} }
 
 // RegisterHandler 注册名为 name 的回调。name 的格式与 Task.Handler 相同（manifest.ValidateIdentifier），
 // fn 不得为 nil，重复注册返回 [ErrHandlerExists]（不覆盖）。
-// 注册与任务持久化互相独立：Upsert 不检查 Handler 是否已注册，未注册的 Handler 由运行引擎在触发时处理（M2.7c）。
+// 注册与任务持久化互相独立：Upsert 不检查 Handler 是否已注册，未注册的 Handler 由运行引擎在触发时按 fail-closed
+// 处理：记 skipped / handler_not_registered，不运行。
 func (r *Registry) RegisterHandler(name string, fn HandlerFunc) error {
 	if err := manifest.ValidateIdentifier(name); err != nil {
 		return fmt.Errorf("scheduler: handler 名: %w", err)
