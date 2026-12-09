@@ -64,6 +64,23 @@ type Options struct {
 	// Logger 为空时使用 slog.Default()。插件的 stdout / stderr 与状态变化都经它输出，并带 plugin_id 属性。
 	Logger *slog.Logger
 
+	// OnStateChange 是可选的状态变化回调，为空时行为与没有这个选项完全一致。
+	//
+	// 约定：
+	//   - 只在 [State] 值真正变化之后调用：同一状态内的字段更新（退避中的 starting → starting、LauncherPID、
+	//     连续失败计数清零等）不触发；初始的 off 不算一次变化。from 是变化前的状态，to 是变化后的状态，
+	//     reason 是变化后的 [Status.Reason]（已脱敏、有长度上限，不含会话 Token）。
+	//   - pluginID 取变化后的 [Status.PluginID]。清单读取或解析失败时（Start 里的 reject(StateFailed, …) 路径）
+	//     清单没有 ID，pluginID 是空串、to 是 [StateFailed]；回调不另传插件目录——每个 Supervisor 只托管一个
+	//     PluginDir，调用方在构造时就知道它，可由闭包捕获。
+	//   - 调用时不持有保护状态的内部锁（mu），回调里可以安全调用 [Supervisor.Status] / [Supervisor.WaitFor]。
+	//     但由 Start / Stop / Pause 触发的变化是在它们持有的 ctl 之下同步调用的，运行协程触发的变化则在运行协程里
+	//     同步调用，而 Stop / Pause 会等待运行协程退出：所以回调必须尽快返回（不得做阻塞 I/O 或长时间等待），
+	//     且不得调用 Start / Stop / Pause（会死锁）。需要做耗时处理时，回调只应把事件交给自己的队列。
+	//   - 同一个 Supervisor 的回调是串行的，且按状态变化发生的先后顺序调用：每次调用的 from 等于上一次调用的 to。
+	//   - 回调 panic 会被捕获并记一条错误日志，不影响插件托管与状态机。
+	OnStateChange func(pluginID string, from, to State, reason string)
+
 	// KernelVersion 写入 HandshakeRequest.kernel_version（仅诊断用），为空取 "dev"。
 	KernelVersion string
 	// KernelContracts 是内核支持的契约表，nil 取 manifest.KernelContracts()；非 nil 的空表表示“什么都不支持”。
