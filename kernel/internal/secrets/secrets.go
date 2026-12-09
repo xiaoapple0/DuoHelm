@@ -2,12 +2,19 @@
 //
 // 本包定义统一的 [Store] 接口、可判别的错误类型与 [Open] 入口，并实现口令加密文件后端
 // （<数据目录>/secrets.enc，Argon2id 从口令派生密钥，XChaCha20-Poly1305 逐条加密）。
-// 系统密钥库后端（backend "keyring"）属后续的 M2.6b：当前 [Open] 选择它时返回 [ErrUnavailable]。
+// 系统密钥库后端（backend "keyring"）按平台自写薄封装：Windows 凭据管理器（advapi32）、Linux Secret Service（godbus）、
+// macOS 钥匙串（/usr/bin/security -i），服务名固定为 [KeyringService]。
 //
 // # 后端必须显式选择
 //
 // [Options.Backend] 只能是 [BackendKeyring] 或 [BackendFile]；空值与未知值都是错误。本包不提供
 // “系统密钥库不可用时静默退回文件”：文件后端需要口令，静默切换会让用户以为密钥仍在系统密钥库里。
+//
+// # 系统密钥库后端（keyring）
+//
+// 每一次调用（含 [Open] 的可达性探测）都带超时（[DefaultKeyringTimeout]，5 秒）：超时、总线不可达、密钥库被锁或需要交互授权，
+// 一律返回 [ErrUnavailable]，而不是挂起；调用方自己的 ctx 取消 / 超时则返回 ctx 的错误。超时后这次写入或删除是否已生效是未知的。
+// 后端不会静默退回文件。条目不存在返回 [ErrNotFound]。
 //
 // # 约束
 //
@@ -54,7 +61,7 @@ const (
 type Backend string
 
 const (
-	// BackendKeyring 是系统密钥库后端（M2.6b 落地）。
+	// BackendKeyring 是系统密钥库后端（Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。
 	BackendKeyring Backend = "keyring"
 	// BackendFile 是口令加密文件后端。
 	BackendFile Backend = "file"
@@ -64,7 +71,7 @@ const (
 var (
 	// ErrNotFound 表示 id 对应的条目不存在。
 	ErrNotFound = errors.New("secrets: 条目不存在")
-	// ErrUnavailable 表示所选后端当前不可用（系统密钥库不可达 / 超时 / 尚未实现）。
+	// ErrUnavailable 表示所选后端当前不可用（系统密钥库不可达 / 超时 / 被锁 / 本平台没有该后端）。
 	ErrUnavailable = errors.New("secrets: 后端不可用")
 	// ErrBadPassphrase 表示口令错误，或 kdf 参数在合法上下限内被篡改（二者无法区分）。
 	ErrBadPassphrase = errors.New("secrets: 口令错误（或 kdf 参数在合法范围内被篡改，二者无法区分）")
@@ -80,7 +87,7 @@ var (
 
 // Store 是密钥库。所有方法都可被多个 goroutine 并发调用。
 //
-// 文件后端返回的实现还实现了 io.Closer：Close 尽力清零内存中的派生密钥，之后所有操作返回 [ErrClosed]。
+// 两个后端返回的实现都实现了 io.Closer：Close 之后所有操作返回 [ErrClosed]（文件后端还会尽力清零内存中的派生密钥）。
 type Store interface {
 	// Set 保存（或覆盖）id 对应的值。value 长度不得超过 [MaxValueSize]。
 	Set(ctx context.Context, id string, value []byte) error
@@ -116,7 +123,11 @@ func Open(ctx context.Context, opts Options) (Store, error) {
 		}
 		return s, nil
 	case BackendKeyring:
-		return nil, fmt.Errorf("%w: 系统密钥库后端尚未实现（M2.6b），请显式选择 %q 后端", ErrUnavailable, BackendFile)
+		s, err := openKeyring(ctx, productionKeyringDeps())
+		if err != nil {
+			return nil, err // 同上：不返回带类型的 nil
+		}
+		return s, nil
 	case "":
 		return nil, fmt.Errorf("%w: 必须显式选择 backend（%q 或 %q），不做静默回退", ErrInvalidArgument, BackendKeyring, BackendFile)
 	default:
