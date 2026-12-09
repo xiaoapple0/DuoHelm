@@ -4,7 +4,7 @@
 
 > **M2 只是骨架**：交易日历只有模拟实现（`WeekdayCalendar` 只按周一至周五判断，**不含节假日，不可用于真实交易**）与测试实现（`FixedCalendar`）；没有任何生产环境的 handler；调度器不调用插件（调度目标只会是内核进程内注册的 Go 回调）。真实交易日历数据属业务启动阶段。
 >
-> **尚未接入**：运行引擎已实现，但还没有任何调用方——daemon 装配（创建引擎、使用 `WeekdayCalendar`、默认 `Gate`、停机顺序）属 M2.8b；M2 不注册任何任务。
+> **只有 daemon 一个调用方，且不注册任何任务**：`duohelm daemon`（M2.8b）在启动时创建引擎（`WeekdayCalendar` 覆盖交易所时区下的当年与次年、默认 `Gate`、事件总线、空的 `Registry`）并 `Start`，停机时在停用插件之后 `Stop`；顺序见 [plugin-supervisor.md](plugin-supervisor.md) 的“daemon 装配与信号停机”。M2 不注册任何任务，所以引擎只做重启恢复与空转。
 
 ## 职责与边界
 
@@ -26,7 +26,7 @@
   - 事件发布（`scheduler.run.{started,finished,skipped,missed}`，Payload 为 `RunEvent`）；
   - 内核重启恢复（遗留 `running` → `failed / kernel_restarted`，错过触发的补跑或 `missed`）；
   - `Store.FinishRun` / `Store.FailRunning`（运行记录的状态流转）。
-- **不负责**：真实交易日历数据与更新、“交易日内偏移”与条件触发、调用插件、daemon 装配与停机顺序（M2.8b）、`archtest` 规则（M2.8c）。
+- **不负责**：真实交易日历数据与更新、“交易日内偏移”与条件触发、调用插件、`archtest` 规则（M2.8c）。
 - 依赖方向：依赖 [`manifest`](../../kernel/internal/manifest/validate.go) 的 `ValidateIdentifier`（任务 ID、Handler、Exchange、run_id 的格式）、[`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`、`Clock`）与 [`eventbus`](../../kernel/internal/eventbus/bus.go)（发布事件，叶子包）；不读取系统时间（时间经 `Clock` / `audit.Clock` 注入，只有 `clock.go` 例外）。该依赖方向的 `archtest` 规则在 M2.8c 统一补充。
 
 ## 单一真相源（Source of Truth）
@@ -68,7 +68,7 @@
 **与 Issue #36 草案写法的差异**：
 
 - 任务级超时：草案写“任务级可配置，默认 5 分钟”，但任务规格 JSON 已固化为 v1，不为超时新增字段；因此用 `Options.DefaultTimeout`（默认 5 分钟）与可选的 `Options.TaskTimeout func(Task) time.Duration`（每次运行先问它，返回值大于 0 则覆盖默认值）实现。
-- 引擎方法 `Reload`：草案没有。`Store.Upsert` / `Delete` 不通知引擎，所以 `Start` 之后任务有变更时调用 `Reload`（触发时仍会重新读取任务，见下文）；M2 的 daemon 不注册任务，M2.8b 按需使用。
+- 引擎方法 `Reload`：草案没有。`Store.Upsert` / `Delete` 不通知引擎，所以 `Start` 之后任务有变更时调用 `Reload`（触发时仍会重新读取任务，见下文）；M2 的 daemon 不注册任务，也不调用 `Reload`。
 - 放行检查接口 `Allow(ctx, task) (bool, reason string)` 按草案实现；引擎构造是 `NewEngine(Options)`，`Options` 必填 `Store`、`Registry`、`Calendar`。
 - `Next` / `Prev` 比草案多一个 `cal Calendar` 参数（`Next(cal, task, after)`），因为纯函数没有其他途径取得交易日历。
 - 持久化入口是 `Store` 的方法（`NewStore(st, log, clock)`），`RegisterHandler` 是 `Registry` 的方法而不是包级函数：注册表按实例隔离，测试之间不共享已注册的名字。`Upsert` / `Delete` 没有 actor 参数，审计 actor 固定为 `kernel`。
@@ -194,7 +194,7 @@ Topic 与 Payload（`RunEvent`，按值发布，发布后不再修改）：
 
 ## 已知限制（M2.7c）
 
-- **没有生产调用方**：daemon 装配属 M2.8b；M2 没有生产 handler，只有测试注册的回调，调度器不调用插件。
+- **没有生产任务**：daemon 只装配并启停引擎，M2 没有生产 handler，只有测试注册的回调，调度器不调用插件。
 - **`Store` 变更不会通知引擎**：`Start` 之后 `Upsert` / `Delete` 需要调用 `Reload` 才会改变计划；触发时刻之外的字段（启用状态、`Handler`）每次触发时重新读取。
 - **恢复只看最近一次**：停机期间错过多个触发，只处理最近一次，更早的没有记录（`Misfire` 策略的设计语义）。
 - **handler 必须尊重 `ctx`**：不理会 `ctx` 的 handler 在超时后仍占着同任务的登记，且让 `Stop` 等到它返回或期限到。

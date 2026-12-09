@@ -128,7 +128,7 @@
 
 ### 状态变化回调（`Options.OnStateChange`）
 
-`Options.OnStateChange func(pluginID string, from, to State, reason string)` 是可选的订阅点，把上表的每一次状态转换交给调用方（M2.8b 的 daemon 在其中接事件总线与审计；supervisor 本身不依赖它们）。为空时行为与没有这个选项完全一致。真相源是 [`options.go`](../../kernel/internal/supervisor/options.go) 的字段注释与 [`supervisor.go`](../../kernel/internal/supervisor/supervisor.go) 的 `update` / `notify`。
+`Options.OnStateChange func(pluginID string, from, to State, reason string)` 是可选的订阅点，把上表的每一次状态转换交给调用方（`duohelm daemon` 在其中接事件总线与审计，见“daemon 装配与信号停机”；supervisor 本身不依赖它们）。为空时行为与没有这个选项完全一致。真相源是 [`options.go`](../../kernel/internal/supervisor/options.go) 的字段注释与 [`supervisor.go`](../../kernel/internal/supervisor/supervisor.go) 的 `update` / `notify`。
 
 - **只在状态值真正变化后触发**：所有状态变化都经同一个 `update`，`from` 是变化前的状态、`to` 是变化后的状态，`reason` 是变化后的 `Status.Reason`（已脱敏并限长，不含会话 Token）。同一状态内的字段更新不触发：退避中的 starting → starting（`InBackoff`、`BackoffDelay`）、`LauncherPID`、稳定窗口到期清零连续失败计数都没有回调；初始的 `off` 不算一次变化，所以新建的 Supervisor 在第一次 `Start` 之前没有任何回调。
 - **`pluginID` 取变化后的 `Status.PluginID`**：清单读取或解析失败时（`Start` 里的 `reject(StateFailed, …)` 路径）清单没有 ID，`pluginID` 是**空串**，`to` 是 `failed`；此后清单修复、再次 `Start` 的 `failed → starting` 起 `pluginID` 即为清单里的 ID。平台 / 契约不兼容已读出清单，`pluginID` 非空。回调**不另传插件目录**：每个 Supervisor 只托管一个 `PluginDir`，调用方在构造时就知道它，用闭包捕获即可。
@@ -136,19 +136,27 @@
 - **串行且有序**：同一个 Supervisor 的回调不会并发，也不会乱序，`from` 恒等于上一次回调的 `to`（所有状态变化要么在 `ctl` 之下发生，要么发生在 `ctl` 持有者正在等待的运行协程里，同一时刻只有一个写入者）。不同 Supervisor 之间互不保证顺序。
 - **panic 隔离**：回调的 panic 在 `notify` 里被捕获并记一条错误日志，不影响状态机、插件托管与其他插件；运行协程内部 panic 转 failed 的恢复路径里回调再 panic 也不会让进程崩溃。
 
-本回调属于 M2.8a：supervisor 内没有事件总线与审计的调用，那两者只在 `kernel/cmd/duohelm` 里通过它接入（M2.8b）。
+本回调属于 M2.8a：supervisor 内没有事件总线与审计的调用，那两者只在 `kernel/cmd/duohelm` 里通过它接入（M2.8b，见下一节）。
 
 ## daemon 装配与信号停机
 
-`duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>]` 是 M1 的最小托管入口，只负责把上面的构件装配起来；它刻意不引入 cobra、Connect API 与 TUI（属于后续里程碑），`duohelm --version` 的行为不变。
+`duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>]` 把上面的构件与 M2 的本地基础设施（`store`、`audit`、`secrets`、`eventbus`、`scheduler`）装配起来；它刻意不引入 cobra、Connect API 与 TUI（属于后续里程碑），`duohelm --version` 的行为不变。装配与停机逻辑的真相源是 [`daemon.go`](../../kernel/cmd/duohelm/daemon.go) 的 `runDaemon`，`plugin.state` 的落地在 [`pluginstate.go`](../../kernel/cmd/duohelm/pluginstate.go)。
 
-- **参数**：`--plugins-dir` 必填；`--runtime-dir` 可选，省略取系统临时目录，显式给空白值是用法错误。未知参数、多余的位置参数、缺 `--plugins-dir` 是用法错误（退出码 2，stdout 为空）；目录不存在或不是目录是运行期错误（退出码 1）。两个目录都转成绝对路径，因为插件以 `cmd.Dir = 插件目录` 拉起，相对路径会被再解析一次。
-- **插件发现**：`--plugins-dir` 的**直接子目录**（符号链接按目标判断），名字以 `.` 开头的跳过；含 `duohelm.toml` 的才是插件（按 `Lstat` 判断“存在”：符号链接清单，包括悬空链接，也算存在，由 `manifest.Load` 拒绝后让该插件进入 `failed`，不被当作非插件目录静默跳过），没有清单的子目录记一条警告后忽略，读取清单状态失败（权限等）是启动错误，不当作“没有”。两个目录声明了同一个插件 ID 是启动错误（状态、配置与密钥都按 ID 区分，二义性必须在启动前拒绝）。清单本身损坏**不**在发现阶段拒绝：该插件在 `Start` 时进入 `failed`，不影响其他插件。目录为空时记警告并空转，直到收到停止信号。Manager 以目录名登记插件（目录内唯一，且清单损坏的插件也有稳定名字）。
+- **参数**：`--plugins-dir` 必填；`--runtime-dir` 可选，省略取系统临时目录；`--data-dir` 可选，省略取 `<os.UserConfigDir()>/duohelm`（取舍见 [storage.md](storage.md) 的“数据目录”）。`--runtime-dir` 与 `--data-dir` 显式给空白值都是用法错误。`--secrets-backend` 取 `none`（默认，M2 没有任何消费者，默认不触碰系统密钥库）、`keyring` 或 `file`（区分大小写，空值与未知值是用法错误）；`file` 必须同时给非空白的 `--secrets-passphrase-file`，密钥文件是 `<数据目录>/secrets.enc`；`none` / `keyring` 下给了口令文件也是用法错误（不静默忽略）。未知参数、多余的位置参数、缺 `--plugins-dir` 同为用法错误（退出码 2，stdout 为空）；目录不存在或不是目录是运行期错误（退出码 1）。插件目录与 runtime 目录转成绝对路径，因为插件以 `cmd.Dir = 插件目录` 拉起，相对路径会被再解析一次。
+- **插件发现**：`--plugins-dir` 的**直接子目录**（符号链接按目标判断），名字以 `.` 开头的跳过；含 `duohelm.toml` 的才是插件（按 `Lstat` 判断“存在”：符号链接清单，包括悬空链接，也算存在，由 `manifest.Load` 拒绝后让该插件进入 `failed`，不被当作非插件目录静默跳过），没有清单的子目录记一条警告后忽略，读取清单状态失败（权限等）是启动错误，不当作“没有”。两个目录声明了同一个插件 ID 是启动错误（状态、配置与密钥都按 ID 区分，二义性必须在启动前拒绝）。清单本身损坏**不**在发现阶段拒绝：该插件在 `Start` 时进入 `failed`，不影响其他插件。目录为空时记警告并空转，直到收到停止信号。Manager 以目录名登记插件（目录内唯一，且清单损坏的插件也有稳定名字）。目录与发现的校验发生在打开数据目录**之前**：这类错误不会创建数据目录或写任何审计。
+- **启动顺序**（任一步失败：打印明确错误、释放已获取的资源、非零退出码退出）：
+  1. `store.Open`：数据目录、单实例锁与迁移；同一数据目录的第二个实例在这里得到 `store.ErrLocked`；
+  2. `audit.Verify`：链校验失败即**拒绝启动**（Fail-Closed），错误文本带第一个出错的 `seq`，也满足 `errors.Is(err, audit.ErrChainInvalid)`；
+  3. 按 `--secrets-backend` 打开密钥库（`none` 跳过，daemon 不读取任何条目）：口令错误、文件损坏、系统密钥库不可用都在这里失败，此时**还没有写 `kernel.start`**；
+  4. 写审计 `kernel.start`（actor `kernel`）：`payload` 含 `version`（内核版本）、`schema_version`（数据库已应用的最高迁移版本，读取失败即启动失败，不当作 0）、`keyring_backend`（`none` / `keyring` / `file`；键名刻意不含 `secret` 等脱敏子串，值是后端名本身而不是 `[REDACTED]`）；
+  5. 创建事件总线，启动调度器（`WeekdayCalendar`，范围为交易所时区下的当年 1 月 1 日至次年 12 月 31 日，默认 `Gate`，空 `Registry`，M2 不注册任何任务）；
+  6. 启动插件托管（`Manager.StartAll`；个别插件启动失败只记日志，不致命）。
 - **不自动创建 `.venv`**：daemon 不执行 `uv sync`，缺环境的插件直接 `failed`（见“职责与边界”），其余插件照常运行，daemon 也不因此退出。
-- **启动**：`Manager.StartAll` 逐个启用；个别插件启动失败只记日志，不致命。
-- **信号停机**：`SIGINT` / `SIGTERM` 经 `signal.NotifyContext` 转成上下文取消（Windows 上 Ctrl+C / Ctrl+Break 对应 `os.Interrupt`，控制台关闭、注销与关机事件对应 `SIGTERM`）。取消后 daemon 调用 `Manager.StopAll`：**并发**停用全部插件（总耗时取决于最慢的一个），每个插件依次经 Shutdown RPC → 超时后强杀整棵进程树 → 清理会话目录，全部完成后才返回。信号处理在 `run` 返回前一直保持注册，停机过程中再来的信号只是重复取消，不会打断有序停用；总耗时由各插件的 Shutdown 超时与进程树强杀兜底，是有界的。任何插件清理失败，daemon 返回的错误里会包含它（退出码 1）。
+- **`plugin.state`：事件与审计**：daemon 为每个插件目录构造 `OnStateChange` 闭包，捕获目录名 `filepath.Base(PluginDir)`。每次状态变化先写审计 `plugin.state`、再向事件总线发布 `plugin.state`（Payload 为 `PluginStateEvent`）：`pluginID` 非空时 audit `actor = "plugin:<id>"`，**为空（清单读不出）时 `actor = "kernel"`**；两种情况的审计 `payload` 都含 `plugin_id`（可为空串）、`plugin_dir`（目录名）、`from`、`to`、`reason`。回调约定不得做阻塞 I/O，而写审计是带 fsync 的 SQLite 写事务，所以回调只把事件放进一个无界、先进先出的内存队列（`push` 不阻塞、不丢弃），由一个后台协程依次“写审计 → 发布事件”，因此同一插件的审计与事件顺序与回调顺序一致。写审计失败只记错误日志（不影响插件托管），事件照常发布。队列在停用全部插件之后排空并关闭，保证每条 `plugin.state` 审计都先于 `kernel.stop`。
+- **信号停机**：`SIGINT` / `SIGTERM` 经 `signal.NotifyContext` 转成上下文取消（Windows 上 Ctrl+C / Ctrl+Break 对应 `os.Interrupt`，控制台关闭、注销与关机事件对应 `SIGTERM`）。取消后按相反顺序停机：`Manager.StopAll` **并发**停用全部插件（总耗时取决于最慢的一个，每个插件依次经 Shutdown RPC → 超时后强杀整棵进程树 → 清理会话目录）→ 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写审计 `kernel.stop`（`payload.reason` 为 `shutdown`）→ 关闭密钥库 → 关闭 `store`（释放单实例锁）。停机时 ctx 已被取消，收尾写入与 `scheduler.Stop` 用脱离取消的上下文：`scheduler.Stop` 与 `kernel.stop` 共用一个 30 秒的上限；`plugin.state` 队列的排空不在这 30 秒之内，每条 `plugin.state` 审计单独限时 10 秒（超时只记错误日志、继续处理下一条），所以排空的最坏耗时是“排队条数 × 10 秒”，正常情况下是几次本地 SQLite 写入。某一步失败**不跳过后面的步骤**，错误合并后返回（退出码 1）；信号处理在 `run` 返回前一直保持注册，停机过程中再来的信号只是重复取消，不会打断有序停用。
+- **启动中途失败**：`kernel.start` 已写入之后的失败（如创建 Supervisor 出错）走同一套收尾，并以 `payload.reason = "startup_failed"` 写 `kernel.stop`；`kernel.start` 之前的失败不写任何 `kernel.*` 审计。所有失败路径都关闭 `store`，数据目录的锁随之释放。
 - **进程树只经 supervisor**：`kernel/cmd/duohelm` 不直接依赖 `proctree`；`proctree` 的 watchdog 重入由链接进二进制的 `init` 钩子完成。
-- **未覆盖**：内核被强杀（SIGKILL / `TerminateProcess`）时没有优雅停机，由 `proctree` 的 Job / watchdog 清理进程树；Windows 无法向自身进程发送真实信号，因此信号到上下文取消的映射只在 Linux / macOS 的测试里用真实信号覆盖，Windows 的停机路径经注入的上下文覆盖。
+- **未覆盖**：内核被强杀（SIGKILL / `TerminateProcess`）时没有优雅停机，也不会写 `kernel.stop`，由 `proctree` 的 Job / watchdog 清理进程树、操作系统释放锁；Windows 无法向自身进程发送真实信号，因此信号到上下文取消的映射只在 Linux / macOS 的测试里用真实信号覆盖，Windows 的停机路径经注入的上下文覆盖；真实系统密钥库（`--secrets-backend keyring`）不在默认测试里触碰，daemon 层只用注入的打开函数验证“后端映射、不可用时拒绝启动、停机时关闭”。
 
 ## 包依赖方向（archtest R6–R8）
 
@@ -192,4 +200,4 @@ task test
 
 测试以 `TestHelperProcess` 重入自身作为轻量 mock 插件（经 `CommandBuilder` 注入），全部离线、在 `internal/testsandbox` 沙箱内运行，覆盖六种状态、永久错误不重试、退避中 `Stop`、稳定窗口重置、并发 `StopAll`、双管道不死锁、Token 脱敏（含 Health / RPC / 握手等插件可控文本）、`Terminate` 失败后的 `Stop` / `Start` 重试、构造命令期间 `Stop` 不拉起、非连续 Health 失败不重启与 `KernelContracts` 克隆；`OnStateChange` 的测试（`onstatechange_test.go`）覆盖转换序列与连续的 `from` / `to` 链、同状态更新不触发、回调内调用 `Status` / `WaitFor` 不被内部锁阻塞（带超时，违反约定时以断言失败收场）、回调 panic 不影响 active / Stop / 永久错误 / 内部 panic 恢复，以及损坏清单时 `pluginID` 为空串且 `to = failed`。
 
-daemon 的测试在 `kernel/cmd/duohelm`：参数与目录错误、插件发现（隐藏目录 / 无清单 / 重复 ID）、缺 `.venv` 直接 `failed` 且不自动创建、空插件目录空转，以及用真实的 `plugins/sim-echo` 验证取消上下文后全部插件转 `off` 且插件进程已消失（`.venv` 缺失时失败而不是跳过，先执行 `task py:sync-plugins`）；Linux / macOS 另有向本进程发送真实 SIGINT / SIGTERM 的映射测试。archtest 的 R6–R8 各有违规反例与合法依赖的正向对照。
+daemon 的测试在 `kernel/cmd/duohelm`，全部在 `testsandbox` 下运行、不联网：参数与目录错误（含新参数的用法错误表）、插件发现（隐藏目录 / 无清单 / 重复 ID）、缺 `.venv` 直接 `failed` 且不自动创建、空插件目录空转，以及用真实的 `plugins/sim-echo` 验证取消上下文后全部插件转 `off` 且插件进程已消失（`.venv` 缺失时失败而不是跳过，先执行 `task py:sync-plugins`）；Linux / macOS 另有向本进程发送真实 SIGINT / SIGTERM 的映射测试。装配的端到端测试（`daemon_assembly_test.go`，审计一律在 `runDaemon` 返回后才读取）覆盖：数据目录与数据库创建、默认数据目录落在 `os.UserConfigDir()/duohelm`、审计依次为 `kernel.start` / `plugin.state`（sim-echo，`actor = plugin:<id>`、`from` / `to` 链连续）/ `kernel.stop` 且 `Verify` 通过、同一数据目录第二个实例被 `ErrLocked` 拒绝、篡改 `seq = 2` 后拒绝启动并报告该 `seq` 且不新增记录、损坏清单插件审计为 `actor = "kernel"` + `plugin_dir` + `to = "failed"`、`file` 后端错误口令非零退出且没有新增 `kernel.start`、`keyring_backend` 不被脱敏、`none` 不打开密钥库、`kernel.start` 之后启动失败仍写 `kernel.stop`，以及 `plugin.state` 队列（先进先出、关闭后丢弃、空 `pluginID` 的 `actor`）的单元测试。archtest 的 R6–R8 各有违规反例与合法依赖的正向对照。

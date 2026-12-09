@@ -33,12 +33,12 @@
 
 ## 数据目录
 
-- 由调用方传入**绝对路径**（M2.8b 起由 `duohelm daemon --data-dir` 提供）；相对路径与含 `?` 的路径被拒绝（驱动按第一个 `?` 切分 DSN）。
+- 由调用方传入**绝对路径**（由 `duohelm daemon --data-dir` 提供，省略时取下文的默认值）；相对路径与含 `?` 的路径被拒绝（驱动按第一个 `?` 切分 DSN）。
 - 不存在则创建（上级目录一并创建），新建目录显式 `chmod 0700`，不依赖 umask。
 - 已存在时必须是普通目录——**符号链接一律拒绝**（`Lstat`，与 `pluginipc` 私有目录同口径）；POSIX 上权限必须**恰为 `0700`**且属主是当前用户，更宽（或更窄）都返回 `ErrDataDir`，**不自动修改权限**。`Lstat` 返回“不存在”以外的错误（如上级不可搜索）表示状态未知，原样报错，不当作“不存在”去创建。
 - 数据库文件固定为 `duohelm.db`；SQLite 在 WAL 模式下还会在同目录产生 `duohelm.db-wal` 与 `duohelm.db-shm`，正常 `Close` 后消失。文件本身由 SQLite 以默认权限创建，隔离依赖 `0700` 的目录。
 - **Windows**：`os.Chmod` 与 umask 都不设置 NTFS DACL，本包在 Windows 上不校验权限位与属主，访问控制依赖用户私有目录，没有 POSIX 下 `0700` 提供的额外隔离。
-- `--data-dir` 的默认值与平台取舍（`os.UserConfigDir`）在 M2.8b 接入 daemon 时补充到本节。
+- **`--data-dir` 的默认值与平台取舍**：省略 `--data-dir` 时，`duohelm daemon` 用 `<os.UserConfigDir()>/duohelm`（Windows 为 `%AppData%\duohelm`，macOS 为 `~/Library/Application Support/duohelm`，Linux 为 `$XDG_CONFIG_HOME/duohelm` 或 `~/.config/duohelm`），再转成绝对路径交给 `store.Open`。显式给出空白值是用法错误（与 `--runtime-dir` 一致）；取不到用户配置目录（`HOME` 等环境变量缺失）是运行期错误，**不退化到当前目录或临时目录**，提示用 `--data-dir` 指定。取舍：Go 标准库只有 `os.UserConfigDir`、没有跨平台的“用户数据目录”函数，三平台统一用它可以不引入依赖、不自写平台分支；代价是 Linux 上数据库落在 `~/.config` 而不是 XDG 规范建议的 `$XDG_DATA_HOME`（`~/.local/share`），需要时可用 `--data-dir` 指定。
 
 ## 主运行时路径
 

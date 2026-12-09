@@ -3,9 +3,11 @@
 // 目前支持两种调用：
 //
 //	duohelm --version
-//	duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>]
+//	duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>]
+//	               [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>]
 //
-// daemon 是 M1 的最小插件托管入口：启用插件目录下的全部插件，收到 SIGINT / SIGTERM 后并发有序停用并清理进程树。
+// daemon 在 M1 的插件托管之上装配 M2 的本地基础设施：打开数据目录与 SQLite 并校验审计链、按参数打开密钥库、写启动审计、
+// 启动事件总线与调度器，再启用插件目录下的全部插件；收到 SIGINT / SIGTERM 后按相反顺序有序停机（插件并发停用并清理进程树）。
 // 正式的 CLI 子命令（cobra）、Connect API 与 TUI 属于后续里程碑，这里刻意不引入。
 package main
 
