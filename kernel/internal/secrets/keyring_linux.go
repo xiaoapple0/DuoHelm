@@ -144,9 +144,31 @@ func (c *ssClient) waitPrompt(ctx context.Context, prompt dbus.ObjectPath) error
 	if err := c.conn.Object(ssDest, prompt).CallWithContext(ctx, ssPrompt+".Prompt", 0, "").Err; err != nil {
 		return fmt.Errorf("调用 Prompt 失败：%w", err)
 	}
+	err := awaitCompleted(ctx, ch, prompt)
+	if ctx.Err() != nil {
+		// 尽力撤掉遗留的 Prompt，别让一个没人理的弹窗留在用户桌面上。
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ssDismissTimeout)
+		defer cancel()
+		_ = c.conn.Object(ssDest, prompt).CallWithContext(dctx, ssPrompt+".Dismiss", 0).Err
+	}
+	return err
+}
+
+// awaitCompleted 在信号通道上等待指定 Prompt 的 Completed 信号。
+//
+// godbus 在连接关闭时会关闭已登记的信号通道（总线守护进程崩溃、会话结束，或者本包在 ctx 到期时自己关闭连接），
+// 此时从通道读到的是 nil 与 ok=false：必须按“连接已断开”返回错误，不能解引用 nil 信号。
+// ctx 到期与通道关闭可能同时就绪，select 的选择是随机的，所以两条路径都得给出同样可判别的结果。
+func awaitCompleted(ctx context.Context, ch <-chan *dbus.Signal, prompt dbus.ObjectPath) error {
 	for {
 		select {
-		case sig := <-ch:
+		case sig, ok := <-ch:
+			if !ok || sig == nil {
+				if err := ctx.Err(); err != nil {
+					return fmt.Errorf("等待交互提示未完成（没有 UI 可处理）：%w", err)
+				}
+				return errors.New("等待交互提示期间 D-Bus 连接已断开")
+			}
 			if sig.Path != prompt || sig.Name != ssPrompt+".Completed" {
 				continue
 			}
@@ -157,10 +179,6 @@ func (c *ssClient) waitPrompt(ctx context.Context, prompt dbus.ObjectPath) error
 			}
 			return nil
 		case <-ctx.Done():
-			// 尽力撤掉遗留的 Prompt，别让一个没人理的弹窗留在用户桌面上。
-			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ssDismissTimeout)
-			defer cancel()
-			_ = c.conn.Object(ssDest, prompt).CallWithContext(dctx, ssPrompt+".Dismiss", 0).Err
 			return fmt.Errorf("等待交互提示未完成（没有 UI 可处理）：%w", ctx.Err())
 		}
 	}

@@ -50,6 +50,9 @@ type securityKeyring struct {
 	keychain string
 	// onStart 在子进程启动后被调用（测试钩子：记录命令行与 pid）；生产为 nil。
 	onStart func(args []string, pid int)
+	// onLine 在 set 的 stdin 命令行缓冲区写完、交给子进程之前被调用，参数与缓冲区共用底层数组（测试钩子：
+	// 用来断言函数返回后这段含 base64 值的内存已被清零）；生产为 nil。
+	onLine func(line []byte)
 }
 
 func (k *securityKeyring) probe(context.Context) error {
@@ -86,14 +89,19 @@ func (k *securityKeyring) set(ctx context.Context, id string, value []byte) erro
 	defer zero(enc)
 
 	var line bytes.Buffer
-	line.Grow(len(enc) + 256)
-	defer zero(line.Bytes())
+	// 预留足够容量，写入过程中不重新分配（重新分配会把含 base64 值的旧缓冲区留在堆上而清不掉）。
+	line.Grow(len(enc) + len(id) + len(k.keychain) + 256)
+	// 必须用闭包：defer 在语句执行时就求值参数，此时 line 还是空的，直接写 defer zero(line.Bytes()) 清零的是 0 字节。
+	defer func() { zero(line.Bytes()) }()
 	line.WriteString("add-generic-password -U -s " + KeyringService + " -a " + id + " -w " + securityValuePref)
 	line.Write(enc)
 	if k.keychain != "" {
 		line.WriteString(" " + k.keychain)
 	}
 	line.WriteByte('\n')
+	if k.onLine != nil {
+		k.onLine(line.Bytes())
+	}
 
 	if _, err := k.run(ctx, bytes.NewReader(line.Bytes()), "-i"); err != nil {
 		return err

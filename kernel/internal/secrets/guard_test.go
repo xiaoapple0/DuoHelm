@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"os"
@@ -87,11 +88,12 @@ func TestDefaultTestsNeverTouchRealKeyring(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		hasTag := false
-		for _, line := range strings.Split(string(src), "\n") {
-			if strings.HasPrefix(line, "//go:build") && strings.Contains(line, "realkeyring") {
-				hasTag = true
-			}
+		mentions, hasTag, err := realkeyringHeader(src)
+		switch {
+		case err != nil:
+			t.Errorf("%s: 无法解析文件头部的构建约束（守卫按失败处理）：%v", f, err)
+		case mentions && !hasTag:
+			t.Errorf("%s: 构建约束提到了 realkeyring，但它不是必需条件（否定或 || 会让文件进入默认构建）", f)
 		}
 		if hasTag {
 			tagged++
@@ -125,5 +127,106 @@ func TestDefaultTestsNeverTouchRealKeyring(t *testing.T) {
 	}
 	if tagged == 0 {
 		t.Error("没有找到带 //go:build realkeyring 的手动测试文件，守卫失效或手动测试被删除")
+	}
+}
+
+// realkeyringConstraint 解析一行 //go:build，返回它是否提到 realkeyring 标签，以及 realkeyring 是否是必需条件
+// （realkeyring 为假时整个约束为假，其余标签按真处理：realkeyring、realkeyring && darwin 是必需；
+// !realkeyring、realkeyring || linux 不是）。不是 //go:build 行时两者皆为 false。
+// 用标准库 go/build/constraint 解析，不自己切字符串：否定、括号、||、行尾注释都按真实语义处理；解析失败返回错误。
+func realkeyringConstraint(line string) (mentions, gated bool, err error) {
+	line = strings.TrimSpace(line)
+	if !constraint.IsGoBuild(line) {
+		return false, false, nil
+	}
+	expr, err := constraint.Parse(line)
+	if err != nil {
+		return false, false, err
+	}
+	mentions = strings.Contains(line, "realkeyring")
+	if !mentions {
+		return false, false, nil
+	}
+	return true, !expr.Eval(func(tag string) bool { return tag != "realkeyring" }), nil
+}
+
+func TestRealkeyringConstraint(t *testing.T) {
+	cases := []struct {
+		line           string
+		mentions, gate bool
+		wantErr        bool
+	}{
+		{"//go:build realkeyring", true, true, false},
+		{"//go:build realkeyring && darwin", true, true, false},
+		{"//go:build (realkeyring && darwin)", true, true, false},
+		{"//go:build realkeyring // 行尾注释不是合法约束", false, false, true}, // 解析失败 → 守卫按失败处理
+		{"//go:build !realkeyring", true, false, false},
+		{"//go:build realkeyring || linux", true, false, false},
+		{"//go:build linux", false, false, false},
+		{"// go:build realkeyring", false, false, false}, // 不是约束行（有空格）
+		{"package secrets", false, false, false},
+		{"//go:build realkeyring &&", false, false, true},
+	}
+	for _, c := range cases {
+		m, g, err := realkeyringConstraint(c.line)
+		if (err != nil) != c.wantErr || m != c.mentions || g != c.gate {
+			t.Errorf("%q → mentions=%v gated=%v err=%v；期望 %v %v err=%v", c.line, m, g, err, c.mentions, c.gate, c.wantErr)
+		}
+	}
+}
+
+// realkeyringHeader 只在 Go 真正认的位置找构建约束：package 子句之前、独立成行的 // 行注释，且不是包文档注释
+// （紧贴 package、中间没有空行的那一组）。放在 /* */ 里、package 之后、或原始字符串里的 //go:build 行都不是约束——
+// 文件仍然会进入默认构建，所以守卫必须把它当作“没有标签”去扫描，而不是被一行文本骗过去。
+func realkeyringHeader(src []byte) (mentions, gated bool, err error) {
+	af, err := parser.ParseFile(token.NewFileSet(), "", src, parser.ParseComments|parser.PackageClauseOnly)
+	if err != nil {
+		return false, false, err
+	}
+	for _, group := range af.Comments {
+		if group.End() > af.Package || group == af.Doc {
+			continue
+		}
+		for _, c := range group.List {
+			if !strings.HasPrefix(c.Text, "//") {
+				continue
+			}
+			m, g, err := realkeyringConstraint(c.Text)
+			if err != nil {
+				return false, false, err
+			}
+			mentions = mentions || m
+			gated = gated || g
+		}
+	}
+	return mentions, gated, nil
+}
+
+func TestRealkeyringHeader(t *testing.T) {
+	cases := []struct {
+		name           string
+		src            string
+		mentions, gate bool
+		wantErr        bool
+	}{
+		{"头部必需标签", "//go:build realkeyring\n\npackage x\n", true, true, false},
+		{"头部 && 其他平台", "//go:build realkeyring && darwin\n\npackage x\n", true, true, false},
+		{"头部否定", "//go:build !realkeyring\n\npackage x\n", true, false, false},
+		{"头部 ||", "//go:build realkeyring || linux\n\npackage x\n", true, false, false},
+		{"版权注释之后的约束", "// Copyright\n\n//go:build realkeyring\n\npackage x\n", true, true, false},
+		{"package 之后的约束不算", "package x\n\n//go:build realkeyring\n\nvar _ = 1\n", false, false, false},
+		{"头部 /* */ 块里的约束不算", "/*\n//go:build realkeyring\n*/\n\npackage x\n", false, false, false},
+		{"原始字符串里的约束不算", "package x\n\nvar s = `\n//go:build realkeyring\n`\n", false, false, false},
+		{"紧贴 package 的包文档注释不算", "//go:build realkeyring\npackage x\n", false, false, false},
+		{"头部约束语法错误", "//go:build realkeyring &&\n\npackage x\n", false, false, true},
+		{"无法解析的源码", "this is not go", false, false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m, g, err := realkeyringHeader([]byte(c.src))
+			if (err != nil) != c.wantErr || m != c.mentions || g != c.gate {
+				t.Errorf("mentions=%v gated=%v err=%v；期望 %v %v err=%v", m, g, err, c.mentions, c.gate, c.wantErr)
+			}
+		})
 	}
 }

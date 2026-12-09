@@ -49,7 +49,7 @@
 | 平台 | 实现 | 说明 |
 | --- | --- | --- |
 | Windows | `golang.org/x/sys/windows` 调 `advapi32` 的 `CredWriteW` / `CredReadW` / `CredDeleteW`（GENERIC 凭据，`CRED_PERSIST_LOCAL_MACHINE`） | `TargetName` 为 `DuoHelm:<id>`；同步系统调用，不响应 ctx，超时由外壳在外层处理；值上限 2560 字节就是凭据管理器的上限 |
-| Linux | `github.com/godbus/dbus/v5` 直接说 Secret Service 协议（`plain` 会话，默认集合） | 每次操作新建一条私有会话总线连接、用完即关；条目属性 `service=DuoHelm`、`account=<id>`；总线地址只取 `DBUS_SESSION_BUS_ADDRESS`，其次 `$XDG_RUNTIME_DIR/bus` 与 `/run/user/<uid>/bus`，**不会 autolaunch**（不起 `dbus-launch`；地址为 `autolaunch:` 时按未设置处理）；地址按 D-Bus 规范原样交给 `dbus.Dial`（环境变量由同一用户控制，与所有 D-Bus 客户端一致，如 `unixexec:` 地址会运行其中指定的程序）；没有会话总线（无图形会话的服务器、容器）时快速返回 `ErrUnavailable`；被锁集合的交互 Prompt 有界等待（受同一个 5 秒截止时间约束），超时后尽力 `Dismiss` |
+| Linux | `github.com/godbus/dbus/v5` 直接说 Secret Service 协议（`plain` 会话，默认集合） | 每次操作新建一条私有会话总线连接、用完即关；条目属性 `service=DuoHelm`、`account=<id>`；总线地址只取 `DBUS_SESSION_BUS_ADDRESS`，其次 `$XDG_RUNTIME_DIR/bus` 与 `/run/user/<uid>/bus`，**不会 autolaunch**（不起 `dbus-launch`；地址为 `autolaunch:` 时按未设置处理）；地址按 D-Bus 规范原样交给 `dbus.Dial`（环境变量由同一用户控制，与所有 D-Bus 客户端一致，如 `unixexec:` 地址会运行其中指定的程序）；没有会话总线（无图形会话的服务器、容器）时快速返回 `ErrUnavailable`；被锁集合的交互 Prompt 有界等待（受同一个 5 秒截止时间约束），超时后尽力 `Dismiss`；等待期间总线连接断开（信号通道被关闭）按失败返回、归为 `ErrUnavailable`，不会 panic |
 | macOS | `/usr/bin/security`（`-i`） | **Set**：整条 `add-generic-password -U` 命令经**标准输入**送入，值是 `duohelm-b64:` 前缀加标准 base64，进程命令行恒为 `security -i`；**Get** / **Delete**：命令行只含服务名与 id（都不是机密），Get 的值从标准输出读取。id 与 base64 字母表都不含需要转义的字符，所以没有引号转义问题。超时或取消时杀掉 `security` 子进程并等待回收 |
 | 其他平台 | 无 | 选择 `keyring` 返回 `ErrUnavailable`，请显式选择 `file` |
 
@@ -92,7 +92,7 @@
 - **权限**：POSIX 上 `secrets.enc` 与口令文件的权限不得含任何组 / 其他用户位（`0600` 与更窄的 `0400` 通过；`0640`、`0604`、`0644` 拒绝），不会自动修改；规则是平台无关的纯函数 `checkPrivateMode`，可在任何平台单测。新建与改写的 `secrets.enc` 由 `CreateTemp` 创建，POSIX 上是 `0600`，不依赖 umask。
 - **敏感值不落日志 / 错误 / panic**：密钥值、口令、派生密钥不出现在任何输出里。包自身不写日志，`guard_test.go` 机械禁止非测试代码导入 `log` / `log/slog`、调用 `fmt.Print*` 或引入 `regexp`；`TestSentinelNeverLeaks` 用长而独特的哨兵值断言错误文本、捕获的日志与落盘文件（含 base64、十六进制形式）都不含它。
 - **并发**：同一个 `Store` 内的方法受互斥锁保护，可并发调用；**不**做进程间保护，同一数据目录同一时刻只允许一个内核进程打开（单实例锁属 `store`）。
-- **清零是尽力而为**：口令读取缓冲区与派生密钥在用完 / `Close` 时清零，但 Go 的垃圾回收可能已复制过缓冲区；`Get` 返回的切片归调用方所有。
+- **清零是尽力而为**：口令读取缓冲区与派生密钥在用完 / `Close` 时清零（macOS 的 `Set` 把含 base64 值的 stdin 命令行缓冲区与编码缓冲区在返回时清零，缓冲区预留足够容量以避免写入中重新分配留下旧副本；`TestSecuritySetZeroesCommandLine` 钉住这一点），但 Go 的垃圾回收可能已复制过缓冲区；`Get` 返回的切片归调用方所有。
 
 ## 失败与兼容行为
 
@@ -132,4 +132,4 @@ go test -tags realkeyring -count=1 -v -run 'TestReal' ./kernel/internal/secrets/
 
 前置条件与 macOS 的锁定测试（只能对专门建的临时钥匙串，绝不要指向登录钥匙串）见 [keyring_realkeyring_test.go](../../kernel/internal/secrets/keyring_realkeyring_test.go) 与 [keyring_darwin_realkeyring_test.go](../../kernel/internal/secrets/keyring_darwin_realkeyring_test.go) 的文件头。
 
-测试里大多数用例经内部入口 `openFile` 注入快速 `kdf`（内存 64 KiB）与 Argon2 调用计数，避免每次 `Open` 都做 128 MiB 计算；`TestOpenRealKDFParams` 是唯一走真实参数与生产上下限的用例。默认测试里 macOS 后端的命令构造、退出码映射、超时杀子进程用“测试二进制自己充当假 `security`”（`TestMain` 再执行）在任意平台离线验证；Linux 后端的“连不上总线 / 总线不应答”用沙箱里的假 socket 验证；`guard_test.go` 的 `TestDefaultTestsNeverTouchRealKeyring` 机械禁止默认测试引用 `BackendKeyring` / `productionKeyringDeps`。
+测试里大多数用例经内部入口 `openFile` 注入快速 `kdf`（内存 64 KiB）与 Argon2 调用计数，避免每次 `Open` 都做 128 MiB 计算；`TestOpenRealKDFParams` 是唯一走真实参数与生产上下限的用例。默认测试里 macOS 后端的命令构造、退出码映射、超时杀子进程用“测试二进制自己充当假 `security`”（`TestMain` 再执行）在任意平台离线验证；Linux 后端的“连不上总线 / 总线不应答”用沙箱里的假 socket 验证，Prompt 等待里“信号通道被关闭 / 收到 nil / ctx 到期”的分支由纯函数 `awaitCompleted` 配普通 channel 验证；`guard_test.go` 的 `TestDefaultTestsNeverTouchRealKeyring` 机械禁止默认测试引用生产 keyring 入口与平台后端标识符（`BackendKeyring`、`productionKeyringDeps`、`newPlatformKeyring`、`windowsKeyring`、`linuxKeyring`、`securityBin`、`procCred*`）以及 `"keyring"`、`"/usr/bin/security"` 字符串字面量，并要求 `realkeyring` 必须是 `//go:build` 的必需条件（只认 `package` 之前、独立成行且不是包文档的 `//` 注释，用 `go/parser` 取出、`go/build/constraint` 解析；`/* */` 块、`package` 之后与原始字符串里的 `//go:build` 行不算约束；`!realkeyring`、`realkeyring || x` 与无法解析的约束都判失败）且只出现在 `*_realkeyring_test.go` 里。

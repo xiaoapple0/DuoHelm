@@ -331,6 +331,29 @@ func TestSecuritySetDetectsSilentFailure(t *testing.T) {
 	}
 }
 
+// Set 构造的 stdin 命令行里含 base64 编码的值：函数返回后这段内存必须已被清零（和 enc 一样）。
+// 回归点：曾经 defer zero(line.Bytes()) 写在写入之前，defer 立即求值参数，清零的是长度为 0 的切片。
+func TestSecuritySetZeroesCommandLine(t *testing.T) {
+	fs, s := newFakeSec(t, "store")
+	var line []byte
+	var seen string
+	fs.k.onLine = func(b []byte) {
+		line = b
+		seen = string(b)
+	}
+	if err := s.Set(context.Background(), "k", []byte(sentinelValue)); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if !strings.Contains(seen, "add-generic-password") || !strings.Contains(seen, securityValuePref) {
+		t.Fatalf("钩子没有拿到完整的命令行（测试前提不成立）：%q", seen)
+	}
+	for i, c := range line {
+		if c != 0 {
+			t.Fatalf("Set 返回后命令行缓冲区第 %d 字节仍是 %q，含 base64 值的内存没有清零", i, c)
+		}
+	}
+}
+
 func TestSecurityProbe(t *testing.T) {
 	ctx := context.Background()
 	missing := &securityKeyring{bin: filepath.Join(t.TempDir(), "no-such-security")}
