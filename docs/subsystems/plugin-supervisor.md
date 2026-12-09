@@ -126,6 +126,18 @@
 
 永久错误包括：构建器报错或返回 nil 命令、命令预设了 Stdin / Stdout / Stderr / SysProcAttr、`.venv` 解释器缺失、可执行文件不存在或无权限、握手返回的 `plugin_id` / `plugin_version` / 契约与清单不符、握手被 `UNAUTHENTICATED` 拒绝、supervisor 内部 panic。
 
+### 状态变化回调（`Options.OnStateChange`）
+
+`Options.OnStateChange func(pluginID string, from, to State, reason string)` 是可选的订阅点，把上表的每一次状态转换交给调用方（M2.8b 的 daemon 在其中接事件总线与审计；supervisor 本身不依赖它们）。为空时行为与没有这个选项完全一致。真相源是 [`options.go`](../../kernel/internal/supervisor/options.go) 的字段注释与 [`supervisor.go`](../../kernel/internal/supervisor/supervisor.go) 的 `update` / `notify`。
+
+- **只在状态值真正变化后触发**：所有状态变化都经同一个 `update`，`from` 是变化前的状态、`to` 是变化后的状态，`reason` 是变化后的 `Status.Reason`（已脱敏并限长，不含会话 Token）。同一状态内的字段更新不触发：退避中的 starting → starting（`InBackoff`、`BackoffDelay`）、`LauncherPID`、稳定窗口到期清零连续失败计数都没有回调；初始的 `off` 不算一次变化，所以新建的 Supervisor 在第一次 `Start` 之前没有任何回调。
+- **`pluginID` 取变化后的 `Status.PluginID`**：清单读取或解析失败时（`Start` 里的 `reject(StateFailed, …)` 路径）清单没有 ID，`pluginID` 是**空串**，`to` 是 `failed`；此后清单修复、再次 `Start` 的 `failed → starting` 起 `pluginID` 即为清单里的 ID。平台 / 契约不兼容已读出清单，`pluginID` 非空。回调**不另传插件目录**：每个 Supervisor 只托管一个 `PluginDir`，调用方在构造时就知道它，用闭包捕获即可。
+- **锁与调用线程**：回调**不持有保护状态的 `mu`**，因此回调里可以安全调用 `Status` / `WaitFor`。但它是同步调用的：`Start` / `Stop` / `Pause` 触发的变化在它们持有的 `ctl` 之下、运行协程触发的变化（握手通过转 active、崩溃重启、转 failed / paused）在运行协程里，而 `Stop` / `Pause` 会等待运行协程退出。所以回调必须快速返回（需要耗时处理就只把事件交给自己的队列），**不得调用 `Start` / `Stop` / `Pause`**（会死锁）。
+- **串行且有序**：同一个 Supervisor 的回调不会并发，也不会乱序，`from` 恒等于上一次回调的 `to`（所有状态变化要么在 `ctl` 之下发生，要么发生在 `ctl` 持有者正在等待的运行协程里，同一时刻只有一个写入者）。不同 Supervisor 之间互不保证顺序。
+- **panic 隔离**：回调的 panic 在 `notify` 里被捕获并记一条错误日志，不影响状态机、插件托管与其他插件；运行协程内部 panic 转 failed 的恢复路径里回调再 panic 也不会让进程崩溃。
+
+本回调属于 M2.8a：supervisor 内没有事件总线与审计的调用，那两者只在 `kernel/cmd/duohelm` 里通过它接入（M2.8b）。
+
 ## daemon 装配与信号停机
 
 `duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>]` 是 M1 的最小托管入口，只负责把上面的构件装配起来；它刻意不引入 cobra、Connect API 与 TUI（属于后续里程碑），`duohelm --version` 的行为不变。
@@ -154,7 +166,7 @@
 - **不假设 Windows 启动器 PID 等于插件 `os.getpid()`**：venv 的 `python.exe` 是转发器，`Status.LauncherPID` 只是内核直接拉起的子进程。
 - **Token 不落日志**：会话 Token 仅经环境变量传给插件；转发的每行输出先脱敏再截断（含跨截断边界的前缀），状态与错误文本不含 Token。每次重启重新生成 Token。插件可控的文本（Health `status_message`、gRPC 错误、Shutdown 错误、握手字段、就绪文件错误）进入日志与 `Status.Reason` 前统一整串脱敏并限制在 1024 字节内（UTF-8 字符边界截断并带截断标记）；被净化的错误保持原始错误链，永久错误 / 停用判定不受影响。
 - **日志读取有界**：单行上限 `LogLineMax`（默认 64KB），超长部分截断并继续消费到行尾；按 UTF-8 字符边界截断，不产生非法序列。stdout 与 stderr 各由独立协程并发读取，避免管道写满导致插件阻塞。
-- **并发模型**：`ctl` 互斥串行化 `Start` / `Stop` / `Pause`；`mu` 保护状态且不跨阻塞 I/O 持有；每次拉起创建的协程都在清理步骤中被等待，`Stop` 返回时无协程残留。
+- **并发模型**：`ctl` 互斥串行化 `Start` / `Stop` / `Pause`；`mu` 保护状态且不跨阻塞 I/O 持有；每次拉起创建的协程都在清理步骤中被等待，`Stop` 返回时无协程残留。`OnStateChange` 在释放 `mu` 之后同步调用（`ctl` 可能仍被持有），所以回调须快速返回且不得调用 `Start` / `Stop` / `Pause`，见“状态转换”一节。
 - **故障隔离**：每个插件有独立 `Supervisor`、会话与协程；运行协程内的 panic 被捕获并转为该插件的 `failed`，不影响其他插件。
 - **校验 fail-closed**：握手响应缺字段、版本不可解析或契约缺失都视为不匹配，不当作“空”或“兼容”。
 
@@ -178,6 +190,6 @@ task lint
 task test
 ```
 
-测试以 `TestHelperProcess` 重入自身作为轻量 mock 插件（经 `CommandBuilder` 注入），全部离线、在 `internal/testsandbox` 沙箱内运行，覆盖六种状态、永久错误不重试、退避中 `Stop`、稳定窗口重置、并发 `StopAll`、双管道不死锁、Token 脱敏（含 Health / RPC / 握手等插件可控文本）、`Terminate` 失败后的 `Stop` / `Start` 重试、构造命令期间 `Stop` 不拉起、非连续 Health 失败不重启与 `KernelContracts` 克隆。
+测试以 `TestHelperProcess` 重入自身作为轻量 mock 插件（经 `CommandBuilder` 注入），全部离线、在 `internal/testsandbox` 沙箱内运行，覆盖六种状态、永久错误不重试、退避中 `Stop`、稳定窗口重置、并发 `StopAll`、双管道不死锁、Token 脱敏（含 Health / RPC / 握手等插件可控文本）、`Terminate` 失败后的 `Stop` / `Start` 重试、构造命令期间 `Stop` 不拉起、非连续 Health 失败不重启与 `KernelContracts` 克隆；`OnStateChange` 的测试（`onstatechange_test.go`）覆盖转换序列与连续的 `from` / `to` 链、同状态更新不触发、回调内调用 `Status` / `WaitFor` 不被内部锁阻塞（带超时，违反约定时以断言失败收场）、回调 panic 不影响 active / Stop / 永久错误 / 内部 panic 恢复，以及损坏清单时 `pluginID` 为空串且 `to = failed`。
 
 daemon 的测试在 `kernel/cmd/duohelm`：参数与目录错误、插件发现（隐藏目录 / 无清单 / 重复 ID）、缺 `.venv` 直接 `failed` 且不自动创建、空插件目录空转，以及用真实的 `plugins/sim-echo` 验证取消上下文后全部插件转 `off` 且插件进程已消失（`.venv` 缺失时失败而不是跳过，先执行 `task py:sync-plugins`）；Linux / macOS 另有向本进程发送真实 SIGINT / SIGTERM 的映射测试。archtest 的 R6–R8 各有违规反例与合法依赖的正向对照。

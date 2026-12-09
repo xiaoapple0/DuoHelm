@@ -13,6 +13,8 @@
 //
 // 并发约定：Start / Stop / Pause 由 ctl 互斥串行；状态与句柄由 mu 保护，持有 mu 时从不做阻塞 I/O；
 // 每次拉起创建的全部协程（运行协程、日志读取协程）都在对应的清理步骤里被等待，Stop 返回时没有残留。
+// 可选的 [Options.OnStateChange] 在状态值变化后、已释放 mu 时同步调用（Start / Stop / Pause 触发的变化仍持有 ctl），
+// 回调 panic 被捕获；回调必须快速返回且不得调用 Start / Stop / Pause。
 package supervisor
 
 import (
@@ -80,8 +82,24 @@ func (s *Supervisor) update(f func(*Status)) Status {
 	if old.State != cur.State {
 		s.logger().Info("插件状态变化", "from", string(old.State), "to", string(cur.State), "reason", cur.Reason,
 			"incompatible", string(cur.Incompatible), "auto_paused", cur.AutoPaused, "failures", cur.ConsecutiveFailures)
+		s.notify(old.State, cur)
 	}
 	return cur
+}
+
+// notify 调用 Options.OnStateChange（若有）。调用方保证已释放 mu；回调的 panic 在这里被捕获，
+// 不能传播到运行协程或 Start / Stop / Pause 的调用方，否则一个出错的订阅者会破坏插件托管。
+func (s *Supervisor) notify(from State, cur Status) {
+	cb := s.cfg.OnStateChange
+	if cb == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger().Error("OnStateChange 回调 panic，已忽略", "from", string(from), "to", string(cur.State), "panic", fmt.Sprint(r))
+		}
+	}()
+	cb(cur.PluginID, from, cur.State, cur.Reason)
 }
 
 func (s *Supervisor) logger() *slog.Logger {
