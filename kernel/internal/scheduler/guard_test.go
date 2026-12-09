@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,29 +14,37 @@ import (
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 )
 
-// 本包与 civil 子包的非测试代码不得直接读取系统时间或使用定时器：时间只能由调用方作为参数传入
-// （运行引擎引入后经可注入的时钟），否则测试就只能靠 sleep 与墙钟。目前没有任何豁免文件。
-var forbiddenTimeFuncs = map[string]bool{
-	"Now": true, "Since": true, "Until": true, "Sleep": true, "After": true, "AfterFunc": true,
-	"Tick": true, "NewTimer": true, "NewTicker": true,
+// 本包与 civil 子包的非测试代码不得直接读取系统时间、使用定时器或基于墙钟的 context 超时：时间只能由调用方
+// 作为参数传入，或经可注入的 Clock，否则测试就只能靠 sleep 与墙钟。context.WithTimeout / WithDeadline 内部用墙钟，
+// 同样禁止（handler 超时必须用 Clock 的定时器配合 context.WithCancelCause 实现）。
+// 唯一例外是 clock.go：守卫整个文件豁免（口径是文件级，不是只放行 systemClock 的某个方法）。
+var forbiddenFuncs = map[string]map[string]bool{
+	"time": {
+		"Now": true, "Since": true, "Until": true, "Sleep": true, "After": true, "AfterFunc": true,
+		"Tick": true, "NewTimer": true, "NewTicker": true,
+	},
+	"context": {
+		"WithTimeout": true, "WithTimeoutCause": true, "WithDeadline": true, "WithDeadlineCause": true,
+	},
 }
 
-// timeViolations 返回 af 中对 "time" 包禁用函数的直接使用，以及无法静态判定的点导入。
-// 同一文件可能以多个本地名（含别名）导入 "time"，所以收集全部本地名。
+// timeViolations 返回 af 中对 "time" 与 "context" 包禁用函数的直接使用，以及无法静态判定的点导入。
+// 同一文件可能以多个本地名（含别名）导入同一个包，所以收集全部本地名。
 func timeViolations(fset *token.FileSet, af *ast.File) []string {
 	var out []string
-	locals := map[string]bool{}
+	locals := map[string]string{} // 本地名 → 包路径
 	for _, imp := range af.Imports {
-		if p, _ := strconv.Unquote(imp.Path.Value); p != "time" {
+		p, _ := strconv.Unquote(imp.Path.Value)
+		if forbiddenFuncs[p] == nil {
 			continue
 		}
 		switch {
 		case imp.Name == nil:
-			locals["time"] = true
+			locals[path.Base(p)] = p
 		case imp.Name.Name == ".":
-			out = append(out, fmt.Sprintf("%s: 禁止点导入 time", fset.Position(imp.Pos())))
+			out = append(out, fmt.Sprintf("%s: 禁止点导入 %s", fset.Position(imp.Pos()), p))
 		case imp.Name.Name != "_":
-			locals[imp.Name.Name] = true
+			locals[imp.Name.Name] = p
 		}
 	}
 	if len(locals) == 0 {
@@ -46,13 +55,18 @@ func timeViolations(fset *token.FileSet, af *ast.File) []string {
 		if !ok {
 			return true
 		}
-		if id, ok := sel.X.(*ast.Ident); ok && locals[id.Name] && forbiddenTimeFuncs[sel.Sel.Name] {
-			out = append(out, fmt.Sprintf("%s: 直接使用 time.%s；时间必须由调用方传入", fset.Position(sel.Pos()), sel.Sel.Name))
+		if id, ok := sel.X.(*ast.Ident); ok {
+			if p, ok := locals[id.Name]; ok && forbiddenFuncs[p][sel.Sel.Name] {
+				out = append(out, fmt.Sprintf("%s: 直接使用 %s.%s；时间必须由调用方传入或经 Clock 注入", fset.Position(sel.Pos()), p, sel.Sel.Name))
+			}
 		}
 		return true
 	})
 	return out
 }
+
+// clockFile 是唯一允许直接读取系统时间的文件。
+const clockFile = "clock.go"
 
 func TestNoDirectSystemTime(t *testing.T) {
 	testsandbox.New(t)
@@ -63,7 +77,7 @@ func TestNoDirectSystemTime(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, f := range files {
-			if strings.HasSuffix(f, "_test.go") {
+			if strings.HasSuffix(f, "_test.go") || (dir == "." && filepath.Base(f) == clockFile) {
 				continue
 			}
 			checked++
@@ -88,12 +102,19 @@ func TestTimeViolationsFixtures(t *testing.T) {
 		src  string
 		want int
 	}{
-		"time.Now":    {"package p\nimport \"time\"\nvar _ = time.Now\n", 1},
-		"别名":          {"package p\nimport tm \"time\"\nvar _ = tm.Sleep\n", 1},
-		"多别名":         {"package p\nimport (\n\t\"time\"\n\ttm \"time\"\n)\nvar _ = tm.After\nvar _ = time.Since\n", 2},
-		"点导入":         {"package p\nimport . \"time\"\n", 1},
-		"time.Date合法": {"package p\nimport \"time\"\nvar _ = time.Date\n", 0},
-		"同名非time包":    {"package p\nimport time \"example.com/other\"\nvar _ = time.Now\n", 0},
+		"time.Now":                  {"package p\nimport \"time\"\nvar _ = time.Now\n", 1},
+		"别名":                        {"package p\nimport tm \"time\"\nvar _ = tm.Sleep\n", 1},
+		"多别名":                       {"package p\nimport (\n\t\"time\"\n\ttm \"time\"\n)\nvar _ = tm.After\nvar _ = time.Since\n", 2},
+		"点导入":                       {"package p\nimport . \"time\"\n", 1},
+		"time.Date合法":               {"package p\nimport \"time\"\nvar _ = time.Date\n", 0},
+		"同名非time包":                  {"package p\nimport time \"example.com/other\"\nvar _ = time.Now\n", 0},
+		"context.WithTimeout":       {"package p\nimport \"context\"\nvar _ = context.WithTimeout\n", 1},
+		"context.WithDeadlineCause": {"package p\nimport \"context\"\nvar _ = context.WithDeadlineCause\n", 1},
+		"context别名WithTimeoutCause": {"package p\nimport cx \"context\"\nvar _ = cx.WithTimeoutCause\n", 1},
+		"context点导入":                {"package p\nimport . \"context\"\n", 1},
+		"context.WithCancelCause合法": {"package p\nimport \"context\"\nvar _ = context.WithCancelCause\n", 0},
+		"context.WithoutCancel合法":   {"package p\nimport \"context\"\nvar _ = context.WithoutCancel\n", 0},
+		"同名非context包":               {"package p\nimport context \"example.com/other\"\nvar _ = context.WithTimeout\n", 0},
 	}
 	for name, c := range cases {
 		fset := token.NewFileSet()

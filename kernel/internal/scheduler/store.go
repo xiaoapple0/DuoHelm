@@ -150,29 +150,49 @@ func (s *Store) Get(ctx context.Context, id string) (Task, error) {
 // List 返回全部任务，按 ID 的字节序排序；没有任务时返回空切片。只要有一行损坏就整体返回错误，
 // 不跳过该行：读取失败是“未知”，不是“没有这个任务”。
 func (s *Store) List(ctx context.Context) ([]Task, error) {
-	rows, err := s.st.DB().QueryContext(ctx, `SELECT id, spec, enabled FROM sched_task ORDER BY id`)
+	rows, err := s.listRows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tasks := make([]Task, len(rows))
+	for i, r := range rows {
+		tasks[i] = r.task
+	}
+	return tasks, nil
+}
+
+// taskRow 是 sched_task 的一行解码结果：任务本身与最后一次写入的时刻（updated_at_ns）。
+type taskRow struct {
+	task        Task
+	updatedAtNs int64
+}
+
+// listRows 是 List 与运行引擎共用的读取路径（同一口径：一行损坏即整体失败）。
+func (s *Store) listRows(ctx context.Context) ([]taskRow, error) {
+	rows, err := s.st.DB().QueryContext(ctx, `SELECT id, spec, enabled, updated_at_ns FROM sched_task ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("scheduler: 列出任务: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	tasks := []Task{}
+	out := []taskRow{}
 	for rows.Next() {
 		var id string
 		var spec []byte
 		var enabled int
-		if err := rows.Scan(&id, &spec, &enabled); err != nil {
+		var updated int64
+		if err := rows.Scan(&id, &spec, &enabled, &updated); err != nil {
 			return nil, fmt.Errorf("scheduler: 读取行: %w", err)
 		}
 		t, err := rowToTask(id, enabled, spec)
 		if err != nil {
 			return nil, err
 		}
-		tasks = append(tasks, t)
+		out = append(out, taskRow{task: t, updatedAtNs: updated})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("scheduler: 列出任务: %w", err)
 	}
-	return tasks, nil
+	return out, nil
 }
 
 func rowToTask(id string, enabled int, spec []byte) (Task, error) {
@@ -259,7 +279,7 @@ func (r Run) validate() error {
 
 // InsertRun 写入一条运行记录。(TaskID, ScheduledForNs) 已有记录时返回 [ErrRunExists]（不写入、不覆盖）：
 // 这是“同一次触发只记一条、不重复执行”的保证；RunID 重复则是不同的错误，不会被当成 ErrRunExists。
-// 运行记录的状态流转由 M2.7c 的运行引擎负责，本包目前只提供写入与读取。运行记录不写审计。
+// 状态流转（running → succeeded / failed）见 [Store.FinishRun]，启动时遗留 running 的处理见 [Store.FailRunning]。运行记录不写审计。
 func (s *Store) InsertRun(ctx context.Context, r Run) error {
 	if err := r.validate(); err != nil {
 		return fmt.Errorf("%w: 运行记录: %w", ErrInvalid, err)
@@ -360,4 +380,80 @@ func (s *Store) ListRuns(ctx context.Context, taskID string) ([]Run, error) {
 		return nil, fmt.Errorf("scheduler: 列出运行记录: %w", err)
 	}
 	return runs, nil
+}
+
+// FinishRun 把一条 running 的运行记录流转为 succeeded 或 failed（其他状态返回 [ErrInvalid]），写入结束时刻与原因。
+// 记录不存在或已不在 running 状态返回包装了 [ErrNotFound] 的错误（没有变更，不会覆盖已结束的记录）。
+func (s *Store) FinishRun(ctx context.Context, runID string, status RunStatus, reason string, finishedAtNs int64) error {
+	if err := manifest.ValidateIdentifier(runID); err != nil {
+		return fmt.Errorf("%w: RunID: %v", ErrInvalid, err)
+	}
+	if status != RunSucceeded && status != RunFailed {
+		return fmt.Errorf("%w: FinishRun 只接受 succeeded / failed，收到 %q", ErrInvalid, status)
+	}
+	if len(reason) > MaxReasonBytes {
+		return fmt.Errorf("%w: Reason %d 字节，超过上限 %d", ErrInvalid, len(reason), MaxReasonBytes)
+	}
+	return s.st.WithWriteTx(ctx, func(tx *store.WriteTx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE sched_run SET status = ?, reason = ?, finished_at_ns = ? WHERE run_id = ? AND status = 'running'`,
+			string(status), reason, finishedAtNs, runID)
+		if err != nil {
+			return fmt.Errorf("scheduler: 更新运行记录: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("scheduler: 更新运行记录: %w", err)
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: 运行记录 %q 不存在或不在 running 状态", ErrNotFound, runID)
+		}
+		return nil
+	})
+}
+
+// FailRunning 把全部仍处于 running 的运行记录改为 failed（原因 reason，结束时刻 finishedAtNs），返回被改动的记录（已是新状态）。
+// 内核启动时调用：上一个进程停机（或崩溃）前没有写下结果的运行，其结果是未知的，按失败记录而不是继续当作运行中。
+// 整个读改写在一个写事务里；reason 超过 [MaxReasonBytes] 返回 [ErrInvalid]。
+func (s *Store) FailRunning(ctx context.Context, reason string, finishedAtNs int64) ([]Run, error) {
+	if len(reason) > MaxReasonBytes {
+		return nil, fmt.Errorf("%w: Reason %d 字节，超过上限 %d", ErrInvalid, len(reason), MaxReasonBytes)
+	}
+	var out []Run
+	err := s.st.WithWriteTx(ctx, func(tx *store.WriteTx) error {
+		out = nil
+		rows, err := tx.QueryContext(ctx, `SELECT `+runColumns+` FROM sched_run WHERE status = 'running' ORDER BY scheduled_for_ns, run_id`)
+		if err != nil {
+			return fmt.Errorf("scheduler: 读取遗留的 running 记录: %w", err)
+		}
+		for rows.Next() {
+			r, err := scanRun(rows)
+			if err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scheduler: 读取遗留的 running 记录: %w", err)
+			}
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scheduler: 读取遗留的 running 记录: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("scheduler: 读取遗留的 running 记录: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sched_run SET status = 'failed', reason = ?, finished_at_ns = ? WHERE status = 'running'`,
+			reason, finishedAtNs); err != nil {
+			return fmt.Errorf("scheduler: 更新遗留的 running 记录: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		fin := finishedAtNs
+		out[i].Status, out[i].Reason, out[i].FinishedAtNs = RunFailed, reason, &fin
+	}
+	return out, nil
 }
