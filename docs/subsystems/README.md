@@ -8,6 +8,7 @@
 | 本地存储（数据目录、SQLite WAL 与 PRAGMA、唯一写事务入口 `WithWriteTx`、自研迁移器与编号分配、数据目录单实例锁、审计日志的表结构 / 哈希链定义 / payload 脱敏 / `Append`·`AppendTx` / 链校验 `Verify` 与链尾锚点 `Head` 及其已知边界、配置存储 `config_kv` 的命名 / 值约定与同事务审计，严禁存放密钥） | [本地存储](storage.md) |
 | 进程内事件总线（Topic 语法与 `.` 边界前缀匹配、`Publish` 永不阻塞与满缓冲丢弃计数、全序保序、可注入时钟填写 `TsNs`、关闭语义） | [进程内事件总线](eventbus.md) |
 | 交易日感知的调度引擎骨架（M2.7a：`Asia/Shanghai` 时区与 `time/tzdata`、`civil` 日期 / 时刻类型、`Calendar` 接口与模拟 / 测试日历、任务规格与 `Validate`、纯函数 `Next` / `Prev` 与 Fail-Closed 日历错误及扫描上限；M2.7b：迁移 `0030_scheduler.sql`、任务 `Upsert` / `Delete` 与同事务审计、运行记录读写与 `(task_id, scheduled_for_ns)` 唯一、`RegisterHandler`；M2.7c：可注入时钟 `Clock` 驱动的运行引擎 `Engine`（检查链、放行检查 `Gate`、同任务防重叠、handler 超时与 panic 处理、`sched_run` 状态流转）、`scheduler.run.*` 事件发布、重启恢复；仅骨架，尚无调用方接入） | [交易日感知的调度引擎](scheduler.md) |
+| 密钥库（M2.6a：`Store` 接口 `Set` / `Get` / `Delete`、`id` 复用 `manifest.ValidateIdentifier` 并限定小写与 128 字节、值上限 2560 字节、显式选择后端不静默回退、可判别错误 `ErrNotFound` / `ErrUnavailable` / `ErrBadPassphrase` / `ErrCorrupted`；口令加密文件后端 `secrets.enc`：Argon2id + XChaCha20-Poly1305、AAD=条目 id、`check` 校验块、`kdf` 上下限先于 Argon2 检查、原子写、口令文件语义、POSIX `0600` 检查与 Windows 已知限制；系统密钥库后端属 M2.6b，尚无调用方接入） | [密钥库](secrets.md) |
 | 插件进程托管引擎（清单、本机 IPC 与鉴权、六状态机、握手校验、Health 探活、退避重启、进程树清理、优雅停用、日志转发与 daemon 信号停机） | [插件进程托管引擎](plugin-supervisor.md) |
 
 一个子系统可以横跨多个目录、包甚至仓库；其设计参考聚焦这些部件协同对外提供的契约行为，不需要逐一罗列每个内部函数。
