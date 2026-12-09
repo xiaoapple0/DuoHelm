@@ -25,7 +25,7 @@
 | `Store`、`Options`、`Backend`、错误哨兵、`MaxValueSize` / `MaxIDLen`、id 与值校验、`Open` | [`kernel/internal/secrets/secrets.go`](../../kernel/internal/secrets/secrets.go) |
 | 文件格式、`kdf` 常量与上下限、`checkAAD`、`Open` 流程、原子写、`fileStore` | [`kernel/internal/secrets/file.go`](../../kernel/internal/secrets/file.go) |
 | 系统密钥库后端的统一外壳：`KeyringService`、`DefaultKeyringTimeout`、每次调用的超时 / 取消 / 错误分类、`Close` | [`kernel/internal/secrets/keyring.go`](../../kernel/internal/secrets/keyring.go) |
-| 平台后端：Windows [`keyring_windows.go`](../../kernel/internal/secrets/keyring_windows.go)、Linux [`keyring_linux.go`](../../kernel/internal/secrets/keyring_linux.go)、macOS [`keyring_security.go`](../../kernel/internal/secrets/keyring_security.go)（经 [`keyring_darwin.go`](../../kernel/internal/secrets/keyring_darwin.go) 启用）、其他平台 [`keyring_other.go`](../../kernel/internal/secrets/keyring_other.go) | 同左 |
+| 平台后端：Windows、Linux、macOS（`security -i` 封装在无构建标签的 `keyring_security.go`，经 `keyring_darwin.go` 启用）、其他平台 | [`keyring_windows.go`](../../kernel/internal/secrets/keyring_windows.go)、[`keyring_linux.go`](../../kernel/internal/secrets/keyring_linux.go)、[`keyring_security.go`](../../kernel/internal/secrets/keyring_security.go)、[`keyring_darwin.go`](../../kernel/internal/secrets/keyring_darwin.go)、[`keyring_other.go`](../../kernel/internal/secrets/keyring_other.go) |
 | 手动测试（`//go:build realkeyring`） | [`keyring_realkeyring_test.go`](../../kernel/internal/secrets/keyring_realkeyring_test.go)、[`keyring_darwin_realkeyring_test.go`](../../kernel/internal/secrets/keyring_darwin_realkeyring_test.go) |
 | 口令文件读取（只去末尾一个换行、大小上限、清零） | [`kernel/internal/secrets/passphrase.go`](../../kernel/internal/secrets/passphrase.go) |
 | 权限规则（不宽于 `0600`） | [`kernel/internal/secrets/perm.go`](../../kernel/internal/secrets/perm.go)；平台部分 [`perm_unix.go`](../../kernel/internal/secrets/perm_unix.go) / [`perm_windows.go`](../../kernel/internal/secrets/perm_windows.go) |
@@ -49,14 +49,14 @@
 | 平台 | 实现 | 说明 |
 | --- | --- | --- |
 | Windows | `golang.org/x/sys/windows` 调 `advapi32` 的 `CredWriteW` / `CredReadW` / `CredDeleteW`（GENERIC 凭据，`CRED_PERSIST_LOCAL_MACHINE`） | `TargetName` 为 `DuoHelm:<id>`；同步系统调用，不响应 ctx，超时由外壳在外层处理；值上限 2560 字节就是凭据管理器的上限 |
-| Linux | `github.com/godbus/dbus/v5` 直接说 Secret Service 协议（`plain` 会话，默认集合） | 每次操作新建一条私有会话总线连接、用完即关；条目属性 `service=DuoHelm`、`account=<id>`；总线地址只取 `DBUS_SESSION_BUS_ADDRESS`，其次 `$XDG_RUNTIME_DIR/bus` 与 `/run/user/<uid>/bus`，**不会 autolaunch**（不起 `dbus-launch`）；没有会话总线（无图形会话的服务器、容器）时快速返回 `ErrUnavailable`；被锁集合的交互 Prompt 有界等待（受同一个 5 秒截止时间约束），超时后尽力 `Dismiss` |
+| Linux | `github.com/godbus/dbus/v5` 直接说 Secret Service 协议（`plain` 会话，默认集合） | 每次操作新建一条私有会话总线连接、用完即关；条目属性 `service=DuoHelm`、`account=<id>`；总线地址只取 `DBUS_SESSION_BUS_ADDRESS`，其次 `$XDG_RUNTIME_DIR/bus` 与 `/run/user/<uid>/bus`，**不会 autolaunch**（不起 `dbus-launch`；地址为 `autolaunch:` 时按未设置处理）；地址按 D-Bus 规范原样交给 `dbus.Dial`（环境变量由同一用户控制，与所有 D-Bus 客户端一致，如 `unixexec:` 地址会运行其中指定的程序）；没有会话总线（无图形会话的服务器、容器）时快速返回 `ErrUnavailable`；被锁集合的交互 Prompt 有界等待（受同一个 5 秒截止时间约束），超时后尽力 `Dismiss` |
 | macOS | `/usr/bin/security`（`-i`） | **Set**：整条 `add-generic-password -U` 命令经**标准输入**送入，值是 `duohelm-b64:` 前缀加标准 base64，进程命令行恒为 `security -i`；**Get** / **Delete**：命令行只含服务名与 id（都不是机密），Get 的值从标准输出读取。id 与 base64 字母表都不含需要转义的字符，所以没有引号转义问题。超时或取消时杀掉 `security` 子进程并等待回收 |
 | 其他平台 | 无 | 选择 `keyring` 返回 `ErrUnavailable`，请显式选择 `file` |
 
 - **统一外壳**（`keyring.go`，三平台共用，可用假后端离线测试）：
   - 服务名固定 `DuoHelm`；条目 id 与值的约束同文件后端（小写 id、≤128 字节；值 ≤2560 字节）。
   - **每一次调用都带超时**（默认 `DefaultKeyringTimeout` = 5 秒，含 `Open` 的可达性探测）：超时、总线不可达、被锁、需要交互授权、被拒绝、`security` 非零退出等，一律返回 `ErrUnavailable`（带底层原因，不含密钥值），**不会挂起**。即使平台调用本身不响应 ctx（如 Windows 的同步系统调用），外壳也会在超时点返回，被放弃的调用在后台继续到它自己返回为止（Windows 上占一个 goroutine 与一个系统线程），其结果被丢弃并清零。
-  - **超时后这次写入或删除是否已生效是未知的**：调用方不应假定未生效，需要时先 `Get` 再决定。
+  - **超时后这次写入或删除是否已生效是未知的**：调用方不应假定未生效，需要时先 `Get` 再决定。**被放弃的调用还可能在之后才完成，并覆盖更晚的写入**：例如 Windows 的同步系统调用在超时后继续运行，或 Linux 的 Secret Service 服务端在客户端放弃后仍执行 `CreateItem`，于是“超时的旧 `Set`”可能晚于随后成功的新 `Set` 落盘。只有 macOS 不受此影响（超时即杀掉子进程）。需要确定结果的调用方应在超时后 `Get` 核对，且不要对同一 id 并发重试写入。
   - 调用方自己的 `ctx` 取消 / 超时返回 ctx 的错误（`context.Canceled` / `DeadlineExceeded`），**不是** `ErrUnavailable`。
   - 条目不存在返回 `ErrNotFound`（Windows `ERROR_NOT_FOUND`、Linux `SearchItems` 无结果、macOS 退出码 44）；格式不是本包写入的（macOS 上缺 `duohelm-b64:` 前缀或 base64 非法）、或读到的值超过 2560 字节返回 `ErrCorrupted`。
   - 零长度值被允许：Windows / Linux 原样保存；macOS 因为带前缀而非空。

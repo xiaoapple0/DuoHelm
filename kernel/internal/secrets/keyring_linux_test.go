@@ -80,6 +80,27 @@ func TestLinuxBusHangsTimesOut(t *testing.T) {
 	}
 }
 
+// "autolaunch:" 按未设置处理（不把它交给 dbus.Dial，也不起 dbus-launch）：回退到 $XDG_RUNTIME_DIR/bus。
+// XDG_RUNTIME_DIR 指向沙箱，且它排在 /run/user/<uid>/bus 之前，所以只会找到沙箱里的假 socket，不碰真实总线。
+func TestSessionBusAddressTreatsAutolaunchAsUnset(t *testing.T) {
+	sb := testsandbox.New(t)
+	path := filepath.Join(sb.Root, "bus")
+	if len(path) > 100 {
+		t.Skipf("沙箱路径 %d 字节，超过 unix socket 路径上限", len(path))
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "autolaunch:")
+	t.Setenv("XDG_RUNTIME_DIR", sb.Root)
+	got, err := sessionBusAddress()
+	if err != nil || got != "unix:path="+path {
+		t.Errorf("sessionBusAddress = %q, %v；autolaunch: 应被忽略并回退到 $XDG_RUNTIME_DIR/bus", got, err)
+	}
+}
+
 func TestSessionBusAddressPrefersEnv(t *testing.T) {
 	testsandbox.New(t)
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")

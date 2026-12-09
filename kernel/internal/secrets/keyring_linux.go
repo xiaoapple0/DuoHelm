@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -15,7 +16,9 @@ import (
 //
 //   - 每次操作新建一条私有会话总线连接、用完即关（不用 dbus.SessionBus() 的进程级单例，也不留长连接）；
 //   - 总线地址只取 $DBUS_SESSION_BUS_ADDRESS，其次 $XDG_RUNTIME_DIR/bus 与 /run/user/<uid>/bus；
-//     **不会**像 dbus.ConnectSessionBus 那样在没有地址时 autolaunch（dbus-launch 会起外部进程与守护进程）。
+//     **不会**像 dbus.ConnectSessionBus 那样在没有地址时 autolaunch（dbus-launch 会起外部进程与守护进程）；
+//     地址为 "autolaunch:" 时按未设置处理。地址按 D-Bus 规范原样交给 dbus.Dial（环境变量由同一用户控制，
+//     与所有 D-Bus 客户端一致，例如 unixexec: 地址会运行其中指定的程序）。
 //     没有会话总线（无图形会话的服务器、容器）时直接返回错误，由 keyringStore 归为 ErrUnavailable；
 //   - 会话用 "plain" 算法：值在会话总线上明文传输（会话总线只对同一用户开放；go-keyring 与 99designs 同样如此）；
 //   - 条目放在默认集合（default 别名），属性 service=DuoHelm、account=<id>；
@@ -51,7 +54,8 @@ func newPlatformKeyring() (keyringBackend, error) { return linuxKeyring{}, nil }
 
 // sessionBusAddress 返回会话总线地址；找不到时返回错误（不 autolaunch）。
 func sessionBusAddress() (string, error) {
-	if a := os.Getenv("DBUS_SESSION_BUS_ADDRESS"); a != "" {
+	// "autolaunch:" 是 D-Bus 的“自动拉起”地址：按未设置处理，继续找现成的 socket，绝不起 dbus-launch。
+	if a := os.Getenv("DBUS_SESSION_BUS_ADDRESS"); a != "" && !strings.HasPrefix(a, "autolaunch:") {
 		return a, nil
 	}
 	candidates := make([]string, 0, 2)

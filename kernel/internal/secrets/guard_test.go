@@ -58,16 +58,29 @@ func TestNoRegexpAndNoLogging(t *testing.T) {
 	}
 }
 
-// 默认（不带 realkeyring 标签）的测试文件绝不能走生产的系统密钥库路径：
-// 引用 BackendKeyring、productionKeyringDeps 或把 newPlatformKeyring 当作生产后端打开，都会在开发机上读写真实密钥库。
-// 默认测试一律用假后端（fakeKeyring）、假 security（TestMain 再执行）或沙箱里的假总线地址。
-// 同时钉住：至少有一个文件带 `//go:build realkeyring`，且该标签只出现在手动测试文件里。
+// 默认（不带 realkeyring 标签）的测试文件绝不能走生产的系统密钥库路径，否则会在开发机上读写真实密钥库。
+// 默认测试一律用假后端（fakeKeyring）、假 security（TestMain 再执行）或沙箱里的假总线地址。本守卫机械检查两类东西：
+//   - 标识符：生产入口与平台后端的构造 / 真实 DLL 过程（BackendKeyring、productionKeyringDeps、newPlatformKeyring、
+//     windowsKeyring、linuxKeyring、securityBin、procCredWriteW / procCredReadW / procCredDelete）；
+//   - 字符串字面量："keyring"（绕过 BackendKeyring 标识符的 Options{Backend: "keyring"}）与 "/usr/bin/security"。
+//
+// 并钉住：至少有一个文件带 //go:build realkeyring，且该标签只出现在 *_realkeyring_test.go 里。
+// 它不是沙箱：写成别的办法（如反射、拼接字符串）仍能绕过，那类写法靠代码审查。
 func TestDefaultTestsNeverTouchRealKeyring(t *testing.T) {
+	forbiddenIdents := map[string]bool{
+		"BackendKeyring": true, "productionKeyringDeps": true, "newPlatformKeyring": true,
+		"windowsKeyring": true, "linuxKeyring": true, "securityBin": true,
+		"procCredWriteW": true, "procCredReadW": true, "procCredDelete": true,
+	}
+	forbiddenLiterals := map[string]bool{"keyring": true, "/usr/bin/security": true}
+	// 例外：keyring_linux_test.go 经 openLinuxWithBus 使用 newPlatformKeyring，而 openLinuxWithBus 总是先把
+	// DBUS_SESSION_BUS_ADDRESS 指向沙箱里的假地址 / 假监听（该环境变量优先于所有回退路径），所以不会连接真实总线。
+	exempt := map[string]map[string]bool{"keyring_linux_test.go": {"newPlatformKeyring": true}}
+
 	files, err := filepath.Glob("*_test.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	forbidden := map[string]bool{"BackendKeyring": true, "productionKeyringDeps": true}
 	tagged := 0
 	for _, f := range files {
 		src, err := os.ReadFile(f)
@@ -87,14 +100,25 @@ func TestDefaultTestsNeverTouchRealKeyring(t *testing.T) {
 			}
 			continue
 		}
+		if f == "guard_test.go" {
+			continue // 本文件的禁用清单自己会命中
+		}
 		af, err := parser.ParseFile(token.NewFileSet(), f, src, 0)
 		if err != nil {
 			t.Fatalf("解析 %s: %v", f, err)
 		}
 		ast.Inspect(af, func(n ast.Node) bool {
-			id, ok := n.(*ast.Ident)
-			if ok && forbidden[id.Name] && f != "guard_test.go" {
-				t.Errorf("%s: 默认测试不得引用 %s（会触碰真实系统密钥库；请用假后端，真实测试放 *_realkeyring_test.go）", f, id.Name)
+			switch x := n.(type) {
+			case *ast.Ident:
+				if forbiddenIdents[x.Name] && !exempt[f][x.Name] {
+					t.Errorf("%s: 默认测试不得引用 %s（会触碰真实系统密钥库；请用假后端，真实测试放 *_realkeyring_test.go）", f, x.Name)
+				}
+			case *ast.BasicLit:
+				if x.Kind == token.STRING {
+					if v, err := strconv.Unquote(x.Value); err == nil && forbiddenLiterals[v] {
+						t.Errorf("%s: 默认测试不得使用字符串字面量 %q（会选择真实系统密钥库后端或真实 security）", f, v)
+					}
+				}
 			}
 			return true
 		})
