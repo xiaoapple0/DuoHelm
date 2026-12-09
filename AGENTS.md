@@ -50,7 +50,7 @@ task py:test
 CGO_ENABLED=0 go build ./kernel/... ./gateway/...
 ```
 
-- `task test` 经仓库级套件锁运行；本地多会话并行时不要改用 `test:unlocked`。它包含 sim-echo 端到端测试（直接启动 `plugins/sim-echo/.venv`，测试本身离线），新 worktree 里须先运行 `task py:sync-plugins`（即 `uv sync --frozen --directory plugins/sim-echo`），否则这组测试会失败而不是跳过。
+- `task test` 本身不加套件锁（直接运行 `go test ./...`）；本地多会话并行跑全量时，在最外层经 `scripts/with-suite-lock.sh` / `.ps1` 运行（如 `bash scripts/with-suite-lock.sh -- task test`，PowerShell 用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/with-suite-lock.ps1 -- task test`），套件锁只在最外层加一次，严禁嵌套（嵌套会等到超时）。它包含 sim-echo 端到端测试（直接启动 `plugins/sim-echo/.venv`，测试本身离线），新 worktree 里须先运行 `task py:sync-plugins`（即 `uv sync --frozen --directory plugins/sim-echo`），否则这组测试会失败而不是跳过。
 - 改动 `proto/` 或 `gen/` 时另跑 `task buf:breaking`（默认对比 `origin/main`）；`gen/go/` 与 `gen/python/` 是纯生成目录，只能经 `task generate`（`scripts/generate-proto.mjs`）更新，禁止手工修改。
 - Python 命令经 `uv run --frozen` 运行，需要 Taskfile 固定版本的 `uv`；`task generate` 与 `task generate:check` 也依赖它（先 `uv sync --frozen --directory sdk/python`，详见 README）。
 - 在 Linux 或 macOS 上，涉及并发、协程或定时器的改动在推送前另跑 `CGO_ENABLED=1 go test -race ./...`；CI 在这两个平台上运行它，Windows 暂不运行。

@@ -3,6 +3,9 @@
 仓库级全量测试互斥锁（suite.lock）：同一仓库的所有 worktree 共享一把锁，确保同一时刻只运行一套全量测试。
 
 .DESCRIPTION
+只在最外层加一次，严禁嵌套：需要互斥时由最外层调用方包一次（如 with-suite-lock.ps1 -- task test），
+被包装的命令及其子进程内部不得再调用任何 with-suite-lock.*。同一把锁已被外层持有时，内层只会等到超时
+（脚本不做嵌套检测，这是靠文档与提示约束的软约束）；拆成多条顺序命令时，逐条各自持锁、跑完释放再跑下一条。
 可选环境变量：
   DUOHELM_SUITE_LOCK        自定义锁文件路径（默认 <git-common-dir>/duohelm-suite.lock）
   DUOHELM_SUITE_LOCK_WAIT   等待秒数上限（默认 1800）
@@ -176,13 +179,18 @@ function Read-LockOwner {
     }
 }
 
+# 嵌套加锁（在已持有同一把锁的命令内部再包一层）会一直等到超时。脚本不检测嵌套，只在第一行等锁输出与超时信息里提示。
+$nestedHint = 'Hint: if this command runs inside a command that already holds this same suite lock (nested locking), it will wait until the timeout. Remove the inner with-suite-lock.* wrapper and take the lock only once, at the outermost level.'
+
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $lastNoticeSec = -15
+$hintShown = $false
 $script:lock = $null
 while (-not (Open-SuiteLock)) {
     $elapsed = [int]$sw.Elapsed.TotalSeconds
     if ($elapsed -ge $maxWait) {
         Write-Stderr "Timed out after ${maxWait}s waiting for suite lock: $lockFile"
+        Write-Stderr $nestedHint
         $owner = Read-LockOwner
         if ($owner) {
             Write-Stderr 'Current lock owner:'
@@ -193,6 +201,10 @@ while (-not (Open-SuiteLock)) {
     if (($elapsed - $lastNoticeSec) -ge 15) {
         $lastNoticeSec = $elapsed
         Write-Stderr "Waiting for suite lock ($lockFile, ${elapsed}s elapsed)..."
+        if (-not $hintShown) {
+            $hintShown = $true
+            Write-Stderr $nestedHint
+        }
     }
     Start-Sleep -Milliseconds 500
 }

@@ -289,6 +289,32 @@ for (const shell of SHELLS) {
     assert.equal(runWaiter(shell, lockFile, 0).status, 0);
   });
 
+  test(`[${shell.kind}] with-suite-lock prints the nested-locking hint with the first wait notice and again on timeout`, { skip }, async (t) => {
+    const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
+    const holder = await startHolder(t, shell, lockFile);
+
+    // 外部进程持锁，等待者只等 3 秒：不做墙钟断言，只看输出里的提示。
+    const waiter = runWaiter(shell, lockFile, 3);
+    assert.equal(waiter.status, 1, waiter.stderr);
+    const stderr = waiter.stderr.replace(/\r\n/g, '\n');
+    const hint = /nested locking[^\n]*inner with-suite-lock\.\*[^\n]*outermost/i;
+
+    const timeoutAt = stderr.indexOf('Timed out');
+    assert.ok(timeoutAt >= 0, stderr);
+    const whileWaiting = stderr.slice(0, timeoutAt);
+    const onTimeout = stderr.slice(timeoutAt);
+    assert.match(whileWaiting, /Waiting for suite lock/, stderr);
+    assert.match(whileWaiting, hint, `the hint must be printed with the first wait notice, not only at timeout: ${stderr}`);
+    assert.match(onTimeout, hint, `the timeout message must repeat the hint: ${stderr}`);
+    assert.match(onTimeout, /Current lock owner:/, 'the owner diagnostics must stay');
+
+    // 提示只随第一行等锁输出出现一次，不会刷屏
+    assert.equal(whileWaiting.match(/nested locking/gi)?.length, 1, stderr);
+
+    await holder.release();
+    assert.equal(await holder.wrapperExit, 0);
+  });
+
   test(`[${shell.kind}] with-suite-lock records only the executable name and an optional label, never the arguments`, { skip }, (t) => {
     const lockFile = path.join(makeTempDir(t, 'duohelm-lock-'), 'suite.lock');
     const res = runScript(shell, 'with-suite-lock', ['--', NODE, '-e', 'process.exit(0)', 'token=s3cr3t-value'], {
@@ -399,4 +425,30 @@ test('bash and PowerShell entry points share one lock', { skip: BASH && POWERSHE
     const res = runWaiter(waiterShell, lockFile, 10);
     assert.equal(res.status, 0, `${waiterShell.kind} must take over after ${holderShell.kind} crashed: ${res.stderr}`);
   }
+});
+
+test('Taskfile test task runs go test directly without taking the suite lock, and test:unlocked is gone', () => {
+  const taskfile = fs.readFileSync(path.join(SCRIPTS_DIR, '..', 'Taskfile.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const lines = taskfile.split('\n');
+  const tasksAt = lines.indexOf('tasks:');
+  assert.ok(tasksAt >= 0, 'Taskfile.yml must have a tasks: section');
+  // 顶层任务名是 tasks: 下缩进两格的 key；任务名本身可含冒号
+  const names = lines.slice(tasksAt + 1).flatMap((line) => line.match(/^ {2}([A-Za-z0-9:_-]+):\s*$/)?.[1] ?? []);
+  assert.ok(names.includes('test'), `tasks: ${names.join(', ')}`);
+  assert.ok(!names.includes('test:unlocked'), 'test:unlocked was removed: the build/test tasks take no lock');
+
+  const start = lines.indexOf('  test:');
+  assert.ok(start >= 0);
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^ {2}\S/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  const body = lines.slice(start + 1, end);
+  const cmdsAt = body.findIndex((line) => /^ {4}cmds:\s*$/.test(line));
+  assert.ok(cmdsAt >= 0, 'the test task must have cmds:');
+  const cmds = body.slice(cmdsAt + 1).filter((line) => !/^\s*(#.*)?$/.test(line));
+  assert.deepEqual(cmds, ['      - go test ./...']);
 });
