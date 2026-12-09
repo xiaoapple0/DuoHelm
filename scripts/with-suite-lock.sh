@@ -3,6 +3,9 @@
 # 确保同一时刻只运行一套全量测试。
 # 用法：
 #   ./scripts/with-suite-lock.sh -- <command...>
+# 只在最外层加一次，严禁嵌套：需要互斥时由最外层调用方包一次（如 with-suite-lock.sh -- task test），
+# 被包装的命令及其子进程内部不得再调用任何 with-suite-lock.*。同一把锁已被外层持有时，内层只会等到超时
+# （脚本不做嵌套检测，这是靠文档与提示约束的软约束）；拆成多条顺序命令时，逐条各自持锁、跑完释放再跑下一条。
 # 可选环境变量：
 #   DUOHELM_SUITE_LOCK        自定义锁文件路径（默认 <git-common-dir>/duohelm-suite.lock）
 #   DUOHELM_SUITE_LOCK_WAIT   等待秒数上限（默认 1800）
@@ -97,12 +100,17 @@ fi
 # fd 9 不设 close-on-exec：被包装的命令及其子进程都持有它，锁随最后一个持有者退出而释放
 exec 9<>"$LOCK_FILE"
 
+# 嵌套加锁（在已持有同一把锁的命令内部再包一层）会一直等到超时。脚本不检测嵌套，只在第一行等锁输出与超时信息里提示。
+NESTED_HINT="Hint: if this command runs inside a command that already holds this same suite lock (nested locking), it will wait until the timeout. Remove the inner with-suite-lock.* wrapper and take the lock only once, at the outermost level."
+
 START_TS="$(date +%s)"
 LAST_NOTICE=-15
+HINT_SHOWN=0
 until flock -n 9; do
   ELAPSED=$(($(date +%s) - START_TS))
   if [[ "$ELAPSED" -ge "$MAX_WAIT" ]]; then
     echo "Timed out after ${MAX_WAIT}s waiting for suite lock: $LOCK_FILE" >&2
+    echo "$NESTED_HINT" >&2
     if [[ -s "$LOCK_FILE" ]]; then
       echo "Current lock owner:" >&2
       cat "$LOCK_FILE" >&2
@@ -112,6 +120,10 @@ until flock -n 9; do
   if [[ $((ELAPSED - LAST_NOTICE)) -ge 15 ]]; then
     LAST_NOTICE="$ELAPSED"
     echo "Waiting for suite lock ($LOCK_FILE, ${ELAPSED}s elapsed)..." >&2
+    if [[ "$HINT_SHOWN" -eq 0 ]]; then
+      HINT_SHOWN=1
+      echo "$NESTED_HINT" >&2
+    fi
   fi
   sleep 0.5
 done

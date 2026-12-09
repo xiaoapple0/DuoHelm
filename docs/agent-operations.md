@@ -47,6 +47,7 @@
   ```
 
 运行约定：
+- **只在最外层加一次，严禁嵌套（软约束）**：`task test` 等构建、测试任务本身不自带锁（直接运行 `go test ./...`），需要与其他会话互斥时，由最外层调用方包一次，例如 `bash scripts/with-suite-lock.sh -- task test`（PowerShell：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/with-suite-lock.ps1 -- task test`，默认执行策略可能拒绝直接加载 `.ps1`，所以带 `-ExecutionPolicy Bypass`）。被包装的命令及其子进程内部不得再调用 `with-suite-lock.*`：同一把锁已被外层持有时，内层只会等到 `DUOHELM_SUITE_LOCK_WAIT` 超时。脚本不做嵌套检测，靠文档、Agent 提示词与等锁提示约束：第一行 `Waiting for suite lock` 输出与超时信息都会附带嵌套加锁提示，看到它时应去掉内层包装。需要连续跑多条全量命令时，拆成多条顺序命令，逐条各自持锁、跑完释放再跑下一条。
 - **作用域是仓库级**：锁文件默认位于仓库 git 公共目录（`git rev-parse --path-format=absolute --git-common-dir`）下的 `duohelm-suite.lock`，同一仓库的所有 worktree 共享这一把锁；不同仓库（或同一仓库的不同 clone）互不阻塞。仓库外运行时退回当前目录。需要整机或跨仓库互斥时，所有参与方把 `DUOHELM_SUITE_LOCK` 设为同一路径。
 - **锁由操作系统持有，两种入口是同一把锁**：Windows 上由 PowerShell 以独占写、可继承的句柄打开锁文件（Git Bash 入口也经由它加锁，锁内再回到 bash 执行命令）；Linux 等系统上由 bash 对锁文件加 `flock`（需要 util-linux 的 `flock`；PowerShell 入口经由它加锁，锁内再回到 PowerShell 执行命令）。是否持有只看这把系统锁，不看文件是否存在，也不看记录里的 PID。
 - **持有者全部退出即释放，无需人工删锁**：正常结束、Ctrl-C、被 kill、崩溃（包括在写诊断信息之前崩溃）后，系统随最后一个持有句柄的进程退出而释放锁，下一个等待者直接接手；Bash 与 PowerShell 混用时同样如此。锁文件本身会保留，不需要也不应手动删除。

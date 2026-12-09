@@ -22,17 +22,7 @@ tasks:
       - go build ./...
 
   test:
-    desc: 运行根模块下的全部 Go 测试（经仓库级套件锁，所有 worktree 共享，同一时刻只跑一套）
-    cmds:
-      # Windows 经 PowerShell 入口加锁；其他系统经 bash 入口（需要 util-linux 的 flock，macOS 默认没有，
-      # 可以 brew install flock，或改跑 test:unlocked——后者不拿锁，只应在确认没有其他会话在跑全量测试时使用）。
-      - cmd: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/with-suite-lock.ps1 -- go test ./...
-        platforms: [windows]
-      - cmd: bash scripts/with-suite-lock.sh -- go test ./...
-        platforms: [linux, darwin]
-
-  test:unlocked:
-    desc: 不拿套件锁直接运行全部 Go 测试（CI 用 go test 直接运行；本地多会话并行时请用 test）
+    desc: 运行根模块下的全部 Go 测试（本任务不加套件锁；多会话并行需要互斥时，由最外层经 scripts/with-suite-lock.* 包一次，严禁嵌套）
     cmds:
       - go test ./...
 
