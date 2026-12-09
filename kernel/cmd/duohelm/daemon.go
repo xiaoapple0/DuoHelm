@@ -36,6 +36,7 @@ const (
 
 // shutdownTimeout 是停机阶段写 kernel.stop、停调度器这类收尾动作的总上限。停机时 daemon 的 ctx 已被取消，
 // 收尾动作必须用脱离取消的上下文，但不能无限等待。
+// 预算在插件停用与 plugin.state 队列排空之后才开始计时，所以慢停的插件不会耗尽它。
 const shutdownTimeout = 30 * time.Second
 
 // daemonConfig 是 daemon 子命令的配置。除命令行参数外的字段只供测试注入，命令行无法设置。
@@ -58,6 +59,10 @@ type daemonConfig struct {
 	ready func(*supervisor.Manager)
 	// openSecrets 替换 secrets.Open（测试用它避开真实系统密钥库）；nil 表示 secrets.Open。
 	openSecrets func(context.Context, secrets.Options) (secrets.Store, error)
+	// shutdownTimeout 覆盖 shutdownTimeout 常量（测试用，把 30 秒缩短）；0 表示用常量。
+	shutdownTimeout time.Duration
+	// beforeStopPlugins 在停机时、停用插件之前调用（测试用它模拟“停用插件很慢”）；nil 表示不调用。
+	beforeStopPlugins func()
 }
 
 // validateSecretsFlags 校验密钥库后端与口令文件的组合：未知后端、file 缺口令文件、其他后端多给口令文件都是用法错误，
@@ -181,6 +186,10 @@ func discoverPlugins(pluginsDir string, logger *slog.Logger) ([]string, error) {
 // 或 ~/.config/duohelm）。目录本身的创建与权限校验由 store.Open 负责，这里不要求它已存在。
 // 取不到用户配置目录（HOME 等环境变量缺失）是运行期错误：不退化到当前目录或临时目录。
 func resolveDataDir(dir string) (string, error) {
+	// 空串表示“用默认值”；纯空白不是（命令行层已拒绝，这里对直接构造 daemonConfig 的调用方再把一道关）。
+	if dir != "" && strings.TrimSpace(dir) == "" {
+		return "", fmt.Errorf("数据目录不能为空白")
+	}
 	if dir == "" {
 		base, err := os.UserConfigDir()
 		if err != nil {
@@ -217,7 +226,7 @@ func calendarFor(now time.Time) (scheduler.WeekdayCalendar, error) {
 	)
 }
 
-// openSecretsFor 按参数打开密钥库并返回后端名（写入 kernel.start 审计与日志）。none 时不打开任何东西。
+// openSecretsFor 按参数打开密钥库；none 时不打开任何东西，返回 (nil, nil)。后端名由调用方（cfg.SecretsBackend）写入 kernel.start 审计与日志。
 func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string) (secrets.Store, error) {
 	if cfg.SecretsBackend == secretsBackendNone {
 		return nil, nil
@@ -330,13 +339,22 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		mgr  = supervisor.NewManager()
 	)
 	teardown := func(reason string) error {
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-		defer cancel()
 		var errs []error
+		if cfg.beforeStopPlugins != nil {
+			cfg.beforeStopPlugins()
+		}
 		if e := mgr.StopAll(); e != nil {
 			errs = append(errs, fmt.Errorf("停用插件: %w", e))
 		}
 		pump.close() // 停用过程中产生的状态变化全部写完审计、发布之后，才停调度器与总线
+		// 收尾预算在插件停用与队列排空之后才开始计时：单个插件的 Shutdown 时限就可达 30 秒，
+		// 若在此之前计时，慢停的插件会让 scheduler.Stop 与 kernel.stop 因 DeadlineExceeded 失败。
+		timeout := shutdownTimeout
+		if cfg.shutdownTimeout > 0 {
+			timeout = cfg.shutdownTimeout
+		}
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
 		if eng != nil {
 			if e := eng.Stop(sctx); e != nil {
 				errs = append(errs, fmt.Errorf("停止调度器: %w", e))

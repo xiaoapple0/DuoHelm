@@ -210,7 +210,7 @@ CGO_ENABLED=1 go test -race ./kernel/internal/audit/   # Linux / macOS
 
 ## 配置存储（M2.5：config_kv 与同事务审计）
 
-`kernel/internal/config` 在 `store` 与 `audit` 之上提供按命名空间分组的 JSON 键值配置，每次变更与一条审计记录在**同一个写事务**里提交。它依赖 `store`、`audit` 与 `manifest`（只用 `manifest` 导出的校验函数），不依赖 `secrets`、`scheduler`、`eventbus` 与插件运行时层；目前没有调用方接入（daemon 装配属 M2.8b）。
+`kernel/internal/config` 在 `store` 与 `audit` 之上提供按命名空间分组的 JSON 键值配置，每次变更与一条审计记录在**同一个写事务**里提交。它依赖 `store`、`audit` 与 `manifest`（只用 `manifest` 导出的校验函数），不依赖 `secrets`、`scheduler`、`eventbus` 与插件运行时层；目前没有调用方接入（M2.8b 的 daemon 没有装配它，配置的消费者属后续里程碑）。
 
 > **严禁在配置存储里存放密钥。** 值以明文保存在 `duohelm.db` 里，会随数据库文件被备份与拷贝。密钥、口令、令牌、私钥一律走密钥库（`secrets`，M2.6），不得写入配置。审计只记值的 SHA-256 摘要而不记原值，是避免误存的敏感配置再被复制进审计日志的兜底，不是许可；本包无法也不尝试识别值是否敏感。
 

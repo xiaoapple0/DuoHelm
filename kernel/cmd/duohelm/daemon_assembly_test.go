@@ -470,6 +470,9 @@ func TestResolveDataDirDefault(t *testing.T) {
 	if err != nil || !filepath.IsAbs(rel) {
 		t.Errorf("相对的 --data-dir 应转成绝对路径: %q, %v", rel, err)
 	}
+	if _, err := resolveDataDir("  "); err == nil {
+		t.Error("纯空白的数据目录应被拒绝，而不是被当作当前目录下的空白名路径")
+	}
 }
 
 // 校验失败（插件目录、重复插件 ID）发生在打开数据目录之前：不留下任何数据目录。
@@ -580,5 +583,24 @@ func TestStatePump(t *testing.T) {
 	}
 	if rows[1].Payload["plugin_id"] != "" || rows[1].Payload["plugin_dir"] != "dir-two" || rows[1].Payload["to"] != "failed" {
 		t.Errorf("空 pluginID 那条 payload = %v", rows[1].Payload)
+	}
+}
+
+// 停用插件（含排空队列）耗时很长时，scheduler.Stop 与 kernel.stop 仍须拿到完整的收尾预算：
+// 超时预算只能在插件停用与队列排空之后开始计时，否则慢停的插件会让 kernel.stop 因 DeadlineExceeded 丢失。
+func TestDaemonShutdownBudgetStartsAfterPluginsStopped(t *testing.T) {
+	testsandbox.New(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	err := runOnce(t, daemonConfig{
+		PluginsDir: t.TempDir(), DataDir: dataDir,
+		// 两个方向都留足余量：睡眠远大于预算（旧实现必然失败），预算又远大于 Stop + 一次 fsync 写入（慢 CI、-race 下也够）。
+		shutdownTimeout:   2 * time.Second,
+		beforeStopPlugins: func() { time.Sleep(3 * time.Second) },
+	})
+	if err != nil {
+		t.Fatalf("慢停插件不应耗尽收尾预算: %v", err)
+	}
+	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
+		t.Errorf("审计 = %s，期望 kernel.start,kernel.stop", got)
 	}
 }
