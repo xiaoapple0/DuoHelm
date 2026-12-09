@@ -45,6 +45,10 @@ const (
 	minKDFThreads, maxKDFThreads     = 1, 16
 	minSaltLen, maxSaltLen           = 16, 64
 
+	// maxSecretsFileSize 是 secrets.enc 的大小上限（16 MiB，约可容纳数千个满长度条目）：
+	// 读取与写入共用它，防止异常大的文件在 JSON 解析前耗尽内存。
+	maxSecretsFileSize = 16 << 20
+
 	checkPlaintext = "duohelm.secrets.check.v1"
 	aadPrefix      = "duohelm.secrets.v1"
 )
@@ -307,6 +311,13 @@ func loadFile(path string, pass []byte, deps fileDeps) (*fileStore, error) {
 	if err := checkBlobShape(f.Check); err != nil {
 		return nil, err
 	}
+	// 条目 key 必须是合法 id：本包只会写出合法 id，磁盘上出现别的 key 说明文件被改过，
+	// 且这样的条目永远无法被 Get / Delete 访问到，不应被载入内存。
+	for id := range f.Entries {
+		if err := validateID(id); err != nil {
+			return nil, fmt.Errorf("%w: 条目 id %q 非法", ErrCorrupted, id)
+		}
+	}
 
 	key := deps.derive(pass, f.KDF.Salt, p)
 	pt, err := openBlob(key, f.Check, checkAAD(f.Version, f.KDF.Alg, f.KDF.Salt, p))
@@ -360,9 +371,16 @@ func readSecretsFile(path string) ([]byte, error) {
 	if err := checkPrivateFile(path, fi); err != nil {
 		return nil, err
 	}
-	raw, err := io.ReadAll(fh)
+	if fi.Size() > maxSecretsFileSize {
+		return nil, fmt.Errorf("%w: %s 大小 %d 超过上限 %d 字节", ErrCorrupted, path, fi.Size(), maxSecretsFileSize)
+	}
+	// 即使 Stat 报告的大小在上限内，读取也带上限：文件可能在 Stat 之后增长。
+	raw, err := io.ReadAll(io.LimitReader(fh, maxSecretsFileSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("secrets: 读取 %s: %w", path, err)
+	}
+	if len(raw) > maxSecretsFileSize {
+		return nil, fmt.Errorf("%w: %s 大小超过上限 %d 字节", ErrCorrupted, path, maxSecretsFileSize)
 	}
 	return raw, nil
 }
@@ -386,6 +404,10 @@ func (s *fileStore) persist(f fileFormat) error {
 	data, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return fmt.Errorf("secrets: 序列化: %w", err)
+	}
+	// 写入也受同一上限约束，否则会写出一个下次无法打开的文件。
+	if len(data) > maxSecretsFileSize {
+		return fmt.Errorf("%w: 密钥库文件将超过上限 %d 字节", ErrInvalidArgument, maxSecretsFileSize)
 	}
 	if err := s.deps.writeFile(s.path, data); err != nil {
 		return fmt.Errorf("secrets: 写入 %s: %w", s.path, err)

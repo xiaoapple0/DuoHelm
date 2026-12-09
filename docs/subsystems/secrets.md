@@ -33,7 +33,7 @@
 1. `Open(ctx, Options{Backend, DataDir, PassphraseFile})`：`Backend` 必须显式给出——空值、未知值返回 `ErrInvalidArgument`；`keyring` 返回 `ErrUnavailable`（M2.6b 前）；**不存在“系统密钥库不可用就静默退回文件”**。
 2. 文件后端：`DataDir` 必须是已存在的绝对路径目录 → 读取口令文件（先打开再对**同一句柄**检查类型与权限，POSIX 上不得宽于 `0600`；去掉末尾**一个** `\n` 或 `\r\n`，其余字节原样；去掉后为空报错；上限 8192 字节）→ `Lstat` `secrets.enc`：
    - 明确“不存在”→ **创建**：随机 32 字节盐，用新建参数派生密钥，**立即写入 `check` 块**（即使没有任何条目），原子写盘；
-   - 存在 → **加载**：必须是普通文件（符号链接与目录一律拒绝，`Lstat` 与打开后的句柄须是同一个文件）且权限不宽于 `0600` → 严格解析 JSON → 校验 `version` / `alg` / `kdf` 上下限与 `check` 块的 nonce / 密文长度（**都在运行 Argon2 之前**，失败 `ErrCorrupted`）→ 派生密钥并认证 `check`（失败 `ErrBadPassphrase`）→ 解密并认证**全部条目**（任何一条失败即 `ErrCorrupted`，不返回部分数据，明文立即清零）；
+   - 存在 → **加载**：必须是普通文件（符号链接与目录一律拒绝，`Lstat` 与打开后的句柄须是同一个文件）且权限不宽于 `0600` → 文件大小不得超过 16 MiB（`maxSecretsFileSize`，读取带上限）→ 严格解析 JSON → 校验 `version` / `alg` / `kdf` 上下限、`check` 块的 nonce / 密文长度与每个条目 key 是否为合法 id（**都在运行 Argon2 之前**，失败 `ErrCorrupted`）→ 派生密钥并认证 `check`（失败 `ErrBadPassphrase`）→ 解密并认证**全部条目**（任何一条失败即 `ErrCorrupted`，不返回部分数据，明文立即清零）；
    - `Lstat` 返回“不存在”以外的错误表示状态未知，原样报错，**不会**当作“不存在”去创建或覆盖。
 3. `Set` / `Delete`：校验 id 与值 → 取锁 → 复制条目表并修改 → **先原子写盘**（同目录临时文件 + `fsync` + 原子重命名，POSIX 上再尽力 `fsync` 目录）→ 成功后才替换内存状态。写失败时内存与磁盘都保持旧状态。`Get`：校验 id → 取锁 → 对该条目再次认证并解密，失败 `ErrCorrupted`。
 4. `Close`（`io.Closer`，文件后端实现）：尽力清零内存里的派生密钥，之后所有操作返回 `ErrClosed`，幂等。
@@ -62,12 +62,12 @@
 
 | 条件 | 结果 |
 | --- | --- |
-| id 不合法（含大写 / 超长 / 空串 / 非法字符）、值超过 2560 字节、`Backend` 为空或未知、`DataDir` 非绝对路径 / 不是目录、缺 `PassphraseFile`、口令为空或过大 | `ErrInvalidArgument` |
+| id 不合法（含大写 / 超长 / 空串 / 非法字符）、值超过 2560 字节、写入会使 `secrets.enc` 超过 16 MiB、`Backend` 为空或未知、`DataDir` 非绝对路径 / 不是目录、缺 `PassphraseFile`、口令为空或过大 | `ErrInvalidArgument` |
 | 口令文件或（已存在的）`secrets.enc` 在 POSIX 上权限宽于 `0600` | `ErrInsecurePermissions`，不运行 Argon2，不改文件 |
 | 条目不存在（`Get` / `Delete`） | `ErrNotFound` |
 | `keyring` 后端（M2.6b 前） | `ErrUnavailable` |
 | 口令错误（含空库）、`kdf` 在合法范围内被篡改、`check` 块被篡改 | `ErrBadPassphrase` |
-| `version` / `alg` 不符、`kdf` 越界、JSON 异常、nonce / 密文长度异常、条目认证失败（含跨 id 挪用）、`secrets.enc` 是符号链接或目录 | `ErrCorrupted`（越界与结构异常发生在 Argon2 之前） |
+| `version` / `alg` 不符、`kdf` 越界、JSON 异常、nonce / 密文长度异常、条目 key 不是合法 id、文件超过 16 MiB、条目认证失败（含跨 id 挪用）、`secrets.enc` 是符号链接或目录 | `ErrCorrupted`（越界与结构异常发生在 Argon2 之前） |
 | 写盘失败 | 返回错误，内存与磁盘保持旧状态；临时文件被清理 |
 | `Close` 之后的调用 | `ErrClosed` |
 | `ctx` 已取消 | 返回 `ctx.Err()`，不改文件 |

@@ -747,3 +747,89 @@ func TestOpenRealKDFParams(t *testing.T) {
 		t.Errorf("Argon2 被调用了 %d 次", n)
 	}
 }
+
+// 异常大的 secrets.enc 在 JSON 解析与 Argon2 之前就被拒绝，且不被改写。
+func TestOversizedFileIsCorrupted(t *testing.T) {
+	for name, size := range map[string]int{"总长恰超上限": maxSecretsFileSize, "远超上限": 2*maxSecretsFileSize + 7} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			s0 := e.mustOpen()
+			e.mustSet(s0, "k", "v")
+			_ = s0.Close()
+			// 合法密钥库 + 尾部空白撑过上限：JSON 解码器接受尾部空白，所以没有大小上限时它能被正常打开，
+			// 用例因此真正依赖大小检查（而不是靠 JSON 解析失败碰巧返回 ErrCorrupted）。
+			content := append(e.readRaw(), bytes.Repeat([]byte{' '}, size)...)
+			if err := os.WriteFile(e.path(), content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e.rec.calls.Store(0)
+			s, err := e.open()
+			if !errors.Is(err, ErrCorrupted) || s != nil {
+				t.Fatalf("期望 ErrCorrupted，实际 %v", err)
+			}
+			if n := e.rec.calls.Load(); n != 0 {
+				t.Errorf("Argon2 被调用了 %d 次", n)
+			}
+			if got := e.readRaw(); len(got) != len(content) {
+				t.Errorf("文件被改写：长度 %d → %d", len(content), len(got))
+			}
+		})
+	}
+}
+
+// 写入同样受大小上限约束：会让文件超过上限的 Set 被拒绝，内存与磁盘保持旧状态。
+func TestSetRejectsWhenFileWouldExceedLimit(t *testing.T) {
+	e := newEnv(t)
+	s := e.mustOpen()
+	e.mustSet(s, "k", "v")
+	before := e.readRaw()
+
+	s.mu.Lock()
+	next := make(map[string]blob, 2)
+	for k, v := range s.f.Entries {
+		next[k] = v
+	}
+	next["filler"] = blob{Nonce: make([]byte, 24), Ciphertext: make([]byte, maxSecretsFileSize)} // base64 后必然超限
+	s.f.Entries = next
+	s.mu.Unlock()
+
+	err := s.Set(context.Background(), "other", []byte("x"))
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("期望 ErrInvalidArgument，实际 %v", err)
+	}
+	if !bytes.Equal(e.readRaw(), before) {
+		t.Error("被拒绝的 Set 改动了磁盘")
+	}
+}
+
+// 条目 key 不是合法 id（本包不会写出的形态）：说明文件被改过，Open 在运行 Argon2 之前返回 ErrCorrupted。
+func TestInvalidEntryIDIsCorrupted(t *testing.T) {
+	bad := map[string]string{
+		"含大写":       "Upper",
+		"空串":        "",
+		"含空格":       "a b",
+		"以点开头":      ".x",
+		"超长 129 字节": strings.Repeat("a", MaxIDLen+1),
+		"非 ASCII":   "密钥",
+	}
+	for name, id := range bad {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			s := e.mustOpen()
+			e.mustSet(s, "good", "v")
+			_ = s.Close()
+			e.rec.calls.Store(0)
+			e.mutate(func(m map[string]any) {
+				ents := sub(m, "entries")
+				ents[id] = ents["good"]
+			})
+			got, err := e.open()
+			if !errors.Is(err, ErrCorrupted) || got != nil {
+				t.Fatalf("期望 ErrCorrupted，实际 %v", err)
+			}
+			if n := e.rec.calls.Load(); n != 0 {
+				t.Errorf("Argon2 被调用了 %d 次", n)
+			}
+		})
+	}
+}
