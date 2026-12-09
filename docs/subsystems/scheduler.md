@@ -87,7 +87,7 @@
 
 `Once.At` 统一换算到 UTC 再按 RFC 3339（含纳秒）编码：同一时刻总是得到相同字节，不受 `UnixNano` 的年份范围限制；读回的 `Once.At` 是 UTC 时区，与原值 `Equal`（不一定 `==`）。年份超出 0000–9999 时编码失败，`Upsert` 返回 `ErrInvalid`。
 
-**严格解码**（读取时）：未知字段、未知版本、未知类型标签、类型不匹配的字段（如 `trading_day_at` 带 `once_at`）、尾部多余内容、`enabled` 列不是 0 / 1，以及解码后 `Task.Validate` 不通过，都返回错误。`Get` 返回非 `ErrNotFound` 的错误；`List` 只要有一行损坏就**整体失败**（错误里带任务 ID），不跳过该行——读取失败是“未知”，不是“没有这个任务”。
+**严格解码**（读取时）：未知字段、未知版本、未知类型标签、类型不匹配的字段（如 `trading_day_at` 带 `once_at`）、缺失或为 `null` 的时刻字段（`at` / `deadline` 必须同时有 `hour`、`minute`、`second`，不会悄悄当作 0）、尾部多余内容、`enabled` 列不是 0 / 1、解码后 `Task.Validate` 不通过，以及原始字节不是规范形式，都返回错误。`Get` 返回非 `ErrNotFound` 的错误；`List` 只要有一行损坏就**整体失败**（错误里带任务 ID），不跳过该行——读取失败是“未知”，不是“没有这个任务”。**规范形式比对**：标准库 `encoding/json` 对键名大小写不敏感、重复键取最后一个、容忍空白与键序差异，所以解码并 `Validate` 通过后，还会把结果按写入时的同一编码（`encodeSpec`，确定性）重新编码，与列里的原始字节逐字节比对，不一致即报错。大小写变体、重复键、多余空白、键序不同等任何非本包写出的写法都因此被拒绝（fail-closed）。
 
 **审计**（`actor` 固定为 `kernel`，`payload` 经审计层规范化，键按字典序）：
 
@@ -98,7 +98,7 @@
 
 `enabled` 在 payload 里，所以启用 / 停用也会留下审计。payload 的键名都不含审计脱敏的子串（`secret`、`token` 等）。
 
-**运行记录**：`InsertRun` 校验 `RunID` / `TaskID`（`manifest.ValidateIdentifier`）、`Status` 是五个已知值之一、`Reason` ≤ `MaxReasonBytes`（1 KiB），并要求状态与时间戳一致：`running` 有 `StartedAtNs` 无 `FinishedAtNs`；`succeeded` / `failed` 两者都有；`skipped` / `missed` 无 `StartedAtNs`、有 `FinishedAtNs`。`run_id`（128 位随机数的十六进制）由 M2.7c 的运行引擎生成并传入。运行记录**不写审计**；本阶段只有写入与读取（`GetRun`、`FindRun`、`ListRuns`），状态流转与启动时把遗留的 `running` 改为 `failed` 属 M2.7c。
+**运行记录**：`InsertRun` 校验 `RunID` / `TaskID`（`manifest.ValidateIdentifier`）、`Status` 是五个已知值之一、`Reason` ≤ `MaxReasonBytes`（1 KiB），并要求状态与时间戳一致：`running` 有 `StartedAtNs` 无 `FinishedAtNs`；`succeeded` / `failed` 两者都有；`skipped` / `missed` 无 `StartedAtNs`、有 `FinishedAtNs`。`run_id`（128 位随机数的十六进制）由 M2.7c 的运行引擎生成并传入。`GetRun` / `FindRun` / `ListRuns` 对格式不合规的 `run_id` / `task_id` 返回 `ErrInvalid`（与 `Get` / `Delete` 同一口径，不当作“不存在”或空列表）。运行记录**不写审计**；本阶段只有写入与读取（`GetRun`、`FindRun`、`ListRuns`），状态流转与启动时把遗留的 `running` 改为 `failed` 属 M2.7c。
 
 **回调注册**：`Registry.RegisterHandler(name, fn)` 的 `name` 与 `Task.Handler` 用同一个校验（`manifest.ValidateIdentifier`），`fn` 不得为 nil，重复注册返回 `ErrHandlerExists` 且**不覆盖**原回调；`Registry` 零值可用、并发安全。`Upsert` **不检查** `Handler` 是否已注册（启动时任务可能先于回调就绪；M2 没有任何生产 handler），未注册的 `Handler` 如何处理由 M2.7c 在触发时决定。
 

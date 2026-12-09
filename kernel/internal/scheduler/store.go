@@ -308,14 +308,20 @@ func scanRun(sc rowScanner) (Run, error) {
 	return r, nil
 }
 
-// GetRun 按 run_id 读取运行记录；不存在返回 [ErrNotFound]。
+// GetRun 按 run_id 读取运行记录；不存在返回 [ErrNotFound]，runID 格式不合规返回 [ErrInvalid]。
 func (s *Store) GetRun(ctx context.Context, runID string) (Run, error) {
+	if err := manifest.ValidateIdentifier(runID); err != nil {
+		return Run{}, fmt.Errorf("%w: RunID: %v", ErrInvalid, err)
+	}
 	r, err := scanRun(s.st.DB().QueryRowContext(ctx, `SELECT `+runColumns+` FROM sched_run WHERE run_id = ?`, runID))
 	return finishRunRead(r, err)
 }
 
-// FindRun 按触发时刻 (taskID, scheduledForNs) 读取运行记录；不存在返回 [ErrNotFound]。
+// FindRun 按触发时刻 (taskID, scheduledForNs) 读取运行记录；不存在返回 [ErrNotFound]，taskID 格式不合规返回 [ErrInvalid]。
 func (s *Store) FindRun(ctx context.Context, taskID string, scheduledForNs int64) (Run, error) {
+	if err := validateID(taskID); err != nil {
+		return Run{}, err
+	}
 	r, err := scanRun(s.st.DB().QueryRowContext(ctx,
 		`SELECT `+runColumns+` FROM sched_run WHERE task_id = ? AND scheduled_for_ns = ?`, taskID, scheduledForNs))
 	return finishRunRead(r, err)
@@ -331,8 +337,11 @@ func finishRunRead(r Run, err error) (Run, error) {
 	return r, nil
 }
 
-// ListRuns 返回任务的全部运行记录，按 scheduled_for_ns 升序；没有记录时返回空切片。
+// ListRuns 返回任务的全部运行记录，按 scheduled_for_ns 升序；没有记录时返回空切片；taskID 格式不合规返回 [ErrInvalid]。
 func (s *Store) ListRuns(ctx context.Context, taskID string) ([]Run, error) {
+	if err := validateID(taskID); err != nil {
+		return nil, err
+	}
 	rows, err := s.st.DB().QueryContext(ctx,
 		`SELECT `+runColumns+` FROM sched_run WHERE task_id = ? ORDER BY scheduled_for_ns`, taskID)
 	if err != nil {

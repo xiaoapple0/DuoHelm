@@ -43,18 +43,23 @@ type misfireDoc struct {
 	Deadline *todDoc `json:"deadline,omitempty"` // run_until
 }
 
+// todDoc 的三个字段都是指针：缺字段（nil 或 null）必须报错，不能像普通 int 那样悄悄当成 0 而改变触发时刻。
 type todDoc struct {
-	Hour   int `json:"hour"`
-	Minute int `json:"minute"`
-	Second int `json:"second"`
+	Hour   *int `json:"hour"`
+	Minute *int `json:"minute"`
+	Second *int `json:"second"`
 }
 
 func newTodDoc(t civil.TimeOfDay) *todDoc {
-	return &todDoc{Hour: t.Hour, Minute: t.Minute, Second: t.Second}
+	return &todDoc{Hour: &t.Hour, Minute: &t.Minute, Second: &t.Second}
 }
 
-func (d todDoc) value() civil.TimeOfDay {
-	return civil.TimeOfDay{Hour: d.Hour, Minute: d.Minute, Second: d.Second}
+// value 返回时刻；任一字段缺失时报错。取值范围由随后的 Task.Validate 检查。
+func (d todDoc) value(field string) (civil.TimeOfDay, error) {
+	if d.Hour == nil || d.Minute == nil || d.Second == nil {
+		return civil.TimeOfDay{}, fmt.Errorf("%s 必须同时有 hour、minute、second", field)
+	}
+	return civil.TimeOfDay{Hour: *d.Hour, Minute: *d.Minute, Second: *d.Second}, nil
 }
 
 // encodeSpec 把（已通过 Validate 的）任务规格编码成 JSON。Once.At 统一换算到 UTC 再按 RFC3339Nano 编码：
@@ -85,7 +90,7 @@ func encodeSpec(t Task) ([]byte, error) {
 }
 
 // decodeSpec 严格解码任务规格并与列里的 id、enabled 合成 Task，最后再跑一遍 Task.Validate。
-// 未知字段、未知类型标签、类型不匹配的字段、多余的尾部内容、版本不符、规格不合法都是错误：
+// 未知字段、未知类型标签、类型不匹配的字段、多余的尾部内容、版本不符、规格不合法、不是规范形式的字节都是错误：
 // 读取失败意味着“未知”，不能当作“空”或“没有该任务”。
 func decodeSpec(id string, enabled bool, raw []byte) (Task, error) {
 	var doc specDoc
@@ -106,7 +111,11 @@ func decodeSpec(id string, enabled bool, raw []byte) (Task, error) {
 		if doc.Trigger.At == nil || doc.Trigger.OnceAt != "" {
 			return Task{}, errors.New("trading_day_at 触发器必须有 at 且不得有 once_at")
 		}
-		t.Trigger = TradingDayAt{Exchange: doc.Trigger.Exchange, At: doc.Trigger.At.value()}
+		at, err := doc.Trigger.At.value("at")
+		if err != nil {
+			return Task{}, err
+		}
+		t.Trigger = TradingDayAt{Exchange: doc.Trigger.Exchange, At: at}
 	case triggerOnce:
 		if doc.Trigger.OnceAt == "" || doc.Trigger.At != nil || doc.Trigger.Exchange != "" {
 			return Task{}, errors.New("once 触发器必须有 once_at 且不得有 exchange、at")
@@ -129,12 +138,26 @@ func decodeSpec(id string, enabled bool, raw []byte) (Task, error) {
 		if doc.Misfire.Deadline == nil {
 			return Task{}, errors.New("run_until 补偿策略必须有 deadline")
 		}
-		t.Misfire = MisfireRunUntil{Deadline: doc.Misfire.Deadline.value()}
+		deadline, err := doc.Misfire.Deadline.value("deadline")
+		if err != nil {
+			return Task{}, err
+		}
+		t.Misfire = MisfireRunUntil{Deadline: deadline}
 	default:
 		return Task{}, fmt.Errorf("未知的补偿策略类型 %q", doc.Misfire.Type)
 	}
 	if err := t.Validate(); err != nil {
 		return Task{}, fmt.Errorf("规格不合法: %w", err)
+	}
+	// 规范形式比对：encoding/json 对键名大小写不敏感、重复键取最后一个、容忍空白与键序差异，
+	// 这些写法都不是本包写出的字节。把解码结果按写入时的同一编码重新编码，与原始字节不一致就拒绝，
+	// 这样任何非规范写法（大小写变体、重复键、多余空白、键序不同）一律 fail-closed。
+	canonical, err := encodeSpec(t)
+	if err != nil {
+		return Task{}, fmt.Errorf("重新编码规格: %w", err)
+	}
+	if !bytes.Equal(canonical, raw) {
+		return Task{}, errors.New("规格 JSON 不是本包写出的规范形式（键名大小写、重复键、空白或键序异常）")
 	}
 	return t, nil
 }

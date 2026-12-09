@@ -283,8 +283,8 @@ func TestUpsertRejectsInvalidTask(t *testing.T) {
 			t.Misfire = MisfireSkip{}
 		}),
 	} {
-		if err := e.s.Upsert(ctx, task); err == nil {
-			t.Errorf("%s: Upsert 应失败", name)
+		if err := e.s.Upsert(ctx, task); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: Upsert = %v，期望 ErrInvalid", name, err)
 		}
 	}
 	if n := e.count(t, "sched_task"); n != baseTasks {
@@ -434,20 +434,30 @@ func TestTaskWriteFailureLeavesNoAudit(t *testing.T) {
 func TestCorruptRowsFailClosed(t *testing.T) {
 	good := `{"v":1,"handler":"h","trigger":{"type":"trading_day_at","exchange":"XSHG","at":{"hour":9,"minute":30,"second":0}},"misfire":{"type":"skip"}}`
 	cases := map[string]string{
-		"不是 JSON":         `nope`,
-		"空":               ``,
-		"未知字段":            strings.Replace(good, `"v":1`, `"v":1,"extra":1`, 1),
-		"版本不符":            strings.Replace(good, `"v":1`, `"v":2`, 1),
-		"缺版本":             strings.Replace(good, `"v":1,`, ``, 1),
-		"尾部多余内容":          good + ` {}`,
-		"未知触发器":           strings.Replace(good, `trading_day_at`, `weekly`, 1),
-		"未知补偿":            strings.Replace(good, `"skip"`, `"retry"`, 1),
-		"触发器字段混用":         strings.Replace(good, `"exchange":"XSHG",`, `"exchange":"XSHG","once_at":"2026-12-07T01:30:00Z",`, 1),
-		"skip 带 deadline": strings.Replace(good, `{"type":"skip"}`, `{"type":"skip","deadline":{"hour":10,"minute":0,"second":0}}`, 1),
-		"时刻越界":            strings.Replace(good, `"hour":9`, `"hour":25`, 1),
-		"Handler 非法":      strings.Replace(good, `"handler":"h"`, `"handler":"a b"`, 1),
-		"once_at 非法":      `{"v":1,"handler":"h","trigger":{"type":"once","once_at":"yesterday"},"misfire":{"type":"skip"}}`,
-		"类型错误":            strings.Replace(good, `"hour":9`, `"hour":"9"`, 1),
+		"不是 JSON":              `nope`,
+		"空":                    ``,
+		"未知字段":                 strings.Replace(good, `"v":1`, `"v":1,"extra":1`, 1),
+		"版本不符":                 strings.Replace(good, `"v":1`, `"v":2`, 1),
+		"缺版本":                  strings.Replace(good, `"v":1,`, ``, 1),
+		"尾部多余内容":               good + ` {}`,
+		"未知触发器":                strings.Replace(good, `trading_day_at`, `weekly`, 1),
+		"未知补偿":                 strings.Replace(good, `"skip"`, `"retry"`, 1),
+		"触发器字段混用":              strings.Replace(good, `"exchange":"XSHG",`, `"exchange":"XSHG","once_at":"2026-12-07T01:30:00Z",`, 1),
+		"skip 带 deadline":      strings.Replace(good, `{"type":"skip"}`, `{"type":"skip","deadline":{"hour":10,"minute":0,"second":0}}`, 1),
+		"时刻越界":                 strings.Replace(good, `"hour":9`, `"hour":25`, 1),
+		"Handler 非法":           strings.Replace(good, `"handler":"h"`, `"handler":"a b"`, 1),
+		"once_at 非法":           `{"v":1,"handler":"h","trigger":{"type":"once","once_at":"yesterday"},"misfire":{"type":"skip"}}`,
+		"类型错误":                 strings.Replace(good, `"hour":9`, `"hour":"9"`, 1),
+		"at 缺 second":          strings.Replace(good, `,"second":0`, ``, 1),
+		"at 缺 hour":            strings.Replace(good, `"hour":9,`, ``, 1),
+		"at 为空对象":              strings.Replace(good, `{"hour":9,"minute":30,"second":0}`, `{}`, 1),
+		"at 字段为 null":          strings.Replace(good, `"minute":30`, `"minute":null`, 1),
+		"deadline 缺 minute":    strings.Replace(good, `{"type":"skip"}`, `{"type":"run_until","deadline":{"hour":10,"second":0}}`, 1),
+		"run_until 缺 deadline": strings.Replace(good, `{"type":"skip"}`, `{"type":"run_until"}`, 1),
+		"键名大小写变体":              strings.Replace(good, `"hour":9`, `"HOUR":9`, 1),
+		"重复键（取最后一个）":           strings.Replace(good, `"hour":9`, `"hour":10,"hour":9`, 1),
+		"多余空白":                 strings.Replace(good, `"v":1,`, `"v": 1,`, 1),
+		"键序不同":                 strings.Replace(good, `"hour":9,"minute":30`, `"minute":30,"hour":9`, 1),
 	}
 	for name, spec := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -486,6 +496,7 @@ func TestCorruptRowsFailClosed(t *testing.T) {
 
 // good 规格本身必须能被读取，否则上面的损坏用例没有意义。
 func TestGoodSpecFixtureDecodes(t *testing.T) {
+	testsandbox.New(t)
 	good := `{"v":1,"handler":"h","trigger":{"type":"trading_day_at","exchange":"XSHG","at":{"hour":9,"minute":30,"second":0}},"misfire":{"type":"skip"}}`
 	got, err := decodeSpec("x", true, []byte(good))
 	if err != nil {
@@ -533,6 +544,16 @@ func TestRunInsertAndRead(t *testing.T) {
 	}
 	if _, err := e.s.GetRun(ctx, run1); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetRun 不存在: %v", err)
+	}
+	// 与 Get / Delete 同一口径：非法标识符是 ErrInvalid，不是“不存在”或空列表。
+	if _, err := e.s.GetRun(ctx, "a b"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("GetRun 非法 run_id: %v", err)
+	}
+	if _, err := e.s.FindRun(ctx, "a b", 1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("FindRun 非法 task_id: %v", err)
+	}
+	if got, err := e.s.ListRuns(ctx, "a b"); !errors.Is(err, ErrInvalid) || got != nil {
+		t.Fatalf("ListRuns 非法 task_id: %v, %v", got, err)
 	}
 	if _, err := e.s.FindRun(ctx, "t1", 5); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("FindRun 不存在: %v", err)
@@ -721,6 +742,7 @@ func TestNewStorePanicsOnNil(t *testing.T) {
 
 // 编码是确定的：同一时刻不同时区的 Once 得到相同字节；审计 payload 里的整数不丢精度。
 func TestEncodeSpecDeterministic(t *testing.T) {
+	testsandbox.New(t)
 	a := Task{ID: "x", Handler: "h", Trigger: Once{At: time.Date(2026, 12, 7, 1, 30, 0, 5, time.UTC)}, Misfire: MisfireSkip{}}
 	b := a
 	b.Trigger = Once{At: time.Date(2026, 12, 7, 9, 30, 0, 5, time.FixedZone("CST", 8*3600))}
