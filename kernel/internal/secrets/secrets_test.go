@@ -109,17 +109,8 @@ func TestOpenBackendSelection(t *testing.T) {
 	if _, err := Open(ctx, Options{Backend: "nope", DataDir: e.dir, PassphraseFile: e.passFile}); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("未知 backend: %v", err)
 	}
-	// keyring 后端尚未实现：返回 ErrUnavailable，并且绝不悄悄改用文件后端（不创建 secrets.enc）。
-	s, err := Open(ctx, Options{Backend: BackendKeyring, DataDir: e.dir, PassphraseFile: e.passFile})
-	if !errors.Is(err, ErrUnavailable) {
-		t.Errorf("keyring: 期望 ErrUnavailable，实际 %v", err)
-	}
-	if s != nil {
-		t.Error("失败时必须返回 nil 接口（不能是带类型的 nil）")
-	}
-	if _, statErr := os.Lstat(e.path()); !errors.Is(statErr, os.ErrNotExist) {
-		t.Errorf("keyring 失败后不应创建 secrets.enc：%v", statErr)
-	}
+	// 选择 keyring 的路径（Open 的分发、不静默退回文件）会触碰真实系统密钥库，默认测试不覆盖：
+	// 见 keyring_test.go（假后端）与 keyring_realkeyring_test.go（手动，realkeyring 标签）。
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := Open(canceled, e.options()); !errors.Is(err, context.Canceled) {
