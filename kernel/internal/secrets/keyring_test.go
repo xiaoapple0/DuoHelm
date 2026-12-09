@@ -23,10 +23,33 @@ type fakeKeyring struct {
 	block      chan struct{}
 	respectCtx bool
 	inflight   sync.WaitGroup
-	seenSet    []byte // 最近一次 set 收到的值（用来断言它是副本）
+	// entered 在每个读写删调用进入后端（WaitGroup.Add 之后）时收到一个信号：被放弃的调用跑在 keyringStore 起的 goroutine 里，
+	// 测试在 Cleanup 的 inflight.Wait 之前必须先等到它们都已进入后端，否则 Add 可能与 Wait 并发（-race 会报）。
+	entered chan struct{}
+	seenSet []byte // 最近一次 set 收到的值（用来断言它是副本）
 }
 
-func newFakeKeyring() *fakeKeyring { return &fakeKeyring{data: map[string][]byte{}} }
+func newFakeKeyring() *fakeKeyring {
+	return &fakeKeyring{data: map[string][]byte{}, entered: make(chan struct{}, 64)}
+}
+
+// enter 登记一个进入后端的调用；调用方 defer f.inflight.Done()。
+func (f *fakeKeyring) enter() {
+	f.inflight.Add(1)
+	f.entered <- struct{}{}
+}
+
+// awaitEntered 等到 n 个调用都已进入后端（它们在被放弃的 goroutine 里，调用方已经拿到了超时返回）。
+func (f *fakeKeyring) awaitEntered(t *testing.T, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		select {
+		case <-f.entered:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("等不到第 %d 个调用进入后端", i+1)
+		}
+	}
+}
 
 func (f *fakeKeyring) wait(ctx context.Context) error {
 	if f.block == nil {
@@ -47,7 +70,7 @@ func (f *fakeKeyring) wait(ctx context.Context) error {
 func (f *fakeKeyring) probe(context.Context) error { return f.probeErr }
 
 func (f *fakeKeyring) set(ctx context.Context, id string, value []byte) error {
-	f.inflight.Add(1)
+	f.enter()
 	defer f.inflight.Done()
 	if err := f.wait(ctx); err != nil {
 		return err
@@ -63,7 +86,7 @@ func (f *fakeKeyring) set(ctx context.Context, id string, value []byte) error {
 }
 
 func (f *fakeKeyring) get(ctx context.Context, id string) ([]byte, error) {
-	f.inflight.Add(1)
+	f.enter()
 	defer f.inflight.Done()
 	if err := f.wait(ctx); err != nil {
 		return nil, err
@@ -84,7 +107,7 @@ func (f *fakeKeyring) get(ctx context.Context, id string) ([]byte, error) {
 }
 
 func (f *fakeKeyring) delete(ctx context.Context, id string) error {
-	f.inflight.Add(1)
+	f.enter()
 	defer f.inflight.Done()
 	if err := f.wait(ctx); err != nil {
 		return err
@@ -204,6 +227,7 @@ func TestKeyringTimeoutUnresponsiveBackend(t *testing.T) {
 				start := time.Now()
 				err := op()
 				elapsed := time.Since(start)
+				f.awaitEntered(t, 1)
 				if !errors.Is(err, ErrUnavailable) {
 					t.Errorf("%s: 期望 ErrUnavailable，实际 %v", name, err)
 				}
@@ -234,6 +258,7 @@ func TestKeyringCallerContext(t *testing.T) {
 	short, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel2()
 	_, err := s.Get(short, "k")
+	f.awaitEntered(t, 1)
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnavailable) {
 		t.Errorf("调用方的截止时间: %v", err)
 	}
@@ -243,6 +268,7 @@ func TestKeyringCallerContext(t *testing.T) {
 	if err := s.Delete(mid, "k"); !errors.Is(err, context.Canceled) {
 		t.Errorf("调用中途取消: %v", err)
 	}
+	f.awaitEntered(t, 1)
 }
 
 // 后端的任何非 NotFound 失败都归为 ErrUnavailable；错误文本带底层原因但绝不含密钥值。
