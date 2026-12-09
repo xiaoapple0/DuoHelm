@@ -1,0 +1,160 @@
+// Package secrets 是内核的密钥库：按固定 id 保存、读取、删除小段机密字节（API 密钥、令牌等）。
+//
+// 本包定义统一的 [Store] 接口、可判别的错误类型与 [Open] 入口，并实现口令加密文件后端
+// （<数据目录>/secrets.enc，Argon2id 从口令派生密钥，XChaCha20-Poly1305 逐条加密）。
+// 系统密钥库后端（backend "keyring"）属后续的 M2.6b：当前 [Open] 选择它时返回 [ErrUnavailable]。
+//
+// # 后端必须显式选择
+//
+// [Options.Backend] 只能是 [BackendKeyring] 或 [BackendFile]；空值与未知值都是错误。本包不提供
+// “系统密钥库不可用时静默退回文件”：文件后端需要口令，静默切换会让用户以为密钥仍在系统密钥库里。
+//
+// # 约束
+//
+//   - id：先经 manifest.ValidateIdentifier 校验（与清单 permissions.secrets 同一口径），再限定为小写
+//     ^[a-z0-9_][a-z0-9_.-]*$、长度 1–[MaxIDLen] 字节。含大写或超长一律返回 [ErrInvalidArgument]，
+//     不做小写化，也不做“只差大小写”的冲突检测。这样两个后端行为一致，并避开 Windows 凭据名不区分大小写等差异。
+//   - 值：最长 [MaxValueSize] 字节（Windows 凭据管理器的上限，两个后端统一）。长度为 0 的值被允许。
+//   - 敏感值（密钥值、口令、派生密钥）不得出现在日志、错误信息与 panic 信息中。本包自身不写任何日志，
+//     并由 guard_test.go 机械禁止非测试代码导入 log 与 log/slog。
+//
+// # 文件后端的已知限制
+//
+//   - 口令错误与“kdf 在合法上下限内被篡改”（如改了 salt，或合法范围内的 time）在密码学上无法区分，
+//     都返回 [ErrBadPassphrase]；校验块（check）自身的密文被篡改同理。version / alg 不符、参数越出上下限、
+//     JSON 结构或 nonce 长度异常，在运行 Argon2 之前就返回 [ErrCorrupted]。
+//   - [Open] 会解密并认证全部条目，任何一条认证失败即返回 [ErrCorrupted]，不返回部分数据；
+//     [Store.Get] 对单条再次认证，失败同样返回 [ErrCorrupted]。
+//   - Windows 上不检查 secrets.enc 与口令文件的权限（os.Chmod 与 umask 都不设置 NTFS DACL），
+//     访问控制依赖数据目录所在用户目录的默认 ACL；仅本人可访问的 DACL 设置与校验另开 Issue 跟进。
+//     POSIX 上这两个文件的权限不得含任何组 / 其他用户位（即不宽于 0600），否则拒绝。
+//   - 内存清零只是尽力而为：Go 的垃圾回收可能已复制过缓冲区，调用方拿到的值由调用方负责。
+//   - 不做进程间并发保护：同一数据目录同一时刻只允许一个内核进程打开（由 store 的单实例锁保证，
+//     调用方须在持有该锁时才 [Open]）。本包只保证同一 [Store] 内的并发安全。
+package secrets
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+
+	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
+)
+
+const (
+	// MaxValueSize 是单个值的最大字节数：Windows 凭据管理器的上限，两个后端统一（P3 门禁结论）。
+	MaxValueSize = 2560
+	// MaxIDLen 是 id 的最大字节数。
+	MaxIDLen = 128
+)
+
+// Backend 是密钥库后端的名字。
+type Backend string
+
+const (
+	// BackendKeyring 是系统密钥库后端（M2.6b 落地）。
+	BackendKeyring Backend = "keyring"
+	// BackendFile 是口令加密文件后端。
+	BackendFile Backend = "file"
+)
+
+// 可判别的错误：用 errors.Is 判断。返回的错误可能带有更多上下文，但不含任何敏感值。
+var (
+	// ErrNotFound 表示 id 对应的条目不存在。
+	ErrNotFound = errors.New("secrets: 条目不存在")
+	// ErrUnavailable 表示所选后端当前不可用（系统密钥库不可达 / 超时 / 尚未实现）。
+	ErrUnavailable = errors.New("secrets: 后端不可用")
+	// ErrBadPassphrase 表示口令错误，或 kdf 参数在合法上下限内被篡改（二者无法区分）。
+	ErrBadPassphrase = errors.New("secrets: 口令错误（或 kdf 参数在合法范围内被篡改，二者无法区分）")
+	// ErrCorrupted 表示文件结构、版本、算法或参数越界，或条目密文认证失败（被篡改 / 挪用）。
+	ErrCorrupted = errors.New("secrets: 密钥文件已损坏或被篡改")
+	// ErrInvalidArgument 表示调用方传入了非法参数：id 不合法、值超长、选项缺失或口令为空等。
+	ErrInvalidArgument = errors.New("secrets: 参数非法")
+	// ErrInsecurePermissions 表示（POSIX 上）密钥文件或口令文件的权限宽于 0600；本包不会自动修改。
+	ErrInsecurePermissions = errors.New("secrets: 文件权限过宽")
+	// ErrClosed 表示 Store 已关闭。
+	ErrClosed = errors.New("secrets: 密钥库已关闭")
+)
+
+// Store 是密钥库。所有方法都可被多个 goroutine 并发调用。
+//
+// 文件后端返回的实现还实现了 io.Closer：Close 尽力清零内存中的派生密钥，之后所有操作返回 [ErrClosed]。
+type Store interface {
+	// Set 保存（或覆盖）id 对应的值。value 长度不得超过 [MaxValueSize]。
+	Set(ctx context.Context, id string, value []byte) error
+	// Get 返回 id 对应的值；条目不存在返回 [ErrNotFound]。返回的切片归调用方所有。
+	Get(ctx context.Context, id string) ([]byte, error)
+	// Delete 删除 id 对应的条目；条目不存在返回 [ErrNotFound]。
+	Delete(ctx context.Context, id string) error
+}
+
+// Options 是 [Open] 的参数。
+type Options struct {
+	// Backend 必须显式选择，空值与未知值报错。
+	Backend Backend
+	// DataDir 是数据目录的绝对路径（文件后端必填，且必须已存在；目录的创建与 0700 权限由 store 负责）。
+	// 密钥库文件固定为 <DataDir>/secrets.enc。
+	DataDir string
+	// PassphraseFile 是保存口令的文件路径（文件后端必填；POSIX 上权限不得宽于 0600）。
+	// 读取后只去掉末尾的一个 "\n" 或 "\r\n"，其余字节（含其他空白）原样作为口令；去掉后为空则报错。
+	PassphraseFile string
+}
+
+// Open 按 opts.Backend 打开密钥库。文件后端在 secrets.enc 不存在时创建它（立即写入校验块），
+// 存在时校验并解锁；口令错误返回 [ErrBadPassphrase]。
+func Open(ctx context.Context, opts Options) (Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	switch opts.Backend {
+	case BackendFile:
+		s, err := openFile(ctx, opts, productionDeps())
+		if err != nil {
+			return nil, err // 不能返回带类型的 nil *fileStore：它装进接口后不等于 nil
+		}
+		return s, nil
+	case BackendKeyring:
+		return nil, fmt.Errorf("%w: 系统密钥库后端尚未实现（M2.6b），请显式选择 %q 后端", ErrUnavailable, BackendFile)
+	case "":
+		return nil, fmt.Errorf("%w: 必须显式选择 backend（%q 或 %q），不做静默回退", ErrInvalidArgument, BackendKeyring, BackendFile)
+	default:
+		return nil, fmt.Errorf("%w: 未知 backend %q", ErrInvalidArgument, string(opts.Backend))
+	}
+}
+
+// validateID 校验条目 id：先复用 manifest.ValidateIdentifier，再按 P3 结论限定为小写字符集与 1–MaxIDLen 字节。
+// 第二步自己逐字节检查（而不是只靠第一步的长度与字符集），使本包的口径不依赖 manifest 将来的放宽。
+func validateID(id string) error {
+	if err := manifest.ValidateIdentifier(id); err != nil {
+		return fmt.Errorf("%w: id %w", ErrInvalidArgument, err)
+	}
+	if len(id) < 1 || len(id) > MaxIDLen {
+		return fmt.Errorf("%w: id 长度须为 1–%d 字节", ErrInvalidArgument, MaxIDLen)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		lower := c >= 'a' && c <= 'z'
+		digit := c >= '0' && c <= '9'
+		switch {
+		case lower, digit, c == '_':
+		case i > 0 && (c == '.' || c == '-'):
+		default:
+			return fmt.Errorf("%w: id %q 只允许小写 ^[a-z0-9_][a-z0-9_.-]*$（含大写不会被小写化）", ErrInvalidArgument, id)
+		}
+	}
+	return nil
+}
+
+// validateValue 校验值长度（只有上限；零长度值被允许）。
+func validateValue(value []byte) error {
+	if len(value) > MaxValueSize {
+		return fmt.Errorf("%w: 值长度 %d 超过上限 %d 字节", ErrInvalidArgument, len(value), MaxValueSize)
+	}
+	return nil
+}
+
+// secretsFilePath 是密钥库文件的固定路径。
+func secretsFilePath(dataDir string) string {
+	return filepath.Join(filepath.Clean(dataDir), "secrets.enc")
+}
