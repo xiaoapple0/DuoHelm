@@ -1,6 +1,6 @@
 # 进程内事件总线（Eventbus）
 
-本参考文档描述内核的进程内发布订阅事件总线 `kernel/internal/eventbus`（M2.3）。它描述当前已落地的实现：总线本身，以及调度器（M2.7c）发布的运行事件（见下文“Topic 清单”）；没有订阅者接入。`duohelm daemon` 的装配与插件状态变化事件（M2.8b）落地时再在本文补充各自的 Topic 与启停顺序。
+本参考文档描述内核的进程内发布订阅事件总线 `kernel/internal/eventbus`（M2.3）。它描述当前已落地的实现：总线本身，以及调度器（M2.7c）发布的运行事件（见下文“Topic 清单”），以及 `duohelm daemon`（M2.8b）发布的插件状态变化事件；daemon 没有订阅者接入。
 
 ## 职责与边界
 
@@ -54,9 +54,11 @@
 | Topic | 发布者 | Payload | 说明 |
 | --- | --- | --- | --- |
 | `scheduler.run.started` / `scheduler.run.finished` / `scheduler.run.skipped` / `scheduler.run.missed` | `scheduler.Engine`（M2.7c） | `scheduler.RunEvent`（按值） | 运行记录每次状态变化、在 `sched_run` 提交之后发布；字段与时机见 [scheduler.md](scheduler.md) 的“事件”一节 |
+| `plugin.state` | `duohelm daemon`（M2.8b，`kernel/cmd/duohelm/pluginstate.go`） | `main.PluginStateEvent`（按值：`PluginID`、`PluginDir`、`From`、`To`、`Reason`） | 某个插件的 Supervisor 发生一次状态变化，在对应的 `plugin.state` 审计提交之后发布；`PluginID` 在清单读不出时为空串，`PluginDir` 是插件目录名。事件不保证送达（见上文丢弃语义），需要可靠记录请读审计 |
 
 ## 失败与兼容行为
 
+- `plugin.state` 事件的 Payload 类型 `PluginStateEvent` 目前定义在 `package main`（`kernel/cmd/duohelm`），其他包无法导入它做类型断言；daemon 现在没有订阅者。第一个订阅者出现时，该类型须移到订阅者与 daemon 都能导入的共享包里。
 - 没有可返回的错误：失败模式只有“编程错误 panic”与“缓冲区满丢弃”。
 - 不持久化：进程退出后事件全部消失；晚于事件发布才订阅的订阅者看不到该事件。
 - 投递代价与订阅数成正比（锁下线性扫描）；M2 的订阅者数量很少，不做索引优化，订阅者数量级显著增长时再评估。

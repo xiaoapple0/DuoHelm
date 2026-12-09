@@ -60,7 +60,7 @@
   - 调用方自己的 `ctx` 取消 / 超时返回 ctx 的错误（`context.Canceled` / `DeadlineExceeded`），**不是** `ErrUnavailable`。
   - 条目不存在返回 `ErrNotFound`（Windows `ERROR_NOT_FOUND`、Linux `SearchItems` 无结果、macOS 退出码 44）；格式不是本包写入的（macOS 上缺 `duohelm-b64:` 前缀或 base64 非法）、或读到的值超过 2560 字节返回 `ErrCorrupted`。
   - 零长度值被允许：Windows / Linux 原样保存；macOS 因为带前缀而非空。
-  - **没有“静默退回文件”**：`keyring` 不可用就是 `ErrUnavailable`，由调用方（M2.8b 的 daemon 参数）决定是否改用 `file`。
+  - **没有“静默退回文件”**：`keyring` 不可用就是 `ErrUnavailable`，由调用方（`duohelm daemon` 的 `--secrets-backend` 参数）决定是否改用 `file`。
 - **macOS 的两个实测发现**（CI 的 macOS 26 arm64 runner、临时钥匙串）：
   - `security -i` 在命令失败时进程**退出码仍为 0**（例如写入不存在的钥匙串）。所以 `Set` 在 `-i` 成功退出后**读回校验**（多一次 `find-generic-password`，仍在同一个 5 秒预算内）：读回不到或与写入不一致都返回 `ErrUnavailable`，不会在没写进去时返回成功。因此 macOS 上一次 `Set` 是两次 `security` 子进程调用。
   - 钥匙串被锁时，`find-generic-password` 与 `add-generic-password` 会一直等授权对话框（无 UI 时永远不会出现），外壳在超时点杀掉子进程并返回 `ErrUnavailable`；而 `delete-generic-password` **不需要解锁**，被锁时 `Delete` 照常成功。

@@ -67,8 +67,18 @@ func TestParseDaemonArgs(t *testing.T) {
 	if cfg.PluginsDir != "p" || cfg.RuntimeDir != "r" {
 		t.Errorf("解析结果 = %+v", cfg)
 	}
-	if cfg, err = parseDaemonArgs([]string{"--plugins-dir=p"}); err != nil || cfg.RuntimeDir != "" {
-		t.Errorf("--runtime-dir 可省略: cfg=%+v err=%v", cfg, err)
+	if cfg, err = parseDaemonArgs([]string{"--plugins-dir=p"}); err != nil || cfg.RuntimeDir != "" || cfg.DataDir != "" {
+		t.Errorf("--runtime-dir 与 --data-dir 可省略: cfg=%+v err=%v", cfg, err)
+	}
+	if cfg.SecretsBackend != "none" || cfg.SecretsPassphraseFile != "" {
+		t.Errorf("--secrets-backend 默认 none、无口令文件: %+v", cfg)
+	}
+	cfg, err = parseDaemonArgs([]string{"--plugins-dir", "p", "--data-dir", "d", "--secrets-backend", "file", "--secrets-passphrase-file", "pw"})
+	if err != nil || cfg.DataDir != "d" || cfg.SecretsBackend != "file" || cfg.SecretsPassphraseFile != "pw" {
+		t.Errorf("新参数解析结果 = %+v err=%v", cfg, err)
+	}
+	if cfg, err = parseDaemonArgs([]string{"--plugins-dir", "p", "--secrets-backend", "keyring"}); err != nil || cfg.SecretsBackend != "keyring" {
+		t.Errorf("keyring 后端不需要口令文件: cfg=%+v err=%v", cfg, err)
 	}
 
 	bad := map[string][]string{
@@ -79,6 +89,16 @@ func TestParseDaemonArgs(t *testing.T) {
 		"显式给出的 --runtime-dir 为空": {"--plugins-dir", "p", "--runtime-dir", ""},
 		"--runtime-dir 为空白":      {"--plugins-dir", "p", "--runtime-dir", " "},
 		"--plugins-dir 缺值":       {"--plugins-dir"},
+		"显式给出的 --data-dir 为空":    {"--plugins-dir", "p", "--data-dir", ""},
+		"--data-dir 为空白":         {"--plugins-dir", "p", "--data-dir", " 	"},
+		"未知的密钥库后端":               {"--plugins-dir", "p", "--secrets-backend", "vault"},
+		"显式给出的密钥库后端为空":           {"--plugins-dir", "p", "--secrets-backend", ""},
+		"后端取值区分大小写":              {"--plugins-dir", "p", "--secrets-backend", "File", "--secrets-passphrase-file", "pw"},
+		"file 缺口令文件":             {"--plugins-dir", "p", "--secrets-backend", "file"},
+		"file 的口令文件为空白":          {"--plugins-dir", "p", "--secrets-backend", "file", "--secrets-passphrase-file", " "},
+		"none 不得给口令文件":           {"--plugins-dir", "p", "--secrets-passphrase-file", "pw"},
+		"keyring 不得给口令文件":        {"--plugins-dir", "p", "--secrets-backend", "keyring", "--secrets-passphrase-file", "pw"},
+		"none 给了空的口令文件":          {"--plugins-dir", "p", "--secrets-passphrase-file", ""},
 	}
 	for name, args := range bad {
 		t.Run(name, func(t *testing.T) {
@@ -93,6 +113,7 @@ func TestParseDaemonArgs(t *testing.T) {
 
 // 参数合法但目录不存在或不是目录：运行期错误（退出码 1），且必须在启动任何插件之前失败。
 func TestRunDaemonRejectsBadDirs(t *testing.T) {
+	testsandbox.New(t) // 即便装配顺序出错也不会碰到宿主的用户目录
 	root := t.TempDir()
 	file := filepath.Join(root, "f")
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
@@ -184,6 +205,9 @@ type daemonHarness struct {
 
 func startDaemon(t *testing.T, cfg daemonConfig) *daemonHarness {
 	t.Helper()
+	if cfg.DataDir == "" {
+		cfg.DataDir = filepath.Join(t.TempDir(), "data") // 永远不落到默认的用户配置目录
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &daemonHarness{cancel: cancel, done: make(chan error, 1)}
 	mgrCh := make(chan *supervisor.Manager, 1)
@@ -240,6 +264,7 @@ func waitState(t *testing.T, mgr *supervisor.Manager, id string, want supervisor
 // M1 的 daemon 不负责创建 .venv：缺环境的插件直接 failed（并指出 uv sync），清单损坏的插件也 failed，
 // 两者都不影响 daemon 运行，也不影响停机。
 func TestDaemonMissingEnvironmentFailsWithoutAutoCreate(t *testing.T) {
+	testsandbox.New(t)
 	root := t.TempDir()
 	noVenv := writePlugin(t, root, "no-venv", manifestFor("cn.test.novenv"))
 	writePlugin(t, root, "broken", "这不是 toml [[[")
@@ -259,6 +284,7 @@ func TestDaemonMissingEnvironmentFailsWithoutAutoCreate(t *testing.T) {
 }
 
 func TestDaemonWithNoPluginsRunsUntilCancelled(t *testing.T) {
+	testsandbox.New(t)
 	h := startDaemon(t, daemonConfig{PluginsDir: t.TempDir()})
 	select {
 	case err := <-h.done:
