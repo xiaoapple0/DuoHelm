@@ -15,7 +15,7 @@
   - 把密钥按清单注入插件进程、`permissions.secrets` 的运行期执行（Issue #36 非目标）；
   - 交互式解锁界面（属 M3）；Windows 上仅本人可访问的 DACL 设置与校验（见“已知限制”）；
   - 配置存储：配置**不得**存放密钥，密钥走本包。
-- 依赖方向：只依赖 `kernel/internal/manifest`（复用 `ValidateIdentifier`）、`golang.org/x/crypto`（`argon2`、`chacha20poly1305`），以及系统密钥库后端的平台依赖：Windows 的 `golang.org/x/sys/windows`、Linux 的 `github.com/godbus/dbus/v5`（M2.6b 新增，纯 Go，无 CGO）；macOS 只用标准库 `os/exec`。其 `archtest` 依赖方向规则在 M2.8c 统一补充。
+- 依赖方向：只依赖 `kernel/internal/manifest`（复用 `ValidateIdentifier`）、`golang.org/x/crypto`（`argon2`、`chacha20poly1305`），以及系统密钥库后端的平台依赖：Windows 的 `golang.org/x/sys/windows`、Linux 的 `github.com/godbus/dbus/v5`（M2.6b 新增，纯 Go，无 CGO）；macOS 只用标准库 `os/exec`。其 `archtest` 依赖方向规则是 R9（不依赖 `supervisor`、`proctree`、`pluginipc`）、R11（运行时层与清单层不得反向依赖它）与 R14（不得依赖 `audit`、`config`、`scheduler`），见 [本地存储](storage.md) 的“包依赖方向”一节。
 
 ## 单一真相源（Source of Truth）
 

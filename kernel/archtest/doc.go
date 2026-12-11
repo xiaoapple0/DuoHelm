@@ -19,6 +19,23 @@
 //     中间包自己的直接 import 被抓到。R8 只覆盖 kernel/internal，不覆盖 kernel/cmd（cmd 经 supervisor 使用进程树，
 //     其不直接依赖 proctree 由 kernel/cmd/duohelm 的实现与评审保证，本规则不检查它）。
 //
+// M2 本地基础设施层追加 7 条规则（Issue #36 M2.8c，编号从 R9 顺延，R5 是下面的探针 README 守卫；设计见
+// docs/subsystems/storage.md 的“包依赖方向”一节）。基础设施层指 store、audit、config、secrets、eventbus、scheduler：
+//   - R9：基础设施层不得依赖插件运行时层 supervisor、proctree、pluginipc；
+//   - R10：eventbus 是叶子包，不得依赖任何 kernel/internal 包（因此它必须保持单个包）；
+//   - R11：反向禁止——supervisor、proctree、pluginipc、manifest 不得依赖任何基础设施包，supervisor 与事件总线、审计的
+//     连接只在 daemon（kernel/cmd/duohelm）里经 OnStateChange 回调完成；
+//   - R12：store 是最底层，不得依赖 audit、config、secrets、eventbus、scheduler；
+//   - R13：audit 只依赖 store，不得依赖 config、secrets、scheduler、eventbus；
+//   - R14：secrets 不得依赖 audit、config、scheduler；
+//   - R15：只有 kernel/internal/store（精确匹配，不含子包）可以直接导入 modernc.org/sqlite（含其子路径），只检查直接
+//     import，其他包经 store 间接使用是合法的。它是规则表的一行：来源模式 "..." 表示整个根模块，目标模式带 "ext:" 前缀表示
+//     绝对 import 路径（外部模块）。sql.Open("sqlite", ...) 按驱动名打开、没有 import，不在检查范围内。
+//
+// 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
+// scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，
+// 这些基础设施包也会经它间接依赖运行时层，同时触发 R9。
+//
 // probes/ 约定（Issue #7 M0.6，约定文档见 probes/README.md，实现见 probes_test.go）在规则 4 之上追加：
 //   - 规则 4（续）：probes/<名称>/ 必须自带 go.mod 且模块路径为 <根模块>/probes/<名称>；
 //     probes/ 根目录下不得直接放 .go 文件或 go.mod；任何 go.work 的 use / replace 不得指向 probes
@@ -27,6 +44,8 @@
 //   - 规则 5：probes/<名称>/README.md 必须有非空的「运行方法」「通过标准」「实测结论」三个二级小节。
 //
 // 扫描口径与限制：
+//   - 构建环境的 GOROOT / GOPATH 被清空：ImportDir 只读源文件的 import，保留它们只会让每次解析多做 EvalSymlinks，
+//     在 Windows 上让本包的数百个反例用例慢到数分钟（解析结果与清空前逐包一致）。
 //   - 来源包自己的测试文件（_test.go）里的 import 也算；传递路径只沿生产代码 import 走。
 //   - 对 {linux, windows, darwin} × {amd64, arm64} × {cgo 开, 关} 共 12 种构建环境各解析一遍并取并集，
 //     系统、架构专属文件和 //go:build !cgo 文件里的违规不会漏。自定义 build tag 下才编译的文件不在其中。

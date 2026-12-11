@@ -5,7 +5,7 @@
 | 子系统 | 设计参考 |
 | --- | --- |
 | Agent 自动化开发治理、演进闭环与仓库级机械守卫 | [Agent 自动化开发与守卫体系](agent-workflow.md) |
-| 本地存储（数据目录、SQLite WAL 与 PRAGMA、唯一写事务入口 `WithWriteTx`、自研迁移器与编号分配、数据目录单实例锁、审计日志的表结构 / 哈希链定义 / payload 脱敏 / `Append`·`AppendTx` / 链校验 `Verify` 与链尾锚点 `Head` 及其已知边界、配置存储 `config_kv` 的命名 / 值约定与同事务审计，严禁存放密钥） | [本地存储](storage.md) |
+| 本地存储（数据目录、SQLite WAL 与 PRAGMA、唯一写事务入口 `WithWriteTx`、自研迁移器与编号分配、数据目录单实例锁、审计日志的表结构 / 哈希链定义 / payload 脱敏 / `Append`·`AppendTx` / 链校验 `Verify` 与链尾锚点 `Head` 及其已知边界、配置存储 `config_kv` 的命名 / 值约定与同事务审计，严禁存放密钥；M2 基础设施层的包依赖方向 `archtest` R9–R15 与“只有 `store` 可以直接导入 `modernc.org/sqlite`”） | [本地存储](storage.md) |
 | 进程内事件总线（Topic 语法与 `.` 边界前缀匹配、`Publish` 永不阻塞与满缓冲丢弃计数、全序保序、可注入时钟填写 `TsNs`、关闭语义） | [进程内事件总线](eventbus.md) |
 | 交易日感知的调度引擎骨架（M2.7a：`Asia/Shanghai` 时区与 `time/tzdata`、`civil` 日期 / 时刻类型、`Calendar` 接口与模拟 / 测试日历、任务规格与 `Validate`、纯函数 `Next` / `Prev` 与 Fail-Closed 日历错误及扫描上限；M2.7b：迁移 `0030_scheduler.sql`、任务 `Upsert` / `Delete` 与同事务审计、运行记录读写与 `(task_id, scheduled_for_ns)` 唯一、`RegisterHandler`；M2.7c：可注入时钟 `Clock` 驱动的运行引擎 `Engine`（检查链、放行检查 `Gate`、同任务防重叠、handler 超时与 panic 处理、`sched_run` 状态流转）、`scheduler.run.*` 事件发布、重启恢复；仅骨架，尚无调用方接入） | [交易日感知的调度引擎](scheduler.md) |
 | 密钥库（M2.6a / M2.6b：`Store` 接口 `Set` / `Get` / `Delete`、`id` 复用 `manifest.ValidateIdentifier` 并限定小写与 128 字节、值上限 2560 字节、显式选择后端不静默回退、可判别错误 `ErrNotFound` / `ErrUnavailable` / `ErrBadPassphrase` / `ErrCorrupted`；口令加密文件后端 `secrets.enc`：Argon2id + XChaCha20-Poly1305、AAD=条目 id、`check` 校验块、`kdf` 上下限先于 Argon2 检查、原子写、口令文件语义、POSIX `0600` 检查与 Windows 已知限制；系统密钥库后端（M2.6b）：服务名 `DuoHelm`、Windows 凭据管理器 `advapi32` / Linux Secret Service `godbus` / macOS `security -i` 三平台自写封装、每次调用默认 5 秒超时且超时 / 不可达 / 被锁返回 `ErrUnavailable`、macOS Set 后读回校验、`realkeyring` 手动测试不进默认测试与 CI；尚无调用方接入） | [密钥库](secrets.md) |

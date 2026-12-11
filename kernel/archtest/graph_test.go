@@ -34,6 +34,10 @@ func scanContexts() []build.Context {
 		for _, goarch := range []string{"amd64", "arm64"} {
 			for _, cgo := range []bool{true, false} {
 				c := build.Default
+				// 清空 GOROOT / GOPATH：ImportDir 只读目录里的源文件，用不到它们；留着的话每次调用都要对
+				// 它们做 EvalSymlinks，在 Windows 上单次解析一个包要多花几十毫秒，反例用例多了会让本包变成最慢的测试。
+				c.GOROOT = ""
+				c.GOPATH = ""
 				c.GOOS = goos
 				c.GOARCH = goarch
 				c.CgoEnabled = cgo

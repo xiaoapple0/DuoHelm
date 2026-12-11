@@ -98,7 +98,7 @@
 
 ## 重要约束
 
-- **纯 Go、无 CGO**：驱动是 `modernc.org/sqlite`，禁止引入 `mattn/go-sqlite3` 等 CGO 驱动；`CGO_ENABLED=0 go build ./kernel/... ./gateway/...` 必须在三平台通过。全仓只有 `kernel/internal/store` 应当导入该驱动（对应的 `archtest` 规则由 M2.8c 添加，此前靠审查把关）。
+- **纯 Go、无 CGO**：驱动是 `modernc.org/sqlite`，禁止引入 `mattn/go-sqlite3` 等 CGO 驱动；`CGO_ENABLED=0 go build ./kernel/... ./gateway/...` 必须在三平台通过。全仓只有 `kernel/internal/store` 可以直接导入该驱动，由 `archtest` 规则 R15 机械锁定（见下文“包依赖方向”）。
 - **读取、解析或校验失败意味着“未知”**：PRAGMA 读不回、`Lstat` 非“不存在”错误、迁移集无法解析都使 `Open` 失败，而不是退回默认值。
 - **敏感值不落日志**：本包错误信息只含路径、迁移名与版本号，不含 SQL 参数值。
 - 测试全部经 `internal/testsandbox` 在私有目录运行，不触碰真实用户数据目录。
@@ -108,6 +108,24 @@
 - `Open` 失败返回的哨兵错误：`ErrLocked`（数据目录已被占用）、`ErrDataDir`、`ErrInvalidMigration`、`ErrSchemaTooNew`、`ErrMigrationConflict`；`Close` 之后的 `WithWriteTx` 返回 `ErrClosed`。
 - 迁移失败的错误带迁移名并包装底层 SQLite 错误；失败的迁移已整体回滚。
 - `Close` 可重复调用，会等待在途写事务结束。
+
+## 包依赖方向（archtest R9–R15）
+
+M2 本地基础设施层（`store`、`audit`、`config`、`secrets`、`eventbus`、`scheduler`）的单向依赖由 [`kernel/archtest`](../../kernel/archtest) 机械锁定（规则表见 [`rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules`，说明见 [`doc.go`](../../kernel/archtest/doc.go)；每条规则都有只触发它自己的反例）。`/...` 范围包含子包，如 `scheduler/civil`；“依赖”含传递依赖与来源包自己的测试文件，R15 例外（只看直接 import）。
+
+| 规则 | 约束 |
+| --- | --- |
+| R9 | 基础设施层六个包不得依赖插件运行时层 `supervisor`、`proctree`、`pluginipc` |
+| R10 | `eventbus` 是叶子包，不得依赖任何 `kernel/internal` 包（它必须保持单个包：它的子包依赖 `eventbus` 本身也会被判为违规） |
+| R11 | **反向禁止**：`supervisor`、`proctree`、`pluginipc`、`manifest` 不得依赖任何基础设施包；`supervisor` 与事件总线、审计的连接只在 daemon（`kernel/cmd/duohelm`）里经 `OnStateChange` 回调完成 |
+| R12 | `store` 是最底层，不得依赖 `audit`、`config`、`secrets`、`eventbus`、`scheduler` |
+| R13 | `audit` 只依赖 `store`，不得依赖 `config`、`secrets`、`scheduler`、`eventbus` |
+| R14 | `secrets` 不得依赖 `audit`、`config`、`scheduler` |
+| R15 | 只有 `kernel/internal/store`（精确匹配，不含子包）可以**直接**导入 `modernc.org/sqlite`（含 `/lib` 等子路径）；其他包经 `store` 间接使用是合法的。来源是整个根模块，所以新增的顶层目录同样受约束 |
+
+允许的方向：`audit` → `store`；`config`、`scheduler` → `store`、`audit`；`config`、`secrets`、`scheduler` → `manifest`（只用它导出的校验函数）；`scheduler` → `eventbus`。
+
+R15 是规则表的一行（目标写成 `ext:modernc.org/sqlite/...`，来源写成 `...` 表示整个根模块），不是独立的静态扫描测试。它只检查 import：`sql.Open("sqlite", ...)` 按驱动名打开、没有 import，不在检查范围内；也不检查 `go.mod` 里是否 require 该模块。
 
 ## 验证命令
 

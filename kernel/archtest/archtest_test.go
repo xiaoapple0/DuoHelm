@@ -76,8 +76,21 @@ func cleanFiles() map[string]string {
 		"kernel/internal/pluginipc/i.go":  "package pluginipc\n",
 		"kernel/internal/supervisor/s.go": "package supervisor\n\nimport (\n\t_ \"" + realModule + "/kernel/internal/manifest\"\n\t_ \"" + realModule + "/kernel/internal/pluginipc\"\n\t_ \"" + realModule + "/kernel/internal/proctree\"\n)\n",
 		"kernel/internal/consumer/c.go":   imp("kernel/internal/supervisor"),
-		"kernel/cmd/app/main.go":          "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
-		"gateway/cmd/gw/main.go":          "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
+		// M2 的本地基础设施层（R9–R15），每个包的 import 恰好是允许的方向：store 是最底层并独占 SQLite 驱动，
+		// audit 依赖 store，config 依赖 store、audit、manifest，secrets 只依赖 manifest，eventbus 是叶子，
+		// scheduler（含子包 civil）依赖 store、audit、eventbus、manifest。
+		"kernel/internal/store/s.go":           "package store\n\nimport _ \"modernc.org/sqlite\"\n",
+		"kernel/internal/audit/a.go":           impAs("audit", "kernel/internal/store"),
+		"kernel/internal/config/c.go":          importsOf("config", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/manifest"),
+		"kernel/internal/secrets/s.go":         impAs("secrets", "kernel/internal/manifest"),
+		"kernel/internal/eventbus/e.go":        "package eventbus\n",
+		"kernel/internal/scheduler/s.go":       importsOf("scheduler", "kernel/internal/scheduler/civil", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/manifest"),
+		"kernel/internal/scheduler/civil/c.go": "package civil\n",
+		// daemon 是 supervisor 与基础设施层唯一的汇合点，不受 R9–R11 约束。
+		"kernel/cmd/daemon/main.go": "package main\n\nimport (\n" + importLines("kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/config",
+			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler") + ")\n\nfunc main() {}\n",
+		"kernel/cmd/app/main.go": "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
+		"gateway/cmd/gw/main.go": "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
 		// 独立模块的探针：不属于根模块，根模块的包扫描不会进入（模块路径固定在 probes/ 下，README 三个小节齐全）
 		"probes/p1/go.mod":    "module " + realModule + "/probes/p1\n\ngo 1.26\n",
 		"probes/p1/p.go":      "package p1\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
@@ -123,6 +136,22 @@ func ruleIDs(vs []violation) []string {
 }
 
 func imp(path string) string { return impAs("bad", path) }
+
+// importsOf 生成属于指定包名的、依次 import 多个项目内包的源文件。
+func importsOf(pkg string, paths ...string) string {
+	return "package " + pkg + "\n\nimport (\n" + importLines(paths...) + ")\n"
+}
+
+func importLines(paths ...string) string {
+	var b strings.Builder
+	for _, p := range paths {
+		b.WriteString("\t_ \"" + realModule + "/" + p + "\"\n")
+	}
+	return b.String()
+}
+
+// impExt 生成 import 一个外部模块包的源文件（go/build 不解析依赖，外部路径不需要真实存在）。
+func impExt(pkg, path string) string { return "package " + pkg + "\n\nimport _ \"" + path + "\"\n" }
 
 // impAs 生成属于指定包名的、只 import 一个包的源文件（同目录的 _test.go 必须与被测包同名）。
 func impAs(pkg, path string) string {
@@ -224,13 +253,15 @@ var violationCases = []struct {
 	// R6：清单解析层不依赖运行时层
 	{"R6 manifest 依赖 supervisor", "R6", map[string]string{"kernel/internal/manifest/bad/bad.go": imp("kernel/internal/supervisor")}, "kernel/internal/manifest/bad → kernel/internal/supervisor"},
 	{"R6 manifest 依赖 pluginipc", "R6", map[string]string{"kernel/internal/manifest/bad/bad.go": imp("kernel/internal/pluginipc")}, "kernel/internal/manifest/bad → kernel/internal/pluginipc"},
-	{"R6 manifest 依赖 proctree（同时违反 R8）", "R6+R8", map[string]string{"kernel/internal/manifest/m.go": imp("kernel/internal/proctree")}, "kernel/internal/manifest → kernel/internal/proctree"},
+	// manifest 自己的包文件被 config、secrets、scheduler 依赖，所以它依赖运行时层时这些基础设施包也经它间接依赖运行时层（R9）；
+	// 放进无人导入的子包（manifest/bad）的反例不受此影响，才是只触发 R6 的写法。
+	{"R6 manifest 依赖 proctree（同时违反 R8，基础设施层经它间接依赖，同时违反 R9）", "R6+R8+R9", map[string]string{"kernel/internal/manifest/m.go": imp("kernel/internal/proctree")}, "kernel/internal/manifest → kernel/internal/proctree"},
 	{"R6 manifest 的测试文件依赖 supervisor", "R6", map[string]string{"kernel/internal/manifest/m_test.go": impAs("manifest", "kernel/internal/supervisor")}, "kernel/internal/manifest → kernel/internal/supervisor"},
 	{"R6 manifest 的外部测试包依赖 pluginipc", "R6", map[string]string{"kernel/internal/manifest/m_x_test.go": "package manifest_test\n\nimport _ \"" + realModule + "/kernel/internal/pluginipc\"\n"}, "kernel/internal/manifest → kernel/internal/pluginipc"},
-	{"R6 manifest 经中间包间接依赖 pluginipc", "R6", map[string]string{
-		"kernel/internal/manifest/m.go": imp("kernel/internal/mid"),
-		"kernel/internal/mid/mid.go":    imp("kernel/internal/pluginipc"),
-	}, "kernel/internal/manifest → kernel/internal/mid → kernel/internal/pluginipc"},
+	{"R6 manifest 的子包经中间包间接依赖 pluginipc", "R6", map[string]string{
+		"kernel/internal/manifest/bad/bad.go": imp("kernel/internal/mid"),
+		"kernel/internal/mid/mid.go":          imp("kernel/internal/pluginipc"),
+	}, "kernel/internal/manifest/bad → kernel/internal/mid → kernel/internal/pluginipc"},
 
 	// R7：proctree 与 pluginipc 互不依赖，且都不依赖 supervisor
 	{"R7 proctree 依赖 pluginipc", "R7", map[string]string{"kernel/internal/proctree/p.go": imp("kernel/internal/pluginipc")}, "kernel/internal/proctree → kernel/internal/pluginipc"},
@@ -249,6 +280,100 @@ var violationCases = []struct {
 	{"R8 其他内部包的子包依赖 proctree", "R8", map[string]string{"kernel/internal/core/sub/s.go": imp("kernel/internal/proctree")}, "kernel/internal/core/sub → kernel/internal/proctree"},
 	{"R8 其他内部包的测试文件依赖 proctree", "R8", map[string]string{"kernel/internal/core/c_test.go": impAs("core", "kernel/internal/proctree")}, "kernel/internal/core → kernel/internal/proctree"},
 	{"R8 经 supervisor 的消费者另外直接依赖 proctree", "R8", map[string]string{"kernel/internal/consumer/c2.go": imp("kernel/internal/proctree")}, "kernel/internal/consumer → kernel/internal/proctree"},
+
+	// R9：基础设施层不依赖插件运行时层。同一目录里新增文件时包名要与已有文件一致（impAs），
+	// 放进无人导入的子包则不会经 store、eventbus 等被其他包间接依赖而同时触发别的规则。
+	{"R9 store 依赖 supervisor", "R9", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/supervisor")}, "kernel/internal/store/bad → kernel/internal/supervisor"},
+	{"R9 audit 依赖 pluginipc", "R9", map[string]string{"kernel/internal/audit/x.go": impAs("audit", "kernel/internal/pluginipc")}, "kernel/internal/audit → kernel/internal/pluginipc"},
+	{"R9 config 依赖 supervisor", "R9", map[string]string{"kernel/internal/config/x.go": impAs("config", "kernel/internal/supervisor")}, "kernel/internal/config → kernel/internal/supervisor"},
+	{"R9 secrets 依赖 pluginipc", "R9", map[string]string{"kernel/internal/secrets/x.go": impAs("secrets", "kernel/internal/pluginipc")}, "kernel/internal/secrets → kernel/internal/pluginipc"},
+	{"R9 scheduler 依赖 supervisor", "R9", map[string]string{"kernel/internal/scheduler/x.go": impAs("scheduler", "kernel/internal/supervisor")}, "kernel/internal/scheduler → kernel/internal/supervisor"},
+	{"R9 scheduler 的子包依赖 pluginipc", "R9", map[string]string{"kernel/internal/scheduler/civil/x.go": impAs("civil", "kernel/internal/pluginipc")}, "kernel/internal/scheduler/civil → kernel/internal/pluginipc"},
+	{"R9 config 的测试文件依赖 supervisor", "R9", map[string]string{"kernel/internal/config/x_test.go": impAs("config", "kernel/internal/supervisor")}, "kernel/internal/config → kernel/internal/supervisor"},
+	{"R9 store 经中间包间接依赖 pluginipc", "R9", map[string]string{
+		"kernel/internal/store/bad/bad.go": imp("kernel/internal/mid"),
+		"kernel/internal/mid/mid.go":       imp("kernel/internal/pluginipc"),
+	}, "kernel/internal/store/bad → kernel/internal/mid → kernel/internal/pluginipc"},
+	// proctree 同时被 R8（只有 supervisor 可以直接依赖它）禁止，没有只触发 R9 的写法。
+	{"R9 audit 依赖 proctree（同时违反 R8）", "R8+R9", map[string]string{"kernel/internal/audit/x.go": impAs("audit", "kernel/internal/proctree")}, "kernel/internal/audit → kernel/internal/proctree"},
+	{"R9 eventbus 依赖 supervisor（同时违反 R10）", "R10+R9", map[string]string{"kernel/internal/eventbus/x.go": impAs("eventbus", "kernel/internal/supervisor")}, "kernel/internal/eventbus → kernel/internal/supervisor"},
+
+	// R10：eventbus 是叶子包，不依赖任何 kernel/internal 包。
+	{"R10 eventbus 依赖 store", "R10", map[string]string{"kernel/internal/eventbus/x.go": impAs("eventbus", "kernel/internal/store")}, "kernel/internal/eventbus → kernel/internal/store"},
+	{"R10 eventbus 依赖 manifest", "R10", map[string]string{"kernel/internal/eventbus/x.go": impAs("eventbus", "kernel/internal/manifest")}, "kernel/internal/eventbus → kernel/internal/manifest"},
+	{"R10 eventbus 依赖其他内部包", "R10", map[string]string{"kernel/internal/eventbus/x.go": impAs("eventbus", "kernel/internal/core")}, "kernel/internal/eventbus → kernel/internal/core"},
+	{"R10 eventbus 的测试文件依赖内部包", "R10", map[string]string{"kernel/internal/eventbus/x_test.go": impAs("eventbus", "kernel/internal/core")}, "kernel/internal/eventbus → kernel/internal/core"},
+	{"R10 eventbus 的外部测试包依赖内部包", "R10", map[string]string{"kernel/internal/eventbus/x_x_test.go": "package eventbus_test\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n"}, "kernel/internal/eventbus → kernel/internal/core"},
+	{"R10 eventbus 的子包依赖内部包", "R10", map[string]string{"kernel/internal/eventbus/sub/s.go": imp("kernel/internal/core")}, "kernel/internal/eventbus/sub → kernel/internal/core"},
+	{"R10 eventbus 经中间包间接依赖内部包", "R10", map[string]string{
+		"kernel/internal/eventbus/x.go": impAs("eventbus", "kernel/shared"),
+		"kernel/shared/s.go":            imp("kernel/internal/core"),
+	}, "kernel/internal/eventbus → kernel/shared → kernel/internal/core"},
+
+	// R11：运行时层与清单层不反向依赖基础设施层。manifest 不能指向 audit：secrets 依赖 manifest，会经它间接依赖 audit 而同时违反 R14。
+	{"R11 manifest 依赖 store", "R11", map[string]string{"kernel/internal/manifest/x.go": impAs("manifest", "kernel/internal/store")}, "kernel/internal/manifest → kernel/internal/store"},
+	{"R11 manifest 依赖 eventbus", "R11", map[string]string{"kernel/internal/manifest/x.go": impAs("manifest", "kernel/internal/eventbus")}, "kernel/internal/manifest → kernel/internal/eventbus"},
+	{"R11 supervisor 依赖 config", "R11", map[string]string{"kernel/internal/supervisor/x.go": impAs("supervisor", "kernel/internal/config")}, "kernel/internal/supervisor → kernel/internal/config"},
+	{"R11 supervisor 依赖 audit（daemon 才是汇合点）", "R11", map[string]string{"kernel/internal/supervisor/x.go": impAs("supervisor", "kernel/internal/audit")}, "kernel/internal/supervisor → kernel/internal/audit"},
+	{"R11 supervisor 依赖 secrets", "R11", map[string]string{"kernel/internal/supervisor/x.go": impAs("supervisor", "kernel/internal/secrets")}, "kernel/internal/supervisor → kernel/internal/secrets"},
+	{"R11 supervisor 依赖 scheduler", "R11", map[string]string{"kernel/internal/supervisor/x.go": impAs("supervisor", "kernel/internal/scheduler")}, "kernel/internal/supervisor → kernel/internal/scheduler"},
+	{"R11 proctree 依赖 audit", "R11", map[string]string{"kernel/internal/proctree/x.go": impAs("proctree", "kernel/internal/audit")}, "kernel/internal/proctree → kernel/internal/audit"},
+	{"R11 pluginipc 依赖 secrets", "R11", map[string]string{"kernel/internal/pluginipc/x.go": impAs("pluginipc", "kernel/internal/secrets")}, "kernel/internal/pluginipc → kernel/internal/secrets"},
+	{"R11 pluginipc 的子包依赖 scheduler", "R11", map[string]string{"kernel/internal/pluginipc/sub/s.go": imp("kernel/internal/scheduler")}, "kernel/internal/pluginipc/sub → kernel/internal/scheduler"},
+	{"R11 supervisor 的测试文件依赖 store", "R11", map[string]string{"kernel/internal/supervisor/x_test.go": impAs("supervisor", "kernel/internal/store")}, "kernel/internal/supervisor → kernel/internal/store"},
+	{"R11 manifest 经中间包间接依赖 store", "R11", map[string]string{
+		"kernel/internal/manifest/x.go": impAs("manifest", "kernel/internal/mid"),
+		"kernel/internal/mid/mid.go":    imp("kernel/internal/store"),
+	}, "kernel/internal/manifest → kernel/internal/mid → kernel/internal/store"},
+
+	// R12：store 是最底层。root 包里的违规会被依赖 store 的 audit 间接继承（同时违反 R13），所以单独成立的反例放进子包。
+	{"R12 store 的子包依赖 audit", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/audit")}, "kernel/internal/store/bad → kernel/internal/audit"},
+	{"R12 store 的子包依赖 config", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/config")}, "kernel/internal/store/bad → kernel/internal/config"},
+	{"R12 store 的子包依赖 secrets", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/secrets")}, "kernel/internal/store/bad → kernel/internal/secrets"},
+	{"R12 store 的子包依赖 eventbus", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/eventbus")}, "kernel/internal/store/bad → kernel/internal/eventbus"},
+	{"R12 store 的子包依赖 scheduler", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/scheduler")}, "kernel/internal/store/bad → kernel/internal/scheduler"},
+	{"R12 store 依赖 audit", "R12", map[string]string{"kernel/internal/store/x.go": impAs("store", "kernel/internal/audit")}, "kernel/internal/store → kernel/internal/audit"},
+	{"R12 store 的测试文件依赖 audit", "R12", map[string]string{"kernel/internal/store/x_test.go": impAs("store", "kernel/internal/audit")}, "kernel/internal/store → kernel/internal/audit"},
+	{"R12 store 经中间包间接依赖 config", "R12", map[string]string{
+		"kernel/internal/store/bad/bad.go": imp("kernel/internal/mid"),
+		"kernel/internal/mid/mid.go":       imp("kernel/internal/config"),
+	}, "kernel/internal/store/bad → kernel/internal/mid → kernel/internal/config"},
+	{"R12 store 依赖 eventbus（audit 经 store 间接依赖，同时违反 R13）", "R12+R13", map[string]string{"kernel/internal/store/x.go": impAs("store", "kernel/internal/eventbus")}, "kernel/internal/store → kernel/internal/eventbus"},
+
+	// R13：audit 只依赖 store。
+	{"R13 audit 依赖 config", "R13", map[string]string{"kernel/internal/audit/x.go": impAs("audit", "kernel/internal/config")}, "kernel/internal/audit → kernel/internal/config"},
+	{"R13 audit 依赖 secrets", "R13", map[string]string{"kernel/internal/audit/x.go": impAs("audit", "kernel/internal/secrets")}, "kernel/internal/audit → kernel/internal/secrets"},
+	{"R13 audit 依赖 scheduler", "R13", map[string]string{"kernel/internal/audit/x.go": impAs("audit", "kernel/internal/scheduler")}, "kernel/internal/audit → kernel/internal/scheduler"},
+	{"R13 audit 依赖 eventbus", "R13", map[string]string{"kernel/internal/audit/x.go": impAs("audit", "kernel/internal/eventbus")}, "kernel/internal/audit → kernel/internal/eventbus"},
+	{"R13 audit 的测试文件依赖 config", "R13", map[string]string{"kernel/internal/audit/x_test.go": impAs("audit", "kernel/internal/config")}, "kernel/internal/audit → kernel/internal/config"},
+	{"R13 audit 的子包依赖 scheduler", "R13", map[string]string{"kernel/internal/audit/sub/s.go": imp("kernel/internal/scheduler")}, "kernel/internal/audit/sub → kernel/internal/scheduler"},
+	{"R13 audit 经中间包间接依赖 secrets", "R13", map[string]string{
+		"kernel/internal/audit/x.go": impAs("audit", "kernel/internal/mid"),
+		"kernel/internal/mid/mid.go": imp("kernel/internal/secrets"),
+	}, "kernel/internal/audit → kernel/internal/mid → kernel/internal/secrets"},
+
+	// R14：secrets 不依赖 audit、config、scheduler。
+	{"R14 secrets 依赖 audit", "R14", map[string]string{"kernel/internal/secrets/x.go": impAs("secrets", "kernel/internal/audit")}, "kernel/internal/secrets → kernel/internal/audit"},
+	{"R14 secrets 依赖 config", "R14", map[string]string{"kernel/internal/secrets/x.go": impAs("secrets", "kernel/internal/config")}, "kernel/internal/secrets → kernel/internal/config"},
+	{"R14 secrets 依赖 scheduler", "R14", map[string]string{"kernel/internal/secrets/x.go": impAs("secrets", "kernel/internal/scheduler")}, "kernel/internal/secrets → kernel/internal/scheduler"},
+	{"R14 secrets 的测试文件依赖 audit", "R14", map[string]string{"kernel/internal/secrets/x_test.go": impAs("secrets", "kernel/internal/audit")}, "kernel/internal/secrets → kernel/internal/audit"},
+	{"R14 secrets 的子包依赖 config", "R14", map[string]string{"kernel/internal/secrets/sub/s.go": imp("kernel/internal/config")}, "kernel/internal/secrets/sub → kernel/internal/config"},
+	{"R14 secrets 经中间包间接依赖 audit", "R14", map[string]string{
+		"kernel/internal/secrets/x.go": impAs("secrets", "kernel/internal/mid"),
+		"kernel/internal/mid/mid.go":   imp("kernel/internal/audit"),
+	}, "kernel/internal/secrets → kernel/internal/mid → kernel/internal/audit"},
+
+	// R15：只有 kernel/internal/store 可以直接导入 modernc.org/sqlite。
+	{"R15 其他内部包导入 SQLite 驱动", "R15", map[string]string{"kernel/internal/core/db.go": impExt("core", "modernc.org/sqlite")}, "kernel/internal/core → modernc.org/sqlite"},
+	{"R15 audit 的测试文件导入 SQLite 驱动", "R15", map[string]string{"kernel/internal/audit/x_test.go": impExt("audit", "modernc.org/sqlite")}, "kernel/internal/audit → modernc.org/sqlite"},
+	{"R15 audit 的外部测试包导入 SQLite 驱动", "R15", map[string]string{"kernel/internal/audit/x_x_test.go": impExt("audit_test", "modernc.org/sqlite")}, "kernel/internal/audit → modernc.org/sqlite"},
+	{"R15 导入驱动的子路径 lib", "R15", map[string]string{"kernel/internal/core/db.go": impExt("core", "modernc.org/sqlite/lib")}, "kernel/internal/core → modernc.org/sqlite/lib"},
+	{"R15 kernel/cmd 导入 SQLite 驱动", "R15", map[string]string{"kernel/cmd/bad/main.go": impExt("main", "modernc.org/sqlite")}, "kernel/cmd/bad → modernc.org/sqlite"},
+	{"R15 gateway 导入 SQLite 驱动", "R15", map[string]string{"gateway/bad/bad.go": impExt("bad", "modernc.org/sqlite")}, "gateway/bad → modernc.org/sqlite"},
+	{"R15 根 internal 导入 SQLite 驱动", "R15", map[string]string{"internal/bad/bad.go": impExt("bad", "modernc.org/sqlite")}, "internal/bad → modernc.org/sqlite"},
+	{"R15 gen 导入 SQLite 驱动", "R15", map[string]string{"gen/go/bad/bad.go": impExt("bad", "modernc.org/sqlite")}, "gen/go/bad → modernc.org/sqlite"},
+	{"R15 store 的子包不在豁免范围", "R15", map[string]string{"kernel/internal/store/sub/s.go": impExt("sub", "modernc.org/sqlite")}, "kernel/internal/store/sub → modernc.org/sqlite"},
+	{"R15 scheduler 导入 SQLite 驱动", "R15", map[string]string{"kernel/internal/scheduler/db.go": impExt("scheduler", "modernc.org/sqlite")}, "kernel/internal/scheduler → modernc.org/sqlite"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
@@ -265,6 +390,7 @@ func TestRulesRejectViolations(t *testing.T) {
 	})
 	for _, tc := range violationCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel() // 每个用例在自己的临时目录里构造模块，互不共享状态；整套反例有近两百个，串行会让 archtest 变成最慢的包
 			files := cleanFiles()
 			for k, v := range tc.files {
 				files[k] = v
@@ -299,9 +425,22 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 		{"supervisor 的测试文件直接依赖 proctree", map[string]string{"kernel/internal/supervisor/s_test.go": impAs("supervisor", "kernel/internal/proctree")}},
 		{"proctree 子包依赖 proctree 本身", map[string]string{"kernel/internal/proctree/sub/p.go": impAs("sub", "kernel/internal/proctree")}},
 		{"消费者只经 supervisor 间接依赖 proctree", map[string]string{"kernel/internal/consumer/c3.go": imp("kernel/internal/supervisor")}},
+		// R9–R15 的正向对照：允许的方向、测试文件、子包与名字相近的其他模块不能被误报。
+		{"store 的测试文件导入 SQLite 驱动", map[string]string{"kernel/internal/store/x_test.go": impExt("store", "modernc.org/sqlite")}},
+		{"store 的外部测试包导入 SQLite 驱动", map[string]string{"kernel/internal/store/x_x_test.go": impExt("store_test", "modernc.org/sqlite")}},
+		{"名字相近的 modernc.org/sqlitex 不是 SQLite 驱动", map[string]string{"kernel/internal/core/db.go": impExt("core", "modernc.org/sqlitex")}},
+		{"项目内名为 modernc.org/sqlite 的路径不是外部驱动", map[string]string{"kernel/internal/core/db.go": impAs("core", "modernc.org/sqlite")}},
+		{"其他包经 store 间接使用 SQLite 驱动", map[string]string{"kernel/internal/core/db.go": impAs("core", "kernel/internal/store")}},
+		{"config 的测试文件依赖 store 与 audit", map[string]string{"kernel/internal/config/x_test.go": importsOf("config", "kernel/internal/store", "kernel/internal/audit")}},
+		{"scheduler 的子包依赖 store、audit、eventbus", map[string]string{"kernel/internal/scheduler/sub/s.go": importsOf("sub", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus")}},
+		{"scheduler 依赖子包 civil 与 manifest", map[string]string{"kernel/internal/scheduler/x.go": importsOf("scheduler", "kernel/internal/scheduler/civil", "kernel/internal/manifest")}},
+		{"secrets 的测试文件依赖 manifest", map[string]string{"kernel/internal/secrets/x_test.go": impAs("secrets", "kernel/internal/manifest")}},
+		{"eventbus 的测试文件只依赖标准库", map[string]string{"kernel/internal/eventbus/x_test.go": "package eventbus\n\nimport _ \"testing\"\n"}},
+		{"daemon 的测试文件同时依赖 supervisor 与基础设施层", map[string]string{"kernel/cmd/daemon/main_test.go": importsOf("main", "kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/eventbus")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel() // 同 TestRulesRejectViolations：各用例的临时模块互不共享状态
 			files := cleanFiles()
 			for k, v := range tc.files {
 				files[k] = v
@@ -367,6 +506,23 @@ func TestUnknownStateFailsClosed(t *testing.T) {
 			t.Fatalf("单个来源模式匹配不到包应由 R1 报告，实际 %v", vs)
 		}
 	})
+	t.Run("基础设施包目录消失", func(t *testing.T) {
+		// eventbus 目录改名或删除后，R10 的来源范围为空；R9 的来源模式之一同样落空。两者都必须报“没有匹配到任何包”，不能静默失效。
+		files := cleanFiles()
+		delete(files, "kernel/internal/eventbus/e.go")
+		vs, err := checkRepo(writeModule(t, files))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(ruleIDs(vs), "+"); got != "R10+R9" {
+			t.Fatalf("eventbus 消失应由 R10 与 R9 报告，实际 %s: %v", got, vs)
+		}
+		for _, v := range vs {
+			if !strings.Contains(v.Msg, "kernel/internal/eventbus/...") || !strings.Contains(v.Msg, "没有匹配到任何包") {
+				t.Fatalf("应报告来源模式没有匹配到任何包，实际 %v", v)
+			}
+		}
+	})
 	t.Run("目录状态读取失败", func(t *testing.T) {
 		old := statFile
 		t.Cleanup(func() { statFile = old })
@@ -420,6 +576,19 @@ func TestMatchPattern(t *testing.T) {
 		{"kernel/...", "other.com/kernel", false},
 		{"kernel/cli", m + "/kernel/cli", true},
 		{"kernel/cli", m + "/kernel/cli/x", false},
+		// "..." 单独出现是根模块的全部包。
+		{"...", m, true},
+		{"...", m + "/kernel/cli/x", true},
+		{"...", m + "x", false},
+		{"...", "other.com/kernel", false},
+		// "ext:" 前缀是绝对 import 路径，不拼接根模块路径，并按路径段边界匹配。
+		{"ext:modernc.org/sqlite/...", "modernc.org/sqlite", true},
+		{"ext:modernc.org/sqlite/...", "modernc.org/sqlite/lib", true},
+		{"ext:modernc.org/sqlite/...", "modernc.org/sqlitex", false},
+		{"ext:modernc.org/sqlite/...", "modernc.org/sqlit", false},
+		{"ext:modernc.org/sqlite/...", m + "/modernc.org/sqlite", false},
+		{"ext:modernc.org/sqlite", "modernc.org/sqlite", true},
+		{"ext:modernc.org/sqlite", "modernc.org/sqlite/lib", false},
 	} {
 		if got := matchPattern(m, tc.pattern, tc.path); got != tc.want {
 			t.Errorf("matchPattern(%q, %q) = %v，期望 %v", tc.pattern, tc.path, got, tc.want)

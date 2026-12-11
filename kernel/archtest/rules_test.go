@@ -37,6 +37,23 @@ func (r importRule) clauses() []importClause {
 
 const ruleNoProbes = "R4"
 
+// M2 本地基础设施层规则的 ID。R5 是探针 README 守卫（probes_test.go），所以 M2 的规则从 R9 顺延。
+const (
+	ruleInfraNoRuntime  = "R9"
+	ruleEventbusLeaf    = "R10"
+	ruleRuntimeNoInfra  = "R11"
+	ruleStoreBottom     = "R12"
+	ruleAuditScope      = "R13"
+	ruleSecretsScope    = "R14"
+	ruleSQLiteOnlyStore = "R15"
+)
+
+// infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
+var infraPackages = []string{
+	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
+	"kernel/internal/secrets/...", "kernel/internal/eventbus/...", "kernel/internal/scheduler/...",
+}
+
 var importRules = []importRule{
 	{
 		ID:   "R1",
@@ -101,6 +118,73 @@ var importRules = []importRule{
 			Direct:    true,
 		},
 	},
+
+	// M2 本地基础设施层（Issue #36 M2.8c，设计见 docs/subsystems/storage.md、eventbus.md、secrets.md、scheduler.md）。
+	// 允许的方向：config、secrets、scheduler 依赖 manifest 的校验函数；config、scheduler 依赖 store 与 audit；
+	// audit 依赖 store；scheduler 依赖 eventbus。supervisor 与事件总线、审计的连接只在 daemon（kernel/cmd/duohelm）里
+	// 经 OnStateChange 回调完成，所以运行时层与清单层不得反向依赖基础设施层（R11）。
+	{
+		ID:   ruleInfraNoRuntime,
+		Desc: "基础设施层 store、audit、config、secrets、eventbus、scheduler 不得依赖插件运行时层 supervisor、proctree、pluginipc",
+		importClause: importClause{
+			From:      infraPackages,
+			Forbidden: []string{"kernel/internal/supervisor/...", "kernel/internal/proctree/...", "kernel/internal/pluginipc/..."},
+		},
+	},
+	{
+		// eventbus 必须保持单个包：它的子包依赖 eventbus 本身也会被这条规则当作违规（与 R7 注释里的陷阱同理）。
+		ID:   ruleEventbusLeaf,
+		Desc: "eventbus 是叶子包，不得依赖任何 kernel/internal 包",
+		importClause: importClause{
+			From:      []string{"kernel/internal/eventbus/..."},
+			Forbidden: []string{"kernel/internal/..."},
+		},
+	},
+	{
+		ID:   ruleRuntimeNoInfra,
+		Desc: "插件运行时层与清单层 supervisor、proctree、pluginipc、manifest 不得依赖任何 M2 基础设施包（它们只在 daemon 里经 OnStateChange 汇合）",
+		importClause: importClause{
+			From:      []string{"kernel/internal/supervisor/...", "kernel/internal/proctree/...", "kernel/internal/pluginipc/...", "kernel/internal/manifest/..."},
+			Forbidden: infraPackages,
+		},
+	},
+	{
+		ID:   ruleStoreBottom,
+		Desc: "store 是最底层，不得依赖其他 M2 基础设施包",
+		importClause: importClause{
+			From:      []string{"kernel/internal/store/..."},
+			Forbidden: []string{"kernel/internal/audit/...", "kernel/internal/config/...", "kernel/internal/secrets/...", "kernel/internal/eventbus/...", "kernel/internal/scheduler/..."},
+		},
+	},
+	{
+		ID:   ruleAuditScope,
+		Desc: "audit 只依赖 store，不得依赖 config、secrets、scheduler、eventbus",
+		importClause: importClause{
+			From:      []string{"kernel/internal/audit/..."},
+			Forbidden: []string{"kernel/internal/config/...", "kernel/internal/secrets/...", "kernel/internal/scheduler/...", "kernel/internal/eventbus/..."},
+		},
+	},
+	{
+		ID:   ruleSecretsScope,
+		Desc: "secrets 不得依赖 audit、config、scheduler（密钥库不经审计、配置或调度路径）",
+		importClause: importClause{
+			From:      []string{"kernel/internal/secrets/..."},
+			Forbidden: []string{"kernel/internal/audit/...", "kernel/internal/config/...", "kernel/internal/scheduler/..."},
+		},
+	},
+	{
+		// 来源是整个根模块（"..."），目标是外部模块（"ext:" 前缀），只检查直接 import：其他包经 store 间接使用 SQLite 是合法的。
+		// Except 是精确的 kernel/internal/store，不含它的子包：子包要导入驱动就得先改这条规则。
+		// 只覆盖 import：database/sql 的 sql.Open("sqlite", ...) 按驱动名打开、没有 import，不在检查范围内。
+		ID:   ruleSQLiteOnlyStore,
+		Desc: "只有 kernel/internal/store 可以直接导入 modernc.org/sqlite（其他包经 store 读写数据库）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"kernel/internal/store"},
+			Forbidden: []string{extPrefix + "modernc.org/sqlite/..."},
+			Direct:    true,
+		},
+	},
 }
 
 // violation 是一条违规。Rule 为规则 ID。
@@ -111,13 +195,28 @@ type violation struct {
 
 func (v violation) String() string { return v.Rule + ": " + v.Msg }
 
-// matchPattern 判断 importPath 是否匹配相对根模块的 pattern。
+// extPrefix 标记“绝对 import 路径”模式：`ext:modernc.org/sqlite/...` 匹配外部模块，不再拼接根模块路径。
+// 目标可以是外部模块是为了锁定第三方依赖的使用范围（R15）；来源模式不会用到它。
+const extPrefix = "ext:"
+
+// matchPattern 判断 importPath 是否匹配 pattern。
+// 默认相对根模块（`kernel/cli/...`）；`...` 单独出现表示根模块的全部包；`ext:` 前缀表示绝对 import 路径。
 func matchPattern(module, pattern, importPath string) bool {
-	if prefix, ok := strings.CutSuffix(pattern, "/..."); ok {
-		full := module + "/" + prefix
-		return importPath == full || strings.HasPrefix(importPath, full+"/")
+	if abs, ok := strings.CutPrefix(pattern, extPrefix); ok {
+		return matchFull(abs, importPath)
 	}
-	return importPath == module+"/"+pattern
+	if pattern == "..." {
+		return matchFull(module+"/...", importPath)
+	}
+	return matchFull(module+"/"+pattern, importPath)
+}
+
+// matchFull 匹配完整 import 路径：以 `/...` 结尾时按路径段边界匹配前缀（`.../sqlite` 不匹配 `.../sqlitex`），否则精确匹配。
+func matchFull(full, importPath string) bool {
+	if prefix, ok := strings.CutSuffix(full, "/..."); ok {
+		return importPath == prefix || strings.HasPrefix(importPath, prefix+"/")
+	}
+	return importPath == full
 }
 
 func matchAny(module string, patterns []string, importPath string) bool {

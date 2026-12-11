@@ -2,7 +2,7 @@
 
 本参考文档描述内核如何把一个插件目录托管成“六状态机 + 受监督的进程”：清单与兼容判定、拉起前静态判定、本机 IPC 与鉴权、握手校验、Health 探活、退避重启、进程树清理、优雅停用与日志转发，以及把它们装配起来的 `duohelm daemon` 入口。它整合 `manifest`（清单与兼容判定）、`proctree`（进程树）、`pluginipc`（本机传输与会话 Token）与 `gen/go/duohelm/plugin/v1`（Lifecycle gRPC），只描述当前已落地的实现。
 
-文档结构：先是职责与源码真相源，接着依次是清单（manifest）、本机 IPC 与鉴权（pluginipc）、进程树清理（proctree）三个构件各自的契约，然后是主运行时路径、超时与退避策略、状态转换、daemon 装配与信号停机、包依赖方向（archtest R6–R8），最后是约束、失败行为与验证命令。
+文档结构：先是职责与源码真相源，接着依次是清单（manifest）、本机 IPC 与鉴权（pluginipc）、进程树清理（proctree）三个构件各自的契约，然后是主运行时路径、超时与退避策略、状态转换、daemon 装配与信号停机、包依赖方向（archtest R6–R8，R11），最后是约束、失败行为与验证命令。
 
 ## 职责与边界
 
@@ -37,7 +37,7 @@
 | 进程树管理与已知边界（依赖） | [`kernel/internal/proctree`](../../kernel/internal/proctree)：包注释 [`proctree.go`](../../kernel/internal/proctree/proctree.go) 是各平台机制与已知边界的权威描述 |
 | 本机传输、环境变量注入契约与会话 Token（依赖） | [`kernel/internal/pluginipc`](../../kernel/internal/pluginipc)：包注释 [`pluginipc.go`](../../kernel/internal/pluginipc/pluginipc.go) 是传输与安全边界的权威描述 |
 | `duohelm daemon`：插件发现、装配与信号停机 | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`main.go`](../../kernel/cmd/duohelm/main.go) |
-| 包依赖方向（R6–R8） | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules`，规则说明见 [`kernel/archtest/doc.go`](../../kernel/archtest/doc.go) |
+| 包依赖方向（R6–R8，R11） | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules`，规则说明见 [`kernel/archtest/doc.go`](../../kernel/archtest/doc.go) |
 
 ## 清单（manifest）
 
@@ -158,7 +158,7 @@
 - **进程树只经 supervisor**：`kernel/cmd/duohelm` 不直接依赖 `proctree`；`proctree` 的 watchdog 重入由链接进二进制的 `init` 钩子完成。
 - **未覆盖**：内核被强杀（SIGKILL / `TerminateProcess`）时没有优雅停机，也不会写 `kernel.stop`，由 `proctree` 的 Job / watchdog 清理进程树、操作系统释放锁；Windows 无法向自身进程发送真实信号，因此信号到上下文取消的映射只在 Linux / macOS 的测试里用真实信号覆盖，Windows 的停机路径经注入的上下文覆盖；真实系统密钥库（`--secrets-backend keyring`）不在默认测试里触碰，daemon 层只用注入的打开函数验证“后端映射、不可用时拒绝启动、停机时关闭”。
 
-## 包依赖方向（archtest R6–R8）
+## 包依赖方向（archtest R6–R8，R11）
 
 运行时层的单向依赖由 [`kernel/archtest`](../../kernel/archtest) 机械锁定（每条规则都有会真正失败的反例测试，规则表见 `rules_test.go` 的 `importRules`）：
 
@@ -167,6 +167,7 @@
 | R6 | `manifest` 不得（直接或间接）依赖 `supervisor`、`proctree`、`pluginipc`：清单解析层不得依赖运行时层 |
 | R7 | `proctree` 与 `pluginipc` 互不依赖，且都不得依赖 `supervisor`：两个底层原语只在 `supervisor` 汇合 |
 | R8 | 除 `supervisor`（及 `proctree` 自己）外，`kernel/internal` 下的包不得**直接**依赖 `proctree`：进程树管理统一收口在 `supervisor`。只检查直接 import，经 `supervisor` 间接依赖是合法的；`kernel/cmd` 不在 R8 范围内 |
+| R11 | `supervisor`、`proctree`、`pluginipc`、`manifest` 不得依赖任何 M2 基础设施包（`store`、`audit`、`config`、`secrets`、`eventbus`、`scheduler`）：`supervisor` 与事件总线、审计的连接只在 daemon（`kernel/cmd/duohelm`）里经 `OnStateChange` 回调完成。基础设施层自身的方向（R9、R10、R12–R15）见 [本地存储](storage.md) 的“包依赖方向”一节 |
 
 ## 重要约束
 
