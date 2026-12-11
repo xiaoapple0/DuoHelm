@@ -1,0 +1,179 @@
+# p7-desktop-shell
+
+探针 P7（[Issue #61](https://github.com/xiaoapple0/duohelm/issues/61)）：桌面外壳按“**Wails v3（Go）+ 系统 WebView + 原生 HTML / CSS / JS 零构建前端**”实现，能否撑起一个常驻托盘、与内核进程解耦的交易工具外壳。Issue 把探针拆成三个 PR，**本目录当前只有 P7a**：
+
+| 子任务 | 内容 | 状态 |
+|---|---|---|
+| **P7a** | 探针骨架、模拟内核 `mock-daemon`（状态文件 + 一元 `GetStatus`）、外壳最小窗口与托盘、**验证项 7.1 进程关系**、手动工作流 [`probe-p7.yml`](../../.github/workflows/probe-p7.yml) | 本 PR |
+| P7b | `mock-daemon` 的服务端流与断线调试接口；验证项 7.2 同源 `/api` 代理与长流 | 未做 |
+| P7c | 验证项 7.3 打包形态、7.4 资源占用、推荐结论 | 未做 |
+
+本探针**不修改** [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md)：结论须经 Maintainer 确认后再回写“客户端形态：桌面外壳”行。探针是手动运行的一次性程序：不进入默认 CI 与发布物，不访问外网（模拟内核只监听 `127.0.0.1`），不使用任何真实凭证，不读写真实用户数据目录（外壳与内核都只接受显式传入的 `--state-dir`，WebView2 的用户数据目录也放在其中）。
+
+## 目录结构
+
+```text
+cmd/mock-daemon/        模拟内核入口（纯 Go，无 CGO）
+cmd/shell/              Wails v3 外壳：窗口、托盘、关窗驻留托盘、单实例、拉起 mock-daemon
+cmd/check71/            验证项 7.1 的自动化检查程序（用真实构建出的外壳与内核逐条验证，输出结果表）
+internal/apistate/      api.json 的原子读写与严格校验
+internal/mockdaemon/    模拟内核：回环随机端口、Token、epoch、GetStatus、Host / Origin / Authorization 校验
+internal/shellcore/     外壳里与 GUI 无关的部分：探测 / 拉起内核（含各平台脱离手段）、事件日志；可用普通 go test 测试
+internal/winjob/        仅 Windows：自建带 / 不带 BREAKAWAY_OK 的对照 Job Object
+web/                    零构建前端：index.html + 原生 ES 模块，经 //go:embed 打进外壳（P7a 只是骨架）
+```
+
+## 版本选择
+
+- **Wails v3 固定为 `v3.1.0`**（`go.mod` 里 `github.com/wailsapp/wails/v3 v3.1.0`）。Issue 要求“选当时最新的 v3 预发布版本”，实际核对 Go 模块代理（2026-12-11）：v3 已发布**正式版** `v3.1.0`（2026-11-01），比全部 `v3.0.0-beta.*`（最新 beta.34）都新；更新的只有每日构建 `v3.2.0-nightly.20261205`。本探针取**最新的带标签正式版**，不取 nightly（nightly 是 main 上的自动快照，不稳定、也没有在其他项目里验证过）。这与 Issue 字面的“预发布”不同，**请 Maintainer 在评审时确认**；若要改用 nightly，只需改 `go.mod` 的版本号并重跑工作流（已验证 `go get` 这两个版本都不会抬高 `go 1.26.0`）。
+- `go` 版本与根 `go.mod` 一致（`go 1.26.0`），CI 里 `setup-go` 只装 1.26.0（`GOTOOLCHAIN=local`），三平台已用它构建通过。Wails v3.1.0 自己的 `go.mod` 带 `toolchain go1.26.10`，但依赖模块的 `toolchain` 行不起作用，不影响。
+- 探针是独立模块 `github.com/xiaoapple0/duohelm/probes/p7-desktop-shell`：不 import 根模块、不进 `go.work`，`kernel/archtest` 的规则 R4 / R5 机械检查这一点。
+
+## 运行方法
+
+前置条件：Go（版本见 [go.mod](go.mod)）；所有命令都在本目录下运行。外壳需要系统 WebView：Windows 需要 WebView2 运行时（Windows 11 自带）；macOS 用系统 WKWebView；Linux 见下一节。
+
+### Linux 构建依赖（实测清单）
+
+Wails v3.1.0 在 Linux 上**默认是 GTK4 + WebKitGTK 6.0**；`-tags gtk3` 才选 GTK3 + WebKit2GTK 4.1（模块里的 release_notes.md 写“GTK3 栈保留到 v3.1”，v3.1.0 里仍可用）。本探针按 Issue 约定用 GTK3，**Linux 上所有 `go` 命令都要带 `-tags gtk3`**（工作流用 `GOFLAGS=-tags=gtk3`）：
+
+```sh
+sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev xvfb dbus dbus-x11
+export GOFLAGS=-tags=gtk3
+```
+
+CI 实测环境（`ubuntu-latest` = Ubuntu 26.04.1）里装到的是 WebKit2GTK 2.52.6、GTK 3.24.52。Ubuntu 22.04 / Debian 12 的覆盖留给 P7c（打包形态）。Wails v3.1.0 另有实验性的 **purego 后端**（`-tags purego`，`CGO_ENABLED=0` 也能构建 Linux 外壳，运行时 `dlopen` GTK / WebKit），这会改变“外壳必须 CGO”的前提，本 PR 没有评估，留给 P7c 评估。
+
+### 构建与手动运行
+
+```sh
+CGO_ENABLED=0 go build -o mock-daemon ./cmd/mock-daemon        # 纯 Go（Windows 加 .exe，下同）
+go build -o shell ./cmd/shell                                   # Windows 上同样可 CGO_ENABLED=0；macOS / Linux 需要 CGO
+
+mkdir state                                                     # 状态目录必须显式指定，探针不使用默认路径
+./mock-daemon --state-dir state --max-lifetime 10m              # 单独运行模拟内核（--max-lifetime 到期自退，防残留）
+./shell --state-dir state --daemon-bin ./mock-daemon            # 运行外壳：没有内核时由它拉起
+```
+
+外壳参数：`--state-dir`、`--daemon-bin`（必填）；`--instance-id`（单实例标识，默认 `com.duohelm.probe.p7shell`；自动化检查用独立值，避免与真实运行的外壳冲突）；`--quit-after <时长>`（到时自行正常退出，自动化检查用）。`mock-daemon` 参数：`--state-dir`（必填）、`--max-lifetime`。外壳在 `--state-dir` 下写 `shell-events.jsonl`（JSON Lines 事件日志：拉起方式、复用、残留状态文件、第二实例转交等）与 `mock-daemon.log`。
+
+### 自动化检查（验证项 7.1）
+
+```sh
+go build -o check71 ./cmd/check71
+./check71 --shell-bin ./shell --daemon-bin ./mock-daemon --work-dir "$(mktemp -d)" --summary result.md
+# Linux 需要 D-Bus 会话（单实例走 D-Bus）与 X 显示，整个检查放进同一次会话里：
+dbus-run-session -- xvfb-run -a ./check71 --shell-bin ./shell --daemon-bin ./mock-daemon --work-dir "$(mktemp -d)"
+```
+
+检查程序在 `--work-dir` 下给每个场景建独立的 state-dir 与单实例标识，结束时回收自己拉起的全部外壳与内核并核对外壳与内核进程无残留（WebView 辅助进程不在判定范围，见“没有覆盖的内容”），**有任何 `FAIL` 退出码即非 0**。它会真的弹出窗口与托盘图标，几秒后关闭。
+
+### 测试与静态检查
+
+```sh
+go test -count=1 ./...                    # 单元测试：纯离线；测试二进制自我重入扮演内核与假外壳，不启动 go 子进程
+gofmt -l .
+go vet ./...
+go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --config ../../.golangci.yml ./...   # 版本同 Taskfile.yml 的 GOLANGCI_LINT_VERSION
+```
+
+外壳依赖 CGO 与平台库，所以 `go vet` 与 `golangci-lint` 要在三个平台上分别运行——工作流里就是这样做的。本机只有一个平台时，对不含 Wails 的包可以交叉检查（先用 `GOBIN=… go install …golangci-lint@v2.15.0` 装出二进制，再 `GOOS=linux|darwin|windows golangci-lint run --config ../../.golangci.yml ./internal/... ./cmd/mock-daemon/... ./cmd/check71/...`），因为 `*_unix*` / `*_windows*` 文件只在对应目标下才会被检查。
+
+### 三平台手动实测（GitHub Actions）
+
+手动触发 [`Probe P7 (manual)`](../../.github/workflows/probe-p7.yml)（只有 `workflow_dispatch`，没有 `push` / `pull_request` 触发器）。三个平台依次：`gofmt`、单元测试、`go vet`、`go test -race`（Linux / macOS）、固定版本 `golangci-lint`、构建（`mock-daemon` 用 `CGO_ENABLED=0`）、`check71`、核对无残留进程；结果表写进 Job Summary。GitHub 只允许触发**默认分支上已存在**的工作流文件，所以 P7a 合入前采用了 Issue 允许的第一种做法：在一条**一次性分支**上用本工作流的内容覆盖已登记的 `probe-p1.yml` 后触发（该分支不属于 PR，实测后已删除）；合入后用 `gh workflow run probe-p7.yml --ref <分支>` 直接触发。
+
+### 手动项（无法在 runner 上自动化）
+
+下面两项涉及真实桌面交互，`check71` 不覆盖，需要在真机上手动做并回写“实测结论”：
+
+1. **托盘交互**：运行外壳 → 托盘出现图标，右键（或 macOS 点击）菜单有“显示窗口”“退出外壳”；点窗口的关闭按钮后窗口消失但托盘与进程仍在（驻留托盘）；点“显示窗口”窗口重新出现；点“退出外壳”进程退出，**内核继续运行**（再用 `curl` 或 `check71` 的同款请求确认）。
+2. **窗口激活**：外壳已运行时，再次执行同一条启动命令：第二个进程立刻退出（退出码 3），已运行外壳的窗口被唤到前台（窗口被关闭驻留托盘时，会重新显示）。`check71` 只能断言“转交事件已送达、第二实例以专用退出码退出”，不能断言窗口真的到了前台。
+
+## 通过标准
+
+P7a 的“通过”要求下列各项成立（`check71` 里每项对应一行，`FAIL` 使退出码非 0）：
+
+| 编号 | 条件 |
+|---|---|
+| 7.1-1 | **单实例**：同一单实例标识下启动第二个外壳，它在 30 秒内以退出码 3 退出，第一个外壳仍在运行并记录到“第二实例转交”事件，且全程只拉起过 1 次内核 |
+| 7.1-2a | **正常退出**：外壳（`--quit-after`）以退出码 0 退出后，内核仍可连接 |
+| 7.1-2b | **强杀**：外壳被强杀（POSIX `SIGKILL`；Windows `TerminateProcess`，与 `taskkill /F` 同效）后，内核仍可连接 |
+| 7.1-3 | **Windows Job Object**：检查程序自己构造两个对照 Job（都带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，一个带、一个不带 `BREAKAWAY_OK`），以“挂起创建 → 加入 Job → 确认已在 Job 内 → 恢复”放入真实外壳，等外壳拉起内核后关闭 Job 句柄。**带 `BREAKAWAY_OK`**：内核不在 Job 内、关闭 Job 后仍存活（`PASS`）。**不带**：breakaway 被系统拒绝，外壳退回不带标志的拉起，内核留在 Job 内、随 Job 回收——这是预期的对照结果，记 `INFO`；若关闭 Job 后外壳没有被回收，说明对照无效，判 `FAIL` |
+| 7.1-4a | **POSIX setsid**：内核是新会话的首进程（`sid == pgid == pid`），且 `sid` 不等于外壳的 `sid` |
+| 7.1-4b | **SIGHUP**：对外壳所在进程组发 `SIGHUP`（模拟终端挂断）后，内核仍可连接；若外壳忽略了 `SIGHUP` 则只记 `INFO`（不能证明什么） |
+| 7.1-5a | **重开不重复拉起**：外壳强杀后重新启动，记录到“复用”事件，内核 pid 与 epoch 不变，累计只拉起过 1 次 |
+| 7.1-5b | **残留状态文件**：内核被强杀（`api.json` 残留）后启动外壳，识别为残留并拉起新内核（新 epoch、新 pid），累计拉起 2 次 |
+| 7.1-cleanup | 检查结束时，拉起过的全部外壳与内核都已退出 |
+
+`mock-daemon` 本身的通过标准（单元测试覆盖）：`Host` 不等于实际绑定的 `127.0.0.1:<端口>`、带 `Origin`（含空值）、缺失 / 错误 / 重复的 `Authorization` 一律拒绝；`api.json` 缺失字段、未知字段、多余内容、非回环地址、`epoch` 超出 JS 安全整数范围都按“损坏”报错，不能与“文件不存在”混淆。
+
+### 接口与状态文件约定
+
+- `api.json`（POSIX `0600`，临时文件写完刷盘后重命名，原子）：`{"addr":"127.0.0.1:<端口>","token":"<64 位十六进制 = 32 字节>","pid":<pid>,"epoch":<实例号>}`。`epoch` 是 1..2^53-1 的随机整数（JSON 数字，保证 JS 能精确表示；这是探针的简化，正式契约按 protobuf JSON 的 64 位整数处理）。内核正常退出时只在文件仍属于自己（`epoch` 相同）时才删除它。
+- `POST /duohelm.kernel.v1.KernelService/GetStatus`，`Content-Type: application/json`，请求体必须是 JSON 对象（`{}`）；返回 `{"version":"probe","epoch":…,"uptimeMs":…}`。校验顺序固定：`Host`（403）→ `Origin`（403）→ `Authorization`（401）→ 路径（404）→ 方法（405）→ `Content-Type`（415）→ 请求体（400）。错误响应是 Connect 风格的 `{"code":…,"message":…}`，不回显 Token。
+- 外壳判断内核状态的口径：状态文件指向的内核 `GetStatus` 成功 → 复用；**连接被拒**（端口上没有任何进程监听）→ 残留，拉起新内核；其他任何失败（超时、非 200、响应不合规、`epoch` 不符）→ **状态未知**，报错、**不拉起第二个**；状态文件损坏 → 先备份移走（`api.json.corrupt-<时间戳>`）再拉起。
+
+## 实测结论
+
+### 实测环境
+
+| 项 | Windows（本机） | Windows（CI） | macOS（CI） | Linux（CI） |
+|---|---|---|---|---|
+| 系统 | Windows 11 Pro 10.0.26300 | `windows-latest`（Windows Server 2025，image win25-vs2026 20261129.326.1） | `macos-latest`（macOS 26.7.2，arm64，image 20261130.0538.1） | `ubuntu-latest`（Ubuntu 26.04.1 LTS，image ubuntu26 20261129.15.1） |
+| WebView | WebView2 158.0.4370.61 | WebView2 158.0.4370.61（runner 预装） | WKWebView（系统） | WebKit2GTK 2.52.6 / GTK 3.24.52（`-tags gtk3`） |
+| Go | 1.26.7 | 1.26.0 | 1.26.0 | 1.26.0 |
+| Wails v3 | v3.1.0 | v3.1.0 | v3.1.0 | v3.1.0 |
+| 外壳构建 | `CGO_ENABLED=0` | `CGO_ENABLED=0` | CGO | CGO，`-tags gtk3` |
+
+构建产物大小（仅记录，阈值属 P7c）：`mock-daemon` 约 8.9 MB（三平台，`CGO_ENABLED=0`）；外壳 Windows 约 17.0 MB、macOS（arm64）约 15.5 MB、Linux 约 16.5 MB。
+
+### 验证项 7.1 结果
+
+CI 数据来自 [运行 48774153955](https://github.com/xiaoapple0/duohelm/actions/runs/48774153955)（一次性分支，本 PR 提交的代码 + 工作流覆盖，三个平台全部成功）；Windows 本机数据是同一份代码在开发机上跑 `check71` 的结果。
+
+| 编号 | Windows（本机） | Windows（CI） | macOS（CI） | Linux（CI） |
+|---|---|---|---|---|
+| 7.1-1 单实例 | PASS | PASS | PASS | PASS |
+| 7.1-2a 正常退出后内核存活 | PASS | PASS | PASS | PASS |
+| 7.1-2b 强杀后内核存活 | PASS | PASS | PASS | PASS |
+| 7.1-3 带 `BREAKAWAY_OK` 的 Job | PASS：内核不在对照 Job 内，关闭后存活（CI 上“内核在任何 Job 内=true”：仍在 runner 的外层 Job 里，见“没有覆盖的内容”） | PASS（同左） | 不适用 | 不适用 |
+| 7.1-3 不带 `BREAKAWAY_OK` 的 Job | INFO：breakaway 被拒，回退拉起，内核在 Job 内、随 Job 回收 | INFO（同左） | 不适用 | 不适用 |
+| 7.1-4a setsid 新会话 | 不适用 | 不适用 | PASS（内核 sid=pgid=pid=5093，外壳 sid=1） | PASS（内核 sid=pgid=pid=16617，外壳 sid=1962） |
+| 7.1-4b 进程组 SIGHUP | 不适用 | 不适用 | PASS（外壳因 SIGHUP 退出，内核存活） | PASS（同左） |
+| 7.1-5a 重开不重复拉起 | PASS | PASS | PASS | PASS |
+| 7.1-5b 残留状态文件重新拉起 | PASS | PASS（拉起方式见下） | PASS（`posix:setsid`） | PASS（`posix:setsid`） |
+| 7.1-cleanup 无残留 | PASS | PASS | PASS | PASS |
+| 手动项（托盘交互、窗口激活） | **未实测**：没有人工操作桌面，见“没有覆盖的内容” | 未实测 | 未实测 | 未实测 |
+
+7.1 的自动化部分在三个平台上全部通过；唯一不是 `PASS` 的两项是 Windows 的对照 Job 结果，它们本来就是对“无法脱离时的表现”的记录（见下）。
+
+### 外壳拉起内核的进程脱离方式
+
+- **POSIX（macOS / Linux）**：`SysProcAttr{Setsid: true}`——内核成为新会话的首进程，脱离外壳的进程组与控制终端，标准输入输出重定向到 `mock-daemon.log`。实测：内核 `sid == pgid == pid`，且与外壳不同会话；外壳所在进程组收到 `SIGHUP` 后内核不受影响。**手破复现**：去掉 `Setsid` 后，Linux 与 macOS 上 `TestDaemonRunsInNewSession`、`TestDaemonSurvivesShellDeathAndSIGHUP/进程组收到_SIGHUP` 真实 `FAIL`（运行 [48770578487](https://github.com/xiaoapple0/duohelm/actions/runs/48770578487)，Linux 报 `内核应是新会话的首进程：pid=9303 sid=2158 pgid=2158`）。注意只发 `SIGKILL` 的子用例在去掉 `Setsid` 后依然通过——强杀外壳本来就不波及子进程，只有 `SIGHUP` 才区分得出有没有脱离进程组。
+- **Windows**：依次尝试 ① `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`；② 若返回 `ERROR_ACCESS_DENIED`（外壳所在 Job 不允许 breakaway），退回不带 `CREATE_BREAKAWAY_FROM_JOB` 的 ①，并在事件日志里记录实际手段（`method`）。实测对照：
+  - 外壳在**带 `BREAKAWAY_OK`** 的 Job 里：手段 ① 成功，内核不在 Job 内，Job 关闭后存活；
+  - 外壳在**不带 `BREAKAWAY_OK`** 的 Job 里：手段 ① 被拒，退回 ②，内核留在 Job 内，Job 关闭（`KILL_ON_JOB_CLOSE`）后被一并回收。这同时是对照组：证明 Job 确实会回收子进程，所以“带 `BREAKAWAY_OK` 时存活”不是空跑通过；
+  - **GitHub 的 `windows-latest` runner 本身就把工作流进程放在一个 Job 里**（`check71` 记录 `已在宿主 Job 内=true`），其中外壳按“手段 ①”拉内核被拒、退回了 ②（7.1-5b 的 `method` 是 `windows:detached+newgroup(fallback,no-breakaway)`）；本机开发环境不在 Job 里，直接走 ①。这再次说明**不能依赖宿主碰巧把外壳放进了什么 Job**，也是 `check71` 自建两个对照 Job 的原因。
+  - 不允许 breakaway 时无法脱离的**应对**（与 [p2-process-tree](../p2-process-tree/README.md) 场景 6 的结论一致）：不要把内核放进外壳自己的 `KILL_ON_JOB_CLOSE` Job；外壳被别人的 Job 管着时内核寿命由那个 Job 决定，正式实现应当在检测到回退时提示用户，或改由系统服务 / 计划任务启动内核。
+
+### 发现的问题与对正式实现的约束
+
+1. **单实例标识在 Linux 上必须是合法的 D-Bus 名字**：Wails 把 `UniqueID` 当 D-Bus 名字用，每个 `.` 分隔的元素必须以字母或下划线开头。探针第一次 CI 运行（[48768941557](https://github.com/xiaoapple0/duohelm/actions/runs/48768941557)）里，检查程序用了纯数字 pid 作元素，Linux 上外壳启动即报 `UniqueID … has an element starting with a digit ("16891"), which D-Bus does not allow` 并退出，Windows / macOS 同一代码全部通过——这是只有在 Linux CI 上才会暴露的平台差异，已用 `TestInstanceIDIsValidDBusName` 锁住。
+2. **Wails v3.1.0 的 Linux 默认是 GTK4 / WebKitGTK 6.0**，不是 Issue 假设的 WebKit2GTK 4.1；要 GTK3 必须带 `-tags gtk3`，且官方说明 GTK3 的保留期只到 v3.1。P7c 决定最低系统要求与打包形态时必须同时评估 GTK4 路径（各发行版是否提供 `libwebkitgtk-6.0`，本 PR **未核对**）与 purego 无 CGO 路径。
+3. **WebView2 的用户数据目录默认在 `%APPDATA%\<exe 名>`**（真实用户目录）。探针用 `Windows.WebviewUserDataPath` 重定向到 `--state-dir`；正式实现要有明确的数据目录策略。
+4. **Windows 向已关闭的回环端口发起连接，要约 2 秒才返回“连接被拒”**（SYN 重试）。判断“内核已不存在”的探测超时必须明显大于它（探针用 5 秒），否则“连接被拒”会被误判成“超时 = 状态未知”，残留状态文件永远不会被识别。同时 Windows 上 `errors.Is(err, syscall.ECONNREFUSED)` 不成立（Go 自造的编号），必须匹配 `WSAECONNREFUSED`（10061）。**手破复现**：只认 `syscall.ECONNREFUSED` 时 `TestEnsureRespawnsOnStaleStateFile` 真实 `FAIL`：`内核状态未知（不拉起第二个）: … connectex: No connection could be made because the target machine actively refused it.`
+5. **`application.New` 在第二个实例里会直接 `os.Exit(ExitCode)`**：单实例的第二个进程不会走到后面的任何代码，所以“拉起内核”必须放在 `ApplicationStarted` 之后，否则第二个实例会先去探测甚至拉起内核。
+6. **关窗驻留托盘**：`RegisterHook(events.Common.WindowClosing, …)` 里 `e.Cancel()` + `Hide()` 可行；真正退出（托盘“退出外壳”、`app.Quit()`）时必须先置“正在退出”标志，让钩子放行，否则会被自己取消。P7a 只实现“隐藏窗口”；“销毁 WebView 窗口”的做法与内存对照属 P7c。
+7. 外壳只信任“连接被拒”这一种证据来判定内核已死；超时、非 200、响应不合规一律是“状态未知”，不拉起第二个内核（`TestEnsureDoesNotSpawnWhenStateUnknown`）。
+
+### 没有覆盖的内容（诚实披露）
+
+- **手动项（托盘交互、窗口激活）未实测**：没有人工操作任何平台的桌面。`check71` 只断言“第二实例以退出码 3 退出、第一个实例收到转交事件（其回调会调用 `Show` / `Restore` / `Focus`）”，不能证明窗口真的到了前台、托盘菜单项真的可点；Linux 的托盘依赖 `StatusNotifierWatcher`，裸 `dbus-run-session` 里没有，托盘图标在该环境下是否出现**未验证**（外壳启动与 7.1 不受影响）。
+- **`SIGHUP` 只是近似模拟**：向进程组发 `SIGHUP` 不等于控制终端真的挂断；没有用伪终端（pty）做真正的终端关闭。
+- **`taskkill /F` 没有字面运行**：用 `TerminateProcess`（Go 的 `Process.Kill`），与 `taskkill /F` 终止进程的方式相同；Windows 任务管理器“结束任务”的路径未单独验证。
+- **macOS 的 WebKit 数据目录**（`~/Library/WebKit`、`~/Library/Caches`）没有重定向到临时目录（改 `HOME` 可能影响 WKWebView）；只在一次性 runner 上运行，开发机上手动运行会写这些目录。Linux 的 `XDG_*_HOME` 由 `check71` 重定向到工作目录。
+- 7.2 同源代理与长流、7.3 打包形态、7.4 资源占用、推荐结论、Windows 上的 `-race`（无 cgo 工具链；Linux / macOS 由工作流跑）、Ubuntu 22.04 / Debian 12 / Fedora 的构建与运行均**未做**，分别属 P7b / P7c 或超出本 PR。
+- **WebView 辅助进程是否残留未判定**：外壳被强杀后 `WebKitWebProcess` / `WebKitNetworkProcess` / `msedgewebview2.exe` 是否留下，工作流只在“核对无残留进程”步骤里列出供人工查看，不判失败（它们无法按二进制路径限定归属）。“无残留”的口径仅指外壳与内核进程。
+- **嵌套 Job**：CI 上检查程序本身就在 runner 的外层 Job 里，7.1-3 的对照只证明内核脱离了对照用的内层 Job；“内核在任何 Job 内”的实测值记在 7.1-3 的 detail 里，不能读成“脱离了所有 Job”。
+- 本 PR 的探针代码（不含测试）约 1500 行，远超 Issue 建议的“约 500 行”：模拟内核、外壳、拉起 / 脱离逻辑、Windows Job 对照、`check71` 检查程序是 P7a 范围内相互依赖的整体，且 `check71` 本身占约 580 行。已在 PR 描述里说明，请 Maintainer 决定是否需要再拆。
