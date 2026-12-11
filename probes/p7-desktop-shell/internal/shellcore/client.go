@@ -33,6 +33,10 @@ var probeClient = &http.Client{
 // Probe 用状态文件里的地址与 Token 调一次 GetStatus，返回对端报告的 epoch。
 // 对端 epoch 与状态文件不一致视为错误（状态文件指向的不是同一个实例）。
 func Probe(ctx context.Context, st apistate.State) (uint64, error) {
+	// 纵深防御：Probe 会把 Token 发往 st.Addr，调用方即使绕过 apistate.Read 也不能把 Token 发往非回环地址。
+	if err := st.Validate(); err != nil {
+		return 0, fmt.Errorf("状态不合规，拒绝发送 Token: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+st.Addr+mockdaemon.GetStatusPath, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return 0, err

@@ -210,6 +210,11 @@ func (c *checker) cleanup() {
 		}
 	}
 	var left []string
+	for i, p := range c.procs {
+		if p.alive() {
+			left = append(left, fmt.Sprintf("外壳#%d", i))
+		}
+	}
 	for _, st := range c.daemons {
 		if daemonAlive(st) {
 			killPID(st.PID)
@@ -225,7 +230,7 @@ func (c *checker) cleanup() {
 		}
 	}
 	if len(left) > 0 {
-		c.add("7.1-cleanup", "结束时无残留内核进程", fail, "仍存活的 mock-daemon pid: %s", strings.Join(left, ","))
+		c.add("7.1-cleanup", "结束时无残留外壳与内核进程", fail, "仍存活的进程: %s", strings.Join(left, ","))
 		return
 	}
 	c.add("7.1-cleanup", "结束时无残留外壳与内核进程", pass, "回收 %d 个外壳、%d 个内核，全部已退出", len(c.procs), len(c.daemons))

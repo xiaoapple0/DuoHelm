@@ -24,3 +24,11 @@ func TestInstanceIDIsValidDBusName(t *testing.T) {
 		}
 	}
 }
+
+// 失败日志常是多行文本；表格单元格里的换行与竖线都会撑破 Markdown 表格。
+func TestDetailCellStaysOnOneLine(t *testing.T) {
+	got := detailCell("a|b\nc\r\nd")
+	if strings.ContainsAny(got, "\r\n") || got != `a\|b c d` {
+		t.Fatalf("detailCell = %q", got)
+	}
+}

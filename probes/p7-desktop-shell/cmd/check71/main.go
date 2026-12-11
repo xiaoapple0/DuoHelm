@@ -51,7 +51,7 @@ func main() {
 		if r.st == fail {
 			failed++
 		}
-		fmt.Fprintf(&sb, "| %s | %s | %s | %s |\n", r.id, r.name, r.st, strings.ReplaceAll(r.detail, "|", "\\|"))
+		fmt.Fprintf(&sb, "| %s | %s | %s | %s |\n", r.id, r.name, r.st, detailCell(r.detail))
 	}
 	fmt.Print(sb.String())
 	if *summary != "" {
@@ -64,4 +64,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%d 项 FAIL\n", failed)
 		os.Exit(1)
 	}
+}
+
+// detailCell 把 detail 转成 Markdown 表格的单元格：转义竖线，换行换成空格，失败日志多行时不会撑破表格。
+func detailCell(s string) string {
+	return strings.NewReplacer("|", "\\|", "\r\n", " ", "\n", " ").Replace(s)
 }

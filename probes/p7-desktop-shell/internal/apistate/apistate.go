@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -45,7 +46,7 @@ func (s State) Validate() error {
 	if host != "127.0.0.1" {
 		return fmt.Errorf("addr %q 不是 127.0.0.1", s.Addr)
 	}
-	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port { // 拒绝 "+80"、"080" 等非规范写法
 		return fmt.Errorf("addr %q 的端口无效", s.Addr)
 	}
 	if b, err := hex.DecodeString(s.Token); err != nil || len(b) != 32 {
@@ -73,7 +74,8 @@ func Read(dir string) (State, error) {
 	if err := dec.Decode(&s); err != nil {
 		return State{}, fmt.Errorf("解析 %s: %w", FileName, err)
 	}
-	if dec.More() {
+	// 不能用 dec.More()：它遇到多余的 } 或 ] 会返回 false，`{...}}` 会被放过。必须要求下一次解码恰好是 EOF。
+	if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
 		return State{}, fmt.Errorf("%s 在 JSON 之后还有多余内容", FileName)
 	}
 	if err := s.Validate(); err != nil {
