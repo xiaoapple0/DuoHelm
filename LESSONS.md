@@ -1,4 +1,4 @@
-<!-- reviewed-through: 1d9a42c64689bda5a597419de77b054249ed9e5f (2026-12-08 12:46 +0800) -->
+<!-- reviewed-through: 324621097a781b7f2321976394bd1cd770c26a61 (2026-12-11 13:46 +0800) -->
 # 合并工作教训库（Lessons from Merged Work）
 
 DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类 Maintainer 负责把控架构边界、产品决策、安全终审与规则升级。
@@ -52,6 +52,21 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - 证据：2026-12-07 PR #31（`db36868` → `7770e4e`，`TestWaitReadyFileRetriesWindowsSharingViolation` 等两个用例在 `windows-latest` CI 上前提不成立而失败，本机为绿）；2026-12-08 PR #33（`4a1dd85` → `02a505c`，macOS pytest UDS 路径超长、macOS 与 ubuntu `go test -race` 的崩溃 / Shutdown 端到端用例断言日志路径不固定，手破复现 `Not run`，时序根因标注为 `Not covered`）。
 - Seen 2× (2026-12-07, 2026-12-08).
 
+**接入或落地改变了某个子系统的现状时，必须按语义措辞（如“尚无调用方接入”“目前没有调用方”“属 M2.x”“尚未实现”）与里程碑编号同时全仓搜索过期陈述，改完后重跑同一组搜索，并在 Commit Body 写明剩余命中数或逐条列出保留的例外；不得只声称“已 grep”。**
+- 原因与场景：只按里程碑编号或单一措辞搜索时，同一事实的其他写法会漏网，过期的“尚无调用方接入”等陈述就会合入 `main`，后续 PR 还要反复返工。`5b9de16` 的 body 声称已“grep M2.8b / M2.8 全仓，更新所有未来时表述”，但 `docs/decisions/platform-tech-stack.md` “密钥存储”行与 `docs/subsystems/secrets.md` 开头两处字面包含 `M2.8b` 的“没有调用方接入”仍未更新（`secrets.md` 本身就在该提交的改动里），根 README 的 audit / eventbus / secrets 三处同类陈述由评审后的 `47bfc20` 补改；`0b835e9` 声称已搜索“调用方接入”，仍漏掉 `docs/subsystems/README.md` 调度与密钥库两行的“尚无调用方接入”，以及 `secrets.md` 开头，推送后经 Advisor 复核才由 `77bf74d` 补改。可以参照 `77bf74d` 的做法：用 `go list` 核对真实 import 关系，再逐条决定改或保留（如 `config` 确实没有调用方，因此保留）。
+- 证据：2026-12-09 PR #58（`5b9de16` → `47bfc20`；过期陈述随该 PR 合入 `main`）；2026-12-11 PR #59（`0b835e9` 才更正 `platform-tech-stack.md`，同一提交又漏改两处，由 `77bf74d` 补改）。
+- Seen 2× (2026-12-09, 2026-12-11).
+
+**用脚本批量写入文档时，替换必须用函数式回调或经过转义的替换串，并在提交前逐个文件复核 `git diff`；不得只靠 `check-repo-guards` 判断文档完好。**
+- 原因与场景：JS 的 `String.prototype.replace(字符串, 字符串)` 会展开替换串中的 `$&`、`` $` ``、`$'` 等特殊模式。文档里一旦写入正则（如 `^[a-z0-9_][a-z0-9_.-]*$`），结尾的 `` $` `` 就会被展开成“匹配位置之前的全部文本”。`d8bebe8` 因此把根 README 前 21 行重复插入到 secrets 条目中间。仓库守卫只检查链接与索引，不检查内容重复，该损坏两轮独立审核才发现（阻塞项），由 `8d2d755` 从 `origin/main` 重新生成并逐行 diff 复核后修复。
+- 证据：2026-12-09 PR #55（`d8bebe8` → `8d2d755`，Agy 独立审核 #1 / #2 均列为阻塞项；`8d2d755` 的 Not tried 记录了“为 README 内容重复新增机械守卫”留待后续评估）。
+- Seen 1× (2026-12-09).
+
+**本机无法运行 `-race`（Windows 无 cgo 工具链）时，新增或修改含 goroutine 的测试替身或测试辅助，必须先经一次性分支在 Linux / macOS 跑 `go test -race` 取得结果再推送 PR；`WaitGroup.Add` 一类登记必须在被测代码启动的 goroutine 之外完成，或用信号保证它 happens-before `Wait`。**
+- 原因与场景：`keyring_test.go` 的 `fakeKeyring` 在 `keyringStore.call` 启动的 goroutine 里执行 `inflight.Add(1)`。超时或取消用例在调用方拿到返回后就结束，此时 Cleanup 的 `inflight.Wait()` 可能与尚未执行的 `Add` 并发，`-race` 报 DATA RACE。本机无法 `-race`，该问题直到 PR CI 的 ubuntu 与 macOS 任务才暴露，只能追加修复提交，Red 只能引用 CI 运行（`22cb0fc` 的 Not tried 自认没有先在一次性分支上取得 `-race` 结果）。同一 PR 的 `95d00c7`、`a262ed4` 已用一次性分支经 workflow_dispatch 在 ubuntu 上先取得真实 Red 与 Green，可以作为正确做法。
+- 证据：2026-12-09 PR #57（`0b2061f` → CI 运行 `48299515906` 的 `TestKeyringTimeoutUnresponsiveBackend/respectCtx=false`、`TestKeyringCallerContext` DATA RACE → `22cb0fc`）。
+- Seen 1× (2026-12-09).
+
 ---
 
 ## 已晋升至代码规范（Moved to Code Standards）
@@ -73,11 +88,13 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - 证据：2026-12-04 PR #2（`4242d609`）、PR #4（`5aff7899`，由 `equant88` 合入，缺审查评论）；2026-12-05 PR #9（`20a77bf7`）、PR #10（`d14947d1`，含评审跟进提交 `a143941f`）、PR #11（`d0851780`，含 `b20989a3` 未经独立复核）、PR #12（`f38c35d6`，含评审修复提交 `9a37e5ca` 未经独立复核）；2026-12-06 PR #13（`281b3906`，含审阅修复提交 `31de5391`、`2e227c9e` 未经独立复核）、PR #14（`89b35345`，含审阅修复提交 `7dae1ad1`）、PR #15（`717afed1`）、PR #16（`8f007a90`）。
 - Seen 3× (2026-12-04, 2026-12-05, 2026-12-06).
 - 晋升后复发（2026-12-06、2026-12-07，供人工决定是否下沉为机械守卫）：2026-12-06 PR #8（`00665db`，在本规则随 PR #19 合入之后合入）只有作者回应评审意见的评论引用了最终 HEAD，其后仅有正文为空的 `APPROVED` 评审，缺审查者针对最终 HEAD 的终审记录；2026-12-07 PR #26（`6cef980`）、PR #27（`2cf735a`，最终 HEAD 为 merge-from-main 提交）、PR #28（`f6ba07b`，改动 `.github/workflows/`，属 [docs/contributors.md](docs/contributors.md) 熔断范围）均无任何 PR 评论，仅有正文为空的 `APPROVED` 评审；PR #30 的 Agy 终审评论针对 `0a3342d`，其后追加 merge-from-main 提交 `3683051`（2026-12-07 20:01 +0800）并以该 SHA 合入，最终 HEAD 没有审查记录。本区间共合入 14 个 PR（#8、#19、#21、#22、#24–#28、#30–#34），其余 9 个（#19、#21、#22、#24、#25、#31、#32、#33、#34）均有引用最终 head SHA 的 PR 评论。
+- 晋升后复发（2026-12-08，`1d9a42c..3246210` 区间复盘）：PR #41 的 Agy 终审针对 `9c7bda3`，其后追加 merge-from-main 提交 `f700d81` 并以该 SHA 合入（由 `xiaoapple0` 合入），最终 HEAD 没有审查记录，与 PR #30 同型；PR #40（`8b5e218`，仅新增 `LICENSE`，由 `xiaoapple0` 合入）合入前没有任何审查评论，唯一评论“同意加MIT协议”发于合入之后（2026-12-09）。本区间共合入 20 个 PR（#35、#37–#48、#52–#55、#57–#59），其余 18 个均有引用最终 HEAD SHA 的 `## [Agy 终审]` 终审评论。两例均为“终审后再 merge-from-main”或 Maintainer 直接合入，可考虑在合入流程中机械比对终审 SHA 与最终 HEAD。
 
 **编写静态守卫或自写配置/语法解析器时，提交前必须对绕过路径与真实工具语义做对抗性排查，确保未知与异常写法一律 fail-closed，且文档与报错文案不得超出守卫实际检查范围。**
 - 原因与场景：初稿容易把“键存在、字面匹配或无错误返回”当成合规，或在自写解析器中沿用宿主语言标准库语义而与真实工具分叉——例如 Windows 入口路径大小写敏感导致守卫静默退出 0、`http.Client{Transport: nil}` 被放行并写入“合规”夹具、目录 `go.mod` 与非不存在类 `os.Stat` 错误被吞成跳过条件、`.gitattributes` 行尾注释与 `[!...]` 字符类与真实 `git` 语义相反、`go.work` 未按所在目录解析相对路径、规则文案把黑名单写成白名单、报错推荐的 `grpc.WithContextDialer(netguard.DialContext)` 签名无法编译。编写守卫/解析器时必须按对手视角逐项构造大小写、相对路径基准、显式零值/空值、异常语法与真实工具交叉对照用例，并核对文案与真实检查口径一致。
 - 证据：2026-12-05 PR #10（`0e90bcfb` → `a143941f`，`scripts/check-generated.mjs` 入口大小写与 CRLF；同类点 `scripts/nightly-audit.mjs` 仍留待后续修复）、PR #12（`8e49fa02` → `9a37e5ca`，`netguard` 放过显式 `Transport: nil` 且注释/报错 gRPC 签名不符）；2026-12-06 PR #13（`85fa939a` / `4b13ce54` → `31de5391`、`2e227c9e`，`kernel/archtest` 四处盲区/fail-closed 缺口与 R1 文案过严）、PR #14（`3a3fb292` → `7dae1ad1`，`probes` 守卫三处漏报与 `.gitattributes` / README 围栏解析分叉）；2026-12-07 PR #24（`6398a37` → `1a8b69a`、`14d0847`：`scripts/generate-proto.mjs` 的 `declaresService` 正则要求 `{` 与 `service Name` 同行，另起一行写 `{` 时判为“无 service”而不再期望 `*_grpc.pb.go` / `*_pb2_grpc.py`，生成完整性检查 fail-open；`checkUvWorkflows` 已按 job 判定但报错仍写 “the workflow has no step”，文案超出检查口径；`1a8b69a` 另修复 uv 工作流守卫绕过口与 conftest 环境变量前缀清理大小写敏感）；2026-12-08 PR #34（`6fc25f1` → `fe512dc`：`discoverPlugins` 用跟随链接的 `os.Stat` 判断 `duohelm.toml` 是否存在，悬空符号链接得到 `ErrNotExist` 被当作“没有清单”静默跳过，与 `manifest.Load` 用 `Lstat` 拒绝符号链接的口径分叉，fail-closed 被绕开）。
 - Seen 4× (2026-12-05, 2026-12-06, 2026-12-07, 2026-12-08). 已在 [docs/code-standards.md](docs/code-standards.md) 第一节新增“守卫与自写解析器提交前必须做对抗性绕过排查”一行（含“同一对象的多个判定点必须使用同一口径”）。
+- 晋升后复发（2026-12-08、2026-12-09，均在 PR 内被评审拦下、未带缺陷合入，供人工决定是否需要更强的提交前检查）：2026-12-08 PR #43（`d8c1915` → `3dffe1e`：eventbus 时间守卫用单个字符串变量记 `time` 的本地名，多别名导入时先导入的别名可绕过；文档写“只有 `systemClock` 可读系统时间”，实际是整个 `clock.go` 文件豁免，文案超出检查口径；已核对照抄该守卫的 audit、scheduler 均已用 map 收集本地名）；2026-12-09 PR #48（`9bc6448` → `670ad50`：自写规格解码沿用 `encoding/json` 语义，缺字段取零值、键名大小写不敏感、重复键取末值；`GetRun` / `FindRun` / `ListRuns` 与 `Get` / `Delete` 对非法标识符口径分叉）；2026-12-09 PR #57（`0b2061f` → `95d00c7`：`TestDefaultTestsNeverTouchRealKeyring` 只禁两个标识符，`newPlatformKeyring`、直接构造平台后端、`"keyring"` 字符串字面量均可绕过，注释超出检查口径）。
 
 **改动 Go 代码或文档注释后，必须在本地提交前运行与 CI 相同固定版本的 `golangci-lint`（`task lint`），不得仅凭 `go vet` 和 `go test` 提交再靠 PR CI 试错；改动涉及带构建约束（`//go:build`）或平台后缀的文件时，还须按 CI 覆盖的每个 `GOOS` 分别运行同版本 `golangci-lint`。**
 - 原因与场景：`go vet` 与 `go test` 覆盖不到 `errcheck` 与 `staticcheck` 规则（例如测试里未显式处理的 `Close`/`Write`/`Setenv` 返回值、注释续行以 `go:` 开头触发 `SA9009`、可化简布尔表达式触发 `QF1001`）。提交前跳过固定版本 `golangci-lint` 会把本可在本地拦截的告警拖到推送后连续追加修复提交（对比：PR #14 在提交前运行固定版本 `golangci-lint` 即当场拦截了 2 处 `QF1001`）。2026-12-07 的复发说明仅在本机（Windows）跑 `task lint` 仍不够：带 `//go:build unix` 的测试文件在 Windows 目标下不会被编译与检查，告警同样拖到 PR CI 的 ubuntu 任务才暴露（对比：同区间的 `dfd1ce8`、`0a3342d`、`ffae9a0` 已按 `GOOS=linux` / `GOOS=darwin` 交叉运行固定版本 `golangci-lint`，可作为正确做法）。
