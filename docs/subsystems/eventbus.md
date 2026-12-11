@@ -13,7 +13,7 @@
   - 持久化、回放、跨进程或跨机器投递（Issue #36 明确排除；需要可靠留痕的信息走审计与存储，不走事件）；
   - 事件内容的 schema：`Payload` 是 `any`，各发布者自己约定并写进自己的文档；
   - 各发布者 Topic 的 Payload 约定（由发布者自己记录，本文只登记 Topic 清单）。
-- 它是**叶子包**：不依赖任何 `kernel/internal` 包，调用它的包（`scheduler`、daemon）单向依赖它。该依赖方向的 `archtest` 规则在 M2.8c 统一补充，当前由包本身没有内部导入保证。
+- 它是**叶子包**：不依赖任何 `kernel/internal` 包，调用它的包（`scheduler`、daemon）单向依赖它。该依赖方向由 `archtest` 规则 R10 机械锁定（叶子包，不依赖任何 `kernel/internal` 包；`supervisor` 等运行时层与清单层也不得反向依赖它，R11），见 [本地存储](storage.md) 的“包依赖方向”一节。
 
 ## 单一真相源（Source of Truth）
 

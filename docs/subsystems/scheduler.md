@@ -26,8 +26,8 @@
   - 事件发布（`scheduler.run.{started,finished,skipped,missed}`，Payload 为 `RunEvent`）；
   - 内核重启恢复（遗留 `running` → `failed / kernel_restarted`，错过触发的补跑或 `missed`）；
   - `Store.FinishRun` / `Store.FailRunning`（运行记录的状态流转）。
-- **不负责**：真实交易日历数据与更新、“交易日内偏移”与条件触发、调用插件、`archtest` 规则（M2.8c）。
-- 依赖方向：依赖 [`manifest`](../../kernel/internal/manifest/validate.go) 的 `ValidateIdentifier`（任务 ID、Handler、Exchange、run_id 的格式）、[`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`、`Clock`）与 [`eventbus`](../../kernel/internal/eventbus/bus.go)（发布事件，叶子包）；不读取系统时间（时间经 `Clock` / `audit.Clock` 注入，只有 `clock.go` 例外）。该依赖方向的 `archtest` 规则在 M2.8c 统一补充。
+- **不负责**：真实交易日历数据与更新、“交易日内偏移”与条件触发、调用插件。
+- 依赖方向：依赖 [`manifest`](../../kernel/internal/manifest/validate.go) 的 `ValidateIdentifier`（任务 ID、Handler、Exchange、run_id 的格式）、[`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`、`Clock`）与 [`eventbus`](../../kernel/internal/eventbus/bus.go)（发布事件，叶子包）；不读取系统时间（时间经 `Clock` / `audit.Clock` 注入，只有 `clock.go` 例外）。该依赖方向由 `archtest` 规则 R9（不依赖 `supervisor`、`proctree`、`pluginipc`）与 R11（它们也不得反向依赖 `scheduler`）机械锁定，见 [本地存储](storage.md) 的“包依赖方向”一节。
 
 ## 单一真相源（Source of Truth）
 
