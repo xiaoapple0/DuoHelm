@@ -33,7 +33,7 @@ const (
 	maxRequestBytes = 1 << 20
 )
 
-// HaltReader 提供当前急停状态；实现必须是内存读取、不做 I/O（GetStatus 在请求路径上调用它）。
+// HaltReader 提供当前急停状态；实现必须是内存读取、不做 I/O（GetStatus、GetHalt 在请求路径上调用它）。
 type HaltReader interface {
 	HaltState() HaltState
 }
@@ -46,9 +46,11 @@ type HaltState struct {
 	ByClient string
 }
 
-// PluginCounter 提供按状态汇总的插件数量。
-type PluginCounter interface {
+// PluginReader 提供插件的只读视图：按状态汇总的数量，以及每个插件的状态快照。实现必须是内存读取、不做 I/O。
+type PluginReader interface {
 	PluginCounts() PluginCounts
+	// ListPlugins 返回全部插件的快照，顺序不限（服务端按 name 排序）。
+	ListPlugins() []PluginInfo
 }
 
 // PluginCounts 是按状态汇总的插件数量，字段与契约中的 PluginCounts 一一对应。
@@ -56,9 +58,25 @@ type PluginCounts struct {
 	Off, Starting, Active, Paused, Failed, Incompatible int32
 }
 
-// TaskCounter 提供调度器里注册的任务数量；读取失败时返回错误（GetStatus 映射为 CodeInternal，不当作 0）。
-type TaskCounter interface {
+// TaskReader 提供调度器的只读视图。读取失败一律返回错误（服务端映射为 CodeInternal，不当作 0 个任务或空列表）。
+// 适配器用 [ErrNotFound] / [ErrInvalidArgument]（可以用 %w 包装）表示“目标不存在”与“参数不合法”。
+type TaskReader interface {
+	// TaskCount 返回注册的任务数量。
 	TaskCount(ctx context.Context) (int, error)
+	// ListTasks 返回全部任务，顺序不限（服务端按 id 排序）。
+	ListTasks(ctx context.Context) ([]TaskInfo, error)
+	// ListTaskRuns 返回任务最近的 limit 条运行记录，按 scheduled_for_ns 倒序（最新在前）。limit 已由服务端校验在 1 到 [MaxTaskRunsLimit]。
+	// 任务不存在返回 [ErrNotFound]，task_id 格式不合法返回 [ErrInvalidArgument]。
+	ListTaskRuns(ctx context.Context, taskID string, limit int) ([]TaskRun, error)
+}
+
+// AuditReader 提供审计链的只读视图。读取失败一律返回错误（服务端映射为 CodeInternal）。
+type AuditReader interface {
+	// ListAudit 分页读取审计记录：descending 为 false 时返回 seq 大于 afterSeq 的最早 limit 条（升序）；
+	// 为 true 时忽略 afterSeq（服务端传 0），返回链尾最新的 limit 条（降序）。参数已由服务端校验（afterSeq ≥ 0，limit 在 1 到 [MaxAuditLimit]）。
+	ListAudit(ctx context.Context, afterSeq int64, limit int, descending bool) ([]AuditRecord, error)
+	// VerifyAudit 校验整条审计链。链校验不通过是正常结果（Valid 为 false，带 FailedSeq 与 Reason），只有读库等 I/O 失败才返回错误。
+	VerifyAudit(ctx context.Context) (AuditVerification, error)
 }
 
 // Options 是 [Serve] 的参数。
@@ -76,10 +94,11 @@ type Options struct {
 	// Logger 记录服务日志；nil 丢弃全部日志。日志里不会出现 Token。
 	Logger *slog.Logger
 
-	// GetStatus 需要的数据来源，全部必填。
+	// 只读 RPC 的数据来源，全部必填。
 	Halt    HaltReader
-	Plugins PluginCounter
-	Tasks   TaskCounter
+	Plugins PluginReader
+	Tasks   TaskReader
+	Audit   AuditReader
 
 	// tokenSource 是 Token 随机源，nil 为 crypto/rand.Reader；仅供测试注入失败。
 	tokenSource io.Reader
@@ -196,6 +215,8 @@ func validateOptions(o *Options) error {
 		return errors.New("api: Plugins 不能为空")
 	case o.Tasks == nil:
 		return errors.New("api: Tasks 不能为空")
+	case o.Audit == nil:
+		return errors.New("api: Audit 不能为空")
 	}
 	if o.ListenAddr == "" {
 		o.ListenAddr = DefaultListenAddr

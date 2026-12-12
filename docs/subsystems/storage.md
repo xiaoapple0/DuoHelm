@@ -28,6 +28,7 @@
 | 审计表结构与触发器 | [`kernel/internal/store/migrations/0010_audit.sql`](../../kernel/internal/store/migrations/0010_audit.sql) |
 | 审计日志的字段校验、脱敏、哈希定义与追加写入 | [`kernel/internal/audit/audit.go`](../../kernel/internal/audit/audit.go)（包注释与 `Append` / `AppendTx`）、[`payload.go`](../../kernel/internal/audit/payload.go)、[`hash.go`](../../kernel/internal/audit/hash.go) |
 | 审计链校验（`Verify`、`VerifyError` 与原因常量）与链尾锚点（`Head`） | [`kernel/internal/audit/verify.go`](../../kernel/internal/audit/verify.go) |
+| 审计分页只读读取（`List`、`ErrInvalidQuery`、`ErrCorruptRow`） | [`kernel/internal/audit/list.go`](../../kernel/internal/audit/list.go) |
 | 配置表结构 | [`kernel/internal/store/migrations/0020_config.sql`](../../kernel/internal/store/migrations/0020_config.sql) |
 | 配置存储的命名与值校验、`Get` / `Set` / `Delete` / `List`、同事务审计、`ErrNotFound` / `ErrInvalid` | [`kernel/internal/config/config.go`](../../kernel/internal/config/config.go)（包注释与全部实现）、[`guard_test.go`](../../kernel/internal/config/guard_test.go)（禁止复制正则与直接读系统时间） |
 
@@ -214,6 +215,7 @@ CREATE TABLE audit_log (
 - **`Seq` 的口径**：出错那一行**存储的** seq。`ReasonSeqGap` 时它是第一个“不在期望位置上”的行：删除中间的第 3 行报 `Seq=4, ExpectedSeq=3`，删除首行报 `Seq=2, ExpectedSeq=1`，把链尾 seq 5 改成 9 报 `Seq=9, ExpectedSeq=5`；其余原因 `ExpectedSeq == Seq`。
 - **读取失败不是“通过”**：查询、`Scan`、`rows.Err()` 失败或 `ctx` 被取消（含流式读取中途）都返回普通错误（不满足 `ErrChainInvalid`），绝不拿着部分计数报成功。
 - `Log.Head(ctx) (seq, hash, err)`：读取当前链尾，作为可由外部保存与比对的锚点；空链返回 `(0, 32 个零字节)`。它**不校验整条链**（开销与链长无关），与追加路径共用同一个链尾读取：链尾不可信（`seq < 1` 或 `hash` 不是 32 字节）返回 `ErrCorruptTail`，读取失败返回错误，绝不当作空链。需要“已校验”的锚点时使用 `Verify` 返回的链尾；无并发写入时两者一致。
+- `Log.List(ctx, afterSeq, limit, descending) ([]Record, error)`（M3.2b，供控制 API 的 `ListAudit`）：只读分页，在读池的一个快照里完成，不写库、**不校验链**（校验用 `Verify`）。`descending = false` 返回 `seq > afterSeq` 的最早 `limit` 条（`seq` 升序，`afterSeq = 0` 从链头开始）；`descending = true` 忽略 `afterSeq`，返回链尾最新的 `limit` 条（`seq` 降序）。`afterSeq` 为负或 `limit < 1` 返回 `ErrInvalidQuery`（不截断，上限由调用方决定）；没有记录返回空切片；读到列类型不符或 `prev_hash` / `hash` 长度不是 32 字节的行返回 `ErrCorruptRow`（不跳过该行、不当作没有记录）；`ctx` 取消返回 ctx 错误，不把部分结果当作完整一页。
 
 ### 已知边界
 

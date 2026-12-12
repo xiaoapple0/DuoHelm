@@ -16,7 +16,7 @@
   - 纯函数 `Next` / `Prev`：给定任务与时刻，算出下一次 / 最近一次应触发时刻。
 - **负责**（M2.7b）：
   - 迁移 `0030_scheduler.sql`：`sched_task`（任务）与 `sched_run`（运行记录，`(task_id, scheduled_for_ns)` 唯一）；
-  - `Store`：任务 `Upsert` / `Delete` / `Get` / `List`（写操作与审计同事务）、运行记录 `InsertRun` / `GetRun` / `FindRun` / `ListRuns`；
+  - `Store`：任务 `Upsert` / `Delete` / `Get` / `List`（写操作与审计同事务）、运行记录 `InsertRun` / `GetRun` / `FindRun` / `ListRuns` / `ListRunsDesc`；
   - 任务规格 JSON 的编码与严格解码；
   - `Registry`：进程内回调注册 `RegisterHandler`，以及回调类型 `HandlerFunc` 与 `RunInfo`。
 - **负责**（M2.7c）：
@@ -119,7 +119,7 @@
 
 `enabled` 在 payload 里，所以启用 / 停用也会留下审计。payload 的键名都不含审计脱敏的子串（`secret`、`token` 等）。
 
-**运行记录**：`InsertRun` 校验 `RunID` / `TaskID`（`manifest.ValidateIdentifier`）、`Status` 是五个已知值之一、`Reason` ≤ `MaxReasonBytes`（1 KiB），并要求状态与时间戳一致：`running` 有 `StartedAtNs` 无 `FinishedAtNs`；`succeeded` / `failed` 两者都有；`skipped` / `missed` 无 `StartedAtNs`、有 `FinishedAtNs`。`run_id`（128 位随机数的十六进制，32 个小写字符）由运行引擎生成并传入。`GetRun` / `FindRun` / `ListRuns` 对格式不合规的 `run_id` / `task_id` 返回 `ErrInvalid`（与 `Get` / `Delete` 同一口径，不当作“不存在”或空列表）。运行记录**不写审计**。读取是 `GetRun`、`FindRun`、`ListRuns`；状态流转是 `FinishRun`（`running` → `succeeded` / `failed`，记录不存在或已不在 `running` 返回包装了 `ErrNotFound` 的错误，不覆盖）与 `FailRunning`（把全部遗留的 `running` 在一个写事务里改为 `failed` 并返回它们）。
+**运行记录**：`InsertRun` 校验 `RunID` / `TaskID`（`manifest.ValidateIdentifier`）、`Status` 是五个已知值之一、`Reason` ≤ `MaxReasonBytes`（1 KiB），并要求状态与时间戳一致：`running` 有 `StartedAtNs` 无 `FinishedAtNs`；`succeeded` / `failed` 两者都有；`skipped` / `missed` 无 `StartedAtNs`、有 `FinishedAtNs`。`run_id`（128 位随机数的十六进制，32 个小写字符）由运行引擎生成并传入。`GetRun` / `FindRun` / `ListRuns` / `ListRunsDesc` 对格式不合规的 `run_id` / `task_id` 返回 `ErrInvalid`（与 `Get` / `Delete` 同一口径，不当作“不存在”或空列表）。运行记录**不写审计**。读取是 `GetRun`、`FindRun`、`ListRuns`、`ListRunsDesc`；`ListRunsDesc(ctx, taskID, limit)`（M3.2b，供控制 API 的 `ListTaskRuns`）按 `scheduled_for_ns` 倒序（最新在前）在 SQL 里 `LIMIT limit` 条，`task_id` 格式不合规或 `limit < 1` 返回 `ErrInvalid`，没有记录返回空切片，**不检查任务是否存在**（要区分“不存在”先 `Get`），只读不写；状态流转是 `FinishRun`（`running` → `succeeded` / `failed`，记录不存在或已不在 `running` 返回包装了 `ErrNotFound` 的错误，不覆盖）与 `FailRunning`（把全部遗留的 `running` 在一个写事务里改为 `failed` 并返回它们）。
 
 **回调注册**：`Registry.RegisterHandler(name, fn)` 的 `name` 与 `Task.Handler` 用同一个校验（`manifest.ValidateIdentifier`），`fn` 不得为 nil，重复注册返回 `ErrHandlerExists` 且**不覆盖**原回调；`Registry` 零值可用、并发安全。`Upsert` **不检查** `Handler` 是否已注册（启动时任务可能先于回调就绪；M2 没有任何生产 handler）；引擎在触发时发现未注册的 `Handler` 按 fail-closed 处理：记 `skipped / handler_not_registered`，不运行。
 

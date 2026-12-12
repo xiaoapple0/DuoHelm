@@ -54,7 +54,7 @@ func TestGetStatusStartedAtOption(t *testing.T) {
 	testsandbox.New(t)
 	src := &fakeSources{}
 	explicit := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	srv, err := Serve(Options{DataDir: t.TempDir(), StartedAt: explicit, Clock: &fakeClock{t: testStart}, Halt: src, Plugins: src, Tasks: src})
+	srv, err := Serve(Options{DataDir: t.TempDir(), StartedAt: explicit, Clock: &fakeClock{t: testStart}, Halt: src, Plugins: src, Tasks: src, Audit: src})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,16 +82,12 @@ func TestGetStatusTaskCountFailureIsInternal(t *testing.T) {
 	}
 }
 
-// 除 GetStatus 外的 RPC 在通过鉴权后都返回 CodeUnimplemented（M3.2b–d 才会实现）。
-func TestOtherRPCsAreUnimplemented(t *testing.T) {
+// 尚未实现的 RPC（写操作属 M3.2c，事件流属 M3.2d）在通过鉴权后返回 CodeUnimplemented；只读查询已实现，见 query_test.go。
+func TestUnimplementedRPCsAfterAuth(t *testing.T) {
 	e := newEnv(t, nil)
 	c := e.client()
 	ctx := context.Background()
 	calls := map[string]func() error{
-		"ListPlugins": func() error {
-			_, err := c.ListPlugins(ctx, connect.NewRequest(&kernelv1.ListPluginsRequest{}))
-			return err
-		},
 		"StartPlugin": func() error {
 			_, err := c.StartPlugin(ctx, connect.NewRequest(&kernelv1.StartPluginRequest{}))
 			return err
@@ -104,19 +100,8 @@ func TestOtherRPCsAreUnimplemented(t *testing.T) {
 			_, err := c.PausePlugin(ctx, connect.NewRequest(&kernelv1.PausePluginRequest{}))
 			return err
 		},
-		"ListTasks": func() error { _, err := c.ListTasks(ctx, connect.NewRequest(&kernelv1.ListTasksRequest{})); return err },
-		"ListTaskRuns": func() error {
-			_, err := c.ListTaskRuns(ctx, connect.NewRequest(&kernelv1.ListTaskRunsRequest{}))
-			return err
-		},
-		"ListAudit": func() error { _, err := c.ListAudit(ctx, connect.NewRequest(&kernelv1.ListAuditRequest{})); return err },
-		"VerifyAudit": func() error {
-			_, err := c.VerifyAudit(ctx, connect.NewRequest(&kernelv1.VerifyAuditRequest{}))
-			return err
-		},
-		"GetHalt": func() error { _, err := c.GetHalt(ctx, connect.NewRequest(&kernelv1.GetHaltRequest{})); return err },
-		"Halt":    func() error { _, err := c.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{})); return err },
-		"Resume":  func() error { _, err := c.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{})); return err },
+		"Halt":   func() error { _, err := c.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{})); return err },
+		"Resume": func() error { _, err := c.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{})); return err },
 		"WatchEvents": func() error {
 			st, err := c.WatchEvents(ctx, connect.NewRequest(&kernelv1.WatchEventsRequest{}))
 			if err != nil {
@@ -128,8 +113,8 @@ func TestOtherRPCsAreUnimplemented(t *testing.T) {
 			return st.Err()
 		},
 	}
-	if len(calls) != 12 {
-		t.Fatalf("应覆盖 GetStatus 之外的全部 12 个 RPC，实际 %d", len(calls))
+	if len(calls) != 6 {
+		t.Fatalf("应覆盖全部 6 个尚未实现的 RPC，实际 %d", len(calls))
 	}
 	for name, call := range calls {
 		if err := call(); !isUnimplemented(err) {
@@ -447,7 +432,7 @@ func TestIPv6Loopback(t *testing.T) {
 	testsandbox.New(t)
 	src := &fakeSources{}
 	dir := t.TempDir()
-	srv, err := Serve(Options{DataDir: dir, ListenAddr: "[::1]:0", Halt: src, Plugins: src, Tasks: src})
+	srv, err := Serve(Options{DataDir: dir, ListenAddr: "[::1]:0", Halt: src, Plugins: src, Tasks: src, Audit: src})
 	if err != nil {
 		t.Skipf("本机没有可用的 IPv6 回环，跳过: %v", err)
 	}
@@ -473,7 +458,7 @@ func TestListenAddrMustBeLoopbackLiteral(t *testing.T) {
 		t.Run(addr, func(t *testing.T) {
 			testsandbox.New(t)
 			dir := t.TempDir()
-			srv, err := Serve(Options{DataDir: dir, ListenAddr: addr, Halt: src, Plugins: src, Tasks: src})
+			srv, err := Serve(Options{DataDir: dir, ListenAddr: addr, Halt: src, Plugins: src, Tasks: src, Audit: src})
 			if err == nil {
 				_ = srv.Shutdown(context.Background())
 				t.Fatalf("监听地址 %q 必须被拒绝", addr)
@@ -490,12 +475,13 @@ func TestOptionsValidation(t *testing.T) {
 	src := &fakeSources{}
 	dir := t.TempDir()
 	cases := map[string]Options{
-		"没有数据目录":      {Halt: src, Plugins: src, Tasks: src},
-		"没有 Halt":     {DataDir: dir, Plugins: src, Tasks: src},
-		"没有 Plugins":  {DataDir: dir, Halt: src, Tasks: src},
-		"没有 Tasks":    {DataDir: dir, Halt: src, Plugins: src},
-		"数据目录不存在":     {DataDir: dir + "/missing", Halt: src, Plugins: src, Tasks: src},
-		"Token 随机源失败": {DataDir: dir, Halt: src, Plugins: src, Tasks: src, tokenSource: strings.NewReader("short")},
+		"没有数据目录":      {Halt: src, Plugins: src, Tasks: src, Audit: src},
+		"没有 Halt":     {DataDir: dir, Plugins: src, Tasks: src, Audit: src},
+		"没有 Plugins":  {DataDir: dir, Halt: src, Tasks: src, Audit: src},
+		"没有 Tasks":    {DataDir: dir, Halt: src, Plugins: src, Audit: src},
+		"没有 Audit":    {DataDir: dir, Halt: src, Plugins: src, Tasks: src},
+		"数据目录不存在":     {DataDir: dir + "/missing", Halt: src, Plugins: src, Tasks: src, Audit: src},
+		"Token 随机源失败": {DataDir: dir, Halt: src, Plugins: src, Tasks: src, Audit: src, tokenSource: strings.NewReader("short")},
 	}
 	for name, o := range cases {
 		srv, err := Serve(o)

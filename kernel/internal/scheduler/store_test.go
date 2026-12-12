@@ -760,3 +760,64 @@ func TestEncodeSpecDeterministic(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestListRunsDesc(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if got, err := e.s.ListRunsDesc(ctx, "t1", 10); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("空库 ListRunsDesc = %v, %v，期望非 nil 的空切片", got, err)
+	}
+	// 非法 task_id 与 ListRuns 同一口径：ErrInvalid，不是空列表。
+	if got, err := e.s.ListRunsDesc(ctx, "a b", 10); !errors.Is(err, ErrInvalid) || got != nil {
+		t.Fatalf("非法 task_id: %v, %v", got, err)
+	}
+	for _, limit := range []int{0, -1} {
+		if got, err := e.s.ListRunsDesc(ctx, "t1", limit); !errors.Is(err, ErrInvalid) || got != nil {
+			t.Fatalf("limit=%d: %v, %v，期望 ErrInvalid", limit, got, err)
+		}
+	}
+	// 插入顺序故意与时间顺序不一致，另有一个别的任务的记录，ListRunsDesc 只能含 t1 且按 scheduled_for_ns 倒序。
+	runs := []Run{
+		{RunID: run2, TaskID: "t1", ScheduledForNs: 200, StartedAtNs: i64(201), Status: RunRunning},
+		{RunID: run1, TaskID: "t1", ScheduledForNs: 100, StartedAtNs: i64(101), FinishedAtNs: i64(150), Status: RunSucceeded},
+		{RunID: run3, TaskID: "t1", ScheduledForNs: 300, FinishedAtNs: i64(300), Status: RunSkipped, Reason: "gate_denied: halted"},
+		{RunID: "r4", TaskID: "t2", ScheduledForNs: 400, StartedAtNs: i64(400), FinishedAtNs: i64(410), Status: RunFailed, Reason: "boom"},
+	}
+	for _, r := range runs {
+		if err := e.s.InsertRun(ctx, r); err != nil {
+			t.Fatalf("InsertRun(%+v): %v", r, err)
+		}
+	}
+	all, err := e.s.ListRunsDesc(ctx, "t1", 10)
+	if err != nil || len(all) != 3 || all[0].RunID != run3 || all[1].RunID != run2 || all[2].RunID != run1 {
+		t.Fatalf("ListRunsDesc(t1, 10) = %+v, %v", all, err)
+	}
+	// 字段（含可空时刻）与 GetRun 逐一一致。
+	for _, got := range all {
+		want, err := e.s.GetRun(ctx, got.RunID)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ListRunsDesc 的 %s = %+v，GetRun = %+v, %v", got.RunID, got, want, err)
+		}
+	}
+	// LIMIT 取的是最新的几条，不是最早的几条。
+	top, err := e.s.ListRunsDesc(ctx, "t1", 2)
+	if err != nil || len(top) != 2 || top[0].RunID != run3 || top[1].RunID != run2 {
+		t.Fatalf("ListRunsDesc(t1, 2) = %+v, %v", top, err)
+	}
+	one, err := e.s.ListRunsDesc(ctx, "t1", 1)
+	if err != nil || len(one) != 1 || one[0].RunID != run3 {
+		t.Fatalf("ListRunsDesc(t1, 1) = %+v, %v", one, err)
+	}
+	// 不存在的任务没有记录：空切片（任务是否存在由调用方先 Get 判断）。
+	if got, err := e.s.ListRunsDesc(ctx, "nope", 5); err != nil || len(got) != 0 {
+		t.Fatalf("没有记录的任务: %v, %v", got, err)
+	}
+	// 只读：不写审计，现有 ListRuns 的升序行为不变。
+	if n := e.count(t, "audit_log"); n != 0 {
+		t.Fatalf("ListRunsDesc 不应写审计，audit_log 有 %d 行", n)
+	}
+	asc, err := e.s.ListRuns(ctx, "t1")
+	if err != nil || len(asc) != 3 || asc[0].RunID != run1 || asc[2].RunID != run3 {
+		t.Fatalf("ListRuns 升序应保持不变: %+v, %v", asc, err)
+	}
+}
