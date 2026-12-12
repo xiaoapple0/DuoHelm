@@ -1,0 +1,104 @@
+# CLI 与 TUI（客户端）
+
+本参考文档描述 `duohelm` 二进制里的客户端侧：客户端基础包 `kernel/client`、命令行 `kernel/cli`（cobra）与二进制入口 `kernel/cmd/duohelm` 的接线。终端界面 `kernel/tui`（`duohelm tui`）属 M3.5，目前 `kernel/tui` 仍是占位包，`duohelm tui` 只是预留了入口。
+
+> **目前实现到 M3.4a**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误）。`plugin` / `task` / `audit`（M3.4b）与 `halt` / `resume` / `events`（M3.4c）尚未实现；控制 API 的服务端契约见 [控制 API](control-api.md)。
+
+## 职责与边界
+
+- **负责**：
+  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；
+  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 的人类输出，以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）；
+  - `kernel/apistate.DefaultDataDir()`：默认数据目录 `<os.UserConfigDir()>/duohelm` 的唯一实现，daemon 与客户端共用，避免两份实现漂移。
+- **不负责**：
+  - 服务端、鉴权与状态文件的写入（[控制 API](control-api.md)）；
+  - 自动重连与“已断开”提示（TUI，M3.5b）；`client` 只在断线时返回可判别的错误；
+  - 版本协商：`GetStatus` 的 `api_version` 由调用方判断；
+  - 桌面外壳与网页客户端（它们是同一套 API 的另外两个客户端，不在本文档）。
+- **依赖方向**：`kernel/client` 只依赖 `kernel/apistate`、`gen/go`、`connectrpc.com/connect`、`internal/netguard` 与标准库；`kernel/cli` 依赖 `kernel/client` 与 cobra，**不导入 `kernel/tui`**，也不导入 daemon 的实现（由 `kernel/cmd/duohelm` 注入）。二者都不得依赖 `kernel/internal/...`（`archtest` R1 机械约束 `kernel/cli`；`kernel/client` 的专属规则随 M3.7 统一加入，目前由 `go list -deps` 核对）。
+
+## 单一真相源（Source of Truth）
+
+| 领域 | 真相源 |
+| --- | --- |
+| 连接、拦截器、传输配置 | [`kernel/client/client.go`](../../kernel/client/client.go)（`Dial`、`Options`、`newHTTPClient`、`interceptor`） |
+| 错误类别与分类规则 | [`kernel/client/errors.go`](../../kernel/client/errors.go) |
+| 流空闲看门狗 | [`kernel/client/watch.go`](../../kernel/client/watch.go)（`Watch`、`EventStream`、`StreamIdleTimeout`）、[`clock.go`](../../kernel/client/clock.go) |
+| 命令树、全局参数、退出码 | [`kernel/cli/cli.go`](../../kernel/cli/cli.go)（`Execute`、`ExitCode`、`UsageError`） |
+| `status` 与 `--json` 输出 | [`kernel/cli/status.go`](../../kernel/cli/status.go)、[`dial.go`](../../kernel/cli/dial.go)（`writeJSON`） |
+| 二进制入口与 daemon 接线 | [`kernel/cmd/duohelm/main.go`](../../kernel/cmd/duohelm/main.go) |
+| 默认数据目录 | [`kernel/apistate/datadir.go`](../../kernel/apistate/datadir.go) |
+
+## 命令与全局参数
+
+| 命令 | 说明 | 状态 |
+| --- | --- | --- |
+| `duohelm --version` | 输出 `duohelm <版本>`，退出码 0 | M3.4a |
+| `duohelm daemon <参数…>` | 常驻内核；参数原样交给 `parseDaemonArgs`（cobra 子命令 `DisableFlagParsing`），必须写在 `daemon` 之后 | M3.4a（行为不变） |
+| `duohelm status` | 内核版本、API 版本、已运行时长、急停状态（已急停时以 `!!! 已急停 !!!` 醒目标出并列出时间、原因、发起方）、插件按状态计数、任务数 | M3.4a |
+| `duohelm tui` | 终端界面入口；`Env.RunTUI` 未注入时返回运行期错误（退出码 1） | 入口 M3.4a，实现 M3.5a |
+| `duohelm plugin list\|start\|stop\|pause`、`task list\|runs`、`audit tail\|verify` | 查询与插件操作 | M3.4b |
+| `duohelm halt`、`resume`、`events` | 急停、解除与事件跟随 | M3.4c |
+
+全局参数（写在子命令前后均可，对客户端命令生效）：
+
+- `--data-dir <目录>`：定位状态文件 `<数据目录>/api.json`，默认与 daemon 相同（`apistate.DefaultDataDir`）；显式给出的纯空白是用法错误；
+- `--json`：结构化输出，见下。
+
+`daemon` 的参数不是全局参数：`duohelm --data-dir x daemon …`（在 `daemon` 之前写任何参数）是用法错误，提示“请把参数写在 daemon 之后”，不静默丢弃也不转发。`--version` 只能单独使用（`duohelm --version extra`、`duohelm --version daemon` 都是用法错误）。
+
+## 退出码
+
+所有子命令统一，由 `cli.ExitCode(err)` 映射：
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 运行期错误（包括其他 RPC 错误、事件流看门狗超时、`daemon` / `tui` 未接入） |
+| 2 | 用法错误：`cli.UsageError`，以及 cobra 自身的参数解析错误（未知参数、未知子命令、缺参数、参数个数不对）；用法错误时 stdout 不输出任何内容 |
+| 3 | 无法连接内核：未运行（状态文件不存在，或连接被拒绝——后者提示“状态文件可能残留自已退出的内核”）、状态文件非法、鉴权失败（提示“状态文件里的 Token 与运行中的内核不一致”） |
+
+cobra 的 `SilenceErrors` / `SilenceUsage` 已打开，错误统一由 `main` 以 `duohelm: <错误>` 打印到 stderr。`kernel/cmd/duohelm` 的 `usageError` 是 `cli.UsageError` 的别名，所以 `parseDaemonArgs` 返回的用法错误同样退出码 2。
+
+## `--json` 约定
+
+输出 protojson（`UseProtoNames: true`、`EmitUnpopulated: true`），一条命令一个 JSON 文档（M3.4c 的 `events` 例外：每行一个 JSON）。protojson 会故意随机化空白，所以输出再经 `json.Indent` 规整为确定的两空格缩进。失败时 stdout 为空，错误在 stderr，退出码按上表。默认的人类输出（表格 / 键值）不保证稳定，脚本请用 `--json`。
+
+## 客户端类型与审计
+
+CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`，由 `kernel/client` 的 `Options.ClientType` 决定，只接受 `cli` / `tui` / `desktop` / `web`）。内核把客户端发起的操作审计为 `actor = user`、payload 的 `client` 为该值；`status` 是只读调用，不产生审计。
+
+## 主运行时路径
+
+`duohelm status`：`Execute` → cobra 解析（`PersistentPreRun` 标记“已进入运行函数”，此前的错误一律映射为用法错误）→ `client.Dial`（读状态文件，不发网络请求）→ `GetStatus`（10 秒 `context.WithTimeout`）→ 人类输出或 `writeJSON`。任何一步的连接类错误都经 `kernel/client` 的拦截器分类，`ExitCode` 据此得到 3。
+
+事件流 `Client.Watch`：立即返回 `EventStream`，在后台打开 `WatchEvents`（服务端到第一条消息才写响应头，最迟约 30 秒，所以 `WatchEvents` 调用本身可能阻塞，不能放在调用方的 goroutine 里），看门狗从调用 `Watch` 起计时。看门狗只在“最近一次消息 + 90 秒”到点时复核：期间有新消息就按新到期时刻重新计时，否则标记空闲并取消流，`Err()` 返回 `ErrStreamIdle`。`Receive` 同步更新“最近一次消息”时刻，所以假时钟下“收到消息”与“推进时钟”的先后是确定的。
+
+## 重要约束
+
+- **Token 不外泄**：Token 只出现在状态文件与请求头里。`client.Client`、拦截器与 `apistate.State` 的所有格式化路径都屏蔽它；错误信息只含状态文件路径与固定说明；cli 测试对每个场景的 stdout / stderr / 错误信息断言不含 Token。
+- **Fail-Closed**：状态文件缺失、非法、权限过宽都不尝试连接；其他读取失败（权限、I/O）原样报错，不冒充“未运行”。
+- **一元超时在调用方**：`http.Client.Timeout` 固定为 0（否则服务端流被整体切断），一元调用用 `context.WithTimeout`。
+- **传输配置**：对 `netguard.NewTransport()` 的返回值直接设置 `Protocols`，代码里不写出 `net/http` 的传输类型名（netguard 守卫禁止）。Go 在 HTTP/1.1 与明文 HTTP/2 同时启用时对 `http://` 使用 HTTP/1.1，只启用明文 HTTP/2 时才是 prior knowledge 的 h2c；测试覆盖 HTTP/1.1 与纯 h2c 两种组合下的一元与流。
+- **时间可注入**：`kernel/client` 与 `kernel/cli` 不在逻辑里直接调用 `time.Now` / `time.After` 等，经 `client.Clock`；`kernel/client/guard_test.go` 与 `kernel/cli/guard_test.go` 按导入本地名机械检查。
+
+## 失败与兼容行为
+
+- 未知的 `api.json` 版本、多余或缺失字段、非回环地址：`ErrStateInvalid`（退出码 3）。
+- 内核崩溃后残留的 `api.json`：`Dial` 成功，第一次调用连接被拒绝，分类为 `ErrNotRunning` 并提示残留（Windows 的 `WSAECONNREFUSED` 与 POSIX 的 `ECONNREFUSED` 都识别）。
+- 状态文件里的 Token 与运行中的内核不一致（例如内核重启换了 Token）：`ErrUnauthenticated`。
+- 其他 RPC 错误码（`NotFound`、`Internal` 等）原样返回，退出码 1；调用方取消不被分类。
+
+## 已知限制
+
+- `kernel/client` 不自动重连，也不做 `api_version` 协商。
+- `status` 的“自”时间戳按本机时区显示。
+- `kernel/client` 的“不依赖 `kernel/internal`”目前只有 `go list -deps` 的人工核对，专属 archtest 规则随 M3.7 加入。
+- Windows 不设置状态文件的 NTFS DACL（见 [控制 API](control-api.md) 的已知限制）。
+
+## 验证命令
+
+```sh
+go test ./kernel/client/ ./kernel/cli/ ./kernel/apistate/ ./kernel/cmd/duohelm/
+go list -deps ./kernel/client ./kernel/cli | grep kernel/internal   # 期望无输出
+```

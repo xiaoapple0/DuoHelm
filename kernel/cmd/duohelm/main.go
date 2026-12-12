@@ -1,25 +1,31 @@
 // Command duohelm 是 DuoHelm 内核、CLI 与 TUI 共用的二进制入口。
 //
-// 目前支持两种调用：
+// 命令行由 kernel/cli（cobra）解析，本包只负责把它与 daemon 的实现接起来并统一退出码：
 //
 //	duohelm --version
 //	duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>]
 //	               [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>] [--api=false]
+//	duohelm status [--data-dir <目录>] [--json]
+//
+// daemon 的参数仍由 [parseDaemonArgs] 解析（cobra 子命令设置了 DisableFlagParsing，原始参数原样交给它），
+// 必须写在 daemon 之后；status 等客户端子命令经 kernel/client 读取 <数据目录>/api.json 连接内核。
+// 退出码：0 成功；1 运行期错误；2 用法错误；3 无法连接内核（见 cli.ExitCode）。
 //
 // daemon 在 M1 的插件托管之上装配 M2 的本地基础设施：打开数据目录与 SQLite 并校验审计链、按参数打开密钥库、写启动审计、
 // 启动事件总线、全局急停与调度器（急停控制器是调度器的 Gate），再启用插件目录下的全部插件（`plugins.disabled` 中的除外），
 // 最后默认启动控制 API（Connect，回环 + 会话 Token，写状态文件 api.json；--api=false 关闭）；
 // 收到 SIGINT / SIGTERM 后先关闭控制 API，再按相反顺序有序停机（插件并发停用并清理进程树）。
-// 正式的 CLI 子命令（cobra）与 TUI 属于后续里程碑，这里刻意不引入。
+// plugin / task / audit / halt / resume / events 子命令属于 M3.4b / M3.4c，tui 的入口尚未注入（M3.5a），这里刻意不提前引入。
 package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+
+	"github.com/xiaoapple0/duohelm/kernel/cli"
 )
 
 // version 由 M4 打包阶段用 -ldflags -X 注入真实版本，此前固定为 dev。
@@ -28,18 +34,21 @@ var version = "dev"
 // run 执行一次命令行调用；args 不含程序名。ctx 被取消表示收到停止请求（只有 daemon 会等待它）。
 // 不认识的输入一律返回 usageError 且不向 stdout 写任何内容。
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	if len(args) == 1 && args[0] == "--version" {
-		_, err := fmt.Fprintf(stdout, "duohelm %s\n", version)
+	return cli.Execute(ctx, args, cli.Env{
+		Stdout:    stdout,
+		Stderr:    stderr,
+		Version:   version,
+		RunDaemon: runDaemonArgs,
+	})
+}
+
+// runDaemonArgs 解析 daemon 之后的参数并运行 daemon，日志写 stderr。
+func runDaemonArgs(ctx context.Context, args []string, stderr io.Writer) error {
+	cfg, err := parseDaemonArgs(args)
+	if err != nil {
 		return err
 	}
-	if len(args) > 0 && args[0] == "daemon" {
-		cfg, err := parseDaemonArgs(args[1:])
-		if err != nil {
-			return err
-		}
-		return runDaemon(ctx, cfg, slog.New(slog.NewTextHandler(stderr, nil)))
-	}
-	return usagef("不支持的参数 %q（目前支持 --version 与 daemon 子命令）", args)
+	return runDaemon(ctx, cfg, slog.New(slog.NewTextHandler(stderr, nil)))
 }
 
 func main() {
@@ -48,10 +57,6 @@ func main() {
 	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "duohelm:", err)
-		var u *usageError
-		if errors.As(err, &u) {
-			os.Exit(2)
-		}
-		os.Exit(1)
+		os.Exit(cli.ExitCode(err))
 	}
 }
