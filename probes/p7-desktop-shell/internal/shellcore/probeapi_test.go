@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,5 +59,53 @@ func TestProbeInfoReturnsEmptyAddrWhenEnsureFails(t *testing.T) {
 	p := NewProxy(apistate.State{}, ensure, NewEventLog(t.TempDir()))
 	if info := getInfo(t, &ProbeAPI{Mode: "loopback", Proxy: p}); info["kernelAddr"] != "" {
 		t.Fatalf("拉起失败时 kernelAddr 应为空: %v", info["kernelAddr"])
+	}
+}
+
+func postReady(t *testing.T, a *ProbeAPI, method, body string) int {
+	t.Helper()
+	srv := httptest.NewServer(a)
+	t.Cleanup(srv.Close)
+	req, err := http.NewRequest(method, srv.URL+ProbeReadyPath, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil}}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+// 页面的“首屏就绪”通知必须落成一条 first-screen 事件（7.4 冷启动的终点）；畸形上报与错误方法不能写事件。
+func TestProbeReadyWritesFirstScreenEvent(t *testing.T) {
+	dir := t.TempDir()
+	a := &ProbeAPI{Mode: "wails", Log: NewEventLog(dir)} // 不设 ReportEvery：就绪通知与 --page-report 无关
+	if code := postReady(t, a, http.MethodPost, `{"perfMs":123.5,"epoch":42}`); code != http.StatusNoContent {
+		t.Fatalf("合法上报应返回 204，得到 %d", code)
+	}
+	for _, bad := range []struct{ method, body string }{
+		{http.MethodGet, ""}, {http.MethodPost, "不是 JSON"}, {http.MethodPost, `{"perfMs":0}`}, {http.MethodPost, `{}`},
+	} {
+		if code := postReady(t, a, bad.method, bad.body); code == http.StatusNoContent {
+			t.Fatalf("%s %q 不应被接受", bad.method, bad.body)
+		}
+	}
+	evs, err := ReadEvents(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	for _, e := range evs {
+		if e["event"] == "first-screen" {
+			n++
+			if e["page_perf_ms"] != 123.5 || e["ts"] == nil {
+				t.Fatalf("事件内容不对: %v", e)
+			}
+		}
+	}
+	if n != 1 {
+		t.Fatalf("应恰好有 1 条 first-screen 事件，实际 %d: %v", n, evs)
 	}
 }

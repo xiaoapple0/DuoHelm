@@ -104,3 +104,77 @@ func TestEvaluateNotApplicableIsNotPass(t *testing.T) {
 		t.Fatalf("窗口内样本不足不能判趋势: %+v", v)
 	}
 }
+
+func TestParseFootprint(t *testing.T) {
+	cases := []struct {
+		name, out string
+		want      uint64
+		ok        bool
+	}{
+		{"MB", "======\nSafari [1234]: 64-bit    Footprint: 76 MB (16384 bytes per page)\n======\n", 76 << 20, true},
+		{"KB", "x [1]: 64-bit    Footprint: 8200 KB (16384 bytes per page)", 8200 << 10, true},
+		{"带小数", "x [1]: 64-bit    Footprint: 1.5 GB (16384 bytes per page)", uint64(1.5 * (1 << 30)), true},
+		{"取第一处", "a Footprint: 10 MB (x)\nb Footprint: 20 MB (x)", 10 << 20, true},
+		{"工具报错", "footprint: error: no such process", 0, false},
+		{"没有单位", "Footprint: 76 (16384 bytes per page)", 0, false},
+		{"空输出", "", 0, false},
+	}
+	for _, c := range cases {
+		got, ok := parseFootprint(c.out)
+		if ok != c.ok || got != c.want {
+			t.Errorf("%s：parseFootprint = (%d, %v)，应为 (%d, %v)", c.name, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// 采样必须按进程拆分记录，且各进程之和等于合计。
+func TestTreeReportsPerProcessDetail(t *testing.T) {
+	s, err := Tree(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum uint64
+	for _, p := range s.Detail {
+		sum += p.Bytes
+	}
+	if len(s.Detail) != s.Procs || sum != s.Bytes || s.Detail[0].PID != os.Getpid() {
+		t.Fatalf("Detail 与合计不一致：procs=%d detail=%d sum=%d bytes=%d", s.Procs, len(s.Detail), sum, s.Bytes)
+	}
+}
+
+func TestWithRSSFallback(t *testing.T) {
+	fail := func(procInfo) (uint64, string, error) { return 0, "", os.ErrNotExist }
+	ok := func(procInfo) (uint64, string, error) { return 7, "pss", nil }
+	if b, m, err := withRSSFallback(procInfo{rss: 99}, fail); err != nil || b != 99 || m != rssFallbackMetric {
+		t.Errorf("首选指标失败时应退回 RSS 并注明: %d %q %v", b, m, err)
+	}
+	if b, m, err := withRSSFallback(procInfo{rss: 99}, ok); err != nil || b != 7 || m != "pss" {
+		t.Errorf("首选指标成功时不能用 RSS: %d %q %v", b, m, err)
+	}
+	if _, _, err := withRSSFallback(procInfo{}, fail); err == nil {
+		t.Error("首选指标与 RSS 都没有时必须报错，不能当成 0 字节")
+	}
+}
+
+// 度量不带 WebView 的进程（mock-daemon）时不能并入按进程名归入的 WebView 进程：macOS 上外壳仍在运行时，
+// 并入会把外壳的 WebKit XPC 进程算进内核（7.4-5 曾因此记成 47.5 MB）。extra 为 nil 时只算真实的进程树。
+func TestPickPIDsOnlyAddsExtraWhenAsked(t *testing.T) {
+	procs := []procInfo{{pid: 10, ppid: 1}, {pid: 11, ppid: 10}, {pid: 90, ppid: 1, name: "com.apple.WebKit.WebContent"}}
+	webview := func(_ []procInfo, already []int) []int {
+		for _, p := range already {
+			if p == 90 {
+				return nil
+			}
+		}
+		return []int{90}
+	}
+	if got := pickPIDs(procs, 10, nil); len(got) != 2 || got[0] != 10 || got[1] != 11 {
+		t.Fatalf("不并入时应只有进程树 [10 11]，得到 %v", got)
+	}
+	if got := pickPIDs(procs, 10, webview); len(got) != 3 || got[2] != 90 {
+		t.Fatalf("并入时应带上 90，得到 %v", got)
+	}
+	if got := pickPIDs(procs, 77, webview); got != nil {
+		t.Fatalf("root 不存在时应返回空（不能只返回补充进程），得到 %v", got)
+	}
+}

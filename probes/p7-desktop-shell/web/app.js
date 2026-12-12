@@ -18,12 +18,24 @@ function dump() {
   return parts.join("\n");
 }
 
+// 首屏就绪：首次 GetStatus 的结果已显示在页面上、且浏览器完成了一次绘制，才通知外壳（7.4 冷启动的终点）。每次页面加载只通知一次。
+let readySent = false;
+function markReady(st) {
+  if (readySent) return;
+  readySent = true;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    fetch("/probe/ready", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ perfMs: performance.now(), epoch: st.epoch }) }).catch(() => {});
+  }));
+}
+
 async function getStatus(signal) {
   const st = await unary("GetStatus", {}, {
     signal,
     onResponse: (res) => { lastResponse = [...res.headers].map(([k, v]) => `${k}: ${v}`).join("\n"); },
   });
   lastResponse += "\n" + JSON.stringify(st);
+  $("kernelStatus").textContent = `版本 ${st.version}，epoch ${st.epoch}，已运行 ${st.uptimeMs} ms`;
+  markReady(st);
   return st;
 }
 
