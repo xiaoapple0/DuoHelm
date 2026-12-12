@@ -83,7 +83,7 @@ jobs:
           node-version: 22
 
       - name: 前端 node --test
-        run: node --test web/
+        run: node --test "web/*.test.mjs"
 
       # 竞态检测（Windows 无 cgo 工具链，本机无法运行；测试含多处 goroutine，必须在 Linux / macOS 取得结果）。
       - name: go test -race

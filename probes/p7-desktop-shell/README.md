@@ -94,6 +94,7 @@ go build -o check72 ./cmd/check72
 go test -count=1 ./...                    # 单元测试：纯离线；测试二进制自我重入扮演内核与假外壳，不启动 go 子进程
 gofmt -l .
 go vet ./...
+node --test "web/*.test.mjs"           # 前端 Connect 客户端的离线测试（必须写 glob：Node 22 把目录参数当模块路径，只有更新的 Node 才会递归查找）
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --config ../../.golangci.yml ./...   # 版本同 Taskfile.yml 的 GOLANGCI_LINT_VERSION
 ```
 
@@ -101,7 +102,7 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 
 ### 三平台手动实测（GitHub Actions）
 
-手动触发 [`Probe P7 (manual)`](../../.github/workflows/probe-p7.yml)（只有 `workflow_dispatch`，没有 `push` / `pull_request` 触发器）。三个平台依次：`gofmt`、单元测试、`go vet`、`go test -race`（Linux / macOS）、固定版本 `golangci-lint`、前端 `node --test web/`、构建（`mock-daemon` 用 `CGO_ENABLED=0`）、`check71`、7.2 的三次运行（一次 3 分钟对照 + 一次主运行，见下）、核对无残留进程；结果表写进 Job Summary。工作流现已在 `main` 上，用 `gh workflow run probe-p7.yml --ref <分支> [-f stream_duration=330m]` 直接触发（P7a 合入前采用的是 Issue 允许的“一次性分支覆盖 `probe-p1.yml`”做法，现已不需要）。`stream_duration` 默认 `20m`（缩短版长流回归：每 2 分钟注入一次同实例断流、每 7 分钟崩溃一次、每分钟采样内存），经环境变量传入并先按 `^[1-9][0-9]{0,3}[mh]$` 严格校验，范围 1–345 分钟（job 上限 360 分钟）；≥ 2 小时的运行按 Issue 每 5 分钟采样一次。
+手动触发 [`Probe P7 (manual)`](../../.github/workflows/probe-p7.yml)（只有 `workflow_dispatch`，没有 `push` / `pull_request` 触发器）。三个平台依次：`gofmt`、单元测试、`go vet`、`go test -race`（Linux / macOS）、固定版本 `golangci-lint`、前端 `node --test "web/*.test.mjs"`、构建（`mock-daemon` 用 `CGO_ENABLED=0`）、`check71`、7.2 的三次运行（一次 3 分钟对照 + 一次主运行，见下）、核对无残留进程；结果表写进 Job Summary。工作流现已在 `main` 上，用 `gh workflow run probe-p7.yml --ref <分支> [-f stream_duration=330m]` 直接触发（P7a 合入前采用的是 Issue 允许的“一次性分支覆盖 `probe-p1.yml`”做法，现已不需要）。`stream_duration` 默认 `20m`（缩短版长流回归：每 2 分钟注入一次同实例断流、每 7 分钟崩溃一次、每分钟采样内存），经环境变量传入并先按 `^[1-9][0-9]{0,3}[mh]$` 严格校验，范围 1–345 分钟（job 上限 360 分钟）；≥ 2 小时的运行按 Issue 每 5 分钟采样一次。
 
 ### 手动项（无法在 runner 上自动化）
 
