@@ -110,3 +110,11 @@ func TestVerdictRecordsPageOriginAndUserAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestVerdictModeDetailHasNoEmptySegments(t *testing.T) {
+	o := good()
+	o.mode, o.pageOrigin, o.userAgent, o.loopbackSecFetch = "wails", "wails://localhost", "UA-x", ""
+	if d := byID(verdict(o), "7.2-mode").detail; strings.Contains(d, "；；") || strings.HasSuffix(strings.TrimSpace(d), "；") {
+		t.Fatalf("没有回环入口记录时不应留下空段落: %q", d)
+	}
+}

@@ -71,6 +71,7 @@ type runner struct {
 	mu      sync.Mutex
 	samples []memsample.Sample
 	states  []apistate.State // 见过的全部内核，结束时统一回收
+	kill    func(pid int)    // 测试注入；nil 表示真的结束进程
 }
 
 func (r *runner) noteState(st apistate.State) {
@@ -227,16 +228,30 @@ func (r *runner) cleanup(cmd *exec.Cmd, exited <-chan struct{}) {
 		case <-time.After(15 * time.Second):
 		}
 	}
+	// 外壳已退出，不会再拉起新内核；此时再读一次 api.json：最后一个内核可能恰好在最后一次轮询之后才启动
+	// （CI 上 --crash-after 与运行结束同刻时真实发生过：该实例没被记录，清理漏掉它，成了残留进程）。
+	if st, err := apistate.Read(r.dir); err == nil {
+		r.noteState(st)
+	}
 	r.mu.Lock()
 	states := append([]apistate.State(nil), r.states...)
 	r.mu.Unlock()
 	for _, st := range states {
 		if daemonAlive(st) {
-			if p, err := os.FindProcess(st.PID); err == nil {
-				_ = p.Kill()
-				_ = p.Release()
-			}
+			r.killPID(st.PID)
 		}
+	}
+}
+
+// killPID 结束一个内核进程；kill 字段让测试可以替换成记录调用。
+func (r *runner) killPID(pid int) {
+	if r.kill != nil {
+		r.kill(pid)
+		return
+	}
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Kill()
+		_ = p.Release()
 	}
 }
 

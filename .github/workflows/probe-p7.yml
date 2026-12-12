@@ -103,6 +103,7 @@ jobs:
 
       # mock-daemon 必须是纯 Go（CGO_ENABLED=0）；外壳按平台默认构建（Windows 的 WebView2 不需要 CGO，这里同样关掉以实证）。
       - name: Build
+        id: build
         run: |
           export GOTOOLCHAIN=local
           EXE=''
@@ -137,7 +138,10 @@ jobs:
 
       # 验证项 7.2。stream_duration 经环境变量传入并校验格式（不把输入直接拼进脚本）。
       # 采样间隔：长流（≥ 2 小时）按 Issue 每 5 分钟一次，缩短版每分钟一次。
+      # 7.2 的各步骤不因前面某一步失败而被跳过（例如内存超限的对照运行不应让主运行拿不到数据）：只要构建成功都运行，
+      # job 仍会因任一步失败而变红。
       - name: 7.2 参数
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
         env:
           STREAM_DURATION: ${{ inputs.stream_duration }}
         run: |
@@ -154,21 +158,21 @@ jobs:
       # 对照运行（3 分钟）。Windows：Wails 自定义协议模式——Wails v3.1.0 的 Windows 响应写入层只缓冲，预期页面收不到流，
       # 用 --record-only 如实记录（不判定）；Linux / macOS：回环服务模式，验证备选方案在这两个平台同样可用（必须通过）。
       - name: 7.2 对照运行（Windows：wails 模式只记录）
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Windows' }}
         run: |
           "$P7_BIN/check72$P7_EXE" --proxy-mode wails --record-only --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
             --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" \
             --work-dir "$RUNNER_TEMP/p7-work72-wails" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 7.2 对照运行（Linux：loopback 模式）
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Linux' }}
         run: |
           dbus-run-session -- xvfb-run -a "$P7_BIN/check72" --proxy-mode loopback --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
             --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
             --work-dir "$RUNNER_TEMP/p7-work72-loopback" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 7.2 对照运行（macOS：loopback 模式）
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'macOS' }}
         run: |
           "$P7_BIN/check72" --proxy-mode loopback --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
             --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
@@ -176,14 +180,14 @@ jobs:
 
       # 主运行：--proxy-mode auto（Windows 用回环服务，Linux / macOS 用 Wails 资源处理器），同实例断流每 2 分钟一次，崩溃每 7 分钟一次。
       - name: 7.2 同源代理与长流（Linux：dbus-run-session + xvfb-run）
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Linux' }}
         run: |
           dbus-run-session -- xvfb-run -a "$P7_BIN/check72" --proxy-mode auto --duration "$P7_DURATION" --sample-every "$P7_SAMPLE" \
             --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
             --work-dir "$RUNNER_TEMP/p7-work72-auto" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 7.2 同源代理与长流（Windows / macOS）
-        if: runner.os != 'Linux'
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os != 'Linux' }}
         run: |
           "$P7_BIN/check72$P7_EXE" --proxy-mode auto --duration "$P7_DURATION" --sample-every "$P7_SAMPLE" \
             --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" \

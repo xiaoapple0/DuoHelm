@@ -67,7 +67,7 @@ func verdict(o observed) []result {
 		}
 		rs = append(rs, result{id, name, st, fmt.Sprintf(format, a...)})
 	}
-	rs = append(rs, result{"7.2-mode", "页面承载方式", info, fmt.Sprintf("proxy-mode=%s；页面源 %q；%s；UA %q", o.mode, o.pageOrigin, o.loopbackSecFetch, o.userAgent)})
+	rs = append(rs, result{"7.2-mode", "页面承载方式", info, modeDetail(o)})
 	if o.shellExitedEarly != "" {
 		add("7.2-run", "外壳在检查期间保持运行", false, "%s", o.shellExitedEarly)
 	}
@@ -153,4 +153,13 @@ func table(title string, rs []result) string {
 		fmt.Fprintf(&sb, "| %s | %s | %s | %s |\n", r.id, r.name, r.st, cell.Replace(r.detail))
 	}
 	return sb.String()
+}
+
+// modeDetail 拼 7.2-mode 一行的说明：只写有内容的部分（wails 模式没有回环入口的 Sec-Fetch 记录）。
+func modeDetail(o observed) string {
+	parts := []string{fmt.Sprintf("proxy-mode=%s", o.mode), fmt.Sprintf("页面源 %q", o.pageOrigin)}
+	if o.loopbackSecFetch != "" {
+		parts = append(parts, o.loopbackSecFetch)
+	}
+	return strings.Join(append(parts, fmt.Sprintf("UA %q", o.userAgent)), "；")
 }
