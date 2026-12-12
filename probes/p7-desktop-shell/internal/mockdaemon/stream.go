@@ -82,6 +82,9 @@ var errTrimmed = errors.New("请求的序号已被环形缓冲淘汰")
 func (r *ring) from(start uint64) ([]event, <-chan struct{}, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if start == 0 {
+		start = 1 // 序号从 1 开始；0 落到下面的切片下标计算会得到负数（空缓冲时 panic）
+	}
 	oldest, latest := r.boundsLocked()
 	if start < oldest && latest >= oldest {
 		return nil, nil, errTrimmed

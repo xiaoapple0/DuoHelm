@@ -398,3 +398,61 @@ func TestParseWatchRequestStrict(t *testing.T) {
 func u(v uint64) *uint64 { return &v }
 
 func eq(a, b *uint64) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+
+// 序号从 1 开始：from(0) 在空缓冲上不能因切片下标为负而 panic，在有数据的缓冲上与 from(1) 等价。
+func TestRingFromZeroIsSafe(t *testing.T) {
+	r := newRing(3)
+	if evs, _, err := r.from(0); err != nil || len(evs) != 0 {
+		t.Fatalf("空缓冲 from(0) 应为空且不报错: %v %v", evs, err)
+	}
+	r.append(1)
+	r.append(2)
+	evs, _, err := r.from(0)
+	if err != nil || len(evs) != 2 || evs[0].seq != 1 {
+		t.Fatalf("from(0) 应等价于 from(1): %v %v", evs, err)
+	}
+	for i := 0; i < 5; i++ {
+		r.append(3)
+	}
+	if _, _, err := r.from(0); !errors.Is(err, errTrimmed) {
+		t.Fatalf("起点已被淘汰时 from(0) 应报已淘汰: %v", err)
+	}
+}
+
+// 经命令行入口 Run 传入的 --interval / --ring-size 必须真的生效（Run 曾解析并校验了它们，却调用无参 New()，两个参数被丢掉）。
+func TestRunHonorsIntervalAndRingSizeFlags(t *testing.T) {
+	dir := t.TempDir()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run([]string{"--state-dir", dir, "--interval", "50ms", "--ring-size", "3", "--max-lifetime", "3s"}, io.Discard)
+	}()
+	t.Cleanup(func() {
+		if err := <-done; err != nil {
+			t.Errorf("Run 退出: %v", err)
+		}
+	})
+	var st apistate.State
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		if st, err = apistate.Read(dir); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("状态文件迟迟未出现")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e := &streamEnv{t: t, s: &Server{State: st}}
+	resp := e.watch(`{}`)
+	// 默认间隔是 1s：6 条事件要 6 秒；50ms 的话不到 1 秒。用总时限判断，而不是依赖单条的 5 秒超时。
+	begin := time.Now()
+	for want := uint64(1); want <= 6; want++ {
+		_ = nextMsg(t, resp.Body)
+	}
+	if took := time.Since(begin); took > 2*time.Second {
+		t.Fatalf("--interval 50ms 下收 6 条事件用了 %v，说明间隔没有生效", took)
+	}
+	// ring-size=3：序号 1 早已被淘汰，从头续推必须报 out_of_range；默认 65536 的缓冲里它还在，会正常补发。
+	expectEndError(t, e.watch(`{"epoch":`+strconv.FormatUint(st.Epoch, 10)+`,"afterSeq":0}`).Body, "out_of_range")
+}

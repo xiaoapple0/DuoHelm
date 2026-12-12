@@ -144,12 +144,12 @@ func (r *runner) run() []result {
 		}
 	}
 	time.Sleep(6 * time.Second) // 等页面最后一次上报（间隔 5 秒）
-	r.collect(&o)
+	r.collect(&o, start)
 	return append(verdict(o), r.cleanupResult(cmd, exited)...)
 }
 
 // collect 从事件日志读出页面上报与外壳的行为，并计算内存判定。
-func (r *runner) collect(o *observed) {
+func (r *runner) collect(o *observed, start time.Time) {
 	evs, err := shellcore.ReadEvents(r.dir)
 	if err != nil {
 		o.shellExitedEarly = "读事件日志失败: " + err.Error()
@@ -180,7 +180,7 @@ func (r *runner) collect(o *observed) {
 	r.mu.Lock()
 	samples := append([]memsample.Sample(nil), r.samples...)
 	r.mu.Unlock()
-	o.mem = memsample.Evaluate(samples, time.Now().Add(-r.duration-6*time.Second), r.duration)
+	o.mem = memsample.Evaluate(samples, start, r.duration)
 	o.memMedianMB = float64(memsample.Median(samples)) / (1 << 20)
 	o.memMetric = "未知"
 	if len(samples) > 0 {

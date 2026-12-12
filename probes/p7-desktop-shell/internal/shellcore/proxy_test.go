@@ -278,3 +278,11 @@ func TestProxyNeverRoundTripsToInvalidTarget(t *testing.T) {
 		})
 	}
 }
+
+// 空 Token 不能进入“历史 Token”列表：空串是任何字符串的子串，会让 ProbeAPI 判断“页面读到过 Token”恒为真。
+func TestProxyIgnoresEmptyTokenInHistory(t *testing.T) {
+	p := NewProxy(apistate.State{Addr: "127.0.0.1:1"}, nil, nil)
+	if toks := p.Tokens(); len(toks) != 0 {
+		t.Fatalf("空 Token 不应被记录: %q", toks)
+	}
+}

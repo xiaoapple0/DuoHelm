@@ -99,6 +99,9 @@ func (p *Proxy) setTarget(st apistate.State) {
 	defer p.mu.Unlock()
 	p.target = st
 	p.gen++
+	if st.Token == "" { // 空串是任何字符串的子串：收进来会让“页面是否读到 Token”恒为真
+		return
+	}
 	for _, t := range p.tokens {
 		if t == st.Token {
 			return
@@ -134,7 +137,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.rp.ServeHTTP(w, r)
 }
 
-// proxyTransport 在每次往返时读取最新的代理目标并注入凭证；失败时触发恢复并重试一次。
+// proxyTransport 在每次往返时读取最新的代理目标并注入凭证。传输失败时触发恢复并把该请求重试一次；
+// 内核返回 401 / 403 时只触发目标刷新，当次响应原样返回，由下一次请求使用新目标。
 type proxyTransport struct {
 	p    *Proxy
 	base http.RoundTripper

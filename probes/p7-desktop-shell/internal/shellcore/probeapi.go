@@ -31,8 +31,16 @@ func (a *ProbeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "只接受 GET", http.StatusMethodNotAllowed)
 			return
 		}
+		// 窗口与内核的拉起并发进行：页面先于内核就绪来取地址时，跨源检查会拿到空地址。这里先确保内核已就绪再回答；
+		// 拉起失败就如实返回空地址，由页面一侧判“没有测成”，不能让它拿着空地址去测。
+		st := a.Proxy.Target()
+		if st.Addr == "" {
+			if _, err := a.Proxy.Ensure(r.Context()); err == nil {
+				st = a.Proxy.Target()
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"mode": a.Mode, "kernelAddr": a.Proxy.Target().Addr, "reportMs": a.ReportEvery.Milliseconds()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"mode": a.Mode, "kernelAddr": st.Addr, "reportMs": a.ReportEvery.Milliseconds()})
 	case ProbeReportPath:
 		a.report(w, r)
 	default:

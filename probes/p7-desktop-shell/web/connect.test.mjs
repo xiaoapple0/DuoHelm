@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ConnectError, FrameParser, encodeEnvelope, parseStream } from "./connect.js";
 import { Watcher, percentile } from "./watch.js";
+import { isLoopbackAddr, summarize, waitKernelInfo } from "./crosscheck.js";
 
 const enc = new TextEncoder();
 const frame = (flag, obj) => {
@@ -222,4 +223,44 @@ test("percentile: 最近秩法", () => {
   const xs = Array.from({ length: 100 }, (_, i) => i + 1);
   assert.equal(percentile(xs, 95), 95);
   assert.equal(percentile(xs, 50), 50);
+});
+
+// ---- 跨源检查的纯逻辑 ----
+
+test("isLoopbackAddr: 只接受 127.0.0.1:<1..65535>", () => {
+  assert.equal(isLoopbackAddr("127.0.0.1:8080"), true);
+  for (const bad of ["", undefined, null, 5, "127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "localhost:80", "10.0.0.1:80", "127.0.0.1:80/x", "evil.com/127.0.0.1:80", " 127.0.0.1:80"]) {
+    assert.equal(isLoopbackAddr(bad), false, String(bad));
+  }
+});
+
+test("waitKernelInfo: 内核没就绪（地址为空 / 请求失败）时继续等，就绪后返回；一直不就绪返回 null", async () => {
+  let n = 0;
+  const infos = [{ kernelAddr: "" }, null, "boom", { kernelAddr: "127.0.0.1:9", reportMs: 5000 }];
+  const fetchInfo = async () => {
+    const v = infos[n++];
+    if (v === "boom") throw new Error("外壳暂时不可达");
+    return v;
+  };
+  const slept = [];
+  const got = await waitKernelInfo(fetchInfo, async (ms) => slept.push(ms), 10, 7);
+  assert.deepEqual(got, { kernelAddr: "127.0.0.1:9", reportMs: 5000 });
+  assert.deepEqual(slept, [7, 7, 7]);
+  const never = await waitKernelInfo(async () => ({ kernelAddr: "" }), async () => {}, 4, 1);
+  assert.equal(never, null);
+});
+
+test("summarize: 地址不合法（没有真的测过）一律 blocked=false，即使每个请求都‘被拒’", () => {
+  const rejected = [
+    { name: "json-post", rejected: true, error: "TypeError" },
+    { name: "authorization-header", rejected: true, error: "TypeError" },
+    { name: "simple-no-cors", rejected: false, type: "opaque", status: 0, readable: false },
+  ];
+  assert.equal(summarize("127.0.0.1:1234", rejected).blocked, true);
+  assert.equal(summarize("", rejected).blocked, false);
+  assert.equal(summarize(undefined, rejected).blocked, false);
+  assert.equal(summarize("127.0.0.1:1234", []).blocked, false); // 一项都没测
+  const leaked = [rejected[0], { name: "authorization-header", rejected: false, type: "cors", status: 200, readable: true }, rejected[2]];
+  assert.equal(summarize("127.0.0.1:1234", leaked).blocked, false);
+  assert.equal(summarize("127.0.0.1:1234", rejected).kernelAddr, "127.0.0.1:1234");
 });

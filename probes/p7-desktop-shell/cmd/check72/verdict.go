@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,6 +59,16 @@ func num(m map[string]any, k string) (float64, bool) {
 
 func ival(m map[string]any, k string) int { f, _ := num(m, k); return int(f) }
 
+// isLoopbackAddr 判断是不是 127.0.0.1:<1..65535>（内核只绑定这个地址）。
+func isLoopbackAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535 && strconv.Itoa(n) == port
+}
+
 // verdict 把观测变成结果表。recordOnly 时 FAIL 一律降为 INFO（只用于“记录 Wails 自定义协议在某平台缓冲流式响应”这类已知发现）。
 func verdict(o observed) []result {
 	var rs []result
@@ -75,10 +87,11 @@ func verdict(o observed) []result {
 		add("7.2-1", "收到页面上报", false, "运行期间没有收到任何页面上报（页面没有加载、脚本没有执行或上报被拒）")
 		return finish(rs, o)
 	}
-	live, replayed := ival(o.stats, "liveEvents"), ival(o.stats, "replayed")
+	// 累计事件数读页面的未截断总计数 events（liveEvents 是延迟样本数，超过上限会被截半，不能当总数）。
+	live, replayed, total := ival(o.stats, "liveEvents"), ival(o.stats, "replayed"), ival(o.stats, "events")
 	want := float64(o.duration) / float64(o.interval)
-	add("7.2-1a", "服务端流持续送达页面", float64(live+replayed) >= want*minEventShare,
-		"页面累计收到 %d 条事件（含补发 %d），期望至少 %.0f 条（运行 %s ÷ 间隔 %s × %.0f%%）；末状态 %v", live+replayed, replayed, want*minEventShare, o.duration, o.interval, minEventShare*100, o.stats["state"])
+	add("7.2-1a", "服务端流持续送达页面", float64(total) >= want*minEventShare,
+		"页面累计收到 %d 条事件（含补发 %d），期望至少 %.0f 条（运行 %s ÷ 间隔 %s × %.0f%%）；末状态 %v", total, replayed, want*minEventShare, o.duration, o.interval, minEventShare*100, o.stats["state"])
 	if p95, ok := num(o.stats, "latencyP95Ms"); ok {
 		add("7.2-1b", "到达延迟 P95 ≤ 500 ms（实时事件）", p95 <= p95LimitMs, "P95 %.1f ms，P50 %.1f ms，最大 %.1f ms（%d 条实时事件）", p95, o.stats["latencyP50Ms"], o.stats["latencyMaxMs"], live)
 	} else {
@@ -89,7 +102,14 @@ func verdict(o observed) []result {
 	if o.crossorigin == nil {
 		add("7.2-3", "页面直接跨源 fetch 内核被拒", false, "没有收到跨源检查的结果")
 	} else {
-		add("7.2-3", "页面直接跨源 fetch 内核被拒", o.crossorigin["blocked"] == true, "%v", o.crossorigin["results"])
+		// 页面上报的 blocked 不能单独采信：必须附带被测的真实内核回环地址（空地址拼出的 URL 在发请求前就会抛 TypeError，等于什么都没测）。
+		addr, _ := o.crossorigin["kernelAddr"].(string)
+		addrOK := isLoopbackAddr(addr)
+		detail := fmt.Sprintf("被测地址 %q；%v", addr, o.crossorigin["results"])
+		if !addrOK {
+			detail = fmt.Sprintf("页面上报的被测地址 %q 不是合法的 127.0.0.1:<端口>，跨源检查没有真正进行（%v）", addr, o.crossorigin["error"])
+		}
+		add("7.2-3", "页面直接跨源 fetch 内核被拒", addrOK && o.crossorigin["blocked"] == true, "%s", detail)
 	}
 	gaps, missing := ival(o.stats, "gaps"), ival(o.stats, "missing")
 	add("7.2-4a", "同一实例内的中断：自动重连并续推，最终 seq 无缺口", gaps == 0 && (o.effective == 0 || ival(o.stats, "sameOutages") >= 1),

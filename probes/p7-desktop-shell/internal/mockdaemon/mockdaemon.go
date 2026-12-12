@@ -230,7 +230,7 @@ func Run(args []string, stderr io.Writer) error {
 		ctx, cancel = context.WithTimeout(ctx, *maxLife)
 		defer cancel()
 	}
-	s, err := New()
+	s, err := NewWithOptions(Options{Interval: *interval, RingSize: *ringSize})
 	if err != nil {
 		return err
 	}
