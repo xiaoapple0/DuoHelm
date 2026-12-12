@@ -100,8 +100,10 @@ func (s State) Validate() error {
 	case ap.Port() == 0:
 		return fmt.Errorf("%w: addr 端口不能为 0: %q", ErrInvalid, s.Addr)
 	}
+	// encoding/base64 即使在 Strict 模式下也会静默忽略 \r 和 \n，所以必须先断言编码后的长度恰好吻合，
+	// 否则带换行的 token 会绕过校验。
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(s.Token)
-	if err != nil || len(raw) != TokenBytes {
+	if len(s.Token) != base64.RawURLEncoding.EncodedLen(TokenBytes) || err != nil || len(raw) != TokenBytes {
 		return fmt.Errorf("%w: token 不是 %d 字节的 Base64URL（无填充）编码", ErrInvalid, TokenBytes)
 	}
 	if s.PID <= 0 {

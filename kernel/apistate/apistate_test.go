@@ -111,6 +111,17 @@ func TestWriteRejectsInvalidStateWithoutTouchingFile(t *testing.T) {
 	if got, err := Read(dir); err != nil || got != good {
 		t.Fatalf("非法写入不应改动原文件: %+v, %v", got.Redacted(), err)
 	}
+	for _, sep := range []string{"\n", "\r\n", "\r"} {
+		nl := good
+		nl.Token = good.Token + sep
+		if err := Write(dir, nl); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Write 带换行 token %q err = %v，期望 ErrInvalid", sep, err)
+		}
+		nl.Token = good.Token[:20] + sep + good.Token[20:]
+		if err := Write(dir, nl); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Write 中间嵌入换行 %q err = %v，期望 ErrInvalid", sep, err)
+		}
+	}
 	if err := Write("", good); err == nil {
 		t.Fatal("空数据目录必须报错")
 	}
@@ -153,44 +164,48 @@ func TestReadFailClosed(t *testing.T) {
 	tok := `"` + tokenOf(1) + `"`
 	addr := `"127.0.0.1:5000"`
 	cases := map[string]string{
-		"空文件":           ``,
-		"不是 JSON":       `not json`,
-		"JSON 数组":       `[]`,
-		"版本 0":          docJSON("0", addr, tok, "1", "1"),
-		"版本 2":          docJSON("2", addr, tok, "1", "1"),
-		"版本是字符串":        docJSON(`"1"`, addr, tok, "1", "1"),
-		"缺 version":     `{"addr":` + addr + `,"token":` + tok + `,"pid":1,"started_at_ns":1}`,
-		"缺 addr":        `{"version":1,"token":` + tok + `,"pid":1,"started_at_ns":1}`,
-		"缺 token":       `{"version":1,"addr":` + addr + `,"pid":1,"started_at_ns":1}`,
-		"缺 pid":         `{"version":1,"addr":` + addr + `,"token":` + tok + `,"started_at_ns":1}`,
-		"缺 started":     `{"version":1,"addr":` + addr + `,"token":` + tok + `,"pid":1}`,
-		"字段为 null":      docJSON("1", addr, "null", "1", "1"),
-		"多余字段":          `{"version":1,"addr":` + addr + `,"token":` + tok + `,"pid":1,"started_at_ns":1,"extra":1}`,
-		"重复键":           `{"version":1,"addr":"10.0.0.1:1","addr":` + addr + `,"token":` + tok + `,"pid":1,"started_at_ns":1}`,
-		"键名大小写不符":       `{"version":1,"Addr":` + addr + `,"token":` + tok + `,"pid":1,"started_at_ns":1}`,
-		"对象之后有多余内容":     docJSON("1", addr, tok, "1", "1") + ` {}`,
-		"对象未结束":         `{"version":1`,
-		"非回环 IPv4":      docJSON("1", `"192.168.1.10:5000"`, tok, "1", "1"),
-		"通配地址":          docJSON("1", `"0.0.0.0:5000"`, tok, "1", "1"),
-		"主机名 localhost": docJSON("1", `"localhost:5000"`, tok, "1", "1"),
-		"缺端口":           docJSON("1", `"127.0.0.1"`, tok, "1", "1"),
-		"端口 0":          docJSON("1", `"127.0.0.1:0"`, tok, "1", "1"),
-		"端口越界":          docJSON("1", `"127.0.0.1:65536"`, tok, "1", "1"),
-		"IPv4 映射回环":     docJSON("1", `"[::ffff:127.0.0.1]:5000"`, tok, "1", "1"),
-		"IPv6 zone":     docJSON("1", `"[::1%eth0]:5000"`, tok, "1", "1"),
-		"非规范 IPv6 写法":   docJSON("1", `"[0:0:0:0:0:0:0:1]:5000"`, tok, "1", "1"),
-		"非回环 IPv6":      docJSON("1", `"[2001:db8::1]:5000"`, tok, "1", "1"),
-		"地址空串":          docJSON("1", `""`, tok, "1", "1"),
-		"token 空串":      docJSON("1", addr, `""`, "1", "1"),
-		"token 太短":      docJSON("1", addr, `"abc"`, "1", "1"),
-		"token 带填充":     docJSON("1", addr, `"`+base64.URLEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))+`"`, "1", "1"),
-		"token 非法字符":    docJSON("1", addr, `"`+strings.Repeat("+", 43)+`"`, "1", "1"),
-		"pid 0":         docJSON("1", addr, tok, "0", "1"),
-		"pid 负数":        docJSON("1", addr, tok, "-5", "1"),
-		"pid 是小数":       docJSON("1", addr, tok, "1.5", "1"),
-		"started 0":     docJSON("1", addr, tok, "1", "0"),
-		"started 是字符串":  docJSON("1", addr, tok, "1", `"1"`),
-		"超过大小上限":        docJSON("1", addr, `"`+strings.Repeat("A", maxFileBytes)+`"`, "1", "1"),
+		"空文件":            ``,
+		"不是 JSON":        `not json`,
+		"JSON 数组":        `[]`,
+		"版本 0":           docJSON("0", addr, tok, "1", "1"),
+		"版本 2":           docJSON("2", addr, tok, "1", "1"),
+		"版本是字符串":         docJSON(`"1"`, addr, tok, "1", "1"),
+		"缺 version":      `{"addr":` + addr + `,"token":` + tok + `,"pid":1,"started_at_ns":1}`,
+		"缺 addr":         `{"version":1,"token":` + tok + `,"pid":1,"started_at_ns":1}`,
+		"缺 token":        `{"version":1,"addr":` + addr + `,"pid":1,"started_at_ns":1}`,
+		"缺 pid":          `{"version":1,"addr":` + addr + `,"token":` + tok + `,"started_at_ns":1}`,
+		"缺 started":      `{"version":1,"addr":` + addr + `,"token":` + tok + `,"pid":1}`,
+		"字段为 null":       docJSON("1", addr, "null", "1", "1"),
+		"多余字段":           `{"version":1,"addr":` + addr + `,"token":` + tok + `,"pid":1,"started_at_ns":1,"extra":1}`,
+		"重复键":            `{"version":1,"addr":"10.0.0.1:1","addr":` + addr + `,"token":` + tok + `,"pid":1,"started_at_ns":1}`,
+		"键名大小写不符":        `{"version":1,"Addr":` + addr + `,"token":` + tok + `,"pid":1,"started_at_ns":1}`,
+		"对象之后有多余内容":      docJSON("1", addr, tok, "1", "1") + ` {}`,
+		"对象未结束":          `{"version":1`,
+		"非回环 IPv4":       docJSON("1", `"192.168.1.10:5000"`, tok, "1", "1"),
+		"通配地址":           docJSON("1", `"0.0.0.0:5000"`, tok, "1", "1"),
+		"主机名 localhost":  docJSON("1", `"localhost:5000"`, tok, "1", "1"),
+		"缺端口":            docJSON("1", `"127.0.0.1"`, tok, "1", "1"),
+		"端口 0":           docJSON("1", `"127.0.0.1:0"`, tok, "1", "1"),
+		"端口越界":           docJSON("1", `"127.0.0.1:65536"`, tok, "1", "1"),
+		"IPv4 映射回环":      docJSON("1", `"[::ffff:127.0.0.1]:5000"`, tok, "1", "1"),
+		"IPv6 zone":      docJSON("1", `"[::1%eth0]:5000"`, tok, "1", "1"),
+		"非规范 IPv6 写法":    docJSON("1", `"[0:0:0:0:0:0:0:1]:5000"`, tok, "1", "1"),
+		"非回环 IPv6":       docJSON("1", `"[2001:db8::1]:5000"`, tok, "1", "1"),
+		"地址空串":           docJSON("1", `""`, tok, "1", "1"),
+		"token 空串":       docJSON("1", addr, `""`, "1", "1"),
+		"token 太短":       docJSON("1", addr, `"abc"`, "1", "1"),
+		"token 带填充":      docJSON("1", addr, `"`+base64.URLEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))+`"`, "1", "1"),
+		"token 非法字符":     docJSON("1", addr, `"`+strings.Repeat("+", 43)+`"`, "1", "1"),
+		"token 末尾带 LF":   docJSON("1", addr, `"`+tokenOf(1)+`\n"`, "1", "1"),
+		"token 末尾带 CRLF": docJSON("1", addr, `"`+tokenOf(1)+`\r\n"`, "1", "1"),
+		"token 中间嵌入 LF":  docJSON("1", addr, `"`+tokenOf(1)[:20]+`\n`+tokenOf(1)[20:]+`"`, "1", "1"),
+		"token 中间嵌入 CR":  docJSON("1", addr, `"`+tokenOf(1)[:20]+`\r`+tokenOf(1)[20:]+`"`, "1", "1"),
+		"pid 0":          docJSON("1", addr, tok, "0", "1"),
+		"pid 负数":         docJSON("1", addr, tok, "-5", "1"),
+		"pid 是小数":        docJSON("1", addr, tok, "1.5", "1"),
+		"started 0":      docJSON("1", addr, tok, "1", "0"),
+		"started 是字符串":   docJSON("1", addr, tok, "1", `"1"`),
+		"超过大小上限":         docJSON("1", addr, `"`+strings.Repeat("A", maxFileBytes)+`"`, "1", "1"),
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -2,7 +2,7 @@
 
 本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）与 Connect 服务端 `kernel/internal/api`（M3.2a 骨架）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **当前只有骨架**：服务端目前只实现 `GetStatus`，其余 11 个 RPC（`ListPlugins`、`StartPlugin` / `StopPlugin` / `PausePlugin`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`、`Halt` / `Resume`、`WatchEvents`）在通过鉴权后一律返回 `CodeUnimplemented`，分别由 M3.2b（只读查询）、M3.2c（写操作）、M3.2d（事件流）补齐。`duohelm daemon` 也尚未装配它（属 M3.3）：现在没有任何调用方启动这个服务，也没有客户端（CLI / TUI，属 M3.4 / M3.5）读取状态文件。
+> **当前只有骨架**：服务端目前只实现 `GetStatus`，其余 12 个 RPC（`ListPlugins`、`StartPlugin` / `StopPlugin` / `PausePlugin`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`、`Halt` / `Resume`、`WatchEvents`）在通过鉴权后一律返回 `CodeUnimplemented`，分别由 M3.2b（只读查询）、M3.2c（写操作）、M3.2d（事件流）补齐。`duohelm daemon` 也尚未装配它（属 M3.3）：现在没有任何调用方启动这个服务，也没有客户端（CLI / TUI，属 M3.4 / M3.5）读取状态文件。
 
 ## 职责与边界
 
