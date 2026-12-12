@@ -307,7 +307,7 @@ CI 数据来自 [运行 48774153955](https://github.com/xiaoapple0/duohelm/actio
 
 ### P7c 的实测环境与数据来源
 
-7.3 与 7.4 的数据来自 [运行 48932342443](https://github.com/xiaoapple0/duohelm/actions/runs/48932342443)（本 PR 分支，`run_71_72=false`、`run_73_74=true`，三个平台各一个 job，全部成功）。**每个数字都是一次 CI 运行里的单次测量**（7.4 的冷启动与内存各自取 5 次的中位数，但只跑了一轮工作流），runner 是共享虚拟机，没有在真机上复测。
+7.3 与 7.4 的首轮数据来自 [运行 48932342443](https://github.com/xiaoapple0/duohelm/actions/runs/48932342443)（本 PR 分支，`run_71_72=false`、`run_73_74=true`，三个平台各一个 job，全部成功）；审核修复后又重跑了一次 7.3 / 7.4（[运行 48937240795](https://github.com/xiaoapple0/duohelm/actions/runs/48937240795)，三平台全部成功），复测值见“超阈值项的分析”。下表与正文默认引用首轮，两轮不同处已逐项注明。**每个数字都是一次 CI 运行里的单次测量**（7.4 的冷启动与内存各自取 5 次的中位数，但只跑了一轮工作流），runner 是共享虚拟机，没有在真机上复测。
 
 | 项 | Windows（CI） | macOS（CI） | Linux（CI） |
 |---|---|---|---|
@@ -355,10 +355,10 @@ CI 数据来自 [运行 48774153955](https://github.com/xiaoapple0/duohelm/actio
 | 7.4-2 | 窗口打开、事件流保持中的空闲 ≤ 200 MB | 70.5 MB（7 个进程），PASS | 69.0 MB（5 个进程），PASS | **345.3 MB（3 个进程），OVER** |
 | 7.4-3 | 关窗销毁 WebView、驻留托盘 ≤ 100 MB | 6.8 MB（1 个进程），PASS | 59.8 MB（3 个进程），PASS | **172.3 MB（2 个进程），OVER** |
 | 7.4-3h | 对照：关窗只隐藏窗口（只记录） | 64.9 MB（7 个进程）；销毁少 58.1 MB（90%） | 59.0 MB（3 个进程）；销毁多 0.8 MB（无收益） | 338.6 MB（3 个进程）；销毁少 166.3 MB（49%） |
-| 7.4-4 | 冷启动到首屏 GetStatus，内核已运行，中位数 ≤ 2 s | 0.64 s，PASS | 1.59 s，PASS | 0.38 s，PASS |
+| 7.4-4 | 冷启动到首屏 GetStatus，内核已运行，中位数 ≤ 2 s | 0.64 s，PASS | 1.59 s，PASS（**复测 2.15 s，OVER**，见下） | 0.38 s，PASS |
 | 7.4-4s | 同上，需外壳拉起内核（只记录） | 0.62 s | 1.61 s | 0.38 s |
 | 7.4-4f | 第 1 次启动（含 WebView 用户数据初始化，只记录） | 0.69 s | 1.65 s | 2.30 s |
-| 7.4-5 | `mock-daemon` 空闲内存（只记录） | 2.1 MB | 47.5 MB | 7.0 MB |
+| 7.4-5 | `mock-daemon` 空闲内存（只记录） | 2.1 MB | 4.4 MB（复测值；首轮的 47.5 MB 混入了外壳的 WebKit XPC 进程，已更正，见下） | 7.0 MB |
 
 按进程拆分（取自 7.4 汇总里的 `<details>`）：
 
@@ -370,7 +370,9 @@ CI 数据来自 [运行 48774153955](https://github.com/xiaoapple0/duohelm/actio
 
 - **Linux 空闲 345.3 MB（> 200 MB）与托盘驻留 172.3 MB（> 100 MB）**：与 7.2-5 的 358–364 MB 一致，是可复现的。外壳进程自己的 PSS 就有 100–130 MB（GTK 3、WebKitGTK、Mesa 等共享库的映射按比例摊入 PSS），`WebKitWebProcess` 又是 200 MB 量级；销毁 WebView 把总量砍掉约一半，但剩下的外壳进程加 `WebKitNetworkProcess` 仍然高于 100 MB。CI 的 `xvfb-run` 是无 GPU 的软件渲染，是否推高了这些数字、真实桌面是否更低，**没有对照实验**（`Not covered`）；PSS 对共享库的摊算方式也意味着同时有别的 GTK 程序在运行时数字会变小。结论只对“xvfb 下的 Wails v3 + WebKitGTK 4.1”成立：**按 Issue 的原阈值，Linux 不满足 200 MB / 100 MB，需要 Maintainer 决定是把 Linux 阈值放宽（并以真机为准复测），还是在正式实现里把“托盘驻留”做成不含 GTK 的独立极小进程**——后者**没有尝试**（`Not tried`）。
 - **macOS 销毁 WebView 没有收益（59.8 vs 59.0 MB）**：WebKit 的 XPC 服务在窗口销毁后 30 秒内没被回收。macOS 的总量本身低于 100 MB 阈值，所以通过，但**不能把“销毁 WebView 能释放内存”当作三平台通用结论**；是否会在更长时间后回收未观察（`Not covered`）。
-- **macOS 冷启动 1.59 s 离 2 s 阈值不远**：本 PR 调试期间的另一次 CI 运行里同一指标曾约 2.05 s（单次运行、当时是为了跑通 7.3 的中间版本，未保存为正式数据）。runner 是共享虚拟机，抖动明显；这个指标需要在真机上复测，**不能因这次 PASS 就认为稳定**。
+- **macOS 冷启动在 2 s 阈值上下波动，不能认为稳定满足**：首轮 1.59 s（PASS），[复测运行 48937240795](https://github.com/xiaoapple0/duohelm/actions/runs/48937240795) 是 **2.15 s（OVER，5 次：2.15 / 2.44 / 2.46 / 2.13 / 2.09 s）**，调试期间还有一次约 2.05 s。三次都在同一类 `macos-latest` 共享虚拟机上，抖动明显；结论只能写“macOS 冷启动约 1.6–2.2 s，在阈值两侧”，需要真机复测，阈值没有改动。
+- **7.4-5 的 macOS `mock-daemon` 数值已更正**：首轮记的 47.5 MB 是 `memsample.Tree` 在外壳仍运行时把全部 `com.apple.WebKit.*` 进程并进了内核（审核发现）；改用只算真实进程树的 `memsample.TreeOnly` 后复测为 4.4 MB（Windows 2.2 MB、Linux 6.8 MB 同量级）。外壳进程树的度量（7.4-2 / 7.4-3 / 7.2-5）本来就要并入 WebView 进程，不受影响。
+- **复测（运行 48937240795，同一份代码加上审核修复，三平台全部成功）与首轮的对照**：Windows 空闲 65.6 MB、驻留 6.9 MB（隐藏 65.3 MB）、冷启动 0.52 s；macOS 空闲 54.8 MB、驻留 58.8 MB（隐藏 59.9 MB，销毁仍无收益）、冷启动 2.15 s（OVER）；Linux 空闲 346.4 MB（OVER）、驻留 171.7 MB（OVER）、冷启动 0.32 s，三个发行版的 7.3 全部 PASS。macOS 空闲 54.8 MB 与首轮 69.0 MB 差 14 MB（首轮 5 个进程、复测 3 个），说明 macOS 的 WebKit XPC 进程数与内存在不同运行间有明显波动；其余数字与首轮一致到几个百分点。
 - **Linux 第 1 次启动 2.30 s**（只记录）：包含 WebKitGTK 首次初始化；之后 5 次只有 0.37–0.38 s。
 
 ### 三平台 7.1–7.4 对比与推荐结论
@@ -380,7 +382,7 @@ CI 数据来自 [运行 48774153955](https://github.com/xiaoapple0/duohelm/actio
 | 7.1 进程关系（自动化部分） | PASS | PASS | PASS |
 | 7.2 同源代理与长流 | **经 Wails 资源处理器的流式响应被缓冲（阻断）；改用回环 HTTP 服务后 PASS** | PASS（wails 模式不缓冲） | 功能 PASS；**内存 FAIL（358–364 MB）** |
 | 7.3 打包形态（方案乙） | PASS（NSIS；无 MSI） | PASS（DMG；未签名 / 未公证） | PASS（deb + AppImage × 三个发行版） |
-| 7.4 资源占用 | 全部 PASS | 全部 PASS（销毁无收益；冷启动裕度小） | 安装包与冷启动 PASS；**空闲与托盘驻留内存 OVER** |
+| 7.4 资源占用 | 全部 PASS | 内存 PASS（销毁无收益）；**冷启动 1.59 s（首轮 PASS）/ 2.15 s（复测 OVER）** | 安装包与冷启动 PASS；**空闲与托盘驻留内存 OVER** |
 | 手动项（托盘交互、窗口激活）、真机长流 | 未实测 | 未实测 | 未实测 |
 
 **推荐：采用 Wails v3 作为桌面外壳**，带下面三个前提；如果 Maintainer 不接受任一前提，再按 Issue 约定的规则评估 Tauri 2（**本探针没有验证 Tauri 2**，也没有证据表明它在 Windows 上不缓冲或在 Linux 上更省内存）：
