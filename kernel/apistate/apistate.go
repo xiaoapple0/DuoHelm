@@ -183,12 +183,14 @@ func Read(dataDir string) (State, error) {
 		return State{}, fmt.Errorf("apistate: 打开状态文件: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+	// 对已打开的句柄再检查一次：被读取的就是被校验的那个文件。不比较 Lstat 与句柄是否同一文件：
+	// Write 的原子重命名随时可能合法地替换 api.json，那不是“被篡改”，只会让读者读到新的完整版本。
 	fi, err := f.Stat()
 	if err != nil {
 		return State{}, fmt.Errorf("apistate: 检查状态文件: %w", err)
 	}
-	if !os.SameFile(lfi, fi) {
-		return State{}, fmt.Errorf("%w: %s 在检查与打开之间被替换", ErrInvalid, FileName)
+	if !fi.Mode().IsRegular() {
+		return State{}, fmt.Errorf("%w: %s 不是普通文件（模式 %s）", ErrInvalid, FileName, fi.Mode().Type())
 	}
 	if err := checkFilePerm(fi); err != nil {
 		return State{}, fmt.Errorf("%w: %w", ErrInvalid, err)
