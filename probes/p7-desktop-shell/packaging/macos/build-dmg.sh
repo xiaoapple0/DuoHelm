@@ -7,8 +7,10 @@ shell_bin="$(realpath "$1")" daemon_bin="$(realpath "$2")" out="$3"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 app="$stage/DuoHelm Probe P7.app"
-install -Dm755 "$shell_bin" "$app/Contents/MacOS/shell"
-install -Dm755 "$daemon_bin" "$app/Contents/MacOS/mock-daemon"
+# macOS 自带的 BSD install 没有 -D：先建目录再安装。
+mkdir -p "$app/Contents/MacOS"
+install -m755 "$shell_bin" "$app/Contents/MacOS/shell"
+install -m755 "$daemon_bin" "$app/Contents/MacOS/mock-daemon"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

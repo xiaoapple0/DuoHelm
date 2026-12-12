@@ -29,6 +29,11 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+; 卸载程序是独立进程，注册表视图要与安装时一致（64 位），否则 DeleteRegKey 删的是 32 位视图里不存在的键。
+Function un.onInit
+  SetRegView 64
+FunctionEnd
+
 Section "Install"
   SetOutPath "$INSTDIR"
   File "${SHELL}"

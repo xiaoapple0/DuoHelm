@@ -31,8 +31,10 @@ else
   note "| $distro deb 卸载 | PASS | apt-get remove 后 /opt 与 /usr/bin 里没有残留 |"
 fi
 
-# AppImage：容器没有 FUSE，用 --appimage-extract-and-run（APPIMAGE_EXTRACT_AND_RUN=1）。
-chmod +x "$appimage"
-export APPIMAGE_EXTRACT_AND_RUN=1
-dbus-run-session -- xvfb-run -a bash -c "source '$here/../common.sh'; verify_launch '$appimage' '$distro AppImage 运行'" || rc=1
+# AppImage：容器没有 FUSE，用 --appimage-extract-and-run（APPIMAGE_EXTRACT_AND_RUN=1）。构建失败时没有文件，已在构建阶段记过 FAIL。
+if [ -f "$appimage" ]; then
+  chmod +x "$appimage"
+  export APPIMAGE_EXTRACT_AND_RUN=1
+  dbus-run-session -- xvfb-run -a bash -c "source '$here/../common.sh'; verify_launch '$appimage' '$distro AppImage 运行'" || rc=1
+fi
 exit "$rc"

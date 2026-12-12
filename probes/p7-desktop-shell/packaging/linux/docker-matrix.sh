@@ -15,12 +15,13 @@ docker run --rm -v "$probe:/src" -v "$goroot:/goroot:ro" -v "$out:/out" -w /src 
     set -euo pipefail
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq >/dev/null
-    apt-get install -y -qq gcc pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev ca-certificates curl dpkg-dev coreutils >/dev/null
+    apt-get install -y -qq gcc pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev ca-certificates curl dpkg-dev coreutils file desktop-file-utils >/dev/null
     CGO_ENABLED=1 go build -o /out/shell ./cmd/shell
     CGO_ENABLED=0 go build -o /out/mock-daemon ./cmd/mock-daemon
     ls -l /out/shell /out/mock-daemon
     packaging/linux/build-deb.sh /out/shell /out/mock-daemon /out
-    packaging/linux/build-appimage.sh /out/shell /out/mock-daemon /out
+    # AppImage 构建失败不能让 deb 的安装验证也跳过：记一行 FAIL，继续。
+    packaging/linux/build-appimage.sh /out/shell /out/mock-daemon /out || echo "| AppImage 构建 | **FAIL** | build-appimage.sh 失败，见日志 |" >> /out/summary.md
   '
 
 for image in ubuntu:22.04 ubuntu:24.04 debian:12; do
