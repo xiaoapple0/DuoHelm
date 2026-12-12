@@ -11,6 +11,9 @@ import (
 // currentUID 是当前进程的 uid；校验以参数传入，便于测试用假 uid 证明属主检查真的会拒绝。
 func currentUID() int { return os.Getuid() }
 
+// mkdirPrivate 新建 0700 目录（受 umask 约束，之后由 chmodPrivate 显式收紧）；已存在时返回 os.ErrExist，不修改它。
+func mkdirPrivate(path string) error { return os.Mkdir(path, 0o700) }
+
 // chmodPrivate 把目录显式收紧到 0700，不依赖 umask。
 func chmodPrivate(path string) error { return os.Chmod(path, 0o700) }
 

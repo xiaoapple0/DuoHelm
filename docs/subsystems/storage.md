@@ -21,7 +21,7 @@
 | 包契约、PRAGMA、读写池设计、已知限制 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) 的包注释 |
 | `Open` / `Close` / `DB()`、PRAGMA 读回核对、锁的获取与释放顺序 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) |
 | `WriteTx` 与 `WithWriteTx` | [`kernel/internal/store/tx.go`](../../kernel/internal/store/tx.go) |
-| 数据目录创建与校验 | [`kernel/internal/store/datadir.go`](../../kernel/internal/store/datadir.go)、[`perm_unix.go`](../../kernel/internal/store/perm_unix.go)、[`perm_windows.go`](../../kernel/internal/store/perm_windows.go) |
+| 数据目录创建与校验 | [`kernel/internal/store/datadir.go`](../../kernel/internal/store/datadir.go)、[`internal/winacl`](../../internal/winacl/winacl.go)（Windows DACL 的设置与校验口径）、[`perm_unix.go`](../../kernel/internal/store/perm_unix.go)、[`perm_windows.go`](../../kernel/internal/store/perm_windows.go) |
 | 单实例锁（`ErrLocked`、锁文件校验） | [`kernel/internal/store/lock.go`](../../kernel/internal/store/lock.go)、[`lock_unix.go`](../../kernel/internal/store/lock_unix.go)、[`lock_windows.go`](../../kernel/internal/store/lock_windows.go) |
 | 迁移器与错误哨兵 | [`kernel/internal/store/migrate.go`](../../kernel/internal/store/migrate.go) |
 | 迁移文件命名与编号分配 | [`kernel/internal/store/migrations/README.md`](../../kernel/internal/store/migrations/README.md) |
@@ -34,10 +34,16 @@
 ## 数据目录
 
 - 由调用方传入**绝对路径**（由 `duohelm daemon --data-dir` 提供，省略时取下文的默认值）；相对路径与含 `?` 的路径被拒绝（驱动按第一个 `?` 切分 DSN）。
-- 不存在则创建（上级目录一并创建），新建目录显式 `chmod 0700`，不依赖 umask。
-- 已存在时必须是普通目录——**符号链接一律拒绝**（`Lstat`，与 `pluginipc` 私有目录同口径）；POSIX 上权限必须**恰为 `0700`**且属主是当前用户，更宽（或更窄）都返回 `ErrDataDir`，**不自动修改权限**。`Lstat` 返回“不存在”以外的错误（如上级不可搜索）表示状态未知，原样报错，不当作“不存在”去创建。
+- 不存在则创建（上级目录一并创建）：POSIX 上新建目录显式 `chmod 0700`，不依赖 umask；Windows 上经 [`internal/winacl`](../../internal/winacl/winacl.go) 的 `SetPrivateDir` 用一次 `CreateDirectory` 创建并设置**受保护**（不继承父目录）的 DACL——当前用户与 `SYSTEM` 完全控制，带 `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`，目录里随后创建的 `duohelm.db`、`duohelm.lock` 等文件继承同样的 DACL，创建与设权之间没有窗口。**只有本次调用真的创建了目录才设权**：创建返回 `os.ErrExist`（并发创建者先建好了目录）时直接进入下面的已存在校验，不修改它的权限（POSIX 与 Windows 同口径）。
+- 已存在时必须是普通目录——**符号链接与 Windows 的 NTFS 目录联接（Junction）一律拒绝**（`Lstat` 拒绝 `ModeSymlink` 与 `ModeIrregular`，与 `pluginipc` 私有目录同口径；Go 1.26 的 Windows 上联接只带 `ModeIrregular`、不带 `ModeDir`）；POSIX 上权限必须**恰为 `0700`**且属主是当前用户，更宽（或更窄）都返回 `ErrDataDir`，**不自动修改权限**。`Lstat` 返回“不存在”以外的错误（如上级不可搜索）表示状态未知，原样报错，不当作“不存在”去创建。
 - 数据库文件固定为 `duohelm.db`；SQLite 在 WAL 模式下还会在同目录产生 `duohelm.db-wal` 与 `duohelm.db-shm`，正常 `Close` 后消失。文件本身由 SQLite 以默认权限创建，隔离依赖 `0700` 的目录。
-- **Windows**：`os.Chmod` 与 umask 都不设置 NTFS DACL，本包在 Windows 上不校验权限位与属主，访问控制依赖用户私有目录，没有 POSIX 下 `0700` 提供的额外隔离。
+- **Windows 的“仅本人可访问”**：`os.Chmod` 与 umask 不设置 NTFS DACL，所以 Windows 上改用 DACL 表达与 POSIX `0700` 等价的隔离，由 `winacl.CheckPrivateDir` 校验已存在的目录，过宽即返回 `ErrDataDir`（**不自动修改**，错误信息含过宽的 SID 与 `icacls` 修复指引）。口径：
+  - 只看**实际生效**的 DACL（含继承来的 ACE），不要求 `SE_DACL_PROTECTED`，所以手工建在 `%AppData%` 下、只继承了本人 / `SYSTEM` / `Administrators` 权限的目录是合法的；
+  - 白名单主体：当前用户、`SYSTEM`（`S-1-5-18`）、`Administrators`（`S-1-5-32-544`）；白名单之外主体的允许型 ACE 一律过宽，拒绝型 ACE 忽略，其他 ACE 类型（对象 ACE、回调 ACE 等）Fail-Closed 报错；带 `INHERIT_ONLY_ACE` 的 ACE 只有 `CREATOR OWNER`（`S-1-3-0`）豁免（`Users` 等主体的仅继承 ACE 会让之后新建的文件继承到它们的访问权，仍判过宽）；DACL 缺失或为 NULL 判过宽；所有者必须是当前用户或 `Administrators`；
+  - 校验以 `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` 打开目录本身，确认不是重解析点后对**同一个句柄**读取安全描述符，不跟随联接，也没有“先检查路径再按路径读权限”的窗口；
+  - 已知边界：不处理 SACL；不检查访问掩码（白名单之外的主体只要有任一允许型 ACE 即过宽）。
+
+  因此 Windows 上**预先存在**的数据目录（例如用户手工 `mkdir` 在继承了其他账户 ACE 的位置）可能被拒绝，需要按错误信息里的 `icacls` 指引收紧，或让内核自己创建。
 - **`--data-dir` 的默认值与平台取舍**：省略 `--data-dir` 时，`duohelm daemon` 用 `<os.UserConfigDir()>/duohelm`（Windows 为 `%AppData%\duohelm`，macOS 为 `~/Library/Application Support/duohelm`，Linux 为 `$XDG_CONFIG_HOME/duohelm` 或 `~/.config/duohelm`），再转成绝对路径交给 `store.Open`。显式给出空白值是用法错误（与 `--runtime-dir` 一致）；取不到用户配置目录（`HOME` 等环境变量缺失）是运行期错误，**不退化到当前目录或临时目录**，提示用 `--data-dir` 指定。取舍：Go 标准库只有 `os.UserConfigDir`、没有跨平台的“用户数据目录”函数，三平台统一用它可以不引入依赖、不自写平台分支；代价是 Linux 上数据库落在 `~/.config` 而不是 XDG 规范建议的 `$XDG_DATA_HOME`（`~/.local/share`），需要时可用 `--data-dir` 指定。
 
 ## 主运行时路径

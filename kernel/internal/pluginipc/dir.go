@@ -183,8 +183,10 @@ func lstatDir(path string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnsafeDir, err)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return nil, fmt.Errorf("%w: %s 不是普通目录（可能是符号链接）", ErrUnsafeDir, path)
+	// Go 1.23+ 的 Windows 上，Lstat 对 NTFS 目录联接（Junction）返回 ModeDir|ModeIrregular 而不置 ModeSymlink，
+	// 所以必须同时拒绝 ModeIrregular。
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.IsDir() {
+		return nil, fmt.Errorf("%w: %s 不是普通目录（可能是符号链接或目录联接）", ErrUnsafeDir, path)
 	}
 	return fi, nil
 }
