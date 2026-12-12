@@ -86,6 +86,9 @@ func cleanFiles() map[string]string {
 		"kernel/internal/eventbus/e.go":        "package eventbus\n",
 		"kernel/internal/scheduler/s.go":       importsOf("scheduler", "kernel/internal/scheduler/civil", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/manifest"),
 		"kernel/internal/scheduler/civil/c.go": "package civil\n",
+		// M3 控制 API 服务端（R16）：只依赖生成契约与 kernel/apistate，不依赖任何其他 kernel/internal 包。
+		"kernel/apistate/a.go":     "package apistate\n",
+		"kernel/internal/api/a.go": importsOf("api", "gen/go/duohelm/v1", "kernel/apistate"),
 		// daemon 是 supervisor 与基础设施层唯一的汇合点，不受 R9–R11 约束。
 		"kernel/cmd/daemon/main.go": "package main\n\nimport (\n" + importLines("kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/config",
 			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler") + ")\n\nfunc main() {}\n",
@@ -374,6 +377,19 @@ var violationCases = []struct {
 	{"R15 gen 导入 SQLite 驱动", "R15", map[string]string{"gen/go/bad/bad.go": impExt("bad", "modernc.org/sqlite")}, "gen/go/bad → modernc.org/sqlite"},
 	{"R15 store 的子包不在豁免范围", "R15", map[string]string{"kernel/internal/store/sub/s.go": impExt("sub", "modernc.org/sqlite")}, "kernel/internal/store/sub → modernc.org/sqlite"},
 	{"R15 scheduler 导入 SQLite 驱动", "R15", map[string]string{"kernel/internal/scheduler/db.go": impExt("scheduler", "modernc.org/sqlite")}, "kernel/internal/scheduler → modernc.org/sqlite"},
+
+	// R16：控制 API 服务端 api 不依赖任何其他 kernel/internal 包，且必须保持单包。
+	{"R16 api 依赖 store", "R16", map[string]string{"kernel/internal/api/x.go": impAs("api", "kernel/internal/store")}, "kernel/internal/api → kernel/internal/store"},
+	{"R16 api 依赖 core", "R16", map[string]string{"kernel/internal/api/x.go": impAs("api", "kernel/internal/core")}, "kernel/internal/api → kernel/internal/core"},
+	{"R16 api 的测试文件依赖内部包", "R16", map[string]string{"kernel/internal/api/x_test.go": impAs("api", "kernel/internal/core")}, "kernel/internal/api → kernel/internal/core"},
+	{"R16 api 的外部测试包依赖内部包", "R16", map[string]string{"kernel/internal/api/x_x_test.go": "package api_test\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n"}, "kernel/internal/api → kernel/internal/core"},
+	{"R16 api 的子包依赖内部包", "R16", map[string]string{"kernel/internal/api/sub/s.go": imp("kernel/internal/core")}, "kernel/internal/api/sub → kernel/internal/core"},
+	{"R16 api 的子包依赖 api 本身（必须保持单包）", "R16", map[string]string{"kernel/internal/api/sub/s.go": imp("kernel/internal/api")}, "kernel/internal/api/sub → kernel/internal/api"},
+	{"R16 api 经中间包间接依赖内部包", "R16", map[string]string{
+		"kernel/internal/api/x.go": impAs("api", "kernel/shared"),
+		"kernel/shared/s.go":       imp("kernel/internal/core"),
+	}, "kernel/internal/api → kernel/shared → kernel/internal/core"},
+	{"R16 api 依赖 halt 这类将来的适配对象", "R16", map[string]string{"kernel/internal/api/x.go": impAs("api", "kernel/internal/halt"), "kernel/internal/halt/h.go": "package halt\n"}, "kernel/internal/api → kernel/internal/halt"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
