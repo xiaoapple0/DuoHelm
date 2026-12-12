@@ -72,9 +72,14 @@ func TestOpenRejectsUnusableDataDir(t *testing.T) {
 	}
 }
 
+// 预先存在的私有目录必须由平台的私有目录创建函数建出：Windows 上 os.MkdirAll 建出的目录会继承父目录的 ACE，
+// 在 %TEMP% 下常含其他账户，按设计会被拒绝（不得为了通过而放宽校验）。
 func TestOpenAcceptsExistingOwnPrivateDir(t *testing.T) {
 	dir := sandboxDir(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := mkdirPrivate(dir); err != nil {
 		t.Fatal(err)
 	}
 	if err := chmodPrivate(dir); err != nil {

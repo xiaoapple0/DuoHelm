@@ -21,8 +21,10 @@
 //
 // # 已知限制
 //
-//   - Windows 上 os.Chmod 与 umask 都不设置 NTFS DACL，数据目录的访问控制依赖用户私有目录
-//     （默认在用户配置目录下），没有 POSIX 下 0700 提供的额外隔离；本包在 Windows 上不校验权限位。
+//   - Windows 上 os.Chmod 与 umask 不设置 NTFS DACL，改用 DACL 表达“仅本人可访问”：新建数据目录时一步设置受保护的
+//     私有 DACL（当前用户与 SYSTEM 完全控制，子对象继承），已存在的目录只校验实际生效的 DACL（只允许当前用户、SYSTEM 与
+//     Administrators，且不是符号链接 / 目录联接），过宽返回 [ErrDataDir]，不自动修改；判定口径见 internal/winacl 的包注释。
+//     因此 Windows 上预先存在、继承了其他账户 ACE 的数据目录会被拒绝，需按错误信息里的 icacls 指引收紧。
 //   - 数据目录路径不得含 '?'（驱动按第一个 '?' 切分 DSN）。
 //
 // # 单实例锁
@@ -107,7 +109,7 @@ func (o options) withDefaults() options {
 	return o
 }
 
-// Open 初始化数据目录（不存在则创建；POSIX 上权限必须是 0700，更宽即报错，不自动修改），
+// Open 初始化数据目录（不存在则创建；POSIX 上权限必须是 0700、Windows 上 DACL 必须仅本人可访问，更宽即报错，不自动修改），
 // 打开 <dataDir>/duohelm.db 并按版本顺序应用全部未应用的迁移。dataDir 必须是绝对路径。
 // 同一数据目录同一时刻只允许一个 Store：取不到单实例锁返回 [ErrLocked]（见包文档“单实例锁”）。
 // 失败时已打开的句柄与锁都会释放。
