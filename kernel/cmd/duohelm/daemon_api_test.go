@@ -421,10 +421,11 @@ func TestDaemonAPIHaltInterceptsScheduler(t *testing.T) {
 	if hs := status.Msg.GetHalt(); !hs.GetHalted() || hs.GetReason() != "e2e 急停" || hs.GetByClient() != "cli" {
 		t.Fatalf("重启后急停状态应保持: %v", hs)
 	}
-	upsertOnce(t, h.ready, "e2e_task_2", 1500*time.Millisecond)
+	// 先解除急停再登记一次性任务：反过来的话，慢速 CI 上 Upsert/Reload 与 Resume 的耗时一旦超过触发延迟，任务会在解除前触发而被拦截。
 	if _, err := c.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{Reason: "e2e 解除"})); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
+	upsertOnce(t, h.ready, "e2e_task_2", 1500*time.Millisecond)
 	waitRun(t, c, "e2e_task_2", "succeeded")
 	if n := probeRuns.Load(); n != 1 {
 		t.Fatalf("解除后 handler 应被调用 1 次，实际 %d 次", n)
@@ -502,6 +503,7 @@ func TestDaemonAPIWatchEventsAndShutdownWithActiveStream(t *testing.T) {
 	var first *kernelv1.Event
 	deadline := time.Now().Add(30 * time.Second)
 	halted := false
+	var lastSeq int64
 	for first == nil {
 		if time.Now().After(deadline) {
 			t.Fatal("30 秒内没有收到 kernel.halt 事件")
@@ -521,18 +523,29 @@ func TestDaemonAPIWatchEventsAndShutdownWithActiveStream(t *testing.T) {
 			if !ok {
 				t.Fatalf("事件流提前结束: %v", streamErr.Load())
 			}
+			if ev.GetSeq() <= lastSeq {
+				t.Fatalf("seq 必须在流内严格递增: %d 之后收到 %d", lastSeq, ev.GetSeq())
+			}
+			lastSeq = ev.GetSeq()
+			// 插件的启动期状态变化（off→starting→failed）经 statePump 异步写审计后才发布，可能晚于订阅建立而先到，不能假定首条必是 kernel.halt。
+			if p := ev.GetPluginStateChanged(); p != nil {
+				if ev.GetTopic() != "plugin.state" || p.GetName() != "stub" {
+					t.Fatalf("意外的启动期插件事件: %v", ev)
+				}
+				continue
+			}
 			first = ev
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	if first.GetHaltChanged() == nil || first.GetHaltChanged().GetHalt().GetHalted() != halted || first.GetTopic() != "kernel.halt" || first.GetSeq() != 1 {
-		t.Fatalf("第一条事件应是 seq=1 的 kernel.halt: %v", first)
+	// 每轮切换后只等 100ms，慢速环境里读到的可能是上一轮的事件，所以只校验事件本身是合法的 kernel.halt，不与局部变量 halted 比较。
+	if hc := first.GetHaltChanged(); hc == nil || first.GetTopic() != "kernel.halt" || hc.GetHalt().GetByClient() != "cli" || hc.GetHalt().GetReason() != "e2e" {
+		t.Fatalf("第一条非插件事件应是 kernel.halt（by_client=cli、reason=e2e）: %v", first)
 	}
 	// 可能还有因多次切换而排队的 kernel.halt 事件；订阅已建立，接下来触发插件状态变化并读到它为止。
 	if _, err := c.StopPlugin(ctx, connect.NewRequest(&kernelv1.StopPluginRequest{Name: "stub"})); err != nil {
 		t.Fatalf("StopPlugin: %v", err)
 	}
-	var lastSeq = first.GetSeq()
 	for {
 		ev := recvEvent(t, events)
 		if ev.GetSeq() <= lastSeq {
@@ -540,6 +553,10 @@ func TestDaemonAPIWatchEventsAndShutdownWithActiveStream(t *testing.T) {
 		}
 		lastSeq = ev.GetSeq()
 		if p := ev.GetPluginStateChanged(); p != nil {
+			// 启动期事件（to 为 starting / failed）不是 StopPlugin 触发的，跳过直到出现 off。
+			if p.GetName() == "stub" && p.GetTo() != kernelv1.PluginState_PLUGIN_STATE_OFF {
+				continue
+			}
 			if p.GetName() != "stub" || p.GetPluginId() != "cn.duohelm.test.stub" || p.GetTo() != kernelv1.PluginState_PLUGIN_STATE_OFF || ev.GetTopic() != "plugin.state" {
 				t.Fatalf("插件状态事件不符: %v", ev)
 			}
