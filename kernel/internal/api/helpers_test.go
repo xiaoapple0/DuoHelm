@@ -138,6 +138,7 @@ type env struct {
 	dir   string
 	srv   *Server
 	src   *fakeSources
+	w     *fakeWriter
 	clock *fakeClock
 	logs  *logCapture
 	// expectShutdownErr 为 true 时，清理阶段的 Shutdown 返回错误不算失败（用例自己已断言过该错误）。
@@ -151,12 +152,13 @@ func newEnv(t *testing.T, wrap func(base kernelv1connect.KernelServiceHandler, s
 	t.Helper()
 	testsandbox.New(t)
 	e := &env{
-		t: t, dir: t.TempDir(), src: &fakeSources{}, clock: &fakeClock{t: testStart}, logs: &logCapture{},
+		t: t, dir: t.TempDir(), src: &fakeSources{}, w: newFakeWriter(), clock: &fakeClock{t: testStart}, logs: &logCapture{},
 	}
 	opts := Options{
 		DataDir: e.dir, KernelVersion: "v-test", Clock: e.clock,
 		Logger: slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Halt:   e.src, Plugins: e.src, Tasks: e.src, Audit: e.src,
+		PluginCtl: e.w, Disabled: e.w, Recorder: e.w, HaltCtl: e.w,
 	}
 	srv, err := serve(opts, wrap)
 	if err != nil {

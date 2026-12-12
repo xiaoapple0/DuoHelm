@@ -1,17 +1,21 @@
-// Package api 是 DuoHelm 内核的控制 API 服务端（M3.2a 骨架、M3.2b 只读查询）：用 Connect 协议（connectrpc.com/connect）对本机客户端
+// Package api 是 DuoHelm 内核的控制 API 服务端（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作）：用 Connect 协议（connectrpc.com/connect）对本机客户端
 // （CLI、TUI，将来的桌面外壳与网页管理）提供 duohelm.kernel.v1.KernelService。客户端与内核之间没有任何客户端专属的后门接口。
 //
-// # 范围（M3.2a–b）
+// # 范围（M3.2a–c）
 //
 // 本包目前实现服务骨架、GetStatus 与全部只读查询 RPC（ListPlugins、ListTasks、ListTaskRuns、ListAudit、VerifyAudit、GetHalt，见 query.go）：
 // 回环监听、HTTP/1.1 与 h2c、会话 Token 鉴权、Host / Origin 校验、客户端类型解析、状态文件（kernel/apistate）的写入与删除、有序停机。
-// 其余 RPC（StartPlugin、StopPlugin、PausePlugin、Halt、Resume、WatchEvents）一律返回 CodeUnimplemented，由 M3.2c–d 逐步补齐。
+// 写 RPC（StartPlugin、StopPlugin、PausePlugin、Halt、Resume，见 write.go）：插件操作经 [PluginController] 执行，停用列表（plugins.disabled）经 [DisabledStore]
+// 在 Server.pluginMu 一把互斥锁内“读 → 改 → 写”，实际生效的操作经 [AuditWriter] 写 actor = user 的 plugin.start / plugin.stop / plugin.pause 审计（含 client）；
+// 失败与 StopPlugin 的幂等空操作不写审计；操作生效后的持久化与审计失败不回滚状态，而是返回写明“已生效但某步失败”的 CodeInternal。
+// Halt / Resume 校验 reason（最长 256 字节、不含控制字符）后转发给 [HaltController]（actor 固定为 user），幂等与审计由急停控制器负责。
+// WatchEvents 仍返回 CodeUnimplemented，由 M3.2d 补齐。
 // 只读查询只做参数校验、排序、枚举映射与错误映射：读取失败一律是 CodeInternal（取消与超时是 CodeCanceled），细节只写日志，不报成空结果。
 //
 // # 依赖方向
 //
 // 本包不导入任何其他 kernel/internal 包（archtest R16，且本包必须保持单包，不建子包）：它在本包里定义自己需要的小接口
-// （[HaltReader]、[PluginReader]、[TaskReader]、[AuditReader]，之后的 M3.2c–d 会按同样方式增加），由 daemon（kernel/cmd/duohelm）写适配器
+// （[HaltReader]、[PluginReader]、[TaskReader]、[AuditReader]，以及写操作的 [PluginController]、[DisabledStore]、[AuditWriter]、[HaltController]；M3.2d 会按同样方式增加事件来源），由 daemon（kernel/cmd/duohelm）写适配器
 // 把 supervisor、scheduler、halt 等接上。因此本包可以完全用假实现做单元测试。本包可以依赖 kernel/apistate 与生成的契约 gen/go。
 //
 // # 安全模型

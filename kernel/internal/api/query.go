@@ -143,14 +143,7 @@ func (h *kernelHandler) ListPlugins(_ context.Context, _ *connect.Request[kernel
 	slices.SortStableFunc(plugins, func(a, b PluginInfo) int { return strings.Compare(a.Name, b.Name) })
 	out := make([]*kernelv1.PluginInfo, 0, len(plugins))
 	for _, p := range plugins {
-		state, known := pluginStateToProto(p.State)
-		if !known {
-			h.s.log.Error("插件状态不被识别，按未知返回", "plugin", p.Name, "state", string(p.State))
-		}
-		out = append(out, &kernelv1.PluginInfo{
-			Name: p.Name, PluginId: p.PluginID, State: state, Reason: p.Reason, AutoPaused: p.AutoPaused,
-			ConsecutiveFailures: p.ConsecutiveFailures, Launches: p.Launches, InBackoff: p.InBackoff, Disabled: p.Disabled,
-		})
+		out = append(out, pluginToProto(h, p))
 	}
 	return connect.NewResponse(&kernelv1.ListPluginsResponse{Plugins: out}), nil
 }

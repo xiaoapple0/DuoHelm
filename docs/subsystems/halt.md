@@ -2,7 +2,7 @@
 
 本参考文档描述内核的全局急停 `kernel/internal/halt`（M3.1）：一个持久化的内核级单一开关，处于急停时调度引擎拒绝放行任务触发。它描述当前已落地的实现：`Controller`（`Open` / `State` / `Halt` / `Resume` / `Allow`）、迁移 `0040_halt.sql`、`kernel.halt` / `kernel.resume` 审计与 `kernel.halt` 事件。
 
-> **目前只有包本身，没有调用方接入**：`duohelm daemon` 尚未装配它（`halt.Open` 与把它设为 `scheduler.Options.Gate` 属 M3.3），控制 API 已有只读的 `GetHalt`（M3.2b，经 `api.HaltReader` 小接口读取，真实适配器属 M3.3），但 `Halt` / `Resume` 写入（M3.2c）还没有实现。daemon 现在使用默认的 `scheduler.AllowAll`，所以现阶段没有任何路径能让急停生效。
+> **目前只有包本身，没有调用方接入**：`duohelm daemon` 尚未装配它（`halt.Open` 与把它设为 `scheduler.Options.Gate` 属 M3.3），控制 API 已有只读的 `GetHalt`（M3.2b，经 `api.HaltReader` 小接口读取）与写入的 `Halt` / `Resume`（M3.2c，经 `api.HaltController` 小接口转发，`actor` 固定为 `user`、`client` 取自请求头），真实适配器仍属 M3.3，目前没有任何调用方把本包接到这些接口上。daemon 现在使用默认的 `scheduler.AllowAll`，所以现阶段没有任何路径能让急停生效。
 
 ## 职责与边界
 
@@ -15,7 +15,7 @@
   - 停用或暂停插件：平台阶段插件没有交易能力，急停**只拦截调度器触发**；将来订单与网关接入后，它们同样以本开关为准；
   - “解除需要人工确认”：由客户端负责（CLI 交互确认 / `--yes`，TUI 二次确认），本包不做交互；
   - 错过触发的补偿：解除后下一次到点的触发恢复正常，急停期间错过的触发按各任务自己的 misfire 策略处理（`halt` 不做补偿）；
-  - 控制 API、CLI、TUI 的接入（M3.2 起）。
+  - 控制 API 的真实适配（M3.3）与 CLI、TUI 的接入（M3.4 起）。
 - **依赖方向**：只依赖 [`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`）、[`eventbus`](../../kernel/internal/eventbus/bus.go) 与 [`scheduler`](../../kernel/internal/scheduler/engine.go)（仅为 `Gate` 与 `Task` 类型）；**不依赖 `config`**、`supervisor`、`proctree`、`pluginipc`、`secrets`。这条依赖方向的 `archtest` 规则由 M3.7 统一加入，目前只靠代码评审与包的实际 import 保证。
 
 ### 为什么不经 `config`

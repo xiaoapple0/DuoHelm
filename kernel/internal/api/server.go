@@ -100,6 +100,13 @@ type Options struct {
 	Tasks   TaskReader
 	Audit   AuditReader
 
+	// 写 RPC（M3.2c）的执行方，全部必填。
+	// PluginCtl 执行插件启停暂停；Disabled 持久化停用列表；Recorder 写插件操作的审计（actor = user）；HaltCtl 执行急停与解除。
+	PluginCtl PluginController
+	Disabled  DisabledStore
+	Recorder  AuditWriter
+	HaltCtl   HaltController
+
 	// tokenSource 是 Token 随机源，nil 为 crypto/rand.Reader；仅供测试注入失败。
 	tokenSource io.Reader
 }
@@ -113,6 +120,9 @@ type Server struct {
 	hosts   map[string]bool
 
 	httpSrv *http.Server
+
+	// pluginMu 串行化 StartPlugin / StopPlugin：插件操作、停用列表的读改写与审计整体在锁内完成。
+	pluginMu sync.Mutex
 
 	streamCtx    context.Context
 	cancelStream context.CancelFunc
@@ -217,6 +227,14 @@ func validateOptions(o *Options) error {
 		return errors.New("api: Tasks 不能为空")
 	case o.Audit == nil:
 		return errors.New("api: Audit 不能为空")
+	case o.PluginCtl == nil:
+		return errors.New("api: PluginCtl 不能为空")
+	case o.Disabled == nil:
+		return errors.New("api: Disabled 不能为空")
+	case o.Recorder == nil:
+		return errors.New("api: Recorder 不能为空")
+	case o.HaltCtl == nil:
+		return errors.New("api: HaltCtl 不能为空")
 	}
 	if o.ListenAddr == "" {
 		o.ListenAddr = DefaultListenAddr
