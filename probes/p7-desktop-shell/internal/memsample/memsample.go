@@ -50,17 +50,35 @@ type procInfo struct {
 	rss       uint64 // 仅 macOS：枚举进程时 ps 给出的 RSS，footprint 取不到时的回退值
 }
 
-// Tree 返回以 root 为根的进程树（含 root 自己）的内存合计。
-func Tree(root int) (Sample, error) {
+// Tree 返回以 root 为根的进程树（含 root 自己）的内存合计；macOS 上还会按进程名并入全部 com.apple.WebKit.* 进程
+// （外壳的 WebView 进程，见 extraProcs），所以只适合度量“外壳及其 WebView”。
+func Tree(root int) (Sample, error) { return sample(root, extraProcs) }
+
+// TreeOnly 与 Tree 相同，但只算 root 的真实进程树，不并入按进程名归入的 WebView 进程。度量不带 WebView 的进程（如 mock-daemon）
+// 必须用它：macOS 上外壳仍在运行时，Tree 会把外壳的 WebKit XPC 进程算进内核。
+func TreeOnly(root int) (Sample, error) { return sample(root, nil) }
+
+// pickPIDs 选出要计入的进程：root 及其后代，extra 非 nil 时再并入它按进程名补充的进程。root 不存在返回空。
+func pickPIDs(procs []procInfo, root int, extra func(procs []procInfo, already []int) []int) []int {
+	pids := descendants(procs, root)
+	if len(pids) == 0 {
+		return nil
+	}
+	if extra == nil {
+		return pids
+	}
+	return append(pids, extra(procs, pids)...)
+}
+
+func sample(root int, extra func([]procInfo, []int) []int) (Sample, error) {
 	procs, err := listProcs()
 	if err != nil {
 		return Sample{}, err
 	}
-	pids := descendants(procs, root)
+	pids := pickPIDs(procs, root, extra)
 	if len(pids) == 0 {
 		return Sample{}, fmt.Errorf("进程 %d 不存在", root)
 	}
-	pids = append(pids, extraProcs(procs, pids)...)
 	byPID := map[int]procInfo{}
 	for _, p := range procs {
 		byPID[p.pid] = p

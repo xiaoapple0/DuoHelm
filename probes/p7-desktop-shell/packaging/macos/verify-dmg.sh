@@ -7,6 +7,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/../common.sh"
 dmg="$1" dest="$2"
 mnt="$(mktemp -d)"
+trap 'rmdir "$mnt" 2>/dev/null || true' EXIT # 镜像卸载后清掉空的挂载点目录
 rc=0
 if ! hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$dmg"; then note "| macOS DMG 挂载 | **FAIL** | hdiutil attach 失败 |"; exit 1; fi
 mkdir -p "$dest"

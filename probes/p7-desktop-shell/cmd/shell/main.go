@@ -142,7 +142,9 @@ func main() {
 			ExitCode: secondInstanceExit,
 			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
 				evlog.Emit("second-instance", map[string]any{"args": data.Args})
-				showWindow() // 第二次启动时激活已运行的外壳
+				if showWindow != nil { // application.New 返回前（窗口工厂还没赋值）到达的转交没有窗口可激活
+					showWindow() // 第二次启动时激活已运行的外壳
+				}
 			},
 		},
 	})

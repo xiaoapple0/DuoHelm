@@ -9,7 +9,7 @@ mkdir -p "$out"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "### 7.3 Linux：在 ubuntu:22.04 容器里构建并打包"
-docker run --rm -v "$probe:/src" -v "$goroot:/goroot:ro" -v "$out:/out" -w /src \
+docker run --rm -v "$probe:/src:ro" -v "$goroot:/goroot:ro" -v "$out:/out" -w /src \
   -e GOFLAGS=-tags=gtk3 -e GOTOOLCHAIN=local -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/gopath -e PATH=/goroot/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   ubuntu:22.04 bash -c '
     set -euo pipefail
@@ -24,9 +24,11 @@ docker run --rm -v "$probe:/src" -v "$goroot:/goroot:ro" -v "$out:/out" -w /src 
     packaging/linux/build-appimage.sh /out/shell /out/mock-daemon /out || echo "| AppImage 构建 | **FAIL** | build-appimage.sh 失败，见日志 |" >> /out/summary.md
   '
 
+# 容器自己的退出码也要算：镜像拉取失败、容器起不来、in-container.sh 在写出 FAIL 之前中止，summary.md 里都没有 FAIL 字样。
+rc=0
 for image in ubuntu:22.04 ubuntu:24.04 debian:12; do
   echo "### 7.3 Linux：$image 安装与运行"
   docker run --rm -v "$probe:/src:ro" -v "$out:/out" -e GITHUB_STEP_SUMMARY=/out/summary.md -e "P7_DISTRO=$image" \
-    "$image" bash /src/packaging/linux/in-container.sh /out/duohelm-probe-p7_0.0.1_amd64.deb /out/DuoHelmProbeP7-x86_64.AppImage || echo "$image 有失败项" >&2
+    "$image" bash /src/packaging/linux/in-container.sh /out/duohelm-probe-p7_0.0.1_amd64.deb /out/DuoHelmProbeP7-x86_64.AppImage || { echo "$image 有失败项（容器退出码非 0）" >&2; rc=1; }
 done
-if grep -q 'FAIL' "$out/summary.md" 2>/dev/null; then exit 1; fi
+if [ "$rc" != 0 ] || grep -q 'FAIL' "$out/summary.md" 2>/dev/null; then exit 1; fi

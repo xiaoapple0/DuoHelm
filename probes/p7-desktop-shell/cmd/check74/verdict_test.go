@@ -87,6 +87,21 @@ func TestJudgeThresholdBoundaries(t *testing.T) {
 	}
 }
 
+// 只测到“隐藏”、没测到“销毁”时，7.4-3h 不能被静默漏掉；隐藏场景读到 0 字节时不能除零出 NaN / Inf。
+func TestJudgeTrayHideComparisonEdgeCases(t *testing.T) {
+	m := good()
+	m.trayDestroy = nil
+	m.errs = map[string]string{"tray-destroy": "关窗没生效"}
+	if r := byID(judge(m), "7.4-3h"); r.st != erred || !strings.Contains(r.detail, "关窗没生效") {
+		t.Errorf("销毁没测成时 7.4-3h 应为 ERROR 并带原因: %+v", r)
+	}
+	z := good()
+	z.trayHide = mem(0)
+	if r := byID(judge(z), "7.4-3h"); strings.Contains(r.detail, "NaN") || strings.Contains(r.detail, "Inf") {
+		t.Errorf("隐藏为 0 字节时不能出现 NaN / Inf: %+v", r)
+	}
+}
+
 // 没测成绝不能当成通过：缺数据、样本不足一律 ERROR，并让退出码非 0；超阈值只在 enforce 时非 0。
 func TestJudgeMissingDataIsErrorNotPass(t *testing.T) {
 	m := good()

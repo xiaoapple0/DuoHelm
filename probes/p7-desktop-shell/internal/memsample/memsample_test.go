@@ -155,3 +155,26 @@ func TestWithRSSFallback(t *testing.T) {
 		t.Error("首选指标与 RSS 都没有时必须报错，不能当成 0 字节")
 	}
 }
+
+// 度量不带 WebView 的进程（mock-daemon）时不能并入按进程名归入的 WebView 进程：macOS 上外壳仍在运行时，
+// 并入会把外壳的 WebKit XPC 进程算进内核（7.4-5 曾因此记成 47.5 MB）。extra 为 nil 时只算真实的进程树。
+func TestPickPIDsOnlyAddsExtraWhenAsked(t *testing.T) {
+	procs := []procInfo{{pid: 10, ppid: 1}, {pid: 11, ppid: 10}, {pid: 90, ppid: 1, name: "com.apple.WebKit.WebContent"}}
+	webview := func(_ []procInfo, already []int) []int {
+		for _, p := range already {
+			if p == 90 {
+				return nil
+			}
+		}
+		return []int{90}
+	}
+	if got := pickPIDs(procs, 10, nil); len(got) != 2 || got[0] != 10 || got[1] != 11 {
+		t.Fatalf("不并入时应只有进程树 [10 11]，得到 %v", got)
+	}
+	if got := pickPIDs(procs, 10, webview); len(got) != 3 || got[2] != 90 {
+		t.Fatalf("并入时应带上 90，得到 %v", got)
+	}
+	if got := pickPIDs(procs, 77, webview); got != nil {
+		t.Fatalf("root 不存在时应返回空（不能只返回补充进程），得到 %v", got)
+	}
+}

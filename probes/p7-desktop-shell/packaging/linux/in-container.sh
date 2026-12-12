@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 在发行版容器里运行（由 docker-matrix.sh 调用）：安装 deb / 运行 AppImage → 验证显窗 → 卸载。
-# 用法：in-container.sh <deb 路径> <AppImage 路径> <内核/外壳二进制目录>。环境变量 P7_DISTRO 仅用于标签。
+# 用法：in-container.sh <deb 路径> <AppImage 路径>。环境变量 P7_DISTRO 仅用于标签。
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../common.sh
@@ -22,7 +22,8 @@ note "| $distro deb 安装 | PASS | apt-get install 成功，依赖由 apt 自�
 # 外壳实际链接的系统库 → 所属包：写到单独的文件，不混进结果表（工作流在表之后追加）。
 pkgs="$(ldd /opt/duohelm-probe-p7/shell | awk '/=> \//{print $3}' | while read -r lib; do dpkg -S "$lib" 2>/dev/null | head -n 1; done | cut -d: -f1 | sort -u | tr '\n' ' ')"
 echo "- ${distro}：${pkgs}" | tee -a /out/deps.md
-dbus-run-session -- xvfb-run -a bash -c "source '$here/../common.sh'; verify_launch /usr/bin/duohelm-probe-p7 '$distro deb 安装后运行'" || rc=1
+# 变量一律作为位置参数传给 bash -c，不拼进命令字符串（$distro 来自环境变量 / os-release，含引号会逃逸）。
+dbus-run-session -- xvfb-run -a bash -c 'source "$1/../common.sh"; verify_launch "$2" "$3"' _ "$here" /usr/bin/duohelm-probe-p7 "$distro deb 安装后运行" || rc=1
 
 apt-get remove -y -qq duohelm-probe-p7 >/dev/null 2>&1
 if [ -e /opt/duohelm-probe-p7/shell ] || [ -e /usr/bin/duohelm-probe-p7 ]; then
@@ -35,6 +36,6 @@ fi
 if [ -f "$appimage" ]; then
   chmod +x "$appimage"
   export APPIMAGE_EXTRACT_AND_RUN=1
-  dbus-run-session -- xvfb-run -a bash -c "source '$here/../common.sh'; verify_launch '$appimage' '$distro AppImage 运行'" || rc=1
+  dbus-run-session -- xvfb-run -a bash -c 'source "$1/../common.sh"; verify_launch "$2" "$3"' _ "$here" "$appimage" "$distro AppImage 运行" || rc=1
 fi
 exit "$rc"

@@ -122,10 +122,17 @@ func judge(m measurement) []result {
 	)
 	if m.trayHide == nil {
 		rs = append(rs, result{"7.4-3h", "对照：关窗只隐藏窗口的内存", erred, "没有测成：" + m.errs["tray-hide"]})
-	} else if m.trayDestroy != nil {
+	} else if m.trayDestroy == nil {
+		// 只测到隐藏、没测到销毁：无法对照，不能静默漏掉这一行。
+		rs = append(rs, result{"7.4-3h", "对照：关窗只隐藏窗口的内存", erred, "销毁场景没有测成，无法对照：" + m.errs["tray-destroy"]})
+	} else {
 		h, d := float64(m.trayHide.sample.Bytes)/mb, float64(m.trayDestroy.sample.Bytes)/mb
-		rs = append(rs, result{"7.4-3h", "对照：关窗只隐藏窗口的内存", info, fmt.Sprintf("隐藏 %.1f MB（%d 个进程）、销毁 %.1f MB（%d 个进程），销毁比隐藏少 %.1f MB（%.0f%%）",
-			h, m.trayHide.sample.Procs, d, m.trayDestroy.sample.Procs, h-d, 100*(h-d)/h)})
+		pct := "无法计算比例"
+		if h > 0 { // 隐藏场景读到 0 字节时不能除零
+			pct = fmt.Sprintf("%.0f%%", 100*(h-d)/h)
+		}
+		rs = append(rs, result{"7.4-3h", "对照：关窗只隐藏窗口的内存", info, fmt.Sprintf("隐藏 %.1f MB（%d 个进程）、销毁 %.1f MB（%d 个进程），销毁比隐藏少 %.1f MB（%s）",
+			h, m.trayHide.sample.Procs, d, m.trayDestroy.sample.Procs, h-d, pct)})
 	}
 	rs = append(rs, coldVerdict("7.4-4", "冷启动到首屏 GetStatus（内核已运行）", m.coldWarm, m.runs, coldStartLimit, m.errs["cold-warm"]))
 	rs = append(rs, coldVerdict("7.4-4s", "冷启动到首屏 GetStatus（需外壳拉起内核）", m.coldSpawn, m.runs, 0, m.errs["cold-spawn"]))

@@ -36,10 +36,11 @@ wait_event() {
 #   ① 首屏就绪（页面在真实 WebView 里加载并显示了首次 GetStatus）；② Linux 上 X 窗口树里有主窗口；
 #   ③ 外壳被强杀后外壳拉起的内核仍然存活（脱离）。通过返回 0；失败打印原因与外壳输出并返回 1。
 verify_launch() {
-  local shell_bin="$1" label="$2" dir ev rc=0 spid dpid tree
+  local shell_bin="$1" label="$2" dir ev rc=0 spid dpid tree bgpid
   dir="$(mktemp -d)"
   ev="$dir/shell-events.jsonl"
   "$shell_bin" --state-dir "$dir" --instance-id "com.duohelm.probe.p7pkg.p$$" --daemon-arg=--max-lifetime=10m > "$dir/shell.out" 2>&1 &
+  bgpid=$!
   if ! wait_event "$ev" first-screen 90; then
     note "| ${label} | **FAIL** | 90 秒内没有首屏就绪：$(tail -c 300 "$dir/shell.out" | tr '\n|' '  ') |"
     rc=1
@@ -53,7 +54,7 @@ verify_launch() {
     fi
   fi
   dpid="$(api_pid "$dir")"
-  [ -n "$spid" ] && kill_pid "$spid"
+  if [ -n "$spid" ]; then kill_pid "$spid"; else kill "$bgpid" 2>/dev/null || true; fi # 外壳没来得及写 shell-start 时也要收掉后台进程
   sleep 2
   if [ "$rc" = 0 ]; then
     if [ -n "$dpid" ] && pid_alive "$dpid"; then

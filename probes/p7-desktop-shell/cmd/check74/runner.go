@@ -192,7 +192,7 @@ func (r *runner) memory(name string, after string, extra ...string) (*memResult,
 	res := &memResult{sample: ss[len(ss)/2], samples: len(ss)}
 	var daemon *memResult
 	if st, err := apistate.Read(dir); err == nil {
-		if ds, err := memsample.Tree(st.PID); err == nil {
+		if ds, err := memsample.TreeOnly(st.PID); err == nil { // 不并入外壳的 WebKit XPC 进程（macOS）
 			daemon = &memResult{sample: ds, samples: 1}
 		}
 	}
