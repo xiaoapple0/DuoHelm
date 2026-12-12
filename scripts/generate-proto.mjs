@@ -82,8 +82,21 @@ function readDeclaresService(repoRoot) {
 }
 
 /**
+ * protoc-gen-connect-go 生成的 Go 子包名：managed 模式下 .proto 所在目录的 Go 包名（版本目录前一级目录名 + 版本目录名，
+ * 例如 duohelm/kernel/v1 → kernelv1）加上默认的 "connect" 后缀。最后一段不是版本目录时只用最后一段。
+ * 非标识符字符（如 '-'）折成下划线，与 buf managed 模式的 Go 包名规则一致。
+ */
+export function connectPackageName(dir) {
+  const parts = dir.split('/');
+  const last = parts[parts.length - 1];
+  const base = /^v\d+(?:(?:alpha|beta|test)\d*)?$/.test(last) && parts.length > 1 ? parts[parts.length - 2] + last : last;
+  return `${base.replace(/[^A-Za-z0-9_]/g, '_')}connect`;
+}
+
+/**
  * 每个 .proto 对应的全部生成文件（相对仓库根的 POSIX 路径）。
- * hasService(proto) 为 false 的文件（只含 message / enum）没有 *_grpc.pb.go 与 *_pb2_grpc.py；默认按“都声明了 service”。
+ * hasService(proto) 为 false 的文件（只含 message / enum）没有 *_grpc.pb.go、*_pb2_grpc.py 与 Connect 的 *.connect.go；
+ * 默认按“都声明了 service”。Connect 生成物只有 Go 侧：<包名>connect/<文件名>.connect.go，Python 侧没有对应产物。
  */
 export function expectedOutputs(protos, hasService = () => true) {
   const files = new Set([`${GEN_DIR}/python/pyproject.toml`]);
@@ -95,6 +108,7 @@ export function expectedOutputs(protos, hasService = () => true) {
     const suffixes = ['_pb2.py', '_pb2.pyi'];
     if (hasService(proto)) {
       files.add(`${GEN_DIR}/go/${dir}/${base}_grpc.pb.go`);
+      files.add(`${GEN_DIR}/go/${dir}/${connectPackageName(dir)}/${base}.connect.go`);
       suffixes.push('_pb2_grpc.py');
     }
     for (const suffix of suffixes) files.add(`${GEN_DIR}/python/${dir}/${base}${suffix}`);

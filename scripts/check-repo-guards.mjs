@@ -663,6 +663,15 @@ const TOOLCHAIN_SOURCES = [
   })),
   { tool: 'protoc-gen-go', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-go@(v\d+\.\d+\.\d+)(?![\w.-])/g },
   { tool: 'protoc-gen-go-grpc', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-go-grpc@(v\d+\.\d+\.\d+)(?![\w.-])/g },
+  { tool: 'protoc-gen-connect-go', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-connect-go@(v\d+\.\d+\.\d+)(?![\w.-])/g },
+  // 生成器与运行库必须同版本：两行在 README 表里各查一次，任何一边漂移都会与表对不上。
+  // 只认 v1 模块路径（`connectrpc.com/connect` 后必须紧跟空白，`/v2` 不算）；以 `//` 开头的注释行不匹配。
+  {
+    tool: 'connectrpc.com/connect',
+    file: 'go.mod',
+    yaml: false,
+    re: /^[ \t]*(?:require[ \t]+)?connectrpc\.com\/connect[ \t]+(v\d+\.\d+\.\d+)(?:[ \t]*\/\/.*)?[ \t]*$/gm,
+  },
 ];
 
 /** 行文里会复述版本号的文档：除 README 的版本表外，这些文档里的 task 调用命令与 Node 要求也要与真源一致。 */
@@ -894,6 +903,21 @@ function checkWorkflowTaskPins(rootDir, taskVersion) {
   return errors;
 }
 
+/**
+ * Connect 生成器（proto/buf.gen.yaml 的 protoc-gen-connect-go）与运行库（go.mod 的 connectrpc.com/connect）必须是同一版本：
+ * 生成代码里的版本断言（connect.IsAtLeastVersion…）与 API 以运行库为准，两边错位会在编译期或运行期才暴露。
+ * 两行各自与 README 表核对只能抓到“单边漂移”，抓不到“两边与 README 同时改成不同版本”，所以这里显式比对二者。
+ */
+function checkConnectVersions(expected) {
+  const generator = expected.find((e) => e.tool === 'protoc-gen-connect-go');
+  const runtime = expected.find((e) => e.tool === 'connectrpc.com/connect');
+  if (!generator || !runtime || generator.version === runtime.version) return [];
+  return [
+    `${generator.file} pins protoc-gen-connect-go ${generator.version} but ${runtime.file} requires connectrpc.com/connect ${runtime.version}; ` +
+      'generated Connect code must be built against the same runtime version, so keep them equal',
+  ];
+}
+
 export function checkToolchainDocs(rootDir) {
   if (!TOOLCHAIN_TRIGGER_FILES.some((rel) => fs.existsSync(path.join(rootDir, rel)))) return [];
 
@@ -914,6 +938,7 @@ export function checkToolchainDocs(rootDir) {
   else expected.push({ tool: 'Node.js', file: '.github/workflows/*.yml', version: node.value });
 
   errors.push(...checkPythonLock(rootDir, expected));
+  errors.push(...checkConnectVersions(expected));
   const uv = expected.find((e) => e.tool === 'uv');
   if (uv) errors.push(...checkUvWorkflows(rootDir, uv.version));
   const taskPin = expected.find((e) => e.tool === 'go-task');

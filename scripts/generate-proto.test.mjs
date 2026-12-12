@@ -11,6 +11,7 @@ import {
   defaultRun,
   declaresService,
   discoverProtos,
+  connectPackageName,
   expectedOutputs,
   generateProto,
   isDirectRun,
@@ -89,8 +90,10 @@ test('discoverProtos lists nested .proto files sorted, and expectedOutputs names
   assert.deepEqual(expectedOutputs(PROTOS), [
     'gen/go/duohelm/echo/v1/echo.pb.go',
     'gen/go/duohelm/echo/v1/echo_grpc.pb.go',
+    'gen/go/duohelm/echo/v1/echov1connect/echo.connect.go',
     'gen/go/duohelm/plugin/v1/lifecycle.pb.go',
     'gen/go/duohelm/plugin/v1/lifecycle_grpc.pb.go',
+    'gen/go/duohelm/plugin/v1/pluginv1connect/lifecycle.connect.go',
     'gen/python/duohelm/__init__.py',
     'gen/python/duohelm/echo/__init__.py',
     'gen/python/duohelm/echo/v1/__init__.py',
@@ -358,6 +361,26 @@ test('readExactPin ignores pins inside trailing comments but keeps # inside stri
   assert.equal(readExactPin('x = ["grpcio==1.86.0", "a#b"] # tail', 'grpcio'), '1.86.0');
 });
 
+test('connectPackageName follows the managed-mode Go package name (parent directory + version directory)', () => {
+  assert.equal(connectPackageName('duohelm/echo/v1'), 'echov1connect');
+  assert.equal(connectPackageName('duohelm/kernel/v1'), 'kernelv1connect');
+  assert.equal(connectPackageName('duohelm/plugin/v1beta1'), 'pluginv1beta1connect');
+  assert.equal(connectPackageName('duohelm/plugin/v2alpha1'), 'pluginv2alpha1connect');
+  // 最后一段不是版本目录：只用最后一段；顶层目录没有父目录也不报错
+  assert.equal(connectPackageName('duohelm/tools'), 'toolsconnect');
+  assert.equal(connectPackageName('v1'), 'v1connect');
+  // 目录名里的非标识符字符与 buf managed 模式一样折成下划线
+  assert.equal(connectPackageName('duohelm/my-svc/v1'), 'my_svcv1connect');
+});
+
+test('expectedOutputs expects one *.connect.go per proto that declares a service, and none otherwise', () => {
+  const outputs = expectedOutputs(['duohelm/kernel/v1/kernel.proto', 'duohelm/m/v1/m.proto'], (p) => p.includes('kernel'));
+  assert.ok(outputs.includes('gen/go/duohelm/kernel/v1/kernelv1connect/kernel.connect.go'));
+  assert.ok(!outputs.some((f) => f.includes('/mv1connect/')));
+  // Connect 生成物只有 Go 侧：Python 没有对应产物
+  assert.ok(!outputs.some((f) => f.startsWith('gen/python/') && f.includes('connect')));
+});
+
 test('declaresService and expectedOutputs only expect gRPC files for protos that declare a service', (t) => {
   assert.equal(declaresService(WITH_SERVICE), true);
   assert.equal(declaresService('syntax = "proto3";\nmessage M {}\n'), false);
@@ -375,6 +398,7 @@ test('declaresService and expectedOutputs only expect gRPC files for protos that
   assert.ok(outputs.includes('gen/python/duohelm/m/v1/m_pb2.py'));
   assert.ok(outputs.includes('gen/python/duohelm/m/v1/m_pb2.pyi'));
   assert.ok(!outputs.some((f) => f.includes('_grpc')), 'no gRPC output for a message-only proto');
+  assert.ok(!outputs.some((f) => f.includes('connect')), 'no Connect output for a message-only proto');
 
   // 整条流程：message-only 的 proto 不会因为缺 *_grpc 产物而失败；声明了 service 的仍然要有。
   const protos = ['duohelm/echo/v1/echo.proto', 'duohelm/m/v1/m.proto'];

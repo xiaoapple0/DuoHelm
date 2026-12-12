@@ -1,6 +1,7 @@
 # 生成命令（在仓库根目录运行）：buf generate proto --template proto/buf.gen.yaml
 # 插件用 `go run <模块>@<固定版本>` 调用，版本在此处固定；升级时同步更新 Taskfile.yml 中的 Buf 版本，
-# 并确认根 go.mod 里的 google.golang.org/protobuf 与 google.golang.org/grpc 不低于生成器版本。
+# 并确认根 go.mod 里的 google.golang.org/protobuf 与 google.golang.org/grpc 不低于生成器版本；
+# protoc-gen-connect-go 的版本必须与根 go.mod 里的 connectrpc.com/connect 完全一致（生成代码与运行库同版本）。
 version: v2
 managed:
   enabled: true
@@ -12,5 +13,8 @@ plugins:
     out: gen/go
     opt: paths=source_relative
   - local: [go, run, google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2]
+    out: gen/go
+    opt: paths=source_relative
+  - local: [go, run, connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.21.1]
     out: gen/go
     opt: paths=source_relative
