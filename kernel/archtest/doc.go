@@ -32,6 +32,10 @@
 //     import，其他包经 store 间接使用是合法的。它是规则表的一行：来源模式 "..." 表示整个根模块，目标模式带 "ext:" 前缀表示
 //     绝对 import 路径（外部模块）。sql.Open("sqlite", ...) 按驱动名打开、没有 import，不在检查范围内。
 //
+// M3 控制 API 追加 1 条规则（Issue #63 M3.2a，设计见 docs/subsystems/control-api.md）：
+//   - R16：控制 API 服务端 kernel/internal/api 不得依赖任何其他 kernel/internal 包（它在本包里定义小接口，由 daemon 写适配器接入）；
+//     与 R10 同理，它必须保持单个包，子包依赖 api 本身也会被判为违规。
+//
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，
 // 这些基础设施包也会经它间接依赖运行时层，同时触发 R9。

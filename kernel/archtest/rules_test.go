@@ -48,6 +48,9 @@ const (
 	ruleSQLiteOnlyStore = "R15"
 )
 
+// M3 控制 API 的规则 ID（R16 接在 M2 的 R15 之后）。
+const ruleAPIStandalone = "R16"
+
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
 	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
@@ -183,6 +186,18 @@ var importRules = []importRule{
 			Except:    []string{"kernel/internal/store"},
 			Forbidden: []string{extPrefix + "modernc.org/sqlite/..."},
 			Direct:    true,
+		},
+	},
+
+	// M3 控制 API 服务端（Issue #63 M3.2a，设计见 docs/subsystems/control-api.md）。
+	{
+		// api 必须保持单个包：它的子包依赖 api 本身也会被这条规则当作违规（与 R10 注释里的陷阱同理）。
+		// 它只依赖生成的契约 gen/go、kernel/apistate 与标准库 / 第三方库；急停、调度、审计、插件托管等经本包定义的小接口，由 daemon 写适配器接入。
+		ID:   ruleAPIStandalone,
+		Desc: "控制 API 服务端 api 不得依赖任何其他 kernel/internal 包（它在本包里定义小接口，由 daemon 写适配器接入，因此必须保持单个包）",
+		importClause: importClause{
+			From:      []string{"kernel/internal/api/..."},
+			Forbidden: []string{"kernel/internal/..."},
 		},
 	},
 }

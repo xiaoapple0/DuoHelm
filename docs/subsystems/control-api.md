@@ -1,0 +1,120 @@
+# 控制 API（Control API）
+
+本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）与 Connect 服务端 `kernel/internal/api`（M3.2a 骨架）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
+
+> **当前只有骨架**：服务端目前只实现 `GetStatus`，其余 12 个 RPC（`ListPlugins`、`StartPlugin` / `StopPlugin` / `PausePlugin`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`、`Halt` / `Resume`、`WatchEvents`）在通过鉴权后一律返回 `CodeUnimplemented`，分别由 M3.2b（只读查询）、M3.2c（写操作）、M3.2d（事件流）补齐。`duohelm daemon` 也尚未装配它（属 M3.3）：现在没有任何调用方启动这个服务，也没有客户端（CLI / TUI，属 M3.4 / M3.5）读取状态文件。
+
+## 职责与边界
+
+- **负责**：
+  - 状态文件 `<数据目录>/api.json` 的格式、原子写、Fail-Closed 读取与按 Token 校验的删除（`kernel/apistate`）；
+  - 在回环地址上提供 HTTP/1.1 + h2c 的 Connect / gRPC / gRPC-Web 服务；
+  - 会话 Token 的生成与鉴权、`Host` / `Origin` 校验、`DuoHelm-Client` 客户端类型解析（`kernel/internal/api`）；
+  - 流级 context 与有序停机；
+  - `GetStatus`。
+- **不负责**：
+  - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（M3.3）写适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`eventbus` 接上；
+  - 客户端：CLI / TUI / 桌面外壳 / 网页都只是客户端，统一走同一套 API，没有任何客户端专属的后门接口；
+  - TLS、多用户 / 多凭据、远程访问（属 M4）。
+- **依赖方向**：`kernel/internal/api` **不导入任何其他 `kernel/internal` 包**，由 `archtest` 规则 **R16** 机械锁定（必须保持单包：子包依赖 `api` 本身也会被判为违规）；它可以依赖 `kernel/apistate`、生成的契约 `gen/go`、`connectrpc.com/connect` 与标准库。`kernel/apistate` 只依赖标准库，因为 CLI / TUI 要读它，受 R1（`kernel/cli`、`kernel/tui` 不得依赖 `kernel/internal`）约束。
+
+## 单一真相源（Source of Truth）
+
+| 领域 | 真相源 |
+| --- | --- |
+| 状态文件契约（格式、Fail-Closed 读取、Token 脱敏、已知限制） | [`kernel/apistate/doc.go`](../../kernel/apistate/doc.go) 的包注释 |
+| `State`、`Write`、`Read`、`Remove`、`Validate`、严格解析 | [`kernel/apistate/apistate.go`](../../kernel/apistate/apistate.go) |
+| POSIX 权限检查（`0600`）与 Windows 的空实现 | [`perm_unix.go`](../../kernel/apistate/perm_unix.go)、[`perm_windows.go`](../../kernel/apistate/perm_windows.go) |
+| 服务端契约（范围、依赖方向、安全模型、停机顺序、已知限制） | [`kernel/internal/api/doc.go`](../../kernel/internal/api/doc.go) 的包注释 |
+| `Serve`、`Options`、`Server`、`Shutdown`、`StreamContext`、Token 生成、监听地址校验 | [`kernel/internal/api/server.go`](../../kernel/internal/api/server.go) |
+| Host / Origin / Bearer 校验中间件与客户端类型解析 | [`kernel/internal/api/middleware.go`](../../kernel/internal/api/middleware.go) |
+| `GetStatus` 与其余 RPC 的 `Unimplemented` 实现 | [`kernel/internal/api/handler.go`](../../kernel/internal/api/handler.go) |
+| 可注入时钟 | [`kernel/internal/api/clock.go`](../../kernel/internal/api/clock.go) |
+| 守卫（非测试代码不得直接读系统时间、不得导入其他 `kernel/internal` 包） | [`kernel/internal/api/guard_test.go`](../../kernel/internal/api/guard_test.go) |
+| 依赖方向规则 R16 | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
+
+## 状态文件 `api.json`
+
+路径固定为 `<数据目录>/api.json`（`apistate.FileName`），内容是一个字段固定、全部必填的 JSON 对象：
+
+```json
+{"version":1,"addr":"127.0.0.1:43210","token":"<base64url 无填充，32 字节随机数>","pid":4242,"started_at_ns":1700000000000000000}
+```
+
+| 字段 | 约束 |
+| --- | --- |
+| `version` | 当前只认识 `1` |
+| `addr` | IP 字面量回环地址（`127.0.0.1` 或 `::1` 一类）加端口 1–65535；规范写法，不接受主机名、zone、IPv4 映射地址 |
+| `token` | 恰好 32 字节随机数的 Base64URL（无填充）编码，每次内核启动轮换 |
+| `pid` | 内核进程 ID，必须为正，仅供诊断 |
+| `started_at_ns` | 内核启动时刻（Unix 纳秒），必须为正 |
+
+- **`Write`**：先校验 `State`（与 `Read` 同一套），再在同目录用 `os.CreateTemp` 创建临时文件（POSIX `0600`），写入、`fsync`、关闭后原子重命名为 `api.json`，最后尽力 `fsync` 目录；任一步失败都会删除临时文件，原有 `api.json` 保持不变。读者因此不会读到半截文件。
+- **`Read`（Fail-Closed）**：
+  - 文件不存在 → `ErrNotRunning`，这是**唯一**表示“内核未运行”的结果；
+  - `api.json` 不是普通文件（目录、符号链接，含悬空链接；先 `Lstat` 拒绝链接，再对已打开的句柄复查是普通文件与权限，不比较两次检查是否同一文件——`Write` 的原子重命名随时可能合法地替换它）、超过 4096 字节、POSIX 上权限比 `0600` 宽（任何组 / 其他用户权限位）、JSON 不是单个对象、字段缺失 / 多余 / 重复 / 键名大小写不符、类型不符、`version` 不认识、`addr` 不是规范的回环地址、`token` 不是 32 字节 Base64URL、`pid` 或 `started_at_ns` 非正 → `ErrInvalid`；
+  - 其他读取失败（权限不足等）返回带原因的普通错误；
+  - **除“成功”外的任何结果，调用方都不得尝试连接**。解析器是自写的严格实现（逐键读取），不使用 `json.Unmarshal` 到结构体：后者键名大小写不敏感、重复键取末值、缺失字段取零值，与“字段固定、全部必填”不符。
+- **`Remove(dataDir, expect)`**：只有文件内容仍是自己写入的那一份（`token` 经 `crypto/subtle` 常量时间比较）才删除。文件不存在、或内容已是别的实例写的（token 不同）都返回 `nil` 且不删除，避免误删新实例的文件；文件存在但无法解析时返回错误且不删除（无法确认归属）。它不做权限检查，权限被改宽的文件仍能被写入者清理。“读 → 比较 → 删除”不是原子的，依赖 `store` 的数据目录单实例锁保证同一时刻只有一个写入者。
+- **Token 脱敏**：`State` 的 `String()`、`GoString()`、`Format`（全部 `fmt` 动词）、`LogValue()`（slog）与 `MarshalJSON()` 都输出 `[REDACTED]` 代替 Token；`Redacted()` 返回屏蔽后的副本。文件格式由内部的线格式结构定义，所以直接 `json.Marshal(State)` 得到的是屏蔽形式、不是文件内容。
+
+## 服务端主运行时路径
+
+1. **`api.Serve(Options)`**：
+   1. 校验选项：`DataDir`、`Halt`、`Plugins`、`Tasks` 必填；`ListenAddr` 默认 `127.0.0.1:0`，**只接受 IP 字面量 `127.0.0.1` 或 `::1` 加端口**，主机名（含 `localhost`）、通配地址、其他回环地址（如 `127.0.0.2`）、带 zone 的地址一律拒绝；
+   2. 生成 32 字节 `crypto/rand` Token（Base64URL 无填充）；
+   3. `net.Listen`，并再核对一次实际地址是回环；
+   4. 构造 `http.Server`：`ReadHeaderTimeout` 10 秒、`MaxHeaderBytes` 32 KiB，**不设置** `ReadTimeout` / `WriteTimeout`（会截断服务端流），`Protocols` 同时启用 HTTP/1.1 与未加密 HTTP/2（h2c，不新增依赖）；请求消息上限 1 MiB（`connect.WithReadMaxBytes`）；
+   5. `apistate.Write` 写状态文件（任何一步失败都关闭监听、不留下状态文件），然后开始服务。
+2. **每个请求**依次经过最外层 HTTP 中间件（对所有路径与方法生效，含流与未知路径）：
+   1. **Host**：`Host`（HTTP/2 下为 `:authority`，不区分大小写）只能是 `127.0.0.1:<端口>`、`localhost:<端口>`、`[::1]:<端口>`（`<端口>` 为实际监听端口），否则 **HTTP 403**（防 DNS 重绑定）；
+   2. **Origin**：请求带 `Origin` 头（即使值为空）一律 **HTTP 403**。CLI / TUI 不发送 `Origin`，浏览器跨源请求一定带它；将来的桌面外壳由其 Go 侧同源代理转发并去掉它；
+   3. **鉴权**：必须恰好一个 `Authorization: Bearer <token>`（方案不区分大小写，Token 经 `crypto/subtle.ConstantTimeCompare` 比较）；缺失或错误返回 `CodeUnauthenticated`，经 `connect.ErrorWriter` 按请求的线协议（Connect、gRPC、gRPC-Web）编码，错误信息固定、不回显收到的值。鉴权发生在读取请求体与协议解析**之前**，所以未知方法与未实现的方法在鉴权前同样表现为 `Unauthenticated`；
+   4. **客户端类型**：`DuoHelm-Client` 头只接受 `cli`、`tui`、`desktop`、`web`（精确匹配），缺失或其他值记为 `unknown`，**不拒绝请求**，通过 context 传给处理器（`api.ClientFrom(ctx)`），之后的写操作审计用它填 `client`。它是客户端自报的，不是安全边界。
+3. **`GetStatus`**：返回 `kernel_version`、`api_version`（整数常量 `1`）、`started_at_ns`、`halt`、`plugins` 计数与 `task_count`。数据经 `HaltReader`（内存读取、不做 I/O）、`PluginCounter`、`TaskCounter` 三个小接口取得；`TaskCount` 返回错误时映射为 `CodeInternal`（细节只写日志，不回显给客户端，更不会报成 0 个任务）。启动时刻来自 `Options.StartedAt`，为零时取 `Serve` 被调用时注入时钟 `Clock` 的当前时间。
+4. **其余 RPC**：继承 `UnimplementedKernelServiceHandler`，鉴权通过后返回 `CodeUnimplemented`。
+
+## 停机
+
+`http.Server.Shutdown` 会等所有进行中的 handler 返回，包括长期不结束的服务端流，所以服务持有一个**流级 context**，所有流 handler 必须经 `Server.StreamContext(ctx)` 从它派生。`Server.Shutdown(ctx)` 的顺序固定为：
+
+1. 取消流级 context，让进行中的流立即正常结束；
+2. `http.Server.Shutdown(ctx)`；`ctx` 到期仍有 handler 未返回时强制 `Close`，返回的错误里含 `context.DeadlineExceeded`；
+3. 删除状态文件（`apistate.Remove`，只删自己写的那一份）——**即使第 2 步超时也会执行**。
+
+`Shutdown` 幂等：重复调用返回第一次的结果。daemon 在 M3.3 里要把它放在“停止接受新请求”的位置，并在关闭 `store` 之前完成。
+
+测试覆盖“有活跃流时 `Shutdown` 迅速返回”：M3.2a 里 `WatchEvents` 尚未实现，所以用测试专用的阻塞流 handler（`blockingStream`，经 `StreamContext` 等待，覆盖 HTTP/1.1 与 h2c 两种连接）断言 `Shutdown` 远小于传入超时返回、流以正常结束收场、返回后 handler 计数归零；M3.2d 实现 `WatchEvents` 后在真实事件流上补同样的断言。
+
+## 重要约束
+
+- **Token 只出现在状态文件与请求头里**：不得出现在日志、错误信息、审计 payload、panic 信息、`--json` 输出或测试失败输出中。本包的日志只记录远端地址、路径与拒绝原因类别；测试用捕获的 `slog` 输出断言对的 Token 与错的 Token 都不会出现。
+- **回环 + Token + Host / Origin 三层**：只监听回环不足以防止本机浏览器页面通过 DNS 重绑定或跨源请求访问，所以 Host 与 Origin 校验是必需的；任何一层都不能因为“另一层已经够了”而省略。
+- **时间可注入**：非测试代码不得直接调用 `time.Now` / `time.After` 等（`guard_test.go` 机械检查，`clock.go` 整文件豁免）。
+- **没有客户端专属后门**：所有客户端走同一个 `KernelService`；客户端类型只用于审计与展示。
+- **单包**：`kernel/internal/api` 不建子包（R16）。
+
+## 失败与兼容行为
+
+- **启动失败**：监听、Token 生成、状态文件写入任何一步失败都返回错误，不留下监听端口或状态文件；daemon 应据此拒绝启动 API（M3.3 决定是否拒绝整个 daemon 启动）。
+- **服务循环异常退出**：记录日志，`Server.Done()` 关闭、`Server.Err()` 给出原因；不会自动重启。
+- **内核崩溃**：遗留的 `api.json` 仍可被 `Read` 读出（`Read` 不检查 `pid` 是否存活）；客户端连接失败时应报“内核未响应”，并可提示状态文件可能是陈旧的。新实例启动时 `Write` 会原子覆盖它。
+- **版本兼容**：`api.json` 的 `version` 与 `GetStatus` 的 `api_version` 都是整数常量 `1`；不兼容变更时提升它们，旧客户端读到不认识的版本按 Fail-Closed 拒绝连接。
+
+## 已知限制
+
+- 只有一个会话 Token，没有按客户端区分的凭据；同机其他能读取状态文件的同用户进程都能调用 API。POSIX 靠 `0600` 的状态文件与 `0700` 的数据目录；**Windows 上状态文件不设置 NTFS DACL**（依赖数据目录所在用户目录的默认 ACL，见 #62）。
+- Windows 上读者打开 `api.json` 期间，`Write` / `Remove` 可能因共享冲突失败并返回错误，不会静默覆盖。
+- 不提供 TLS（监听只在回环上）；h2c 只支持先验知识方式，不支持 HTTP/1.1 `Upgrade: h2c`。
+- 不限制并发连接数与单个客户端的请求速率。
+- 插件 / 任务 / 审计 / 急停 / 事件相关的 RPC 尚未实现（见上文）；写操作的审计（`actor = "user"`）与停用持久化的并发约束在 M3.2c 随实现补充到本文。
+
+## 验证命令
+
+```sh
+go test ./kernel/apistate ./kernel/internal/api ./kernel/archtest
+go vet ./kernel/apistate ./kernel/internal/api
+node scripts/check-repo-guards.mjs
+```
+
+涉及并发、流或定时器的改动在 Linux / macOS 上另跑 `CGO_ENABLED=1 go test -race ./kernel/internal/api`（Windows 本机没有 cgo 工具链，见 [LESSONS.md](../../LESSONS.md)）。
