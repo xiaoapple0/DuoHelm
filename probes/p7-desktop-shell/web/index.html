@@ -8,11 +8,20 @@
 </head>
 <body>
   <h1>DuoHelm 探针 P7：桌面外壳</h1>
-  <p>P7a 只验证外壳与模拟内核的进程关系（7.1），页面本身没有内核调用：同源 <code>/api</code> 代理属于 P7b。</p>
+  <p>页面只请求同源的 <code>/api/…</code>：外壳的 Go 侧注入 Token 并反向代理到模拟内核。下面是 <code>WatchEvents</code> 服务端流的订阅状态。</p>
   <dl>
     <dt>页面源</dt><dd id="origin">…</dd>
+    <dt>承载方式</dt><dd id="mode">…</dd>
     <dt>脚本</dt><dd id="script">未执行</dd>
+    <dt>连接状态</dt><dd id="state">—</dd>
+    <dt>当前 epoch</dt><dd id="epoch">—</dd>
+    <dt>最新 seq</dt><dd id="seq">—</dd>
+    <dt>累计重连</dt><dd id="reconnects">0</dd>
+    <dt>序号缺口</dt><dd id="gaps">0</dd>
+    <dt>新实例次数</dt><dd id="newInstances">0</dd>
+    <dt>到达延迟</dt><dd id="latency">—</dd>
   </dl>
+  <iframe src="check.html" hidden title="跨源检查"></iframe>
   <script type="module" src="app.js"></script>
 </body>
 </html>

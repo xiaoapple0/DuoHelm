@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -207,4 +208,45 @@ func TestRunRequiresStateDir(t *testing.T) {
 	if err := Run(nil, io.Discard); err == nil {
 		t.Fatal("缺 --state-dir 应报错")
 	}
+}
+
+// --crash-after 到期时进程要以非零码退出，且不经过 Serve 的清理（状态文件原样留下）。
+// 退出动作被替换成记录调用，--max-lifetime 兜底让 Run 自行返回。
+func TestRunCrashAfterExitsAbnormally(t *testing.T) {
+	codes := make(chan int, 4)
+	old := crashExit
+	crashExit = func(code int) { codes <- code }
+	t.Cleanup(func() { crashExit = old })
+	dir := t.TempDir()
+	var stderr strings.Builder
+	start := time.Now()
+	if err := Run([]string{"--state-dir", dir, "--crash-after", "100ms", "--max-lifetime", "1500ms"}, &lockedWriter{w: &stderr}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-codes:
+		if code == 0 {
+			t.Fatalf("崩溃退出码不应为 0")
+		}
+	default:
+		t.Fatalf("--crash-after 100ms 在 %v 内没有触发崩溃退出", time.Since(start))
+	}
+}
+
+func TestRunRejectsNegativeCrashAfter(t *testing.T) {
+	if err := Run([]string{"--state-dir", t.TempDir(), "--crash-after", "-1s"}, io.Discard); err == nil {
+		t.Fatal("负的 --crash-after 应报错")
+	}
+}
+
+// lockedWriter 让 Run 的 stderr 输出与 AfterFunc 的 goroutine 写入互不竞争。
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

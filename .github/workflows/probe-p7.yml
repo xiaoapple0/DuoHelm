@@ -2,13 +2,21 @@ name: Probe P7 (manual)
 
 # 探针 P7（桌面外壳：Wails v3 + 系统 WebView）的三平台手动实测。只允许手动触发（workflow_dispatch）：
 # 探针不是产品代码，绝不挂 push / pull_request，不进入默认 CI（约定见 probes/README.md）。
-# P7a 范围：模拟内核 mock-daemon、外壳最小实现与验证项 7.1（进程关系）。结果打印在日志与 Job Summary 里，
-# 由人工回写 probes/p7-desktop-shell/README.md 的“实测结论”。
+# P7a：模拟内核 mock-daemon、外壳最小实现与验证项 7.1（进程关系）。
+# P7b：验证项 7.2（同源 /api 代理与服务端流）：默认 20 分钟的缩短版长流回归（定时注入同实例断流与实例崩溃、定时采样外壳总内存），
+# 另有 3 分钟的对照运行（Windows：Wails 自定义协议模式，记录其缓冲流式响应；Linux / macOS：回环服务模式，验证备选方案可用）。
+# 整日长流（Issue 要求 ≥ 5.5 小时）：触发时把 stream_duration 设为 330m（hosted runner 单 job 上限 360 分钟，timeout-minutes 已按此设置）。
+# 结果打印在日志与 Job Summary 里，由人工回写 probes/p7-desktop-shell/README.md 的“实测结论”。
 #
 # 探针不访问外网（模拟内核只监听 127.0.0.1），不读写真实用户数据目录：检查程序给外壳与内核全部传入临时目录。
 # Linux 的托盘与单实例依赖 D-Bus 会话、窗口依赖 X 显示：整个检查运行在 dbus-run-session + xvfb-run 里。
 on:
   workflow_dispatch:
+    inputs:
+      stream_duration:
+        description: "7.2 长流持续时间（如 20m、330m；默认 20 分钟的缩短版）"
+        required: false
+        default: "20m"
 
 permissions:
   contents: read
@@ -21,7 +29,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 360
     defaults:
       run:
         shell: bash
@@ -69,6 +77,14 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      # 前端 Connect 客户端（分帧解析、重连退避、epoch 区分）的离线测试：node:test，不需要浏览器。
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: 前端 node --test
+        run: node --test "web/*.test.mjs"
+
       # 竞态检测（Windows 无 cgo 工具链，本机无法运行；测试含多处 goroutine，必须在 Linux / macOS 取得结果）。
       - name: go test -race
         if: runner.os != 'Windows'
@@ -87,6 +103,7 @@ jobs:
 
       # mock-daemon 必须是纯 Go（CGO_ENABLED=0）；外壳按平台默认构建（Windows 的 WebView2 不需要 CGO，这里同样关掉以实证）。
       - name: Build
+        id: build
         run: |
           export GOTOOLCHAIN=local
           EXE=''
@@ -95,6 +112,7 @@ jobs:
           mkdir -p "$BIN"
           CGO_ENABLED=0 go build -o "$BIN/mock-daemon$EXE" ./cmd/mock-daemon
           go build -o "$BIN/check71$EXE" ./cmd/check71
+          go build -o "$BIN/check72$EXE" ./cmd/check72
           if [ "$RUNNER_OS" = "Windows" ]; then CGO_ENABLED=0 go build -o "$BIN/shell$EXE" ./cmd/shell; else CGO_ENABLED=1 go build -o "$BIN/shell$EXE" ./cmd/shell; fi
           echo "P7_BIN=$BIN" >> "$GITHUB_ENV"
           echo "P7_EXE=$EXE" >> "$GITHUB_ENV"
@@ -118,11 +136,68 @@ jobs:
             --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" \
             --work-dir "$RUNNER_TEMP/p7-work" --summary "$GITHUB_STEP_SUMMARY"
 
+      # 验证项 7.2。stream_duration 经环境变量传入并校验格式（不把输入直接拼进脚本）。
+      # 采样间隔：长流（≥ 2 小时）按 Issue 每 5 分钟一次，缩短版每分钟一次。
+      # 7.2 的各步骤不因前面某一步失败而被跳过（例如内存超限的对照运行不应让主运行拿不到数据）：只要构建成功都运行，
+      # job 仍会因任一步失败而变红。
+      - name: 7.2 参数
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+        env:
+          STREAM_DURATION: ${{ inputs.stream_duration }}
+        run: |
+          d="${STREAM_DURATION:-20m}"
+          # 先按严格格式校验再做任何算术：算术展开会对非数字文本求值，不能直接喂入未校验的输入。
+          if ! [[ "$d" =~ ^[1-9][0-9]{0,3}[mh]$ ]]; then echo "stream_duration 必须形如 20m 或 5h（正整数，最多 4 位，不带前导 0）: $d" >&2; exit 1; fi
+          mins="${d%[mh]}"
+          if [ "${d: -1}" = "h" ]; then mins=$(( mins * 60 )); fi
+          if [ "$mins" -lt 1 ] || [ "$mins" -gt 345 ]; then echo "stream_duration 须在 1 分钟到 345 分钟之间（job 上限 360 分钟）: $d" >&2; exit 1; fi
+          if [ "$mins" -ge 120 ]; then sample=5m; else sample=1m; fi
+          echo "P7_DURATION=${mins}m" >> "$GITHUB_ENV"
+          echo "P7_SAMPLE=$sample" >> "$GITHUB_ENV"
+
+      # 对照运行（3 分钟）。Windows：Wails 自定义协议模式——Wails v3.1.0 的 Windows 响应写入层只缓冲，预期页面收不到流，
+      # 用 --record-only 如实记录（不判定）；Linux / macOS：回环服务模式，验证备选方案在这两个平台同样可用（必须通过）。
+      - name: 7.2 对照运行（Windows：wails 模式只记录）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Windows' }}
+        run: |
+          "$P7_BIN/check72$P7_EXE" --proxy-mode wails --record-only --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
+            --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" \
+            --work-dir "$RUNNER_TEMP/p7-work72-wails" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: 7.2 对照运行（Linux：loopback 模式）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Linux' }}
+        run: |
+          dbus-run-session -- xvfb-run -a "$P7_BIN/check72" --proxy-mode loopback --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
+            --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
+            --work-dir "$RUNNER_TEMP/p7-work72-loopback" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: 7.2 对照运行（macOS：loopback 模式）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'macOS' }}
+        run: |
+          "$P7_BIN/check72" --proxy-mode loopback --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
+            --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
+            --work-dir "$RUNNER_TEMP/p7-work72-loopback" --summary "$GITHUB_STEP_SUMMARY"
+
+      # 主运行：--proxy-mode auto（Windows 用回环服务，Linux / macOS 用 Wails 资源处理器），同实例断流每 2 分钟一次，崩溃每 7 分钟一次。
+      - name: 7.2 同源代理与长流（Linux：dbus-run-session + xvfb-run）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Linux' }}
+        run: |
+          dbus-run-session -- xvfb-run -a "$P7_BIN/check72" --proxy-mode auto --duration "$P7_DURATION" --sample-every "$P7_SAMPLE" \
+            --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
+            --work-dir "$RUNNER_TEMP/p7-work72-auto" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: 7.2 同源代理与长流（Windows / macOS）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os != 'Linux' }}
+        run: |
+          "$P7_BIN/check72$P7_EXE" --proxy-mode auto --duration "$P7_DURATION" --sample-every "$P7_SAMPLE" \
+            --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" \
+            --work-dir "$RUNNER_TEMP/p7-work72-auto" --summary "$GITHUB_STEP_SUMMARY"
+
       # 失败时把各场景的事件日志与进程输出打到日志里，便于区分“GUI 起不来”与“脱离失败”。
       - name: 失败时输出各场景日志
         if: failure()
         run: |
-          for f in "$RUNNER_TEMP"/p7-work/*/shell-events.jsonl "$RUNNER_TEMP"/p7-work/*/shell-*.out "$RUNNER_TEMP"/p7-work/*/mock-daemon.log; do
+          for f in "$RUNNER_TEMP"/p7-work/*/shell-events.jsonl "$RUNNER_TEMP"/p7-work/*/shell-*.out "$RUNNER_TEMP"/p7-work/*/mock-daemon.log "$RUNNER_TEMP"/p7-work72-*/stream/shell.out "$RUNNER_TEMP"/p7-work72-*/stream/mock-daemon.log; do
             [ -f "$f" ] || continue
             echo "::group::$f"; tail -n 40 "$f"; echo "::endgroup::"
           done
