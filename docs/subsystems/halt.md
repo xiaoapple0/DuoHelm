@@ -15,7 +15,7 @@
   - 停用或暂停插件：平台阶段插件没有交易能力，急停**只拦截调度器触发**；将来订单与网关接入后，它们同样以本开关为准；
   - “解除需要人工确认”：由客户端负责（CLI 交互确认 / `--yes`，TUI 二次确认），本包不做交互；
   - 错过触发的补偿：解除后下一次到点的触发恢复正常，急停期间错过的触发按各任务自己的 misfire 策略处理（`halt` 不做补偿）；
-  - CLI、TUI 的接入（M3.4 起）；控制 API 的适配器在 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）。
+  - CLI、TUI 的急停操作（`duohelm halt` / `resume` 属 M3.4c，TUI 属 M3.5b；`duohelm status` 已在 M3.4a 显示急停状态）；控制 API 的适配器在 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）。
 - **依赖方向**：只依赖 [`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`）、[`eventbus`](../../kernel/internal/eventbus/bus.go) 与 [`scheduler`](../../kernel/internal/scheduler/engine.go)（仅为 `Gate` 与 `Task` 类型）；**不依赖 `config`**、`supervisor`、`proctree`、`pluginipc`、`secrets`。这条依赖方向的 `archtest` 规则由 M3.7 统一加入，目前只靠代码评审与包的实际 import 保证。
 
 ### 为什么不经 `config`

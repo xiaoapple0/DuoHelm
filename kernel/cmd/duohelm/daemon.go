@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/xiaoapple0/duohelm/kernel/apistate"
+	"github.com/xiaoapple0/duohelm/kernel/cli"
 	"github.com/xiaoapple0/duohelm/kernel/internal/api"
 	"github.com/xiaoapple0/duohelm/kernel/internal/audit"
 	"github.com/xiaoapple0/duohelm/kernel/internal/config"
@@ -204,9 +205,9 @@ func discoverPlugins(pluginsDir string, logger *slog.Logger) ([]string, error) {
 	return dirs, nil
 }
 
-// resolveDataDir 返回数据目录的绝对路径：显式给出的按原样取绝对路径，省略时用 <os.UserConfigDir()>/duohelm
-// （Windows 为 %AppData%\duohelm，macOS 为 ~/Library/Application Support/duohelm，Linux 为 $XDG_CONFIG_HOME/duohelm
-// 或 ~/.config/duohelm）。目录本身的创建与权限校验由 store.Open 负责，这里不要求它已存在。
+// resolveDataDir 返回数据目录的绝对路径：显式给出的按原样取绝对路径，省略时用 [apistate.DefaultDataDir]
+// （<os.UserConfigDir()>/duohelm，与 CLI / TUI 共用同一实现，避免两边默认值漂移）。
+// 目录本身的创建与权限校验由 store.Open 负责，这里不要求它已存在。
 // 取不到用户配置目录（HOME 等环境变量缺失）是运行期错误：不退化到当前目录或临时目录。
 func resolveDataDir(dir string) (string, error) {
 	// 空串表示“用默认值”；纯空白不是（命令行层已拒绝，这里对直接构造 daemonConfig 的调用方再把一道关）。
@@ -214,11 +215,11 @@ func resolveDataDir(dir string) (string, error) {
 		return "", fmt.Errorf("数据目录不能为空白")
 	}
 	if dir == "" {
-		base, err := os.UserConfigDir()
+		def, err := apistate.DefaultDataDir()
 		if err != nil {
-			return "", fmt.Errorf("无法确定默认数据目录（%w），请用 --data-dir 指定", err)
+			return "", err
 		}
-		dir = filepath.Join(base, "duohelm")
+		dir = def
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -544,9 +545,7 @@ func notifyShutdown(parent context.Context) (ctx context.Context, stop context.C
 	return signal.NotifyContext(parent, shutdownSignals...)
 }
 
-// usageError 表示命令行用法错误（退出码 2），区别于运行期失败（退出码 1）。
-type usageError struct{ msg string }
+// usageError 表示命令行用法错误（退出码 2），区别于运行期失败（退出码 1）；它与 kernel/cli 的用法错误是同一个类型。
+type usageError = cli.UsageError
 
-func (e *usageError) Error() string { return e.msg }
-
-func usagef(format string, a ...any) error { return &usageError{msg: fmt.Sprintf(format, a...)} }
+func usagef(format string, a ...any) error { return cli.Usagef(format, a...) }

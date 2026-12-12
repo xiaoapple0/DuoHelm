@@ -2,7 +2,7 @@
 
 本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）、Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）与 `duohelm daemon` 里的装配（`kernel/cmd/duohelm`，M3.3）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。**尚没有客户端**（CLI / TUI，属 M3.4 / M3.5）读取状态文件，现阶段只有 daemon 的端到端测试用生成的 Connect 客户端调用它。
+> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端；`plugin` / `task` / `audit` / `halt` / `resume` / `events`（M3.4b / M3.4c）与 TUI（M3.5）尚未实现。
 
 ## 职责与边界
 
@@ -193,8 +193,8 @@
 
 - **`seq`**：每条流各自从 1 起单调递增，每条**实际发送**的消息（事件、`EventsDropped`、`Heartbeat`）占一个；被过滤或丢弃的事件不占 `seq`。不同流之间没有关系。
 - **`EventsDropped`**：订阅的 `Dropped()` 比上次报告时增长，就在发送下一条消息**之前**先发一条 `EventsDropped{dropped = 增量}`（占一个 `seq`）。检测发生在每次从订阅读到事件时（**即使该事件随后因前缀不匹配被过滤**）和每次心跳到点时，所以空闲流最迟 30 秒内也会收到通知。丢弃发生在过滤之前，服务端无法知道被丢的事件是否匹配本流的前缀，因此它是保守信号：客户端据此重新取快照（`GetStatus` / `ListPlugins` / `ListTasks` 等）。
-- **`Heartbeat`**：流建立后每 `HeartbeatInterval`（30 秒，经注入的 `Clock.NewTimer`）发送一条，`ts_ns` 取注入时钟的当前时间；与是否有其他事件无关，每条心跳之后以“发送时刻 + 30 秒”重新计时（时钟一次跳过多个间隔也只发一条，不连发）。客户端 90 秒内没有收到任何消息（含心跳）即视为连接已死（看门狗在 `kernel/client`，M3.4a）。
-- **响应头何时发出**：服务端到第一条消息（事件或首个心跳，最迟约 30 秒）才写出响应，所以客户端的 `WatchEvents` 调用在那之前不会返回。客户端不能把“调用已返回”当作“订阅已建立”的信号；见下文“已知限制”。
+- **`Heartbeat`**：流建立后每 `HeartbeatInterval`（30 秒，经注入的 `Clock.NewTimer`）发送一条，`ts_ns` 取注入时钟的当前时间；与是否有其他事件无关，每条心跳之后以“发送时刻 + 30 秒”重新计时（时钟一次跳过多个间隔也只发一条，不连发）。客户端 90 秒内没有收到任何消息（含心跳）即视为连接已死（看门狗在 `kernel/client`，见 [CLI 与 TUI](cli-tui.md)）。
+- **响应头何时发出**：服务端到第一条消息（事件或首个心跳，最迟约 30 秒）才写出响应，所以客户端的 `WatchEvents` 调用在那之前不会返回（`kernel/client` 的 `Watch` 因此在后台打开流，调用方不会被阻塞）。客户端不能把“调用已返回”当作“订阅已建立”的信号；见下文“已知限制”。
 
 ### 不支持断线续传与恢复策略
 
@@ -227,7 +227,7 @@
 - **控制 API 最后启动**：全部插件与调度器就绪之后才开放，客户端看到的是装配完整的内核。监听 `127.0.0.1` 的随机端口，不提供修改监听地址的参数（远程访问属 M4）。启动失败（监听、状态文件写入）拒绝整个 daemon 启动。
 - **`--api=false`**：不启动控制 API、不监听端口、不写状态文件，日志写明“控制 API 已关闭”；其余装配（含急停与停用列表）照常。默认开启。`--api false`（空格分隔）不是合法写法（布尔参数只认 `--api`、`--api=true`、`--api=false`），会作为多余的位置参数被拒绝。
 - **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后才是原有顺序——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
-- **状态文件残留**：内核崩溃后 `api.json` 会留下；新实例启动时 `apistate.Write` 原子覆盖它（数据目录单实例锁保证不会覆盖仍在运行的实例）。客户端对“文件在但进程已退出”的处理见 M3.4a。
+- **状态文件残留**：内核崩溃后 `api.json` 会留下；新实例启动时 `apistate.Write` 原子覆盖它（数据目录单实例锁保证不会覆盖仍在运行的实例）。客户端对“文件在但进程已退出”的处理：连接被拒绝时 `kernel/client` 返回 `ErrNotRunning` 并提示状态文件可能残留，CLI 退出码为 3（见 [CLI 与 TUI](cli-tui.md)）。
 
 ### 适配器
 
