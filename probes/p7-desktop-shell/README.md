@@ -1,12 +1,12 @@
 # p7-desktop-shell
 
-探针 P7（[Issue #61](https://github.com/xiaoapple0/duohelm/issues/61)）：桌面外壳按“**Wails v3（Go）+ 系统 WebView + 原生 HTML / CSS / JS 零构建前端**”实现，能否撑起一个常驻托盘、与内核进程解耦的交易工具外壳。Issue 把探针拆成三个 PR，**本目录当前只有 P7a**：
+探针 P7（[Issue #61](https://github.com/xiaoapple0/duohelm/issues/61)）：桌面外壳按“**Wails v3（Go）+ 系统 WebView + 原生 HTML / CSS / JS 零构建前端**”实现，能否撑起一个常驻托盘、与内核进程解耦的交易工具外壳。Issue 把探针拆成三个 PR，**本目录目前有 P7a 与 P7b**：
 
 | 子任务 | 内容 | 状态 |
 |---|---|---|
-| **P7a** | 探针骨架、模拟内核 `mock-daemon`（状态文件 + 一元 `GetStatus`）、外壳最小窗口与托盘、**验证项 7.1 进程关系**、手动工作流 [`probe-p7.yml`](../../.github/workflows/probe-p7.yml) | 本 PR |
-| P7b | `mock-daemon` 的服务端流与断线调试接口；验证项 7.2 同源 `/api` 代理与长流 | 未做 |
-| P7c | 验证项 7.3 打包形态、7.4 资源占用、推荐结论 | 未做 |
+| **P7a** | 探针骨架、模拟内核 `mock-daemon`（状态文件 + 一元 `GetStatus`）、外壳最小窗口与托盘、**验证项 7.1 进程关系**、手动工作流 [`probe-p7.yml`](../../.github/workflows/probe-p7.yml) | 已合入（#64） |
+| **P7b** | `mock-daemon` 的服务端流 `WatchEvents` 与断线调试接口；外壳的同源 `/api` 代理（注入 Token、剥 `Origin`、逐帧 flush、内核崩溃后自动拉起并热切换目标）；Windows 的回环服务备选方案；零构建的 Connect 客户端；**验证项 7.2 同源代理与长流**；工作流里的缩短版长流回归 | 本 PR |
+| P7c | 验证项 7.3 打包形态、7.4 资源占用（正式的内存口径与 macOS Physical Footprint 脚本）、推荐结论 | 未做 |
 
 本探针**不修改** [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md)：结论须经 Maintainer 确认后再回写“客户端形态：桌面外壳”行。探针是手动运行的一次性程序：不进入默认 CI 与发布物，不访问外网（模拟内核只监听 `127.0.0.1`），不使用任何真实凭证，不读写真实用户数据目录（外壳与内核都只接受显式传入的 `--state-dir`，WebView2 的用户数据目录也放在其中）。
 
@@ -16,11 +16,17 @@
 cmd/mock-daemon/        模拟内核入口（纯 Go，无 CGO）
 cmd/shell/              Wails v3 外壳：窗口、托盘、关窗驻留托盘、单实例、拉起 mock-daemon
 cmd/check71/            验证项 7.1 的自动化检查程序（用真实构建出的外壳与内核逐条验证，输出结果表）
+cmd/check72/            验证项 7.2 的自动化检查程序（长流 + 定时注入断流 / 崩溃 + 内存采样，逐条判定并输出结果表）
 internal/apistate/      api.json 的原子读写与严格校验
-internal/mockdaemon/    模拟内核：回环随机端口、Token、epoch、GetStatus、Host / Origin / Authorization 校验
-internal/shellcore/     外壳里与 GUI 无关的部分：探测 / 拉起内核（含各平台脱离手段）、事件日志；可用普通 go test 测试
+internal/connectwire/   Connect 流式分帧（1 字节标志 + 4 字节大端长度 + JSON）的编码与严格解码，Go 侧共用
+internal/mockdaemon/    模拟内核：回环随机端口、Token、epoch、GetStatus、WatchEvents 服务端流（环形缓冲 + afterSeq 续推）、
+                        断流调试接口、--crash-after、Host / Origin / Authorization 校验
+internal/memsample/     外壳进程树的内存采样（Windows 私有工作集 / Linux PSS / macOS RSS）
+internal/shellcore/     外壳里与 GUI 无关的部分：探测 / 拉起内核（含各平台脱离手段）、同源 /api 反向代理、回环服务备选方案、
+                        页面观察结果上报、事件日志；可用普通 go test 测试
 internal/winjob/        仅 Windows：自建带 / 不带 BREAKAWAY_OK 的对照 Job Object
-web/                    零构建前端：index.html + 原生 ES 模块，经 //go:embed 打进外壳（P7a 只是骨架）
+web/                    零构建前端：index.html + 原生 ES 模块（connect.js 分帧与重连、watch.js 事件统计、app.js 页面、check.* 跨源探测），
+                        经 //go:embed 打进外壳；node:test 离线测试（web/*.test.mjs）
 ```
 
 ## 版本选择
@@ -55,7 +61,7 @@ mkdir state                                                     # 状态目录�
 ./shell --state-dir state --daemon-bin ./mock-daemon            # 运行外壳：没有内核时由它拉起
 ```
 
-外壳参数：`--state-dir`、`--daemon-bin`（必填）；`--instance-id`（单实例标识，默认 `com.duohelm.probe.p7shell`；自动化检查用独立值，避免与真实运行的外壳冲突）；`--quit-after <时长>`（到时自行正常退出，自动化检查用）。`mock-daemon` 参数：`--state-dir`（必填）、`--max-lifetime`。外壳在 `--state-dir` 下写 `shell-events.jsonl`（JSON Lines 事件日志：拉起方式、复用、残留状态文件、第二实例转交等）与 `mock-daemon.log`。
+外壳参数：`--state-dir`、`--daemon-bin`（必填）；`--instance-id`（单实例标识，默认 `com.duohelm.probe.p7shell`；自动化检查用独立值，避免与真实运行的外壳冲突）；`--quit-after <时长>`（到时自行正常退出，自动化检查用）；`--proxy-mode auto|wails|loopback`（页面与 `/api` 的承载方式：`auto` 在 Windows 上用 `loopback`、其余平台用 `wails`，原因见“验证项 7.2”）；`--page-report <时长>`（页面每隔多久把观察结果上报给外壳并写入事件日志，0 为不上报，自动化检查用）；`--daemon-arg=<参数>`（可重复，追加给每次拉起的 `mock-daemon`，如 `--daemon-arg=--interval=1s`）。`mock-daemon` 参数：`--state-dir`（必填）、`--max-lifetime`、`--interval`（`WatchEvents` 每隔多久推一条，默认 1s，不得小于 10ms）、`--ring-size`（环形缓冲保留条数，默认 65536）、`--crash-after`（到时 `os.Exit(1)`，不清理状态文件，模拟内核崩溃）。外壳在 `--state-dir` 下写 `shell-events.jsonl`（JSON Lines 事件日志：拉起方式、复用、残留状态文件、第二实例转交等）与 `mock-daemon.log`。
 
 ### 自动化检查（验证项 7.1）
 
@@ -67,6 +73,20 @@ dbus-run-session -- xvfb-run -a ./check71 --shell-bin ./shell --daemon-bin ./moc
 ```
 
 检查程序在 `--work-dir` 下给每个场景建独立的 state-dir 与单实例标识，结束时回收自己拉起的全部外壳与内核并核对外壳与内核进程无残留（WebView 辅助进程不在判定范围，见“没有覆盖的内容”），**有任何 `FAIL` 退出码即非 0**。它会真的弹出窗口与托盘图标，几秒后关闭。
+
+### 自动化检查（验证项 7.2）
+
+```sh
+go build -o check72 ./cmd/check72
+./check72 --shell-bin ./shell --daemon-bin ./mock-daemon --work-dir "$(mktemp -d)" --summary result.md \
+  --duration 20m --interval 1s --drop-every 2m --crash-after 7m --sample-every 1m
+# Linux 同样放进 dbus-run-session + xvfb-run；--proxy-mode wails|loopback 指定承载方式（默认 auto）；
+# --record-only 把 FAIL 降为 INFO（只用来记录 Windows 上 Wails 缓冲流式响应这类已知发现）。
+```
+
+检查程序拉起真实外壳（窗口里加载页面，页面里的 Connect 客户端经同源 `/api/` 订阅 `WatchEvents`），每 `--drop-every` 向模拟内核的调试接口 `POST /debug/drop-streams` 注入一次“同实例断流”，模拟内核每个实例存活 `--crash-after` 后 `os.Exit(1)` 崩溃（外壳每次拉起内核都带这个参数），每 `--sample-every` 采一次外壳进程树的内存。页面每 5 秒把统计与“JS 能读到的全部内容”上报给外壳（写入 `shell-events.jsonl`），检查程序读这些上报与事件日志来判定。检查程序本身**从不读取页面状态以外的内部状态**（不调用模拟内核的统计接口来替页面“作证”）。
+
+长流的整日验证（Issue 要求 ≥ 5.5 小时）：触发工作流时把 `stream_duration` 设为 `330m`（单个 job 的上限是 360 分钟）；在自己的机器上跑则直接给 `--duration 330m --sample-every 5m`。
 
 ### 测试与静态检查
 
@@ -81,7 +101,7 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 
 ### 三平台手动实测（GitHub Actions）
 
-手动触发 [`Probe P7 (manual)`](../../.github/workflows/probe-p7.yml)（只有 `workflow_dispatch`，没有 `push` / `pull_request` 触发器）。三个平台依次：`gofmt`、单元测试、`go vet`、`go test -race`（Linux / macOS）、固定版本 `golangci-lint`、构建（`mock-daemon` 用 `CGO_ENABLED=0`）、`check71`、核对无残留进程；结果表写进 Job Summary。GitHub 只允许触发**默认分支上已存在**的工作流文件，所以 P7a 合入前采用了 Issue 允许的第一种做法：在一条**一次性分支**上用本工作流的内容覆盖已登记的 `probe-p1.yml` 后触发（该分支不属于 PR，实测后已删除）；合入后用 `gh workflow run probe-p7.yml --ref <分支>` 直接触发。
+手动触发 [`Probe P7 (manual)`](../../.github/workflows/probe-p7.yml)（只有 `workflow_dispatch`，没有 `push` / `pull_request` 触发器）。三个平台依次：`gofmt`、单元测试、`go vet`、`go test -race`（Linux / macOS）、固定版本 `golangci-lint`、前端 `node --test web/`、构建（`mock-daemon` 用 `CGO_ENABLED=0`）、`check71`、7.2 的三次运行（一次 3 分钟对照 + 一次主运行，见下）、核对无残留进程；结果表写进 Job Summary。工作流现已在 `main` 上，用 `gh workflow run probe-p7.yml --ref <分支> [-f stream_duration=330m]` 直接触发（P7a 合入前采用的是 Issue 允许的“一次性分支覆盖 `probe-p1.yml`”做法，现已不需要）。`stream_duration` 默认 `20m`（缩短版长流回归：每 2 分钟注入一次同实例断流、每 7 分钟崩溃一次、每分钟采样内存），经环境变量传入并先按 `^[1-9][0-9]{0,3}[mh]$` 严格校验，范围 1–345 分钟（job 上限 360 分钟）；≥ 2 小时的运行按 Issue 每 5 分钟采样一次。
 
 ### 手动项（无法在 runner 上自动化）
 
@@ -105,6 +125,20 @@ P7a 的“通过”要求下列各项成立（`check71` 里每项对应一行，
 | 7.1-5a | **重开不重复拉起**：外壳强杀后重新启动，记录到“复用”事件，内核 pid 与 epoch 不变，累计只拉起过 1 次 |
 | 7.1-5b | **残留状态文件**：内核被强杀（`api.json` 残留）后启动外壳，识别为残留并拉起新内核（新 epoch、新 pid），累计拉起 2 次 |
 | 7.1-cleanup | 检查结束时，拉起过的全部外壳与内核都已退出 |
+
+P7b 的“通过”要求下列各项成立（`check72` 里每项对应一行，`FAIL` 使退出码非 0）：
+
+| 编号 | 条件 |
+|---|---|
+| 7.2-1a | **流持续送达页面**：页面累计收到的事件数不少于“运行时长 ÷ `--interval`”的 80%（排除“只收到几条、统计好看”）；页面的末状态只记录、不判定（最后一次注入的中断可能恰好发生在结束前，那时页面正处于重连中） |
+| 7.2-1b | **不缓冲**：实时事件（不含重连后补发的）从内核打时间戳到页面收到的延迟 P95 ≤ 500 ms |
+| 7.2-1c | **逐条到达**：每条实时事件都在下一条发出之前到达页面（延迟小于 `--interval`），违反次数为 0——若代理或 WebView 把流攒到结束才交付，这一项必然失败 |
+| 7.2-2 | **JS 读不到 Token**：页面每次上报都检查了 DOM、`document.cookie`、`localStorage` / `sessionStorage`、`performance` 资源记录、响应头与响应体，任何一处出现 Token（含外壳见过的所有历史 Token）即失败 |
+| 7.2-3 | **页面直接跨源 fetch 内核被拒**：页面里的隐藏 iframe 带 `Authorization` / JSON 内容类型直连内核地址，必须被浏览器拒绝（预检失败）；“简单请求”（`no-cors`）能发出但响应是不透明的（读不到），也算“被拒读”。内核一侧另有 `Origin` 非空一律 403，二者互为补强 |
+| 7.2-4a | **同实例中断自动续推**：注入的断流（`POST /debug/drop-streams`，不发结束帧、连接直接中止）后页面自动重连（1s–30s 指数退避），用 `afterSeq` 续推，**序号缺口为 0** |
+| 7.2-4b | **实例崩溃恢复**：`--crash-after` 崩溃后，外壳经代理的请求失败发现、重新拉起内核并热切换代理目标，页面自动恢复；**记为新实例**（`epoch` 变化、`seq` 从 1 重新开始，不算缺口），从中断到收到新实例首条事件 ≤ 35 秒 |
+| 7.2-5 | **内存**：外壳进程树合计的采样峰值 ≤ 200 MB；总时长 ≥ 2 小时（且每个窗口至少 3 个样本）时，末小时均值 ≤ 第二个半小时均值的 120%，不足则记 `INFO`“趋势判定未做”，**不是通过** |
+| 7.2-cleanup | 检查结束时，拉起过的全部外壳与内核都已退出 |
 
 `mock-daemon` 本身的通过标准（单元测试覆盖）：`Host` 不等于实际绑定的 `127.0.0.1:<端口>`、带 `Origin`（含空值）、缺失 / 错误 / 重复的 `Authorization` 一律拒绝；`api.json` 缺失字段、未知字段、多余内容、非回环地址、`epoch` 超出 JS 安全整数范围都按“损坏”报错，不能与“文件不存在”混淆。
 

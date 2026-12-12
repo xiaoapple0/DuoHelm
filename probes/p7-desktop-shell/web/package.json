@@ -1,0 +1,6 @@
+{
+  "name": "p7-web-probe",
+  "private": true,
+  "type": "module",
+  "description": "仅用于让 node --test 把本目录的 .js 当作 ES 模块；前端本身零构建，不依赖任何包。"
+}
