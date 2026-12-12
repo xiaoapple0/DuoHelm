@@ -28,7 +28,7 @@ const (
 	TopicRunPrefix = "scheduler.run"
 )
 
-// EventSource 为每条 WatchEvents 流提供一个事件订阅。daemon（M3.3）的适配器在这里调用事件总线的 Subscribe("", [EventBufferSize])：
+// EventSource 为每条 WatchEvents 流提供一个事件订阅。daemon（M3.3，`kernel/cmd/duohelm/controlapi.go` 的 `eventAdapter`）的适配器在这里调用事件总线的 Subscribe("", [EventBufferSize])：
 // 只订阅空前缀，按客户端请求的前缀过滤在流内完成，这样客户端传来的字符串永远不会到达会对非法前缀 panic 的总线。
 type EventSource interface {
 	// SubscribeEvents 创建一个新订阅；调用方负责 Close。

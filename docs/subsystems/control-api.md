@@ -1,8 +1,8 @@
 # 控制 API（Control API）
 
-本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）与 Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
+本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）、Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）与 `duohelm daemon` 里的装配（`kernel/cmd/duohelm`，M3.3）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **目前实现到事件流**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）与服务端流 `WatchEvents`。`duohelm daemon` 也尚未装配它（属 M3.3）：现在没有任何调用方启动这个服务，也没有适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，也没有客户端（CLI / TUI，属 M3.4 / M3.5）读取状态文件。
+> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。**尚没有客户端**（CLI / TUI，属 M3.4 / M3.5）读取状态文件，现阶段只有 daemon 的端到端测试用生成的 Connect 客户端调用它。
 
 ## 职责与边界
 
@@ -15,7 +15,7 @@
   - 五个写 RPC（M3.2c）：插件启停暂停的错误映射、停用列表 `plugins.disabled` 的串行化读改写与持久化失败提示、`StopPlugin` 幂等、插件操作审计；`Halt` / `Resume` 的参数校验与转发；
   - 事件流 `WatchEvents`（M3.2d）：订阅前缀的严格校验与流内过滤、总线事件到契约事件的映射、流内 `seq`、丢弃通知与心跳。
 - **不负责**：
-  - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（M3.3）写适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`eventbus` 接上；
+  - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）的适配器把 `supervisor`、`scheduler`、`audit`、`config`、`halt`、`eventbus` 接上；
   - 事件的持久化与断线续传（事件总线本身不持久化，见下文“事件流”）；
   - 客户端：CLI / TUI / 桌面外壳 / 网页都只是客户端，统一走同一套 API，没有任何客户端专属的后门接口；
   - TLS、多用户 / 多凭据、远程访问（属 M4）。
@@ -40,6 +40,8 @@
 | 运行记录倒序读取 `Store.ListRunsDesc` | [`kernel/internal/scheduler/store.go`](../../kernel/internal/scheduler/store.go) |
 | 可注入时钟与定时器（`Clock.Now` / `Clock.NewTimer`，心跳用） | [`kernel/internal/api/clock.go`](../../kernel/internal/api/clock.go) |
 | 守卫（非测试代码不得直接读系统时间、不得导入其他 `kernel/internal` 包） | [`kernel/internal/api/guard_test.go`](../../kernel/internal/api/guard_test.go) |
+| daemon 装配（启动 / 停机顺序、`--api`、`ready` 测试钩子）与适配器（`pluginAdapter`、`disabledList`、`taskAdapter`、`auditAdapter`、`haltAdapter`、`eventAdapter`） | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`kernel/cmd/duohelm/controlapi.go`](../../kernel/cmd/duohelm/controlapi.go) |
+| daemon 端到端测试（状态文件与鉴权、停用持久化与重启、急停拦截、事件流、审计与 Token 脱敏、非法 `plugins.disabled`、停机） | [`kernel/cmd/duohelm/daemon_api_test.go`](../../kernel/cmd/duohelm/daemon_api_test.go)、[`controlapi_test.go`](../../kernel/cmd/duohelm/controlapi_test.go) |
 | 依赖方向规则 R16 | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
 
 ## 状态文件 `api.json`
@@ -213,6 +215,41 @@
 - 订阅通道被关闭（事件总线停机）：缓冲事件读完后正常结束，客户端按“断线”处理；
 - `Send` 失败：流 context 已结束时视为正常结束，否则返回该错误。
 
+## daemon 中的装配（M3.3）
+
+`duohelm daemon`（`kernel/cmd/duohelm`）在 M2 的装配顺序上插入全局急停与控制 API。完整顺序（粗体为 M3.3 新增）：
+
+`store.Open`（数据目录单实例锁 + 迁移）→ `audit.Verify`（失败拒绝启动）→ 密钥库 → 写审计 `kernel.start` → 创建事件总线 → **`halt.Open`（行不合法即拒绝启动）** → **读取 `kernel/plugins.disabled`（值非法即拒绝启动）** → 调度引擎（**`Options.Gate` 为急停控制器**） → 插件托管（**`plugins.disabled` 中的插件仍登记进 `Manager`、状态为 `off`，但不启动**） → **控制 API 启动并写 `api.json`**。
+
+- **`halt.Open` 失败拒绝启动（Fail-Closed）**：`halt_state` 读不出或行不合法意味着“是否急停”未知，不当作“未急停”。启动时若处于急停状态，日志记一条警告。因为 `kernel.start` 已写入，拒绝启动也会经收尾路径写 `kernel.stop`（`reason = startup_failed`）。
+- **`plugins.disabled` 的读取口径**：键不存在是空列表；值必须是**元素非空的 JSON 字符串数组**，`null`、对象、非字符串元素、空字符串元素、数组之后的多余内容都是非法值，拒绝启动，错误信息指明配置键 `kernel/plugins.disabled`（`config` 的 `kernel` 命名空间）。列表里有插件目录中不存在的名字时只记警告日志。`api` 的 `LoadDisabled` 用同一个解析函数，所以运行期读到非法值同样是错误而不是空列表。
+- **被停用的插件**：用目录名登记进 `Manager`（客户端能看到它处于 `off` 且 `disabled = true`，并能 `StartPlugin`），但不参与 `StartAll`。因为 `Manager.StartAll` 会启动全部已登记的插件，这些插件在 `StartAll` 之后才登记；此前没有任何东西能操作它们（控制 API 在最后才启动），所以不存在被误启动的窗口。
+- **控制 API 最后启动**：全部插件与调度器就绪之后才开放，客户端看到的是装配完整的内核。监听 `127.0.0.1` 的随机端口，不提供修改监听地址的参数（远程访问属 M4）。启动失败（监听、状态文件写入）拒绝整个 daemon 启动。
+- **`--api=false`**：不启动控制 API、不监听端口、不写状态文件，日志写明“控制 API 已关闭”；其余装配（含急停与停用列表）照常。默认开启。`--api false`（空格分隔）不是合法写法（布尔参数只认 `--api`、`--api=true`、`--api=false`），会作为多余的位置参数被拒绝。
+- **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后才是原有顺序——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
+- **状态文件残留**：内核崩溃后 `api.json` 会留下；新实例启动时 `apistate.Write` 原子覆盖它（数据目录单实例锁保证不会覆盖仍在运行的实例）。客户端对“文件在但进程已退出”的处理见 M3.4a。
+
+### 适配器
+
+`api` 不导入其他 `kernel/internal` 包，适配器全部在 `kernel/cmd/duohelm/controlapi.go`：
+
+| 适配器 | 实现的 `api` 接口 | 对接 | 要点 |
+| --- | --- | --- | --- |
+| `pluginAdapter` | `PluginReader`、`PluginController` | `supervisor.Manager` | `name` 是插件目录名（`Manager` 的键）；`supervisor.ErrAlreadyRunning` / `ErrNotRunning` / `ErrNotStarted` 用 `%w` 映射为 `api` 的同名哨兵；`PluginCounts` 不认识的状态不计入任何一类；`Disabled` 取自停用列表的内存副本 |
+| `disabledList` | `DisabledStore` | `config`（`kernel` / `plugins.disabled`） | `SaveDisabled` 经 `config.Set`（`actor = user`，产生 `config.change` 审计）；空列表写成 `[]` 而不是 `null`；成功之后才更新内存副本 |
+| `taskAdapter` | `TaskReader` | `scheduler.Store`、日历 | `trigger_summary`：`<交易所> 交易日 HH:MM[:SS] (Asia/Shanghai)`、`一次性 YYYY-MM-DD HH:MM`（按 Asia/Shanghai 显示）；`next_run_ns` 经 `scheduler.Next`，未启用、`Next` 出错、`Occurrence.CalendarErr != nil` 一律留空；`ListTaskRuns` 先 `Get` 确认任务存在，`scheduler.ErrNotFound` / `ErrInvalid` 映射为 `api.ErrNotFound` / `ErrInvalidArgument` |
+| `auditAdapter` | `AuditReader`、`AuditWriter` | `audit.Log` | `VerifyAudit` 把 `*audit.VerifyError`（`errors.Is(err, audit.ErrChainInvalid)`）转成 `Valid = false` + `FailedSeq` + `Reason` 的正常结果，其他错误原样返回 |
+| `haltAdapter` | `HaltReader`、`HaltController` | `halt.Controller` | `halt.ErrInvalid` 映射为 `api.ErrInvalidArgument`；同一个控制器也是调度器的 `Gate` |
+| `eventAdapter` | `EventSource` | `eventbus.Bus` | 每条流订阅一次空前缀（缓冲 `api.EventBufferSize`）；转发协程把 `PluginStateEvent`（`PluginDir` → `Name`）、`scheduler.RunEvent`、`halt.State` 转成 `api` 的值类型，不认识的 Payload 原样放进去由 `api` 丢弃并记日志；`Close` 取消总线订阅、通知转发协程退出并等它结束（订阅者不读事件时也不会卡住） |
+
+### 测试钩子
+
+`daemonConfig.ready` 的参数从 `*supervisor.Manager` 扩展为 `daemonReady`：`Manager`、`APIState`（地址与 Token，`--api=false` 时为零值）、`DataDir`、`Tasks`（`scheduler.Store`）与 `Engine`；它在全部插件已发起启用、控制 API 已启动之后调用一次。`daemonConfig.setupScheduler` 在调度器启动之前交出 handler 注册表，供测试注册测试 handler（daemon 自身不注册任何业务 handler）；`daemonConfig.DisableAPI` 对应 `--api=false`。
+
+### 端到端测试
+
+`daemon_api_test.go` 在 `testsandbox` 下运行，客户端经 `netguard` 只连回环，覆盖：状态文件出现且权限正确（POSIX `0600`）、带 Token 的 `GetStatus` 成功、无 Token / 错 Token 为 `Unauthenticated`、停机后文件删除；`--api=false`；sim-echo 的 `StopPlugin` → `off` 且持久化 → 重启保持 `off`（从未拉起进程）→ `StartPlugin` 后 `active` 且移出列表，对已运行插件 `StartPlugin` 为 `FailedPrecondition`；急停期间到点的任务记为 `skipped`（原因含 `halted`）、handler 不被调用，重启后急停保持，`Resume` 后下一次触发 `succeeded`（用真实时钟与 1.5 秒后触发的一次性任务，不靠固定 `sleep`，只轮询运行记录）；`WatchEvents` 收到 `kernel.halt` 与插件状态变化且 `seq` 从 1 严格递增（服务端到第一条消息才写响应头，客户端无法知道订阅何时完成，所以测试反复切换急停直到收到第一条事件）；审计链里 `actor = user` 的 `plugin.stop` / `plugin.start`（`client = cli`）、`config.change`（`key = plugins.disabled`）、`kernel.halt` / `kernel.resume`（`client`、`reason`）齐全，整条链 `Verify` 通过，日志与审计里搜不到 Token；`plugins.disabled` 写入八种非法值与 `halt_state` 行不合法时拒绝启动（错误指明配置键 / 急停状态，仍写 `kernel.stop`，不留状态文件）；列表里有不存在的插件名只记日志；有活跃 `WatchEvents` 流时停机迅速完成、流被结束；状态文件残留时新实例覆盖写入；适配器的错误映射（`FailedPrecondition` / `NotFound` / `InvalidArgument`，失败不写审计）。`controlapi_test.go` 对适配器做单元测试（触发摘要与 `next_run_ns` 留空规则、事件转换、订阅 `Close` 不泄漏、链校验失败的转换、停用列表的解析与空列表写成 `[]`）。
+
 ## 停机
 
 `http.Server.Shutdown` 会等所有进行中的 handler 返回，包括长期不结束的服务端流，所以服务持有一个**流级 context**，所有流 handler 必须经 `Server.StreamContext(ctx)` 从它派生。`Server.Shutdown(ctx)` 的顺序固定为：
@@ -221,7 +258,7 @@
 2. `http.Server.Shutdown(ctx)`；`ctx` 到期仍有 handler 未返回时强制 `Close`，返回的错误里含 `context.DeadlineExceeded`；
 3. 删除状态文件（`apistate.Remove`，只删自己写的那一份）——**即使第 2 步超时也会执行**。
 
-`Shutdown` 幂等：重复调用返回第一次的结果。daemon 在 M3.3 里要把它放在“停止接受新请求”的位置，并在关闭 `store` 之前完成。
+`Shutdown` 幂等：重复调用返回第一次的结果。daemon 在停机时**最先**调用它（之后不再接受客户端操作），并在停用插件与关闭 `store` 之前完成（见下文“daemon 中的装配（M3.3）”）。
 
 测试覆盖“有活跃流时 `Shutdown` 迅速返回”两处：测试专用的阻塞流 handler（`blockingStream`，经 `StreamContext` 等待，覆盖 HTTP/1.1 与 h2c 两种连接）断言 `Shutdown` 远小于传入超时返回、流以正常结束收场、返回后 handler 计数归零；真实的 `WatchEvents` 流上（`TestShutdownWithActiveWatchEventsIsFast`）同样断言快速返回、流正常结束，并且 `Shutdown` 返回时全部订阅已 `Close`、全部心跳定时器已停止。
 
@@ -243,7 +280,7 @@
 
 ## 失败与兼容行为
 
-- **启动失败**：监听、Token 生成、状态文件写入任何一步失败都返回错误，不留下监听端口或状态文件；daemon 应据此拒绝启动 API（M3.3 决定是否拒绝整个 daemon 启动）。
+- **启动失败**：监听、Token 生成、状态文件写入任何一步失败都返回错误，不留下监听端口或状态文件；daemon 据此拒绝整个 daemon 启动（已启动的插件、调度器等经同一条收尾路径停用，并写 `kernel.stop`）；要不要控制 API 由 `--api=false` 显式决定，不会静默降级。
 - **服务循环异常退出**：记录日志，`Server.Done()` 关闭、`Server.Err()` 给出原因；不会自动重启。
 - **内核崩溃**：遗留的 `api.json` 仍可被 `Read` 读出（`Read` 不检查 `pid` 是否存活）；客户端连接失败时应报“内核未响应”，并可提示状态文件可能是陈旧的。新实例启动时 `Write` 会原子覆盖它。
 - **版本兼容**：`api.json` 的 `version` 与 `GetStatus` 的 `api_version` 都是整数常量 `1`；不兼容变更时提升它们，旧客户端读到不认识的版本按 Fail-Closed 拒绝连接。
@@ -254,22 +291,22 @@
 - Windows 上读者打开 `api.json` 期间，`Write` / `Remove` 可能因共享冲突失败并返回错误，不会静默覆盖。
 - 不提供 TLS（监听只在回环上）；h2c 只支持先验知识方式，不支持 HTTP/1.1 `Upgrade: h2c`。
 - 不限制并发连接数与单个客户端的请求速率。
-- `WatchEvents` 没有真实事件源：`EventSource` 目前只有测试里的假实现，把事件总线的 `Subscribe("", 256)` 与 `plugin.state` / `scheduler.run.*` / `kernel.halt` 的 Payload 转成本包值类型的适配器属 M3.3（适配器的转发协程会在总线订阅之外多一层缓冲，丢弃计数仍取自总线订阅）。
+- `WatchEvents` 的真实事件源（`eventAdapter`）在总线订阅之外多一层缓冲（转发协程加一个容量 256 的通道），所以订阅者来不及读时先在这一层积压，积压满之后总线才开始丢弃；丢弃计数仍取自总线订阅，`EventsDropped` 因此可能晚于“实际开始积压”出现。
 - 事件流不支持断线续传，也没有“订阅已建立”的确认消息（服务端到第一条消息才写响应头）：客户端先取快照再订阅时，两者之间发生的事件会丢；先订阅再取快照也做不到无缝，因为订阅是否建立无从得知。客户端应把事件当作刷新触发器，在重连、`EventsDropped` 与关键操作之后重新取快照。若要消除这个窗口，需要在契约里加入“订阅就绪”的约定（例如流建立后立即发一条 `Heartbeat`），属契约语义变更，不在 M3.2d 范围内。
 - `EventsDropped` 是保守信号：丢弃发生在前缀过滤之前，被丢的事件可能与本流的前缀无关。
-- 写操作同样没有真实适配器：`PluginController` / `DisabledStore` / `AuditWriter` / `HaltController` 目前只有测试里的假实现，`supervisor`、`config`、`audit`、`halt` 的真实适配属 M3.3；daemon 启动时跳过 `plugins.disabled` 中的插件（列表值不合法时拒绝启动）也属 M3.3，M3.2c 只负责写入。
+- 停用列表的内存副本（`ListPlugins` 与 `Plugin` 用它填 `disabled`，因为它们必须是内存读取）只在 `SaveDisabled` 成功之后更新；`LoadDisabled` 每次读 `config`。持久化失败时两者暂时不一致，与下条同口径，由客户端重试修复。
 - 插件操作串行化在一把进程内互斥锁上，只在单个内核进程内有效（数据目录单实例锁保证只有一个内核）；`StartPlugin` 在锁内调用 `PluginController.Start`，若适配器的 `Start` 长时间阻塞，会阻塞其他插件的启停。
 - 停用列表保存失败时，内存里的插件状态与持久化的列表会暂时不一致（见上文“持久化失败”），内核不会自动重试，由客户端重试修复。
-- 只读查询没有真实适配器：`PluginReader` / `TaskReader` / `AuditReader` 目前只有测试里的假实现，真实的 `supervisor` / `scheduler` / `audit` / `halt` 适配（含 `trigger_summary` 与 `next_run_ns` 的计算、把 `scheduler.ErrNotFound` / `ErrInvalid` 映射到 `ErrNotFound` / `ErrInvalidArgument`）属 M3.3。
+- `ListTasks` 与 `GetStatus` 的任务数量每次都 `scheduler.Store.List` 读库并解码全部任务规格，任务很多时开销与任务数成正比；任何一个任务规格损坏都会让这两个 RPC 报 `CodeInternal`（读取失败是未知，不当作少一个任务）。平台阶段任务数量级很小，不做缓存。
 - `ListAudit` 的升序翻页依赖调用方带回上一页最后一条的 `seq`；两次请求之间链只追加不删除，所以不会重复或漏记录，但降序的“最新 N 条”在两次请求之间可能已不是最新。
 - `VerifyAudit` 与 `audit.Verify` 一样发现不了链尾被整体截断（需外部锚点，见 [本地存储](storage.md)），并且校验整条链的耗时与链长成正比；本接口不限速。
 
 ## 验证命令
 
 ```sh
-go test ./kernel/apistate ./kernel/internal/api ./kernel/internal/audit ./kernel/internal/scheduler ./kernel/archtest
-go vet ./kernel/apistate ./kernel/internal/api ./kernel/internal/audit ./kernel/internal/scheduler
+go test ./kernel/apistate ./kernel/internal/api ./kernel/internal/audit ./kernel/internal/scheduler ./kernel/cmd/duohelm ./kernel/archtest   # kernel/cmd/duohelm 含 sim-echo 端到端，先 task py:sync-plugins
+go vet ./kernel/apistate ./kernel/internal/api ./kernel/internal/audit ./kernel/internal/scheduler ./kernel/cmd/duohelm
 node scripts/check-repo-guards.mjs
 ```
 
-涉及并发、流或定时器的改动在 Linux / macOS 上另跑 `CGO_ENABLED=1 go test -race ./kernel/internal/api`（Windows 本机没有 cgo 工具链，见 [LESSONS.md](../../LESSONS.md)）。
+涉及并发、流或定时器的改动在 Linux / macOS 上另跑 `CGO_ENABLED=1 go test -race ./kernel/internal/api ./kernel/cmd/duohelm`（Windows 本机没有 cgo 工具链，见 [LESSONS.md](../../LESSONS.md)）。

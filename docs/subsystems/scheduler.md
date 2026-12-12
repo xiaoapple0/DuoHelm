@@ -4,7 +4,7 @@
 
 > **M2 只是骨架**：交易日历只有模拟实现（`WeekdayCalendar` 只按周一至周五判断，**不含节假日，不可用于真实交易**）与测试实现（`FixedCalendar`）；没有任何生产环境的 handler；调度器不调用插件（调度目标只会是内核进程内注册的 Go 回调）。真实交易日历数据属业务启动阶段。
 >
-> **只有 daemon 一个调用方，且不注册任何任务**：`duohelm daemon`（M2.8b）在启动时创建引擎（`WeekdayCalendar` 覆盖交易所时区下的当年与次年、默认 `Gate`、事件总线、空的 `Registry`）并 `Start`，停机时在停用插件之后 `Stop`；顺序见 [plugin-supervisor.md](plugin-supervisor.md) 的“daemon 装配与信号停机”。M2 不注册任何任务，所以引擎只做重启恢复与空转。
+> **只有 daemon 一个调用方，且不注册任何任务**：`duohelm daemon`（M2.8b）在启动时创建引擎（`WeekdayCalendar` 覆盖交易所时区下的当年与次年、事件总线、空的 `Registry`）并 `Start`，停机时在停用插件之后 `Stop`；顺序见 [plugin-supervisor.md](plugin-supervisor.md) 的“daemon 装配与信号停机”。M3.3 起 `Gate` 是全局急停的 `halt.Controller`（急停时触发被拦截、记为跳过，原因 `halted`），详见 [控制 API](control-api.md) 的“daemon 中的装配（M3.3）”。daemon 自身不注册任何业务 handler，所以引擎只做重启恢复与空转；只有测试经 `daemonConfig.setupScheduler` 注册测试 handler。
 
 ## 职责与边界
 
@@ -22,7 +22,7 @@
 - **负责**（M2.7c）：
   - `Clock` / `Timer` 可注入时钟接口与 `SystemClock`；
   - `Engine`（`NewEngine` / `Start` / `Stop` / `Reload`）：触发循环、检查链、同任务防重叠、handler 的超时与 panic 处理、`sched_run` 的状态流转、`run_id` 生成；
-  - 放行检查接口 `Gate` 与默认实现 `AllowAll`（全局急停 `kernel/internal/halt` 的 `Controller` 实现了它，见 [halt.md](halt.md)；daemon 装配它属 M3.3，目前 daemon 仍用默认 `AllowAll`）；
+  - 放行检查接口 `Gate` 与默认实现 `AllowAll`（全局急停 `kernel/internal/halt` 的 `Controller` 实现了它，见 [halt.md](halt.md)；daemon 自 M3.3 起把它设为 `Options.Gate`，不再用默认 `AllowAll`）；
   - 事件发布（`scheduler.run.{started,finished,skipped,missed}`，Payload 为 `RunEvent`）；
   - 内核重启恢复（遗留 `running` → `failed / kernel_restarted`，错过触发的补跑或 `missed`）；
   - `Store.FinishRun` / `Store.FailRunning`（运行记录的状态流转）。

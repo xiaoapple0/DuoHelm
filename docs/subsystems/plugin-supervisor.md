@@ -140,7 +140,7 @@
 
 ## daemon 装配与信号停机
 
-`duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>]` 把上面的构件与 M2 的本地基础设施（`store`、`audit`、`secrets`、`eventbus`、`scheduler`）装配起来；它刻意不引入 cobra、Connect API 与 TUI（属于后续里程碑），`duohelm --version` 的行为不变。装配与停机逻辑的真相源是 [`daemon.go`](../../kernel/cmd/duohelm/daemon.go) 的 `runDaemon`，`plugin.state` 的落地在 [`pluginstate.go`](../../kernel/cmd/duohelm/pluginstate.go)。
+`duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>] [--api=false]` 把上面的构件与 M2 的本地基础设施（`store`、`audit`、`secrets`、`eventbus`、`scheduler`）装配起来，M3.3 起还装配全局急停与控制 API（装配顺序、`plugins.disabled`、`--api=false` 与停机顺序见 [控制 API](control-api.md) 的“daemon 中的装配（M3.3）”，下面的启动顺序是 M2 的基线，M3.3 在其中插入 `halt.Open`、停用列表读取与最后的控制 API）；它刻意不引入 cobra 与 TUI（属于后续里程碑），`duohelm --version` 的行为不变。装配与停机逻辑的真相源是 [`daemon.go`](../../kernel/cmd/duohelm/daemon.go) 的 `runDaemon`，`plugin.state` 的落地在 [`pluginstate.go`](../../kernel/cmd/duohelm/pluginstate.go)。
 
 - **参数**：`--plugins-dir` 必填；`--runtime-dir` 可选，省略取系统临时目录；`--data-dir` 可选，省略取 `<os.UserConfigDir()>/duohelm`（取舍见 [storage.md](storage.md) 的“数据目录”）。`--runtime-dir` 与 `--data-dir` 显式给空白值都是用法错误。`--secrets-backend` 取 `none`（默认，M2 没有任何消费者，默认不触碰系统密钥库）、`keyring` 或 `file`（区分大小写，空值与未知值是用法错误）；`file` 必须同时给非空白的 `--secrets-passphrase-file`，密钥文件是 `<数据目录>/secrets.enc`；`none` / `keyring` 下给了口令文件也是用法错误（不静默忽略）。未知参数、多余的位置参数、缺 `--plugins-dir` 同为用法错误（退出码 2，stdout 为空）；目录不存在或不是目录是运行期错误（退出码 1）。插件目录与 runtime 目录转成绝对路径，因为插件以 `cmd.Dir = 插件目录` 拉起，相对路径会被再解析一次。
 - **插件发现**：`--plugins-dir` 的**直接子目录**（符号链接按目标判断），名字以 `.` 开头的跳过；含 `duohelm.toml` 的才是插件（按 `Lstat` 判断“存在”：符号链接清单，包括悬空链接，也算存在，由 `manifest.Load` 拒绝后让该插件进入 `failed`，不被当作非插件目录静默跳过），没有清单的子目录记一条警告后忽略，读取清单状态失败（权限等）是启动错误，不当作“没有”。两个目录声明了同一个插件 ID 是启动错误（状态、配置与密钥都按 ID 区分，二义性必须在启动前拒绝）。清单本身损坏**不**在发现阶段拒绝：该插件在 `Start` 时进入 `failed`，不影响其他插件。目录为空时记警告并空转，直到收到停止信号。Manager 以目录名登记插件（目录内唯一，且清单损坏的插件也有稳定名字）。目录与发现的校验发生在打开数据目录**之前**：这类错误不会创建数据目录或写任何审计。
@@ -149,7 +149,7 @@
   2. `audit.Verify`：链校验失败即**拒绝启动**（Fail-Closed），错误文本带第一个出错的 `seq`，也满足 `errors.Is(err, audit.ErrChainInvalid)`；
   3. 按 `--secrets-backend` 打开密钥库（`none` 跳过，daemon 不读取任何条目）：口令错误、文件损坏、系统密钥库不可用都在这里失败，此时**还没有写 `kernel.start`**；
   4. 写审计 `kernel.start`（actor `kernel`）：`payload` 含 `version`（内核版本）、`schema_version`（数据库已应用的最高迁移版本，读取失败即启动失败，不当作 0）、`keyring_backend`（`none` / `keyring` / `file`；键名刻意不含 `secret` 等脱敏子串，值是后端名本身而不是 `[REDACTED]`）；
-  5. 创建事件总线，启动调度器（`WeekdayCalendar`，范围为交易所时区下的当年 1 月 1 日至次年 12 月 31 日，默认 `Gate`，空 `Registry`，M2 不注册任何任务）；
+  5. 创建事件总线，启动调度器（`WeekdayCalendar`，范围为交易所时区下的当年 1 月 1 日至次年 12 月 31 日，空 `Registry`，daemon 自身不注册任何任务；M2 用默认 `Gate`，M3.3 起为急停控制器）；
   6. 启动插件托管（`Manager.StartAll`；个别插件启动失败只记日志，不致命）。
 - **不自动创建 `.venv`**：daemon 不执行 `uv sync`，缺环境的插件直接 `failed`（见“职责与边界”），其余插件照常运行，daemon 也不因此退出。
 - **`plugin.state`：事件与审计**：daemon 为每个插件目录构造 `OnStateChange` 闭包，捕获目录名 `filepath.Base(PluginDir)`。每次状态变化先写审计 `plugin.state`、再向事件总线发布 `plugin.state`（Payload 为 `PluginStateEvent`）：`pluginID` 非空时 audit `actor = "plugin:<id>"`，**为空（清单读不出）时 `actor = "kernel"`**；两种情况的审计 `payload` 都含 `plugin_id`（可为空串）、`plugin_dir`（目录名）、`from`、`to`、`reason`。回调约定不得做阻塞 I/O，而写审计是带 fsync 的 SQLite 写事务，所以回调只把事件放进一个无界、先进先出的内存队列（`push` 不阻塞、不丢弃），由一个后台协程依次“写审计 → 发布事件”，因此同一插件的审计与事件顺序与回调顺序一致。写审计失败只记错误日志（不影响插件托管），事件照常发布。队列在停用全部插件之后排空并关闭，保证每条 `plugin.state` 审计都先于 `kernel.stop`。

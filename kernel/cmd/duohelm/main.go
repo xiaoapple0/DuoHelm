@@ -4,11 +4,13 @@
 //
 //	duohelm --version
 //	duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>]
-//	               [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>]
+//	               [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>] [--api=false]
 //
 // daemon 在 M1 的插件托管之上装配 M2 的本地基础设施：打开数据目录与 SQLite 并校验审计链、按参数打开密钥库、写启动审计、
-// 启动事件总线与调度器，再启用插件目录下的全部插件；收到 SIGINT / SIGTERM 后按相反顺序有序停机（插件并发停用并清理进程树）。
-// 正式的 CLI 子命令（cobra）、Connect API 与 TUI 属于后续里程碑，这里刻意不引入。
+// 启动事件总线、全局急停与调度器（急停控制器是调度器的 Gate），再启用插件目录下的全部插件（`plugins.disabled` 中的除外），
+// 最后默认启动控制 API（Connect，回环 + 会话 Token，写状态文件 api.json；--api=false 关闭）；
+// 收到 SIGINT / SIGTERM 后先关闭控制 API，再按相反顺序有序停机（插件并发停用并清理进程树）。
+// 正式的 CLI 子命令（cobra）与 TUI 属于后续里程碑，这里刻意不引入。
 package main
 
 import (

@@ -444,7 +444,7 @@ func TestDaemonDefaultDataDirEndToEnd(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cfg := daemonConfig{PluginsDir: t.TempDir(), ready: func(*supervisor.Manager) { cancel() }}
+	cfg := daemonConfig{PluginsDir: t.TempDir(), ready: func(daemonReady) { cancel() }}
 	if err := runDaemon(ctx, cfg, discardLogger()); err != nil {
 		t.Fatal(err)
 	}

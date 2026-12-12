@@ -2,7 +2,7 @@
 
 本参考文档描述内核的全局急停 `kernel/internal/halt`（M3.1）：一个持久化的内核级单一开关，处于急停时调度引擎拒绝放行任务触发。它描述当前已落地的实现：`Controller`（`Open` / `State` / `Halt` / `Resume` / `Allow`）、迁移 `0040_halt.sql`、`kernel.halt` / `kernel.resume` 审计与 `kernel.halt` 事件。
 
-> **目前只有包本身，没有调用方接入**：`duohelm daemon` 尚未装配它（`halt.Open` 与把它设为 `scheduler.Options.Gate` 属 M3.3），控制 API 已有只读的 `GetHalt`（M3.2b，经 `api.HaltReader` 小接口读取）与写入的 `Halt` / `Resume`（M3.2c，经 `api.HaltController` 小接口转发，`actor` 固定为 `user`、`client` 取自请求头），真实适配器仍属 M3.3，目前没有任何调用方把本包接到这些接口上。daemon 现在使用默认的 `scheduler.AllowAll`，所以现阶段没有任何路径能让急停生效。
+> **已由 `duohelm daemon` 装配（M3.3）**：daemon 在启动时调用 `halt.Open`（读不出或行不合法即拒绝启动，Fail-Closed），并把同一个 `Controller` 设为 `scheduler.Options.Gate`；控制 API 的 `GetHalt`（M3.2b，经 `api.HaltReader` 小接口读取）与 `Halt` / `Resume`（M3.2c，经 `api.HaltController` 小接口转发，`actor` 固定为 `user`、`client` 取自请求头）由 `kernel/cmd/duohelm/controlapi.go` 的 `haltAdapter` 接到它上面。因此急停后调度器的触发会被拦截（记为跳过，原因 `halted`），并经事件总线发布 `kernel.halt`，由 `WatchEvents` 转发；装配细节见 [控制 API](control-api.md) 的“daemon 中的装配（M3.3）”。CLI、TUI 的接入属 M3.4 起。
 
 ## 职责与边界
 
@@ -15,7 +15,7 @@
   - 停用或暂停插件：平台阶段插件没有交易能力，急停**只拦截调度器触发**；将来订单与网关接入后，它们同样以本开关为准；
   - “解除需要人工确认”：由客户端负责（CLI 交互确认 / `--yes`，TUI 二次确认），本包不做交互；
   - 错过触发的补偿：解除后下一次到点的触发恢复正常，急停期间错过的触发按各任务自己的 misfire 策略处理（`halt` 不做补偿）；
-  - 控制 API 的真实适配（M3.3）与 CLI、TUI 的接入（M3.4 起）。
+  - CLI、TUI 的接入（M3.4 起）；控制 API 的适配器在 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）。
 - **依赖方向**：只依赖 [`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`）、[`eventbus`](../../kernel/internal/eventbus/bus.go) 与 [`scheduler`](../../kernel/internal/scheduler/engine.go)（仅为 `Gate` 与 `Task` 类型）；**不依赖 `config`**、`supervisor`、`proctree`、`pluginipc`、`secrets`。这条依赖方向的 `archtest` 规则由 M3.7 统一加入，目前只靠代码评审与包的实际 import 保证。
 
 ### 为什么不经 `config`
@@ -72,7 +72,7 @@ CREATE TABLE halt_state (
 
 ## 失败语义（Fail-Closed）
 
-- `Open` 读到的行不合法一律返回满足 `errors.Is(err, ErrCorruptState)` 的错误，**调用方（daemon，M3.3）应拒绝启动**，而不是当作“未急停”：`id` 不是 1、`halted` 不是 0 / 1、`since_ns` 不为正、`by_client` 为空 / 超长 / 含控制字符 / 非法 UTF-8、`reason` 超长 / 含控制字符 / 非法 UTF-8、列的动态类型不符（SQLite 弱类型：`INTEGER` 列里存了文本、`TEXT` 列里存了 blob）、行数超过 1。
+- `Open` 读到的行不合法一律返回满足 `errors.Is(err, ErrCorruptState)` 的错误，**调用方必须拒绝启动（daemon 自 M3.3 起即如此）**，而不是当作“未急停”：`id` 不是 1、`halted` 不是 0 / 1、`since_ns` 不为正、`by_client` 为空 / 超长 / 含控制字符 / 非法 UTF-8、`reason` 超长 / 含控制字符 / 非法 UTF-8、列的动态类型不符（SQLite 弱类型：`INTEGER` 列里存了文本、`TEXT` 列里存了 blob）、行数超过 1。
 - 读取 `halt_state` 本身失败（表不存在、查询出错）同样返回错误：**读取失败意味着未知，不等于未急停**。
 - `since_ns` 必须为正：时钟给出 ≤ 0 或超出纳秒可表示范围的时间时，`Halt` / `Resume` 拒绝写入，而不是写出下次无法 `Open` 的行。
 - 已知限制：幂等空操作不写审计，所以不校验 `actor`（非法 `actor` 只在真正写入时被 audit 拒绝并整体回滚）；内存状态假定本进程是该数据目录的唯一写入者（store 的数据目录单实例锁保证）。
