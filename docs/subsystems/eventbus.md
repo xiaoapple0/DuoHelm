@@ -1,6 +1,6 @@
 # 进程内事件总线（Eventbus）
 
-本参考文档描述内核的进程内发布订阅事件总线 `kernel/internal/eventbus`（M2.3）。它描述当前已落地的实现：总线本身，以及调度器（M2.7c）发布的运行事件（见下文“Topic 清单”），以及 `duohelm daemon`（M2.8b）发布的插件状态变化事件，还有全局急停 `kernel/internal/halt`（M3.1）发布的 `kernel.halt` 事件；daemon 没有订阅者接入。
+本参考文档描述内核的进程内发布订阅事件总线 `kernel/internal/eventbus`（M2.3）。它描述当前已落地的实现：总线本身，以及调度器（M2.7c）发布的运行事件（见下文“Topic 清单”），以及 `duohelm daemon`（M2.8b）发布的插件状态变化事件，还有全局急停 `kernel/internal/halt`（M3.1）发布的 `kernel.halt` 事件；daemon 的订阅者是控制 API 的事件流适配器（M3.3，`kernel/cmd/duohelm/controlapi.go` 的 `eventAdapter`，每条 `WatchEvents` 流订阅一次空前缀）。
 
 ## 职责与边界
 
@@ -59,7 +59,7 @@
 
 ## 失败与兼容行为
 
-- `plugin.state` 事件的 Payload 类型 `PluginStateEvent` 目前定义在 `package main`（`kernel/cmd/duohelm`），其他包无法导入它做类型断言；daemon 现在没有订阅者。第一个订阅者出现时，该类型须移到订阅者与 daemon 都能导入的共享包里。控制 API 的事件流（M3.2d）经 `api.EventSource` 小接口订阅、并在 `api` 里定义了自己的值类型（`api.PluginStateEvent` 等），但调用 `Subscribe("", 256)` 并把总线 Payload 转成这些类型的真实适配器属 M3.3，所以现在仍没有真实订阅者。
+- `plugin.state` 事件的 Payload 类型 `PluginStateEvent` 目前定义在 `package main`（`kernel/cmd/duohelm`），其他包无法导入它做类型断言；该类型留在 `package main`，因为目前唯一的订阅者也在 `kernel/cmd/duohelm`：控制 API 的事件流（M3.2d）经 `api.EventSource` 小接口订阅、并在 `api` 里定义了自己的值类型（`api.PluginStateEvent` 等），daemon（M3.3）的 `eventAdapter` 为每条 `WatchEvents` 流调用一次 `Subscribe("", 256)`，在转发协程里把总线 Payload 转成这些类型，`Close` 取消订阅并等转发协程退出（见 [控制 API](control-api.md)）。若将来有 `package main` 之外的订阅者需要对该类型做类型断言，须把它移到共享包里。
 - 没有可返回的错误：失败模式只有“编程错误 panic”与“缓冲区满丢弃”。
 - 不持久化：进程退出后事件全部消失；晚于事件发布才订阅的订阅者看不到该事件。
 - 投递代价与订阅数成正比（锁下线性扫描）；M2 的订阅者数量很少，不做索引优化，订阅者数量级显著增长时再评估。

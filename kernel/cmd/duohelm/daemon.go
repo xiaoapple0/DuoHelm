@@ -10,12 +10,17 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/xiaoapple0/duohelm/kernel/apistate"
+	"github.com/xiaoapple0/duohelm/kernel/internal/api"
 	"github.com/xiaoapple0/duohelm/kernel/internal/audit"
+	"github.com/xiaoapple0/duohelm/kernel/internal/config"
 	"github.com/xiaoapple0/duohelm/kernel/internal/eventbus"
+	"github.com/xiaoapple0/duohelm/kernel/internal/halt"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler/civil"
@@ -25,7 +30,7 @@ import (
 )
 
 // daemonUsage 是 daemon 子命令的用法，出现在参数错误里。
-const daemonUsage = "用法: duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>]"
+const daemonUsage = "用法: duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>] [--api=false]"
 
 // 密钥库后端的命令行取值。none 表示不打开密钥库（M2 没有任何消费者，默认不触碰系统密钥库）。
 const (
@@ -51,18 +56,34 @@ type daemonConfig struct {
 	SecretsBackend string
 	// SecretsPassphraseFile 是口令文件路径：SecretsBackend 为 file 时必填，其他后端不得给出。
 	SecretsPassphraseFile string
+	// DisableAPI 为 true（命令行 --api=false）时不启动控制 API、不写状态文件；默认（零值）启动，监听 127.0.0.1 的随机端口。
+	DisableAPI bool
 
 	// tune 在创建每个 Supervisor 之前调整它的选项（测试用来放宽冷启动的握手时限）；nil 表示不调整。
 	// 它在 daemon 装配好 OnStateChange 之后调用，测试若覆盖 OnStateChange 就会让审计与事件失效，由测试自己负责。
 	tune func(*supervisor.Options)
-	// ready 在全部插件已发起启用（StartAll 返回）之后调用一次，交出 Manager；回调必须立即返回。
-	ready func(*supervisor.Manager)
+	// ready 在全部插件已发起启用（StartAll 返回）、控制 API 已启动之后调用一次，交出 [daemonReady]；回调必须立即返回。
+	ready func(daemonReady)
+	// setupScheduler 在调度器启动之前调用，交出 handler 注册表（测试用它注册测试 handler；daemon 自身不注册任何业务 handler）；nil 表示不调用。
+	setupScheduler func(*scheduler.Registry)
 	// openSecrets 替换 secrets.Open（测试用它避开真实系统密钥库）；nil 表示 secrets.Open。
 	openSecrets func(context.Context, secrets.Options) (secrets.Store, error)
 	// shutdownTimeout 覆盖 shutdownTimeout 常量（测试用，把 30 秒缩短）；0 表示用常量。
 	shutdownTimeout time.Duration
 	// beforeStopPlugins 在停机时、停用插件之前调用（测试用它模拟“停用插件很慢”）；nil 表示不调用。
 	beforeStopPlugins func()
+}
+
+// daemonReady 是 ready 钩子交出的、daemon 已装配好的组件（只供测试）。API 未启动（--api=false）时 APIState 为零值。
+type daemonReady struct {
+	Manager *supervisor.Manager
+	// APIState 是控制 API 写进状态文件的内容（地址与 Token）。测试之外不得把 Token 写进日志。
+	APIState apistate.State
+	// DataDir 是数据目录的绝对路径。
+	DataDir string
+	// Tasks 与 Engine 让测试登记任务并让引擎重新装载（Reload）。
+	Tasks  *scheduler.Store
+	Engine *scheduler.Engine
 }
 
 // validateSecretsFlags 校验密钥库后端与口令文件的组合：未知后端、file 缺口令文件、其他后端多给口令文件都是用法错误，
@@ -94,6 +115,7 @@ func parseDaemonArgs(args []string) (daemonConfig, error) {
 	fs.StringVar(&cfg.DataDir, "data-dir", "", "数据目录（可选，默认 <用户配置目录>/duohelm）")
 	fs.StringVar(&cfg.SecretsBackend, "secrets-backend", secretsBackendNone, "密钥库后端 none|keyring|file（默认 none）")
 	fs.StringVar(&cfg.SecretsPassphraseFile, "secrets-passphrase-file", "", "口令文件路径（--secrets-backend file 时必填）")
+	enableAPI := fs.Bool("api", true, "是否启动控制 API（默认开启；--api=false 关闭，不写状态文件）")
 	if err := fs.Parse(args); err != nil {
 		return daemonConfig{}, usagef("daemon 参数错误: %v\n%s", err, daemonUsage)
 	}
@@ -115,6 +137,7 @@ func parseDaemonArgs(args []string) (daemonConfig, error) {
 	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, set["secrets-passphrase-file"]); err != nil {
 		return daemonConfig{}, err
 	}
+	cfg.DisableAPI = !*enableAPI
 	return cfg, nil
 }
 
@@ -253,10 +276,14 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string) (secr
 //  2. audit.Verify：链校验失败即拒绝启动（Fail-Closed），错误里带第一个出错的 seq；
 //  3. 按 --secrets-backend 打开密钥库（none 跳过）：口令错误、文件损坏、系统密钥库不可用都在这里失败，此时还没有写 kernel.start；
 //  4. 写审计 kernel.start（version、schema_version、keyring_backend）；
-//  5. 创建事件总线，启动调度器（WeekdayCalendar 覆盖当年与次年、默认 Gate、不注册任何任务）；
-//  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件。
+//  5. 创建事件总线，halt.Open 读出全局急停状态（行不合法即拒绝启动，Fail-Closed），读取 config 的 kernel/plugins.disabled
+//     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），启动调度器（WeekdayCalendar 覆盖当年与次年、Gate 为急停控制器、不注册任何任务）；
+//  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
+//     plugins.disabled 里的插件仍登记进 Manager（状态 off），只是不启动；
+//  7. 启动控制 API（kernel/internal/api）并写状态文件 <数据目录>/api.json（--api=false 时跳过）。
 //
-// 停机：停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线 → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（释放锁）。
+// 停机：关闭控制 API（最先：不再接受客户端操作，并删除状态文件）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
+// → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（释放锁）。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
 //
 // 无法再静默的目录参数错误（插件目录、runtime 目录、重复插件 ID）在打开数据目录之前就返回，不留下任何副作用。
@@ -337,9 +364,23 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		pump = newStatePump(context.WithoutCancel(ctx), alog, bus, logger)
 		eng  *scheduler.Engine
 		mgr  = supervisor.NewManager()
+		srv  *api.Server
 	)
+	// 收尾预算：停机阶段脱离已取消的 ctx 做的动作（控制 API 关闭、scheduler.Stop、kernel.stop）各自的上限。
+	shutdownBudget := shutdownTimeout
+	if cfg.shutdownTimeout > 0 {
+		shutdownBudget = cfg.shutdownTimeout
+	}
 	teardown := func(reason string) error {
 		var errs []error
+		// 最先关闭控制 API：之后不再接受客户端操作，也不会有新的写操作与停机交错；它先取消活跃的事件流再关闭 HTTP 服务并删除状态文件。
+		if srv != nil {
+			actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
+			if e := srv.Shutdown(actx); e != nil {
+				errs = append(errs, fmt.Errorf("关闭控制 API: %w", e))
+			}
+			acancel()
+		}
 		if cfg.beforeStopPlugins != nil {
 			cfg.beforeStopPlugins()
 		}
@@ -349,11 +390,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		pump.close() // 停用过程中产生的状态变化全部写完审计、发布之后，才停调度器与总线
 		// 收尾预算在插件停用与队列排空之后才开始计时：单个插件的 Shutdown 时限就可达 30 秒，
 		// 若在此之前计时，慢停的插件会让 scheduler.Stop 与 kernel.stop 因 DeadlineExceeded 失败。
-		timeout := shutdownTimeout
-		if cfg.shutdownTimeout > 0 {
-			timeout = cfg.shutdownTimeout
-		}
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
 		defer cancel()
 		if eng != nil {
 			if e := eng.Stop(sctx); e != nil {
@@ -379,16 +416,40 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		return cause
 	}
 
-	// 5. 事件总线（上面已创建）与调度器
+	// 5. 全局急停、停用列表、事件总线（上面已创建）与调度器
+	haltCtl, err := halt.Open(ctx, st, alog, bus, nil)
+	if err != nil {
+		return fail(fmt.Errorf("打开全局急停状态，拒绝启动: %w", err))
+	}
+	if hs := haltCtl.State(); hs.Halted {
+		logger.Warn("全局急停处于生效状态：调度器触发将被拦截，直到解除", "since_ns", hs.SinceNs, "reason", hs.Reason, "by_client", hs.ByClient)
+	}
+	cfgStore := config.New(st, alog, nil)
+	disabledNames, err := loadDisabled(ctx, cfgStore)
+	if err != nil {
+		return fail(err)
+	}
+	disabled := newDisabledList(cfgStore, disabledNames)
+	for _, n := range disabledNames {
+		if !slices.ContainsFunc(dirs, func(d string) bool { return filepath.Base(d) == n }) {
+			logger.Warn("plugins.disabled 里的插件在插件目录中不存在，已忽略", "plugin", n)
+		}
+	}
 	cal, err := calendarFor(time.Now())
 	if err != nil {
 		return fail(fmt.Errorf("构造调度日历: %w", err))
 	}
+	taskStore := scheduler.NewStore(st, alog, nil)
+	registry := scheduler.NewRegistry()
+	if cfg.setupScheduler != nil {
+		cfg.setupScheduler(registry)
+	}
 	eng, err = scheduler.NewEngine(scheduler.Options{
-		Store:    scheduler.NewStore(st, alog, nil),
-		Registry: scheduler.NewRegistry(),
+		Store:    taskStore,
+		Registry: registry,
 		Calendar: cal,
 		Bus:      bus,
+		Gate:     haltCtl,
 		Logger:   logger,
 	})
 	if err != nil {
@@ -398,7 +459,13 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		return fail(fmt.Errorf("启动调度器: %w", err))
 	}
 
-	// 6. 插件托管
+	// 6. 插件托管。plugins.disabled 里的插件也登记进 Manager（状态 off，客户端能看到并重新启用），但不参与 StartAll：
+	// Manager.StartAll 启动全部已登记的插件，所以它们在 StartAll 之后才登记（此前没有任何东西能操作它们，控制 API 在最后才启动）。
+	type deferredPlugin struct {
+		name string
+		sup  *supervisor.Supervisor
+	}
+	var skipped []deferredPlugin
 	for _, dir := range dirs {
 		name := filepath.Base(dir)
 		opts := supervisor.Options{
@@ -412,6 +479,11 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		if err != nil {
 			return fail(fmt.Errorf("创建插件 %q 的 Supervisor: %w", name, err))
 		}
+		if disabled.has(name) {
+			logger.Info("插件已被用户停用（plugins.disabled），保持 off，不启动", "plugin", name)
+			skipped = append(skipped, deferredPlugin{name, s})
+			continue
+		}
 		// 以目录名登记：它在目录内必然唯一，且清单损坏（读不出 ID）的插件也有稳定的名字。
 		if err := mgr.Add(name, s); err != nil {
 			return fail(err)
@@ -423,9 +495,33 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	if err := mgr.StartAll(); err != nil {
 		logger.Error("部分插件未能启用，其余插件不受影响", "error", err)
 	}
-	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs))
+	for _, d := range skipped {
+		if err := mgr.Add(d.name, d.sup); err != nil {
+			return fail(err)
+		}
+	}
+
+	// 7. 控制 API：全部插件与调度器就绪之后才开放，客户端看到的永远是完整装配好的内核。
+	var apiState apistate.State
+	if cfg.DisableAPI {
+		logger.Info("控制 API 已关闭（--api=false）：不监听端口，不写状态文件")
+	} else {
+		plugins := &pluginAdapter{mgr: mgr, disabled: disabled}
+		auditor := &auditAdapter{log: alog}
+		halts := &haltAdapter{ctl: haltCtl}
+		srv, err = api.Serve(api.Options{
+			DataDir: dataDir, KernelVersion: version, Logger: logger,
+			Halt: halts, Plugins: plugins, Tasks: &taskAdapter{store: taskStore, cal: cal, now: time.Now}, Audit: auditor,
+			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: &eventAdapter{bus: bus},
+		})
+		if err != nil {
+			return fail(fmt.Errorf("启动控制 API: %w", err))
+		}
+		apiState = srv.State()
+	}
+	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs), "api_addr", apiState.Addr)
 	if cfg.ready != nil {
-		cfg.ready(mgr)
+		cfg.ready(daemonReady{Manager: mgr, APIState: apiState, DataDir: dataDir, Tasks: taskStore, Engine: eng})
 	}
 
 	<-ctx.Done()

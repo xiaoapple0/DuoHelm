@@ -196,23 +196,30 @@ func TestDiscoverPluginsKeepsDanglingManifestSymlink(t *testing.T) {
 	}
 }
 
-// daemonHarness 在后台运行 runDaemon，ready 回调交出 Manager。
+// daemonHarness 在后台运行 runDaemon，ready 回调交出已装配好的组件（含 Manager 与控制 API 的状态）。
 type daemonHarness struct {
 	cancel context.CancelFunc
 	mgr    *supervisor.Manager
+	ready  daemonReady
 	done   chan error
 }
 
 func startDaemon(t *testing.T, cfg daemonConfig) *daemonHarness {
+	t.Helper()
+	return startDaemonLogged(t, cfg, discardLogger())
+}
+
+// startDaemonLogged 与 startDaemon 相同，但用调用方给的 logger（测试用它捕获日志，断言 Token 不出现在日志里）。
+func startDaemonLogged(t *testing.T, cfg daemonConfig, logger *slog.Logger) *daemonHarness {
 	t.Helper()
 	if cfg.DataDir == "" {
 		cfg.DataDir = filepath.Join(t.TempDir(), "data") // 永远不落到默认的用户配置目录
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &daemonHarness{cancel: cancel, done: make(chan error, 1)}
-	mgrCh := make(chan *supervisor.Manager, 1)
-	cfg.ready = func(m *supervisor.Manager) { mgrCh <- m }
-	go func() { h.done <- runDaemon(ctx, cfg, discardLogger()) }()
+	readyCh := make(chan daemonReady, 1)
+	cfg.ready = func(r daemonReady) { readyCh <- r }
+	go func() { h.done <- runDaemon(ctx, cfg, logger) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -223,7 +230,8 @@ func startDaemon(t *testing.T, cfg daemonConfig) *daemonHarness {
 		}
 	})
 	select {
-	case h.mgr = <-mgrCh:
+	case h.ready = <-readyCh:
+		h.mgr = h.ready.Manager
 	case err := <-h.done:
 		t.Fatalf("daemon 在就绪前就退出了: %v", err)
 	case <-time.After(60 * time.Second):
