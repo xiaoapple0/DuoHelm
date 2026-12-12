@@ -2,11 +2,11 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"time"
 
+	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -17,11 +17,11 @@ import (
 const rpcTimeout = 10 * time.Second
 
 // dial 读取状态文件并连接内核，客户端类型固定为 cli。错误已被 kernel/client 分类，ExitCode 据此得到 3。
-func (g *globals) dial(ctx context.Context, env *Env) (*client.Client, error) {
-	if err := g.checkDataDir(); err != nil {
+func (g *globals) dial(cmd *cobra.Command, env *Env) (*client.Client, error) {
+	if err := g.checkDataDir(cmd); err != nil {
 		return nil, err
 	}
-	return client.Dial(ctx, client.Options{DataDir: g.dataDir, ClientType: client.TypeCLI, Clock: env.Clock})
+	return client.Dial(cmd.Context(), client.Options{DataDir: g.dataDir, ClientType: client.TypeCLI, Clock: env.Clock})
 }
 
 // writeJSON 把 protobuf 消息按 protojson（UseProtoNames、EmitUnpopulated）写成一个缩进的 JSON 文档。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -35,6 +36,9 @@ func TestUsageErrors(t *testing.T) {
 		"daemon 前写 --json":     {"--json", "daemon"},
 		"daemon 前写等号形式":        {"--data-dir=x", "daemon"},
 		"空白数据目录":               {"--data-dir", "  ", "status"},
+		"显式空串数据目录":             {"--data-dir", "", "status"},
+		"等号空串数据目录":             {"--data-dir=", "status"},
+		"tui 显式空串数据目录":         {"--data-dir=", "tui"},
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -53,6 +57,24 @@ func TestUsageErrors(t *testing.T) {
 			}
 			if called {
 				t.Error("用法错误不应调用 daemon / tui 钩子")
+			}
+		})
+	}
+}
+
+// args 为 nil 与空切片都必须是真正的“无参数”：cobra 的 SetArgs(nil) 等于没设置，ExecuteC 会改读宿主进程的 os.Args[1:]。
+// 这里把宿主 os.Args 换成一个合法的 --version，若泄漏就会成功打印版本而不是报“缺少子命令”。
+// 修改全局 os.Args，本包测试不并行（不得加 t.Parallel）。
+func TestNoArgsIsMissingSubcommand(t *testing.T) {
+	saved := os.Args
+	t.Cleanup(func() { os.Args = saved })
+	os.Args = []string{"duohelm", "--version"}
+	for name, args := range map[string][]string{"nil": nil, "空切片": {}} {
+		t.Run(name, func(t *testing.T) {
+			r := exec(t, Env{Version: "9.9"}, args...)
+			var u *UsageError
+			if !errors.As(r.err, &u) || r.code != 2 || !strings.Contains(r.err.Error(), "缺少子命令") || r.stdout != "" {
+				t.Fatalf("无参数 = %v（退出码 %d，stdout %q），期望 UsageError「缺少子命令」", r.err, r.code, r.stdout)
 			}
 		})
 	}

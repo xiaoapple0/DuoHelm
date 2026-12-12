@@ -102,6 +102,10 @@ func Execute(ctx context.Context, args []string, env Env) error {
 	)
 	root := newRootCmd(&g, &env, args)
 	root.PersistentPreRun = func(*cobra.Command, []string) { ran.Store(true) }
+	if args == nil {
+		// cobra 的 SetArgs(nil) 等于没设置，ExecuteC 会改读宿主进程的 os.Args[1:]；无参数必须是真正的空参数。
+		args = []string{}
+	}
 	root.SetArgs(args)
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
@@ -170,7 +174,7 @@ func newTUICmd(g *globals, env *Env) *cobra.Command {
 			if env.RunTUI == nil {
 				return errors.New("终端界面未接入这个构建")
 			}
-			if err := g.checkDataDir(); err != nil {
+			if err := g.checkDataDir(cmd); err != nil {
 				return err
 			}
 			return env.RunTUI(cmd.Context(), client.Options{DataDir: g.dataDir, ClientType: client.TypeTUI, Clock: env.Clock})
@@ -178,9 +182,10 @@ func newTUICmd(g *globals, env *Env) *cobra.Command {
 	}
 }
 
-// checkDataDir 拒绝显式给出的纯空白数据目录：它是笔误而不是“用默认值”。
-func (g *globals) checkDataDir() error {
-	if g.dataDir != "" && strings.TrimSpace(g.dataDir) == "" {
+// checkDataDir 拒绝显式给出的空串或纯空白数据目录：它是笔误（例如脚本里的空变量）而不是“用默认值”，
+// 与 daemon 对 --data-dir 的判定同一口径。只有完全没写 --data-dir 才回退到默认目录。
+func (g *globals) checkDataDir(cmd *cobra.Command) error {
+	if cmd.Flags().Changed("data-dir") && strings.TrimSpace(g.dataDir) == "" {
 		return Usagef("--data-dir 不能为空白")
 	}
 	return nil

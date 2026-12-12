@@ -72,7 +72,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`，由 `kernel/cli
 
 `duohelm status`：`Execute` → cobra 解析（`PersistentPreRun` 标记“已进入运行函数”，此前的错误一律映射为用法错误）→ `client.Dial`（读状态文件，不发网络请求）→ `GetStatus`（10 秒 `context.WithTimeout`）→ 人类输出或 `writeJSON`。任何一步的连接类错误都经 `kernel/client` 的拦截器分类，`ExitCode` 据此得到 3。
 
-事件流 `Client.Watch`：立即返回 `EventStream`，在后台打开 `WatchEvents`（服务端到第一条消息才写响应头，最迟约 30 秒，所以 `WatchEvents` 调用本身可能阻塞，不能放在调用方的 goroutine 里），看门狗从调用 `Watch` 起计时。看门狗只在“最近一次消息 + 90 秒”到点时复核：期间有新消息就按新到期时刻重新计时，否则标记空闲并取消流，`Err()` 返回 `ErrStreamIdle`。`Receive` 同步更新“最近一次消息”时刻，所以假时钟下“收到消息”与“推进时钟”的先后是确定的。
+事件流 `Client.Watch`：立即返回 `EventStream`，在后台打开 `WatchEvents`（服务端到第一条消息才写响应头，最迟约 30 秒，所以 `WatchEvents` 调用本身可能阻塞，不能放在调用方的 goroutine 里），看门狗从调用 `Watch` 起计时。看门狗只在“最近一次消息 + 90 秒”到点时复核：期间有新消息就按新到期时刻重新计时，否则标记空闲并取消流，`Err()` 返回 `ErrStreamIdle`。`Receive` 同步更新“最近一次消息”时刻，所以假时钟下“收到消息”与“推进时钟”的先后是确定的。 `EventStream` 不是并发安全的：`Receive` / `Event` / `Err` / `Close` 都不得与 `Receive` 并发调用；要中断阻塞中的 `Receive` 请取消传给 `Watch` 的 ctx，待它返回 false 再 `Close`。
 
 ## 重要约束
 

@@ -19,7 +19,7 @@ func newStatusCmd(g *globals, env *Env) *cobra.Command {
 		Short: "显示内核状态：版本、已运行时长、急停、插件与任务计数",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, err := g.dial(cmd.Context(), env)
+			c, err := g.dial(cmd, env)
 			if err != nil {
 				return err
 			}

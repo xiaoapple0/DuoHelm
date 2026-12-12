@@ -19,7 +19,8 @@ const StreamIdleTimeout = 90 * time.Second
 //	for s.Receive() { ev := s.Event() ... }
 //	err := s.Err()
 //
-// 不是并发安全的：Receive / Event 只能由一个 goroutine 调用；Close 可以从任何 goroutine 调用。
+// 不是并发安全的：Receive / Event / Err / Close 都遵循 connect.ServerStreamForClient 的契约，不得与 Receive 并发调用。
+// 要中断阻塞中的 Receive，请取消传给 Watch 的 ctx（或等看门狗超时），待 Receive 返回 false 之后再调用 Close。
 type EventStream struct {
 	stream  *connect.ServerStreamForClient[kernelv1.WatchEventsResponse] // 在 opened 关闭之前写入，之后只读
 	openErr error                                                        // 同上
