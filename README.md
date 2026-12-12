@@ -11,7 +11,7 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0、Issue #20 的 M1 �
   - `kernel/internal/pluginipc`：内核与插件的本机通信传输（默认回环 TCP，UDS 备选）、环境变量注入契约、一次性会话 Token 与就绪文件（M1.6）；会话私有目录 POSIX 上为 `0700`，Windows 上创建时一步设置受保护的仅本人 + `SYSTEM` DACL 并校验实际生效的 DACL。
   - `kernel/internal/supervisor`：插件进程托管引擎（M1.7）：六状态机、握手校验、Health 探活、退避重启、优雅停用、日志转发与多插件 `Manager`；内核日志用标准库 `log/slog`（插件 stdout / stderr 经它转发，`duohelm daemon` 亦用它记录发现与停机）；契约见 [插件进程托管引擎](docs/subsystems/plugin-supervisor.md)。
   - `gateway/cmd/duohelm-gateway`：独立网关宿主的最小入口，目前只支持 `--version`。
-  - `proto/`、`gen/go/` 与 `gen/python/`：用 `buf` 管理的契约（`duohelm.plugin.v1` 的 `PluginLifecycle`、业务无关的 `duohelm.echo.v1` 的 `EchoService`），由 `scripts/generate-proto.mjs` 统一生成 Go 与 Python 代码并入库（`gen/` 是纯生成目录，禁止手工修改），CI 校验它与重新生成的结果一致。
+  - `proto/`、`gen/go/` 与 `gen/python/`：用 `buf` 管理的契约（`duohelm.plugin.v1` 的 `PluginLifecycle`、业务无关的 `duohelm.echo.v1` 的 `EchoService`，以及内核控制 API 契约 `duohelm.kernel.v1` 的 `KernelService`——M3.0 只有契约与生成物，服务端与客户端尚未实现），由 `scripts/generate-proto.mjs` 统一生成 Go 与 Python 代码（含 `protoc-gen-connect-go` 对全部含 `service` 的 proto 生成的 `*connect/` Go 子包）并入库（`gen/` 是纯生成目录，禁止手工修改），CI 校验它与重新生成的结果一致。
   - `internal/testsandbox`：零污染测试沙箱，把用户目录与临时目录重定向到测试私有目录，清理代理、Git 与 `DUOHELM_` 环境变量，并检查测试启动的后台任务与子进程在测试结束前退出。
   - `internal/winacl`：Windows 上“仅本人可访问”的 NTFS DACL 设置与校验（纯 Go，无 CGO）：`SetPrivateDir` 一步新建受保护的私有目录，`CheckPrivateDir` / `CheckPrivateHandle` 只校验实际生效的 DACL（白名单为当前用户、`SYSTEM`、`Administrators`，未知 ACE 类型 Fail-Closed，不跟随符号链接与目录联接）；已接入 `kernel/internal/store` 的数据目录、`kernel/internal/secrets` 的口令文件与 `secrets.enc`（按已打开的句柄校验）和 `kernel/internal/pluginipc` 的会话私有目录；非 Windows 平台是空桩。
   - `internal/netguard`：受控拨号入口，项目自己的网络客户端经它拨号时只能连接本机回环，非回环目标在拨号前即被拒绝（不是整个进程的断网）。

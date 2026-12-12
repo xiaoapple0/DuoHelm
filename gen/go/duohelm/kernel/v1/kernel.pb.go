@@ -1116,7 +1116,7 @@ type ListTaskRunsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// 任务 ID，必填。
 	TaskId string `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	// 最多返回的条数。0 表示默认值 50；上限 500，超过上限按 500 处理；负数返回 InvalidArgument。
+	// 最多返回的条数。0 表示默认值 50；有效范围 1 到 500，负数或大于 500 视为越界，返回 InvalidArgument（不截断）。
 	Limit         int32 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1307,7 +1307,7 @@ type ListAuditRequest struct {
 	// 仅在 descending = false 时有效：只返回 seq 大于它的记录（不含它本身）；0 表示从链头开始。
 	// 负数返回 InvalidArgument。
 	AfterSeq int64 `protobuf:"varint,1,opt,name=after_seq,json=afterSeq,proto3" json:"after_seq,omitempty"`
-	// 最多返回的条数。0 表示默认值 100；上限 1000，超过上限按 1000 处理；负数返回 InvalidArgument。
+	// 最多返回的条数。0 表示默认值 100；有效范围 1 到 1000，负数或大于 1000 视为越界，返回 InvalidArgument（不截断，与 ListTaskRuns 口径一致）。
 	Limit int32 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
 	// false：返回 seq > after_seq 的最早 limit 条，按 seq 升序。
 	// true：忽略 after_seq，返回链尾最新的 limit 条，按 seq 降序（最新在前）。

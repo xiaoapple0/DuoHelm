@@ -61,21 +61,27 @@ type KernelServiceClient interface {
 	GetStatus(ctx context.Context, in *GetStatusRequest, opts ...grpc.CallOption) (*GetStatusResponse, error)
 	// ListPlugins 列出插件目录下的全部插件及其当前状态快照，按 name 升序排列。只读、幂等。
 	ListPlugins(ctx context.Context, in *ListPluginsRequest, opts ...grpc.CallOption) (*ListPluginsResponse, error)
-	// StartPlugin 启动（或从暂停 / 停用状态恢复）名为 name 的插件，并清除它的“用户停用”标记。
-	// 幂等：已处于运行态时返回当前快照，不重复拉起。响应里的快照是操作返回时刻的状态，
-	// 启动是异步过程时 state 可能仍为 PLUGIN_STATE_STARTING，后续变化经 WatchEvents 观察。
-	// 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument。
+	// StartPlugin 启动（或从暂停 / 停用 / 失败状态恢复）名为 name 的插件，成功后清除它的“用户停用”标记。
+	// 非幂等：插件已处于 starting 或 active（已在运行）时返回 FailedPrecondition，不重复拉起。
+	// 启动前的静态判定失败（例如清单损坏、契约或平台不兼容）也返回 FailedPrecondition；此时插件状态已变为
+	// failed 或 incompatible，错误信息带原因，客户端随后用 ListPlugins 可看到新状态，且不清除“用户停用”标记。
+	// 成功时响应里的快照是操作返回时刻的状态，启动是异步过程，state 可能仍为 PLUGIN_STATE_STARTING，
+	// 后续变化经 WatchEvents 观察。
+	// 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument；其他内部错误返回 Internal。
 	StartPlugin(ctx context.Context, in *StartPluginRequest, opts ...grpc.CallOption) (*StartPluginResponse, error)
 	// StopPlugin 停用名为 name 的插件（有序退出并清理进程树），并把“用户停用”持久化，使内核重启后不再自动启动它。
-	// 幂等：已停用时返回当前快照。错误语义同 StartPlugin。
+	// 在任何状态下都可调用；这是三个插件操作里唯一幂等的：已是 off 且已被持久化停用时返回当前快照，不重复写审计。
+	// 插件已停用但停用状态未能持久化时返回 Internal，错误信息写明“重启后会重新启用”。
+	// 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument。
 	StopPlugin(ctx context.Context, in *StopPluginRequest, opts ...grpc.CallOption) (*StopPluginResponse, error)
-	// PausePlugin 暂停名为 name 的插件：保持不自动重启，等待人工 StartPlugin 恢复。
-	// 幂等：已暂停时返回当前快照。错误语义同 StartPlugin。
+	// PausePlugin 暂停名为 name 的插件：保持不自动重启，等待人工 StartPlugin 恢复。暂停不持久化。
+	// 非幂等：插件不处于 starting 或 active（包括已暂停、已停用、failed 等）时返回 FailedPrecondition。
+	// 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument；其他内部错误返回 Internal。
 	PausePlugin(ctx context.Context, in *PausePluginRequest, opts ...grpc.CallOption) (*PausePluginResponse, error)
 	// ListTasks 列出调度器里注册的全部任务，按 id 升序排列。只读、幂等。
 	ListTasks(ctx context.Context, in *ListTasksRequest, opts ...grpc.CallOption) (*ListTasksResponse, error)
 	// ListTaskRuns 列出某个任务最近的运行记录，按 scheduled_for_ns 倒序（最新在前）。只读、幂等。
-	// task_id 为空返回 InvalidArgument；任务不存在返回 NotFound。
+	// task_id 为空或格式不合法、limit 越界（见 ListTaskRunsRequest.limit）返回 InvalidArgument；任务不存在返回 NotFound。
 	ListTaskRuns(ctx context.Context, in *ListTaskRunsRequest, opts ...grpc.CallOption) (*ListTaskRunsResponse, error)
 	// ListAudit 分页读取审计链。只读、幂等。排序与分页语义见 ListAuditRequest。
 	ListAudit(ctx context.Context, in *ListAuditRequest, opts ...grpc.CallOption) (*ListAuditResponse, error)
@@ -95,6 +101,8 @@ type KernelServiceClient interface {
 	// WatchEvents 订阅内核事件（服务端流）。流一直保持到客户端取消或内核停机；
 	// 流内事件的 seq 单调递增（从 1 起），客户端据此发现丢失与乱序。不认识的总线事件不转发。
 	// topic_prefixes 里有不合法的前缀时返回 InvalidArgument。
+	// 不支持断线续传：事件不持久化，流断开后客户端应先调用 GetStatus / ListPlugins 等取得最新快照，再重新订阅。
+	// 订阅方消费过慢时，服务端先发送一条 EventsDropped 告知丢弃条数，客户端据此重新拉取快照。
 	WatchEvents(ctx context.Context, in *WatchEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchEventsResponse], error)
 }
 
@@ -257,21 +265,27 @@ type KernelServiceServer interface {
 	GetStatus(context.Context, *GetStatusRequest) (*GetStatusResponse, error)
 	// ListPlugins 列出插件目录下的全部插件及其当前状态快照，按 name 升序排列。只读、幂等。
 	ListPlugins(context.Context, *ListPluginsRequest) (*ListPluginsResponse, error)
-	// StartPlugin 启动（或从暂停 / 停用状态恢复）名为 name 的插件，并清除它的“用户停用”标记。
-	// 幂等：已处于运行态时返回当前快照，不重复拉起。响应里的快照是操作返回时刻的状态，
-	// 启动是异步过程时 state 可能仍为 PLUGIN_STATE_STARTING，后续变化经 WatchEvents 观察。
-	// 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument。
+	// StartPlugin 启动（或从暂停 / 停用 / 失败状态恢复）名为 name 的插件，成功后清除它的“用户停用”标记。
+	// 非幂等：插件已处于 starting 或 active（已在运行）时返回 FailedPrecondition，不重复拉起。
+	// 启动前的静态判定失败（例如清单损坏、契约或平台不兼容）也返回 FailedPrecondition；此时插件状态已变为
+	// failed 或 incompatible，错误信息带原因，客户端随后用 ListPlugins 可看到新状态，且不清除“用户停用”标记。
+	// 成功时响应里的快照是操作返回时刻的状态，启动是异步过程，state 可能仍为 PLUGIN_STATE_STARTING，
+	// 后续变化经 WatchEvents 观察。
+	// 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument；其他内部错误返回 Internal。
 	StartPlugin(context.Context, *StartPluginRequest) (*StartPluginResponse, error)
 	// StopPlugin 停用名为 name 的插件（有序退出并清理进程树），并把“用户停用”持久化，使内核重启后不再自动启动它。
-	// 幂等：已停用时返回当前快照。错误语义同 StartPlugin。
+	// 在任何状态下都可调用；这是三个插件操作里唯一幂等的：已是 off 且已被持久化停用时返回当前快照，不重复写审计。
+	// 插件已停用但停用状态未能持久化时返回 Internal，错误信息写明“重启后会重新启用”。
+	// 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument。
 	StopPlugin(context.Context, *StopPluginRequest) (*StopPluginResponse, error)
-	// PausePlugin 暂停名为 name 的插件：保持不自动重启，等待人工 StartPlugin 恢复。
-	// 幂等：已暂停时返回当前快照。错误语义同 StartPlugin。
+	// PausePlugin 暂停名为 name 的插件：保持不自动重启，等待人工 StartPlugin 恢复。暂停不持久化。
+	// 非幂等：插件不处于 starting 或 active（包括已暂停、已停用、failed 等）时返回 FailedPrecondition。
+	// 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument；其他内部错误返回 Internal。
 	PausePlugin(context.Context, *PausePluginRequest) (*PausePluginResponse, error)
 	// ListTasks 列出调度器里注册的全部任务，按 id 升序排列。只读、幂等。
 	ListTasks(context.Context, *ListTasksRequest) (*ListTasksResponse, error)
 	// ListTaskRuns 列出某个任务最近的运行记录，按 scheduled_for_ns 倒序（最新在前）。只读、幂等。
-	// task_id 为空返回 InvalidArgument；任务不存在返回 NotFound。
+	// task_id 为空或格式不合法、limit 越界（见 ListTaskRunsRequest.limit）返回 InvalidArgument；任务不存在返回 NotFound。
 	ListTaskRuns(context.Context, *ListTaskRunsRequest) (*ListTaskRunsResponse, error)
 	// ListAudit 分页读取审计链。只读、幂等。排序与分页语义见 ListAuditRequest。
 	ListAudit(context.Context, *ListAuditRequest) (*ListAuditResponse, error)
@@ -291,6 +305,8 @@ type KernelServiceServer interface {
 	// WatchEvents 订阅内核事件（服务端流）。流一直保持到客户端取消或内核停机；
 	// 流内事件的 seq 单调递增（从 1 起），客户端据此发现丢失与乱序。不认识的总线事件不转发。
 	// topic_prefixes 里有不合法的前缀时返回 InvalidArgument。
+	// 不支持断线续传：事件不持久化，流断开后客户端应先调用 GetStatus / ListPlugins 等取得最新快照，再重新订阅。
+	// 订阅方消费过慢时，服务端先发送一条 EventsDropped 告知丢弃条数，客户端据此重新拉取快照。
 	WatchEvents(*WatchEventsRequest, grpc.ServerStreamingServer[WatchEventsResponse]) error
 	mustEmbedUnimplementedKernelServiceServer()
 }

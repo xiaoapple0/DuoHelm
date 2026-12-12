@@ -459,8 +459,6 @@ const SOURCE_DRIFT_CASES = [
   ['go-task', '.github/workflows/go.yml', 'v3.55.0', 'v3.56.0'],
   ['protoc-gen-go', 'proto/buf.gen.yaml', 'protoc-gen-go@v1.36.12', 'protoc-gen-go@v1.37.0'],
   ['protoc-gen-go-grpc', 'proto/buf.gen.yaml', 'protoc-gen-go-grpc@v1.6.2', 'protoc-gen-go-grpc@v1.7.0'],
-  ['protoc-gen-connect-go', 'proto/buf.gen.yaml', 'protoc-gen-connect-go@v1.21.1', 'protoc-gen-connect-go@v1.22.0'],
-  ['connectrpc.com/connect', 'go.mod', 'connectrpc.com/connect v1.21.1', 'connectrpc.com/connect v1.22.0'],
   ['Node.js', '.github/workflows/go.yml', 'node-version: 22', 'node-version: 24'],
 ];
 
@@ -473,6 +471,45 @@ for (const [tool, file, from, to] of SOURCE_DRIFT_CASES) {
     assert.match(errors[0], new RegExp(`README\\.md toolchain table lists ${tool.replace('.', '\\.')} `));
   });
 }
+
+// Connect 生成器与运行库必须同版本。两个工具各占 README 一行，单边漂移会同时触发“与 README 不符”和“两者不等”两条错误。
+for (const [tool, file, from, to] of [
+  ['protoc-gen-connect-go', 'proto/buf.gen.yaml', 'protoc-gen-connect-go@v1.21.1', 'protoc-gen-connect-go@v1.22.0'],
+  ['connectrpc.com/connect', 'go.mod', 'connectrpc.com/connect v1.21.1', 'connectrpc.com/connect v1.22.0'],
+]) {
+  test('toolchain guard fails when ' + file + ' moves ' + tool + ' away from the README table and from its counterpart', (t) => {
+    const changed = TOOLCHAIN_FILES[file].replace(from, to);
+    assert.notEqual(changed, TOOLCHAIN_FILES[file], 'fixture replacement must change the source');
+    const errors = checkToolchainDocs(makeToolchainRepo(t, { [file]: changed }));
+    assert.equal(errors.length, 2, errors.join('\n'));
+    assert.ok(errors.some((e) => e.includes('README.md toolchain table lists ' + tool + ' ')), errors.join('\n'));
+    assert.ok(errors.some((e) => /protoc-gen-connect-go .* but .*connectrpc\.com\/connect /.test(e)), errors.join('\n'));
+  });
+}
+
+test('toolchain guard fails when protoc-gen-connect-go and connectrpc.com/connect differ even though each matches its own README row', (t) => {
+  // 对抗性绕过：把生成器与 README 对应行一起升级，运行库与它的 README 行保持不动。逐行与 README 核对时两边都“一致”。
+  const buf = TOOLCHAIN_FILES['proto/buf.gen.yaml'].replace('protoc-gen-connect-go@v1.21.1', 'protoc-gen-connect-go@v1.22.0');
+  const readme = TOOLCHAIN_FILES['README.md'].replace('| protoc-gen-connect-go | v1.21.1 |', '| protoc-gen-connect-go | v1.22.0 |');
+  assert.notEqual(buf, TOOLCHAIN_FILES['proto/buf.gen.yaml']);
+  assert.notEqual(readme, TOOLCHAIN_FILES['README.md']);
+  const errors = checkToolchainDocs(makeToolchainRepo(t, { 'proto/buf.gen.yaml': buf, 'README.md': readme }));
+  assert.equal(errors.length, 1, errors.join('\n'));
+  assert.match(errors[0], /proto\/buf\.gen\.yaml pins protoc-gen-connect-go v1\.22\.0 but go\.mod requires connectrpc\.com\/connect v1\.21\.1/);
+
+  // 反向：运行库与 README 行一起升级。
+  const goMod = TOOLCHAIN_FILES['go.mod'].replace('connectrpc.com/connect v1.21.1', 'connectrpc.com/connect v1.22.0');
+  const readme2 = TOOLCHAIN_FILES['README.md'].replace('| connectrpc.com/connect | v1.21.1 |', '| connectrpc.com/connect | v1.22.0 |');
+  const errors2 = checkToolchainDocs(makeToolchainRepo(t, { 'go.mod': goMod, 'README.md': readme2 }));
+  assert.equal(errors2.length, 1, errors2.join('\n'));
+  assert.match(errors2[0], /pins protoc-gen-connect-go v1\.21\.1 but go\.mod requires connectrpc\.com\/connect v1\.22\.0/);
+
+  // 两边都升级并同步 README：通过。
+  const buf3 = buf;
+  const goMod3 = goMod;
+  const readme3 = readme.replace('| connectrpc.com/connect | v1.21.1 |', '| connectrpc.com/connect | v1.22.0 |');
+  assert.deepEqual(checkToolchainDocs(makeToolchainRepo(t, { 'proto/buf.gen.yaml': buf3, 'go.mod': goMod3, 'README.md': readme3 })), []);
+});
 
 test('toolchain guard reads the connect-go runtime version from go.mod in every require form, and only for the v1 module path', (t) => {
   const withGoMod = (text) => checkToolchainDocs(makeToolchainRepo(t, { 'go.mod': text }));
