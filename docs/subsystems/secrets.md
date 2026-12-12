@@ -11,9 +11,9 @@
   - 口令文件（`Options.PassphraseFile`）的读取与尽力清零；
   - 系统密钥库后端：服务名固定 `DuoHelm`，三平台自写薄封装，每次调用带 5 秒超时，超时 / 不可达 / 被锁返回 `ErrUnavailable`（见“系统密钥库后端”一节）。
 - **不负责**：
-  - 数据目录的创建与 `0700` 权限、单实例锁（属 [本地存储](storage.md)；调用方须在持有数据目录锁之后才 `Open`）；
+  - 数据目录的创建与私有权限（POSIX 为 `0700`，Windows 为受保护的私有 DACL）、单实例锁（属 [本地存储](storage.md)；调用方须在持有数据目录锁之后才 `Open`）；
   - 把密钥按清单注入插件进程、`permissions.secrets` 的运行期执行（Issue #36 非目标）；
-  - 交互式解锁界面（属 M3）；Windows 上仅本人可访问的 DACL 设置与校验（见“已知限制”）；
+  - 交互式解锁界面（属 M3）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
   - 配置存储：配置**不得**存放密钥，密钥走本包。
 - 依赖方向：只依赖 `kernel/internal/manifest`（复用 `ValidateIdentifier`）、`golang.org/x/crypto`（`argon2`、`chacha20poly1305`），以及系统密钥库后端的平台依赖：Windows 的 `golang.org/x/sys/windows`、Linux 的 `github.com/godbus/dbus/v5`（M2.6b 新增，纯 Go，无 CGO）；macOS 只用标准库 `os/exec`。其 `archtest` 依赖方向规则是 R9（不依赖 `supervisor`、`proctree`、`pluginipc`）、R11（运行时层与清单层不得反向依赖它）与 R14（不得依赖 `audit`、`config`、`scheduler`），见 [本地存储](storage.md) 的“包依赖方向”一节。
 
@@ -28,15 +28,15 @@
 | 平台后端：Windows、Linux、macOS（`security -i` 封装在无构建标签的 `keyring_security.go`，经 `keyring_darwin.go` 启用）、其他平台 | [`keyring_windows.go`](../../kernel/internal/secrets/keyring_windows.go)、[`keyring_linux.go`](../../kernel/internal/secrets/keyring_linux.go)、[`keyring_security.go`](../../kernel/internal/secrets/keyring_security.go)、[`keyring_darwin.go`](../../kernel/internal/secrets/keyring_darwin.go)、[`keyring_other.go`](../../kernel/internal/secrets/keyring_other.go) |
 | 手动测试（`//go:build realkeyring`） | [`keyring_realkeyring_test.go`](../../kernel/internal/secrets/keyring_realkeyring_test.go)、[`keyring_darwin_realkeyring_test.go`](../../kernel/internal/secrets/keyring_darwin_realkeyring_test.go) |
 | 口令文件读取（只去末尾一个换行、大小上限、清零） | [`kernel/internal/secrets/passphrase.go`](../../kernel/internal/secrets/passphrase.go) |
-| 权限规则（不宽于 `0600`） | [`kernel/internal/secrets/perm.go`](../../kernel/internal/secrets/perm.go)；平台部分 [`perm_unix.go`](../../kernel/internal/secrets/perm_unix.go) / [`perm_windows.go`](../../kernel/internal/secrets/perm_windows.go) |
+| 权限规则（POSIX 不宽于 `0600`；Windows 实际生效的 DACL 仅本人可访问） | [`kernel/internal/secrets/perm.go`](../../kernel/internal/secrets/perm.go)；平台部分 [`perm_unix.go`](../../kernel/internal/secrets/perm_unix.go) / [`perm_windows.go`](../../kernel/internal/secrets/perm_windows.go)；Windows 的判定口径与错误信息见 [`internal/winacl`](../../internal/winacl/winacl.go) |
 | id 格式（上游） | `manifest.ValidateIdentifier`（见 [插件进程托管引擎](plugin-supervisor.md) 的清单一节），本包不复制正则 |
 
 ## 主运行时路径
 
 1. `Open(ctx, Options{Backend, DataDir, PassphraseFile})`：`Backend` 必须显式给出——空值、未知值返回 `ErrInvalidArgument`；`keyring` 先做一次带超时的可达性探测（失败返回 `ErrUnavailable`）；**不存在“系统密钥库不可用就静默退回文件”**。
-2. 文件后端：`DataDir` 必须是已存在的绝对路径目录 → 读取口令文件（先打开再对**同一句柄**检查类型与权限，POSIX 上不得宽于 `0600`；去掉末尾**一个** `\n` 或 `\r\n`，其余字节原样；去掉后为空报错；上限 8192 字节）→ `Lstat` `secrets.enc`：
+2. 文件后端：`DataDir` 必须是已存在的绝对路径目录 → 读取口令文件（先打开再对**同一句柄**检查类型与权限，POSIX 上不得宽于 `0600`、Windows 上 DACL 必须仅本人可访问；去掉末尾**一个** `\n` 或 `\r\n`，其余字节原样；去掉后为空报错；上限 8192 字节）→ `Lstat` `secrets.enc`：
    - 明确“不存在”→ **创建**：随机 32 字节盐，用新建参数派生密钥，**立即写入 `check` 块**（即使没有任何条目），原子写盘；
-   - 存在 → **加载**：必须是普通文件（符号链接与目录一律拒绝，`Lstat` 与打开后的句柄须是同一个文件）且权限不宽于 `0600` → 文件大小不得超过 16 MiB（`maxSecretsFileSize`，读取带上限）→ 严格解析 JSON → 校验 `version` / `alg` / `kdf` 上下限、`check` 块的 nonce / 密文长度与每个条目 key 是否为合法 id（**都在运行 Argon2 之前**，失败 `ErrCorrupted`）→ 派生密钥并认证 `check`（失败 `ErrBadPassphrase`）→ 解密并认证**全部条目**（任何一条失败即 `ErrCorrupted`，不返回部分数据，明文立即清零）；
+   - 存在 → **加载**：必须是普通文件（符号链接与目录一律拒绝，`Lstat` 与打开后的句柄须是同一个文件）且权限仅本人可访问（POSIX 不宽于 `0600`，Windows 的 DACL 判定见下文“权限”；同样对打开后的句柄校验）→ 文件大小不得超过 16 MiB（`maxSecretsFileSize`，读取带上限）→ 严格解析 JSON → 校验 `version` / `alg` / `kdf` 上下限、`check` 块的 nonce / 密文长度与每个条目 key 是否为合法 id（**都在运行 Argon2 之前**，失败 `ErrCorrupted`）→ 派生密钥并认证 `check`（失败 `ErrBadPassphrase`）→ 解密并认证**全部条目**（任何一条失败即 `ErrCorrupted`，不返回部分数据，明文立即清零）；
    - `Lstat` 返回“不存在”以外的错误表示状态未知，原样报错，**不会**当作“不存在”去创建或覆盖。
 3. `Set` / `Delete`：校验 id 与值 → 取锁 → 复制条目表并修改 → **先原子写盘**（同目录临时文件 + `fsync` + 原子重命名，POSIX 上再尽力 `fsync` 目录）→ 成功后才替换内存状态。写失败时内存与磁盘都保持旧状态。`Get`：校验 id → 取锁 → 对该条目再次认证并解密，失败 `ErrCorrupted`。
 4. `Close`（`io.Closer`，两个后端都实现）：文件后端尽力清零内存里的派生密钥；之后所有操作返回 `ErrClosed`，幂等。系统密钥库里的条目不受 `Close` 影响。
@@ -90,6 +90,7 @@
 - **校验块 `check`**：明文固定为 `duohelm.secrets.check.v1`，AAD 由代码按固定顺序拼出（不从文件重新序列化）：`"duohelm.secrets.v1" ‖ 0x00 ‖ u32be(version) ‖ u32be(len(alg)) ‖ alg ‖ u32be(len(salt)) ‖ salt ‖ u32be(time) ‖ u32be(memory_kib) ‖ u32be(threads)`；`TestCheckAADGolden` 用手写的字节向量锁定它。它在首次创建时就写入，所以**空库也能发现错误口令**。
 - **口令错误与 `kdf` 被篡改无法区分**：口令错误，与“`kdf` 在合法上下限内被篡改”（改了 `salt`、合法范围内的 `time` 等，或 `check` 块自身的密文被篡改）在密码学上无法区分，一律返回 `ErrBadPassphrase`；`version` / `alg` 不符、参数越界、JSON 结构或 nonce 长度异常已在前一步返回 `ErrCorrupted`。nonce 长度错误返回 `ErrCorrupted` 而不会 panic（`chacha20poly1305.Open` 对错误长度的 nonce 会 panic，所以先检查长度）。
 - **权限**：POSIX 上 `secrets.enc` 与口令文件的权限不得含任何组 / 其他用户位（`0600` 与更窄的 `0400` 通过；`0640`、`0604`、`0644` 拒绝），不会自动修改；规则是平台无关的纯函数 `checkPrivateMode`，可在任何平台单测。新建与改写的 `secrets.enc` 由 `CreateTemp` 创建，POSIX 上是 `0600`，不依赖 umask。
+- **Windows 的“仅本人可访问”**：`os.Chmod` 与 umask 不设置 NTFS DACL，所以 Windows 上改看 NTFS DACL：`checkPrivateFile` 对**已打开的句柄**调用 `winacl.CheckPrivateHandle`（`GetSecurityInfo` 同一个句柄，与 POSIX 一样先打开后校验、无 TOCTOU、符号链接校验的是目标），口径与 [本地存储](storage.md) 的数据目录一致：只看实际生效的 DACL（含继承来的 ACE），只允许当前用户、`SYSTEM` 与 `Administrators`，未知 ACE 类型 Fail-Closed，所有者必须是当前用户或 `Administrators`。过宽返回 `ErrInsecurePermissions`（同时满足 `errors.Is(err, winacl.ErrInsecure)`），**不自动修改**，错误信息含过宽的 SID、真实文件路径与文件的 `icacls` 修复指引（不带目录才有的 `(OI)(CI)`）；读不到安全描述符、遇到无法解析的 ACE 类型等“无法确认”的情况同样按拒绝处理并返回 `ErrInsecurePermissions`。`secrets.enc` 靠数据目录（`store` 创建并设置受保护的私有 DACL）的继承获得同样的权限；写入前先校验临时文件，数据目录的 DACL 过宽时拒绝写入，不会先把密文落到过宽的文件里。
 - **敏感值不落日志 / 错误 / panic**：密钥值、口令、派生密钥不出现在任何输出里。包自身不写日志，`guard_test.go` 机械禁止非测试代码导入 `log` / `log/slog`、调用 `fmt.Print*` 或引入 `regexp`；`TestSentinelNeverLeaks` 用长而独特的哨兵值断言错误文本、捕获的日志与落盘文件（含 base64、十六进制形式）都不含它。
 - **并发**：同一个 `Store` 内的方法受互斥锁保护，可并发调用；**不**做进程间保护，同一数据目录同一时刻只允许一个内核进程打开（单实例锁属 `store`）。
 - **清零是尽力而为**：口令读取缓冲区与派生密钥在用完 / `Close` 时清零（macOS 的 `Set` 把含 base64 值的 stdin 命令行缓冲区与编码缓冲区在返回时清零，缓冲区预留足够容量以避免写入中重新分配留下旧副本；`TestSecuritySetZeroesCommandLine` 钉住这一点），但 Go 的垃圾回收可能已复制过缓冲区；`Get` 返回的切片归调用方所有。
@@ -99,7 +100,7 @@
 | 条件 | 结果 |
 | --- | --- |
 | id 不合法（含大写 / 超长 / 空串 / 非法字符）、值超过 2560 字节、写入会使 `secrets.enc` 超过 16 MiB、`Backend` 为空或未知、`DataDir` 非绝对路径 / 不是目录、缺 `PassphraseFile`、口令为空或过大 | `ErrInvalidArgument` |
-| 口令文件或（已存在的）`secrets.enc` 在 POSIX 上权限宽于 `0600` | `ErrInsecurePermissions`，不运行 Argon2，不改文件 |
+| 口令文件或（已存在的）`secrets.enc` 不是仅本人可访问（POSIX 上权限宽于 `0600`；Windows 上实际生效的 DACL 允许了当前用户、`SYSTEM`、`Administrators` 之外的主体，或无法确认） | `ErrInsecurePermissions`，不运行 Argon2，不改文件；Windows 上写入时发现数据目录过宽同样返回它，且不留下临时文件 |
 | 条目不存在（`Get` / `Delete`） | `ErrNotFound` |
 | `keyring` 后端：超时（默认 5 秒）、会话总线不可达（Linux）、密钥库被锁 / 需要交互授权 / 被拒绝、`security` 非零退出或写后读回校验失败（macOS）、本平台没有该后端 | `ErrUnavailable`（超时后写入 / 删除是否生效未知） |
 | `keyring` 后端读到的条目不是本包写入的格式（macOS）或值超过 2560 字节 | `ErrCorrupted` |
@@ -111,7 +112,7 @@
 
 - **格式兼容**：`version` 固定为 1，遇到其他版本一律 `ErrCorrupted`（高版本 Fail-Closed，不尝试降级读取）。以后改变格式须新增版本并写迁移说明。
 - **已知限制**：
-  - **Windows 不检查文件权限**：`os.Chmod` 与 umask 都不设置 NTFS DACL，所以 Windows 上不检查 `secrets.enc` 与口令文件的权限，访问控制依赖数据目录所在用户目录的默认 ACL；仅本人可访问的 DACL 设置与校验另开 Issue 跟进，不在 M2 范围内。
+  - **Windows 口令文件的位置**：口令文件由用户自己创建，本包只校验、不设置它的 DACL（也不自动修改）；放在继承了 `Users` 等过宽 ACE 的目录里（如部分机器上的 `%TEMP%`、`C:` 根下新建的目录）会被拒绝，按错误信息里的 `icacls` 指引修复，或把它放进一个只给本人的目录。校验不检查访问掩码：白名单之外的主体只要有任一允许型 ACE 即判过宽；不处理 SACL（审计 ACE）。
   - **系统密钥库后端**：不提供跨进程互斥（同一条目的并发 `Set` 以后写者为准）；Linux 的 `plain` 会话让值在会话总线上明文传输（会话总线只对同一用户开放，与 go-keyring / 99designs 一致）；macOS 一次 `Set` 要起两个子进程，约几十到一百毫秒；Windows 凭据名不区分大小写（id 已限定小写，所以不会互相覆盖）。
   - 创建路径不是“独占创建”：`Lstat` 与重命名之间若有另一个进程抢先创建同名文件会被覆盖，因此依赖数据目录单实例锁。
   - 内存清零是尽力而为（见上）；`Argon2` 计算本身不可中途取消，`ctx` 只在开始前检查。

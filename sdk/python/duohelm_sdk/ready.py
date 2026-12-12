@@ -2,7 +2,7 @@
 
 内核等待 DUOHELM_READY_FILE 出现后才会拨号，所以插件必须保证内核读到的永远是完整内容：
 先在同目录写临时文件（POSIX 权限 0600），再用 os.replace 原子重命名到目标路径。
-Windows 上 chmod(0o600) 不设置 NTFS DACL，访问控制依赖用户私有目录与会话 Token。
+Windows 上 chmod(0o600) 不设置 NTFS DACL，隔离靠内核创建的私有目录（受保护的 DACL，对子对象可继承）与会话 Token。
 """
 
 from __future__ import annotations

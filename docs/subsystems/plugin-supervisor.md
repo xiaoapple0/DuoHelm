@@ -66,7 +66,7 @@
 内核是 gRPC Client，插件是 gRPC Server；M1 只有“内核 → 插件”这一个方向。传输与鉴权的完整契约和安全边界以 `pluginipc.go` 包注释为准，这里只记录监督器依赖的要点：
 
 - **默认传输是回环 TCP**（探针 P1 的结论，已由 M1.6 落地）：插件绑定 `127.0.0.1:0`，把实际端口写入就绪文件；UDS 是已实测的备选，经 `Options.Transport` 选择。传输是明文，不提供机密性与对端身份认证。
-- **每次拉起创建一次性会话**：私有目录（POSIX 权限 0700）、`crypto/rand` 生成的 256-bit 会话 Token 与就绪文件路径，经环境变量 `DUOHELM_PLUGIN_TRANSPORT`、`DUOHELM_PLUGIN_ENDPOINT`、`DUOHELM_READY_FILE`、`DUOHELM_SESSION_TOKEN` 注入插件。每次重启都轮换 Token，旧 Token 随即作废。
+- **每次拉起创建一次性会话**：私有目录（POSIX 权限 0700；Windows 上创建时一步设置受保护的 DACL，只有当前用户与 `SYSTEM` 可访问、对子对象可继承，UDS 文件与就绪文件靠继承获得同样的隔离，校验实际生效的 DACL 只允许当前用户、`SYSTEM` 与 `Administrators`，过宽返回 `ErrUnsafeDir`，不自动修改；判定口径见 [`internal/winacl`](../../internal/winacl/winacl.go)）、`crypto/rand` 生成的 256-bit 会话 Token 与就绪文件路径，经环境变量 `DUOHELM_PLUGIN_TRANSPORT`、`DUOHELM_PLUGIN_ENDPOINT`、`DUOHELM_READY_FILE`、`DUOHELM_SESSION_TOKEN` 注入插件。每次重启都轮换 Token，旧 Token 随即作废。
 - **鉴权完全依赖会话 Token**：回环端口同机任何进程都能连，插件侧拦截器拒绝缺失或错误的 Token（`UNAUTHENTICATED`），内核侧握手被它拒绝按永久错误处理。端点在拨号前经严格校验（TCP 必须严格是 `127.0.0.1:<端口>`），校验失败不会发出任何数据，包括 Token。
 - **Token 不落日志与错误**：见下文“重要约束”。服务端被强杀后 socket 与就绪文件会残留，内核在每次运行结束时关闭会话以删除整个私有目录，不依赖插件清理。
 

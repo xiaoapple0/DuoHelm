@@ -50,11 +50,15 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	sb := testsandbox.New(t)
-	dir := filepath.Join(sb.Root, "data")
+	// 数据目录与口令文件都放在一个私有目录里：Windows 上它们继承该目录受保护的 DACL，而不是沙箱临时目录
+	// 继承自宿主 %TEMP% 的（可能过宽的）ACE，POSIX 上则是 0700 目录。
+	root := filepath.Join(sb.Root, "env")
+	mkPrivateDir(t, root)
+	dir := filepath.Join(root, "data")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, dir: dir, passFile: filepath.Join(sb.Root, "pass.txt"), rec: &recorder{}}
+	e := &env{t: t, dir: dir, passFile: filepath.Join(root, "pass.txt"), rec: &recorder{}}
 	e.deps = fileDeps{
 		limits:    fastLimits,
 		newParams: fastParams,

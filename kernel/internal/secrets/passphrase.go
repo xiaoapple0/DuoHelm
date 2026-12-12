@@ -28,8 +28,9 @@ func trimOneNewline(b []byte) []byte {
 
 // readPassphraseFile 读取口令文件。返回的切片归调用方所有，用完必须 zero。
 //
-// 先打开再对同一个句柄做 Stat：权限与类型检查针对真正被读取的那个对象（符号链接会被跟随，检查的是目标），
-// 不存在“检查一个文件、读取另一个文件”的间隙。POSIX 上权限不得宽于 0600；去掉末尾换行后为空则报错。
+// 先打开再对同一个句柄做 Stat 与权限校验：检查针对真正被读取的那个对象（符号链接会被跟随，检查的是目标），
+// 不存在“检查一个文件、读取另一个文件”的间隙。POSIX 上权限不得宽于 0600，Windows 上 DACL 必须仅本人可访问
+// （见 checkPrivateFile）；去掉末尾换行后为空则报错。
 func readPassphraseFile(path string) ([]byte, error) {
 	if path == "" {
 		return nil, fmt.Errorf("%w: 文件后端必须提供 PassphraseFile", ErrInvalidArgument)
@@ -46,7 +47,7 @@ func readPassphraseFile(path string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: 口令文件 %s 不是普通文件", ErrInvalidArgument, path)
 	}
-	if err := checkPrivateFile(path, fi); err != nil {
+	if err := checkPrivateFile(path, f); err != nil {
 		return nil, err
 	}
 

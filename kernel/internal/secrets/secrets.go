@@ -32,9 +32,13 @@
 //     JSON 结构或 nonce 长度异常，在运行 Argon2 之前就返回 [ErrCorrupted]。
 //   - [Open] 会解密并认证全部条目，任何一条认证失败即返回 [ErrCorrupted]，不返回部分数据；
 //     [Store.Get] 对单条再次认证，失败同样返回 [ErrCorrupted]。
-//   - Windows 上不检查 secrets.enc 与口令文件的权限（os.Chmod 与 umask 都不设置 NTFS DACL），
-//     访问控制依赖数据目录所在用户目录的默认 ACL；仅本人可访问的 DACL 设置与校验另开 Issue 跟进。
-//     POSIX 上这两个文件的权限不得含任何组 / 其他用户位（即不宽于 0600），否则拒绝。
+//   - secrets.enc 与口令文件必须“仅本人可访问”，否则以 [ErrInsecurePermissions] 拒绝，且不自动修改权限：
+//     POSIX 上权限不得含任何组 / 其他用户位（即不宽于 0600）；Windows 上 os.Chmod 与 umask 不设置 NTFS DACL，
+//     改为校验实际生效的 DACL（含从父目录继承的 ACE）只允许当前用户、SYSTEM 与 Administrators，所有者须为当前用户或
+//     Administrators（口径与 icacls 修复指引见 internal/winacl 的包注释）。两个平台都是先 os.Open、再对同一个已打开的句柄校验
+//     （符号链接校验的是目标），不存在“检查一个对象、读取另一个对象”的间隙。Windows 上 secrets.enc 靠数据目录
+//     （由 store 创建并设置受保护的私有 DACL）的继承获得同样的权限；口令文件由用户自己创建，位置不受本包控制，
+//     放在 %AppData% 等继承了过宽 ACE 的目录里会被拒绝，按错误信息里的 icacls 指引修复。
 //   - secrets.enc 最大 16 MiB（读取与写入共用上限）；条目 key 必须是合法 id，否则打开时返回 [ErrCorrupted]。
 //   - 内存清零只是尽力而为：Go 的垃圾回收可能已复制过缓冲区，调用方拿到的值由调用方负责。
 //   - 不做进程间并发保护：同一数据目录同一时刻只允许一个内核进程打开（由 store 的单实例锁保证，
@@ -79,7 +83,7 @@ var (
 	ErrCorrupted = errors.New("secrets: 密钥文件已损坏或被篡改")
 	// ErrInvalidArgument 表示调用方传入了非法参数：id 不合法、值超长、选项缺失或口令为空等。
 	ErrInvalidArgument = errors.New("secrets: 参数非法")
-	// ErrInsecurePermissions 表示（POSIX 上）密钥文件或口令文件的权限宽于 0600；本包不会自动修改。
+	// ErrInsecurePermissions 表示密钥文件或口令文件“不是仅本人可访问”（POSIX 上权限宽于 0600；Windows 上 DACL 允许了当前用户、SYSTEM 与 Administrators 之外的主体）；本包不会自动修改。
 	ErrInsecurePermissions = errors.New("secrets: 文件权限过宽")
 	// ErrClosed 表示 Store 已关闭。
 	ErrClosed = errors.New("secrets: 密钥库已关闭")
@@ -104,7 +108,7 @@ type Options struct {
 	// DataDir 是数据目录的绝对路径（文件后端必填，且必须已存在；目录的创建与 0700 权限由 store 负责）。
 	// 密钥库文件固定为 <DataDir>/secrets.enc。
 	DataDir string
-	// PassphraseFile 是保存口令的文件路径（文件后端必填；POSIX 上权限不得宽于 0600）。
+	// PassphraseFile 是保存口令的文件路径（文件后端必填；POSIX 上权限不得宽于 0600，Windows 上 DACL 必须仅本人可访问）。
 	// 读取后只去掉末尾的一个 "\n" 或 "\r\n"，其余字节（含其他空白）原样作为口令；去掉后为空则报错。
 	PassphraseFile string
 }

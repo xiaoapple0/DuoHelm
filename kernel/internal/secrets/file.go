@@ -346,8 +346,8 @@ func loadFile(path string, pass []byte, deps fileDeps) (*fileStore, error) {
 }
 
 // readSecretsFile 读取 secrets.enc：必须是普通文件（符号链接、目录一律拒绝，因为写入会用重命名替换它），
-// POSIX 上权限不得宽于 0600。先 Lstat 再打开，并确认打开的句柄就是 Lstat 看到的那个文件，
-// 权限检查针对句柄的 Stat，避免“检查一个对象、读取另一个对象”。
+// POSIX 上权限不得宽于 0600、Windows 上 DACL 必须仅本人可访问。先 Lstat 再打开，并确认打开的句柄就是 Lstat 看到的那个文件，
+// 权限检查针对这个已打开的句柄（checkPrivateFile），避免“检查一个对象、读取另一个对象”。
 func readSecretsFile(path string) ([]byte, error) {
 	li, err := os.Lstat(path)
 	if err != nil {
@@ -368,7 +368,7 @@ func readSecretsFile(path string) ([]byte, error) {
 	if !fi.Mode().IsRegular() || !os.SameFile(li, fi) {
 		return nil, fmt.Errorf("%w: %s 在检查与打开之间被替换", ErrCorrupted, path)
 	}
-	if err := checkPrivateFile(path, fi); err != nil {
+	if err := checkPrivateFile(path, fh); err != nil {
 		return nil, err
 	}
 	if fi.Size() > maxSecretsFileSize {
@@ -415,7 +415,9 @@ func (s *fileStore) persist(f fileFormat) error {
 	return nil
 }
 
-// writeFileAtomic 用“同目录临时文件 + fsync + 原子重命名”写入（POSIX 上临时文件权限为 0600），随后尽力 fsync 目录。
+// writeFileAtomic 用“同目录临时文件 + fsync + 原子重命名”写入（POSIX 上临时文件权限为 0600，Windows 上继承目录的 DACL），
+// 随后尽力 fsync 目录。写入前先校验临时文件“仅本人可访问”：数据目录的 DACL 过宽时（Windows）拒绝写入，
+// 而不是先把密文落到过宽的文件里、再让下一次 Open 因同一原因失败。
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".secrets-*.tmp")
@@ -429,6 +431,10 @@ func writeFileAtomic(path string, data []byte) error {
 			_ = os.Remove(name)
 		}
 	}()
+	if err := checkPrivateFile(name, tmp); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err

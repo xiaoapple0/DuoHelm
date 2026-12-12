@@ -19,9 +19,9 @@
 // 内核启动插件时经 [Session.Env] 注入下列四个变量（变量名以 DUOHELM_ 开头，与 internal/testsandbox 的环境清理兼容）：
 //
 //   - DUOHELM_PLUGIN_TRANSPORT：“uds”或“tcp”；
-//   - DUOHELM_PLUGIN_ENDPOINT：UDS 时为内核在 0700 私有目录里分配的短路径 socket，TCP 时为 127.0.0.1:0；
+//   - DUOHELM_PLUGIN_ENDPOINT：UDS 时为内核在私有目录（POSIX 0700 / Windows 受保护 DACL）里分配的短路径 socket，TCP 时为 127.0.0.1:0；
 //   - DUOHELM_READY_FILE：私有目录里尚不存在的就绪文件路径。插件绑定监听完成后先在同目录写临时文件
-//     （POSIX 权限 0600；Windows 上 chmod 不设置 NTFS DACL，访问控制依赖用户私有目录与会话 Token），再原子重命名
+//     （POSIX 权限 0600；Windows 上靠私有目录受保护 DACL 的继承获得同样的隔离，另有会话 Token），再原子重命名
 //     （os.replace）到该路径，内核因此不会读到半截或空文件；
 //   - DUOHELM_SESSION_TOKEN：crypto/rand 生成的 32 字节（256-bit）随机 Token（Base64URL 无填充），每次启动轮换，
 //     严禁写入任何日志或错误信息（见 [Token]）。
@@ -34,7 +34,9 @@
 //   - 回环 TCP 端口同机任何进程都能连接，鉴权完全依赖会话 Token；服务端只能绑定 127.0.0.1。
 //     浏览器经 DNS rebinding 访问 localhost 端口的场景未实测，未带有效 Token 的请求在拦截器处被拒绝，不会进入业务逻辑。
 //   - 传输是明文（insecure）：不提供机密性与对端身份认证，只靠 Token 做访问控制；跨机通道（mTLS 等）不在本包范围。
-//   - UDS 仅在 POSIX 上校验私有目录权限与属主；Windows 没有 POSIX 权限位，也没有 SO_PEERCRED 之类的对端身份校验。
+//   - 私有目录的访问控制：POSIX 上校验权限恰为 0700 且属主是当前用户；Windows 没有 POSIX 权限位，改为创建时一步设置受保护的
+//     DACL（当前用户与 SYSTEM 完全控制、对子对象可继承，UDS 文件与就绪文件靠继承获得隔离），并校验实际生效的 DACL 只允许当前用户、
+//     SYSTEM 与 Administrators（见 internal/winacl）。两个平台都没有 SO_PEERCRED 之类的对端身份校验，端点之后的访问控制靠会话 Token。
 //   - 服务端被强杀后 socket 与就绪文件会残留，内核必须调用 [Session.Close] 删除整个私有目录，不能依赖服务端清理。
 //   - 本包不依赖 proctree 与 supervisor（等待就绪时用调用方传入的“进程已退出”通道解耦）。
 package pluginipc
@@ -76,7 +78,7 @@ var (
 	ErrPluginExited = errors.New("pluginipc: 插件进程在就绪前已退出")
 	// ErrSocketPathTooLong 表示所有候选目录下的 UDS socket 路径都超过 [MaxUDSPathLen]。
 	ErrSocketPathTooLong = errors.New("pluginipc: UDS socket 路径超过安全长度上限")
-	// ErrUnsafeDir 表示私有目录不满足“非符号链接、0700、属主为当前用户”。
+	// ErrUnsafeDir 表示私有目录不满足“非符号链接 / 目录联接、仅本人可访问”（POSIX 上权限恰为 0700 且属主为当前用户；Windows 上实际生效的 DACL 只允许当前用户、SYSTEM 与 Administrators）。
 	ErrUnsafeDir = errors.New("pluginipc: 私有目录不安全")
 	// ErrInvalidToken 表示会话 Token 为空或格式不符。
 	ErrInvalidToken = errors.New("pluginipc: 会话 Token 无效")

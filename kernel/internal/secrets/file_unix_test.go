@@ -171,3 +171,30 @@ func TestUnknownStatIsNotTreatedAsMissing(t *testing.T) {
 		t.Error("文件被改动")
 	}
 }
+
+// 校验的是已打开的句柄而不是路径：打开 0644 的文件后，把路径换成 0600 的另一个文件，结论仍然针对被打开的那个对象。
+func TestCheckPrivateFileChecksOpenHandleNotPath(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "p.txt")
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	replacement := filepath.Join(root, "r.txt")
+	if err := os.WriteFile(replacement, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPrivateFile(path, f); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("校验应针对已打开的 0644 文件而不是路径上的新文件: %v", err)
+	}
+}
