@@ -21,7 +21,7 @@ fi
 note "| $distro deb 安装 | PASS | apt-get install 成功，依赖由 apt 自动装上：$(dpkg-query -W -f='${Depends}' duohelm-probe-p7 | tr '|' '/') |"
 # 外壳实际链接的系统库 → 所属包：写到单独的文件，不混进结果表（工作流在表之后追加）。
 pkgs="$(ldd /opt/duohelm-probe-p7/shell | awk '/=> \//{print $3}' | while read -r lib; do dpkg -S "$lib" 2>/dev/null | head -n 1; done | cut -d: -f1 | sort -u | tr '\n' ' ')"
-echo "- $distro：$pkgs" | tee -a /out/deps.md
+echo "- ${distro}：${pkgs}" | tee -a /out/deps.md
 dbus-run-session -- xvfb-run -a bash -c "source '$here/../common.sh'; verify_launch /usr/bin/duohelm-probe-p7 '$distro deb 安装后运行'" || rc=1
 
 apt-get remove -y -qq duohelm-probe-p7 >/dev/null 2>&1

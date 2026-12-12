@@ -36,18 +36,20 @@ wait_event() {
 #   ① 首屏就绪（页面在真实 WebView 里加载并显示了首次 GetStatus）；② Linux 上 X 窗口树里有主窗口；
 #   ③ 外壳被强杀后外壳拉起的内核仍然存活（脱离）。通过返回 0；失败打印原因与外壳输出并返回 1。
 verify_launch() {
-  local shell_bin="$1" label="$2" dir ev rc=0 spid dpid
+  local shell_bin="$1" label="$2" dir ev rc=0 spid dpid tree
   dir="$(mktemp -d)"
   ev="$dir/shell-events.jsonl"
   "$shell_bin" --state-dir "$dir" --instance-id "com.duohelm.probe.p7pkg.p$$" --daemon-arg=--max-lifetime=10m > "$dir/shell.out" 2>&1 &
   if ! wait_event "$ev" first-screen 90; then
-    note "| $label | **FAIL** | 90 秒内没有首屏就绪：$(tail -c 300 "$dir/shell.out" | tr '\n|' '  ') |"
+    note "| ${label} | **FAIL** | 90 秒内没有首屏就绪：$(tail -c 300 "$dir/shell.out" | tr '\n|' '  ') |"
     rc=1
   fi
   spid="$(event_pid "$ev" shell-start)"
   if [ "$rc" = 0 ] && command -v xwininfo >/dev/null 2>&1 && ! is_windows && [ "$(uname)" = Linux ]; then
-    if xwininfo -root -tree 2>/dev/null | grep -q "DuoHelm 探针 P7"; then :; else
-      note "| $label | **FAIL** | 首屏已就绪但 X 窗口树里没有主窗口 |"; rc=1
+    # 容器里 locale 常是 POSIX，xwininfo 会把中文标题转义输出，所以在 UTF-8 locale 下查，并只匹配标题里的 ASCII 部分 "P7"。
+    tree="$(LC_ALL=C.UTF-8 xwininfo -root -tree 2>&1)"
+    if printf '%s\n' "$tree" | grep -q "P7"; then :; else
+      note "| ${label} | **FAIL** | 首屏已就绪但 X 窗口树里没有主窗口（窗口树末尾：$(printf '%s' "$tree" | tail -n 8 | tr '\n|' '  ')） |"; rc=1
     fi
   fi
   dpid="$(api_pid "$dir")"
@@ -55,9 +57,9 @@ verify_launch() {
   sleep 2
   if [ "$rc" = 0 ]; then
     if [ -n "$dpid" ] && pid_alive "$dpid"; then
-      note "| $label | PASS | 首屏就绪（外壳 pid $spid）；强杀外壳后内核 pid $dpid 仍存活 |"
+      note "| ${label} | PASS | 首屏就绪（外壳 pid ${spid}）；强杀外壳后内核 pid ${dpid} 仍存活 |"
     else
-      note "| $label | **FAIL** | 强杀外壳后内核（pid ${dpid:-?}）没有存活 |"; rc=1
+      note "| ${label} | **FAIL** | 强杀外壳后内核（pid ${dpid:-?}）没有存活 |"; rc=1
     fi
   fi
   [ -n "$dpid" ] && kill_pid "$dpid"
