@@ -1,0 +1,44 @@
+// Package api 是 DuoHelm 内核的控制 API 服务端（M3.2a 骨架）：用 Connect 协议（connectrpc.com/connect）对本机客户端
+// （CLI、TUI，将来的桌面外壳与网页管理）提供 duohelm.kernel.v1.KernelService。客户端与内核之间没有任何客户端专属的后门接口。
+//
+// # 范围（M3.2a）
+//
+// 本包目前只实现服务骨架与 GetStatus：回环监听、HTTP/1.1 与 h2c、会话 Token 鉴权、Host / Origin 校验、客户端类型解析、
+// 状态文件（kernel/apistate）的写入与删除、有序停机。其余 RPC（ListPlugins、StartPlugin、ListTasks、ListAudit、Halt、
+// WatchEvents 等）一律返回 CodeUnimplemented，由 M3.2b–d 逐步补齐。
+//
+// # 依赖方向
+//
+// 本包不导入任何其他 kernel/internal 包（archtest R16，且本包必须保持单包，不建子包）：它在本包里定义自己需要的小接口
+// （[HaltReader]、[PluginCounter]、[TaskCounter]，之后的 M3.2b–d 会按同样方式增加），由 daemon（kernel/cmd/duohelm）写适配器
+// 把 supervisor、scheduler、halt 等接上。因此本包可以完全用假实现做单元测试。本包可以依赖 kernel/apistate 与生成的契约 gen/go。
+//
+// # 安全模型
+//
+//   - 只监听回环地址：[Options.ListenAddr] 只接受 IP 字面量 127.0.0.1 或 ::1，默认 127.0.0.1:0（随机端口）；
+//   - 会话 Token：启动成功后生成 32 字节 crypto/rand 随机数（Base64URL 无填充），经 apistate 写入 <数据目录>/api.json，每次启动轮换；
+//   - 每个请求（含流）依次经过：Host 校验 → Origin 校验 → Bearer 鉴权。Host 只能是 127.0.0.1:<端口>、localhost:<端口>、
+//     [::1]:<端口>（防 DNS 重绑定），否则 HTTP 403；带 Origin 头的请求一律 HTTP 403（CLI / TUI 不发送它，浏览器跨源请求一定带它）；
+//     Authorization: Bearer <token> 用 crypto/subtle 常量时间比较，缺失或错误返回 CodeUnauthenticated（按请求的协议编码，
+//     错误信息不回显收到的值）。鉴权在 HTTP 层完成，早于读取请求体与协议解析；
+//   - 客户端类型取自请求头 DuoHelm-Client，只接受 cli、tui、desktop、web，缺失或其他值记为 unknown（不拒绝请求，只影响之后审计里的 client 字段）；
+//   - Token 只出现在状态文件与请求头里：日志、错误信息与 panic 信息都不含它（[Server.State] 返回的 apistate.State 在格式化时也会屏蔽它）。
+//
+// # 停机顺序
+//
+// http.Server.Shutdown 会等所有进行中的 handler 返回，包括长期不结束的服务端流，所以服务持有一个流级 context
+// （所有流 handler 都经 [Server.StreamContext] 从它派生）。[Server.Shutdown] 的顺序固定为：① 取消流级 context，
+// 让进行中的流立即正常结束；② http.Server.Shutdown(ctx)，超过 ctx 期限仍未结束时强制关闭剩余连接；③ 删除状态文件（只删自己写的那一份）。
+//
+// # 时间
+//
+// 逻辑里不直接读取系统时间：启动时刻经可注入的 [Clock]（clock.go 是本包唯一允许读取系统时间的文件，由 guard_test.go 机械检查）。
+//
+// # 已知限制
+//
+//   - 只有一个会话 Token，没有按客户端区分的凭据；同机其他能读取状态文件的同用户进程都能调用 API（POSIX 靠 0600 与 0700 数据目录，
+//     Windows 的 NTFS DACL 见 apistate 的已知限制）；
+//   - 不提供 TLS：监听只在回环上，Token 与流量不离开本机；
+//   - h2c 只支持“先验知识”方式（客户端直接说 HTTP/2），不支持 HTTP/1.1 Upgrade: h2c；
+//   - 不限制并发连接数与单个客户端的请求速率。
+package api
