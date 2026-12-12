@@ -34,13 +34,66 @@ func (c *fakeClock) Now() time.Time {
 	return c.t
 }
 
-// fakeSources 同时实现 HaltReader、PluginCounter、TaskCounter。
+// fakeSources 同时实现 HaltReader、PluginReader、TaskReader、AuditReader。
 type fakeSources struct {
 	mu      sync.Mutex
 	halt    HaltState
 	plugins PluginCounts
 	tasks   int
 	taskErr error
+
+	pluginList []PluginInfo
+	taskList   []TaskInfo
+	taskRuns   []TaskRun
+	records    []AuditRecord
+	verify     AuditVerification
+	// err 非 nil 时，ListTasks / ListTaskRuns / ListAudit / VerifyAudit 返回它。
+	err error
+
+	// 最近一次调用的参数。
+	gotRunsTaskID string
+	gotRunsLimit  int
+	gotAuditAfter int64
+	gotAuditLimit int
+	gotAuditDesc  bool
+	// calls 记录列表 / 校验类数据来源被调用的次数（用来断言参数校验失败时不会触达数据来源）。
+	calls int
+}
+
+func (f *fakeSources) ListPlugins() []PluginInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pluginList
+}
+
+func (f *fakeSources) ListTasks(context.Context) ([]TaskInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.taskList, f.err
+}
+
+func (f *fakeSources) ListTaskRuns(_ context.Context, taskID string, limit int) ([]TaskRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.gotRunsTaskID, f.gotRunsLimit = taskID, limit
+	return f.taskRuns, f.err
+}
+
+func (f *fakeSources) ListAudit(_ context.Context, afterSeq int64, limit int, descending bool) ([]AuditRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.gotAuditAfter, f.gotAuditLimit, f.gotAuditDesc = afterSeq, limit, descending
+	return f.records, f.err
+}
+
+func (f *fakeSources) VerifyAudit(context.Context) (AuditVerification, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.verify, f.err
 }
 
 func (f *fakeSources) HaltState() HaltState {
@@ -103,7 +156,7 @@ func newEnv(t *testing.T, wrap func(base kernelv1connect.KernelServiceHandler, s
 	opts := Options{
 		DataDir: e.dir, KernelVersion: "v-test", Clock: e.clock,
 		Logger: slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Halt:   e.src, Plugins: e.src, Tasks: e.src,
+		Halt:   e.src, Plugins: e.src, Tasks: e.src, Audit: e.src,
 	}
 	srv, err := serve(opts, wrap)
 	if err != nil {

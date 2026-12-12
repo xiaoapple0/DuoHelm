@@ -1,16 +1,17 @@
-// Package api 是 DuoHelm 内核的控制 API 服务端（M3.2a 骨架）：用 Connect 协议（connectrpc.com/connect）对本机客户端
+// Package api 是 DuoHelm 内核的控制 API 服务端（M3.2a 骨架、M3.2b 只读查询）：用 Connect 协议（connectrpc.com/connect）对本机客户端
 // （CLI、TUI，将来的桌面外壳与网页管理）提供 duohelm.kernel.v1.KernelService。客户端与内核之间没有任何客户端专属的后门接口。
 //
-// # 范围（M3.2a）
+// # 范围（M3.2a–b）
 //
-// 本包目前只实现服务骨架与 GetStatus：回环监听、HTTP/1.1 与 h2c、会话 Token 鉴权、Host / Origin 校验、客户端类型解析、
-// 状态文件（kernel/apistate）的写入与删除、有序停机。其余 RPC（ListPlugins、StartPlugin、ListTasks、ListAudit、Halt、
-// WatchEvents 等）一律返回 CodeUnimplemented，由 M3.2b–d 逐步补齐。
+// 本包目前实现服务骨架、GetStatus 与全部只读查询 RPC（ListPlugins、ListTasks、ListTaskRuns、ListAudit、VerifyAudit、GetHalt，见 query.go）：
+// 回环监听、HTTP/1.1 与 h2c、会话 Token 鉴权、Host / Origin 校验、客户端类型解析、状态文件（kernel/apistate）的写入与删除、有序停机。
+// 其余 RPC（StartPlugin、StopPlugin、PausePlugin、Halt、Resume、WatchEvents）一律返回 CodeUnimplemented，由 M3.2c–d 逐步补齐。
+// 只读查询只做参数校验、排序、枚举映射与错误映射：读取失败一律是 CodeInternal（取消与超时是 CodeCanceled），细节只写日志，不报成空结果。
 //
 // # 依赖方向
 //
 // 本包不导入任何其他 kernel/internal 包（archtest R16，且本包必须保持单包，不建子包）：它在本包里定义自己需要的小接口
-// （[HaltReader]、[PluginCounter]、[TaskCounter]，之后的 M3.2b–d 会按同样方式增加），由 daemon（kernel/cmd/duohelm）写适配器
+// （[HaltReader]、[PluginReader]、[TaskReader]、[AuditReader]，之后的 M3.2c–d 会按同样方式增加），由 daemon（kernel/cmd/duohelm）写适配器
 // 把 supervisor、scheduler、halt 等接上。因此本包可以完全用假实现做单元测试。本包可以依赖 kernel/apistate 与生成的契约 gen/go。
 //
 // # 安全模型

@@ -2,7 +2,7 @@
 
 本参考文档描述内核的全局急停 `kernel/internal/halt`（M3.1）：一个持久化的内核级单一开关，处于急停时调度引擎拒绝放行任务触发。它描述当前已落地的实现：`Controller`（`Open` / `State` / `Halt` / `Resume` / `Allow`）、迁移 `0040_halt.sql`、`kernel.halt` / `kernel.resume` 审计与 `kernel.halt` 事件。
 
-> **目前只有包本身，没有调用方接入**：`duohelm daemon` 尚未装配它（`halt.Open` 与把它设为 `scheduler.Options.Gate` 属 M3.3），控制 API 的 `Halt` / `Resume` / `GetHalt` 写入与读取（M3.2b / M3.2c）也还没有实现。daemon 现在使用默认的 `scheduler.AllowAll`，所以现阶段没有任何路径能让急停生效。
+> **目前只有包本身，没有调用方接入**：`duohelm daemon` 尚未装配它（`halt.Open` 与把它设为 `scheduler.Options.Gate` 属 M3.3），控制 API 已有只读的 `GetHalt`（M3.2b，经 `api.HaltReader` 小接口读取，真实适配器属 M3.3），但 `Halt` / `Resume` 写入（M3.2c）还没有实现。daemon 现在使用默认的 `scheduler.AllowAll`，所以现阶段没有任何路径能让急停生效。
 
 ## 职责与边界
 

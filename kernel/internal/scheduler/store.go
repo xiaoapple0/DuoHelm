@@ -382,6 +382,36 @@ func (s *Store) ListRuns(ctx context.Context, taskID string) ([]Run, error) {
 	return runs, nil
 }
 
+// ListRunsDesc 返回任务最近的运行记录：按 scheduled_for_ns 倒序（最新在前），在 SQL 里 LIMIT limit 条；
+// 没有记录时返回空切片。只读不写，不检查任务是否存在（没有运行记录的任务与不存在的任务都返回空切片，调用方要区分时先 [Store.Get]）。
+// taskID 格式不合规或 limit 小于 1 返回 [ErrInvalid]。
+func (s *Store) ListRunsDesc(ctx context.Context, taskID string, limit int) ([]Run, error) {
+	if err := validateID(taskID); err != nil {
+		return nil, err
+	}
+	if limit < 1 {
+		return nil, fmt.Errorf("%w: limit %d 必须至少为 1", ErrInvalid, limit)
+	}
+	rows, err := s.st.DB().QueryContext(ctx,
+		`SELECT `+runColumns+` FROM sched_run WHERE task_id = ? ORDER BY scheduled_for_ns DESC LIMIT ?`, taskID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: 列出运行记录: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	runs := []Run{}
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scheduler: 读取运行记录: %w", err)
+		}
+		runs = append(runs, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("scheduler: 列出运行记录: %w", err)
+	}
+	return runs, nil
+}
+
 // FinishRun 把一条 running 的运行记录流转为 succeeded 或 failed（其他状态返回 [ErrInvalid]），写入结束时刻与原因。
 // 记录不存在或已不在 running 状态返回包装了 [ErrNotFound] 的错误（没有变更，不会覆盖已结束的记录）。
 func (s *Store) FinishRun(ctx context.Context, runID string, status RunStatus, reason string, finishedAtNs int64) error {

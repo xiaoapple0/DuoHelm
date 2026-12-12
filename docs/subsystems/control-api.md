@@ -1,8 +1,8 @@
 # 控制 API（Control API）
 
-本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）与 Connect 服务端 `kernel/internal/api`（M3.2a 骨架）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
+本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）与 Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **当前只有骨架**：服务端目前只实现 `GetStatus`，其余 12 个 RPC（`ListPlugins`、`StartPlugin` / `StopPlugin` / `PausePlugin`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`、`Halt` / `Resume`、`WatchEvents`）在通过鉴权后一律返回 `CodeUnimplemented`，分别由 M3.2b（只读查询）、M3.2c（写操作）、M3.2d（事件流）补齐。`duohelm daemon` 也尚未装配它（属 M3.3）：现在没有任何调用方启动这个服务，也没有客户端（CLI / TUI，属 M3.4 / M3.5）读取状态文件。
+> **目前只实现只读查询**：服务端已实现 `GetStatus` 与全部只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）；其余 6 个 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`、`WatchEvents`）在通过鉴权后一律返回 `CodeUnimplemented`，分别由 M3.2c（写操作）、M3.2d（事件流）补齐。`duohelm daemon` 也尚未装配它（属 M3.3）：现在没有任何调用方启动这个服务，也没有适配器把 `supervisor`、`scheduler`、`audit`、`halt` 接到 `api` 的数据来源接口上，也没有客户端（CLI / TUI，属 M3.4 / M3.5）读取状态文件。
 
 ## 职责与边界
 
@@ -11,7 +11,7 @@
   - 在回环地址上提供 HTTP/1.1 + h2c 的 Connect / gRPC / gRPC-Web 服务；
   - 会话 Token 的生成与鉴权、`Host` / `Origin` 校验、`DuoHelm-Client` 客户端类型解析（`kernel/internal/api`）；
   - 流级 context 与有序停机；
-  - `GetStatus`。
+  - `GetStatus` 与六个只读查询 RPC 的参数校验、排序、枚举映射与错误映射（M3.2b）。
 - **不负责**：
   - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（M3.3）写适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`eventbus` 接上；
   - 客户端：CLI / TUI / 桌面外壳 / 网页都只是客户端，统一走同一套 API，没有任何客户端专属的后门接口；
@@ -28,7 +28,11 @@
 | 服务端契约（范围、依赖方向、安全模型、停机顺序、已知限制） | [`kernel/internal/api/doc.go`](../../kernel/internal/api/doc.go) 的包注释 |
 | `Serve`、`Options`、`Server`、`Shutdown`、`StreamContext`、Token 生成、监听地址校验 | [`kernel/internal/api/server.go`](../../kernel/internal/api/server.go) |
 | Host / Origin / Bearer 校验中间件与客户端类型解析 | [`kernel/internal/api/middleware.go`](../../kernel/internal/api/middleware.go) |
-| `GetStatus` 与其余 RPC 的 `Unimplemented` 实现 | [`kernel/internal/api/handler.go`](../../kernel/internal/api/handler.go) |
+| `GetStatus` 与尚未实现 RPC 的 `Unimplemented` 实现 | [`kernel/internal/api/handler.go`](../../kernel/internal/api/handler.go) |
+| 只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、数据来源的值类型、`ErrNotFound` / `ErrInvalidArgument`、条数上限与默认值常量 | [`kernel/internal/api/query.go`](../../kernel/internal/api/query.go) |
+| 数据来源接口 `HaltReader`、`PluginReader`、`TaskReader`、`AuditReader` 与 `Options` | [`kernel/internal/api/server.go`](../../kernel/internal/api/server.go) |
+| 审计分页读取 `Log.List`（`ErrInvalidQuery`、`ErrCorruptRow`） | [`kernel/internal/audit/list.go`](../../kernel/internal/audit/list.go) |
+| 运行记录倒序读取 `Store.ListRunsDesc` | [`kernel/internal/scheduler/store.go`](../../kernel/internal/scheduler/store.go) |
 | 可注入时钟 | [`kernel/internal/api/clock.go`](../../kernel/internal/api/clock.go) |
 | 守卫（非测试代码不得直接读系统时间、不得导入其他 `kernel/internal` 包） | [`kernel/internal/api/guard_test.go`](../../kernel/internal/api/guard_test.go) |
 | 依赖方向规则 R16 | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
@@ -61,7 +65,7 @@
 ## 服务端主运行时路径
 
 1. **`api.Serve(Options)`**：
-   1. 校验选项：`DataDir`、`Halt`、`Plugins`、`Tasks` 必填；`ListenAddr` 默认 `127.0.0.1:0`，**只接受 IP 字面量 `127.0.0.1` 或 `::1` 加端口**，主机名（含 `localhost`）、通配地址、其他回环地址（如 `127.0.0.2`）、带 zone 的地址一律拒绝；
+   1. 校验选项：`DataDir`、`Halt`、`Plugins`、`Tasks`、`Audit` 必填；`ListenAddr` 默认 `127.0.0.1:0`，**只接受 IP 字面量 `127.0.0.1` 或 `::1` 加端口**，主机名（含 `localhost`）、通配地址、其他回环地址（如 `127.0.0.2`）、带 zone 的地址一律拒绝；
    2. 生成 32 字节 `crypto/rand` Token（Base64URL 无填充）；
    3. `net.Listen`，并再核对一次实际地址是回环；
    4. 构造 `http.Server`：`ReadHeaderTimeout` 10 秒、`MaxHeaderBytes` 32 KiB，**不设置** `ReadTimeout` / `WriteTimeout`（会截断服务端流），`Protocols` 同时启用 HTTP/1.1 与未加密 HTTP/2（h2c，不新增依赖）；请求消息上限 1 MiB（`connect.WithReadMaxBytes`）；
@@ -71,8 +75,37 @@
    2. **Origin**：请求带 `Origin` 头（即使值为空）一律 **HTTP 403**。CLI / TUI 不发送 `Origin`，浏览器跨源请求一定带它；将来的桌面外壳由其 Go 侧同源代理转发并去掉它；
    3. **鉴权**：必须恰好一个 `Authorization: Bearer <token>`（方案不区分大小写，Token 经 `crypto/subtle.ConstantTimeCompare` 比较）；缺失或错误返回 `CodeUnauthenticated`，经 `connect.ErrorWriter` 按请求的线协议（Connect、gRPC、gRPC-Web）编码，错误信息固定、不回显收到的值。鉴权发生在读取请求体与协议解析**之前**，所以未知方法与未实现的方法在鉴权前同样表现为 `Unauthenticated`；
    4. **客户端类型**：`DuoHelm-Client` 头只接受 `cli`、`tui`、`desktop`、`web`（精确匹配），缺失或其他值记为 `unknown`，**不拒绝请求**，通过 context 传给处理器（`api.ClientFrom(ctx)`），之后的写操作审计用它填 `client`。它是客户端自报的，不是安全边界。
-3. **`GetStatus`**：返回 `kernel_version`、`api_version`（整数常量 `1`）、`started_at_ns`、`halt`、`plugins` 计数与 `task_count`。数据经 `HaltReader`（内存读取、不做 I/O）、`PluginCounter`、`TaskCounter` 三个小接口取得；`TaskCount` 返回错误时映射为 `CodeInternal`（细节只写日志，不回显给客户端，更不会报成 0 个任务）。启动时刻来自 `Options.StartedAt`，为零时取 `Serve` 被调用时注入时钟 `Clock` 的当前时间。
-4. **其余 RPC**：继承 `UnimplementedKernelServiceHandler`，鉴权通过后返回 `CodeUnimplemented`。
+3. **`GetStatus`**：返回 `kernel_version`、`api_version`（整数常量 `1`）、`started_at_ns`、`halt`、`plugins` 计数与 `task_count`。数据经 `HaltReader`（内存读取、不做 I/O）、`PluginReader`、`TaskReader` 取得；`TaskCount` 返回错误时映射为 `CodeInternal`（细节只写日志，不回显给客户端，更不会报成 0 个任务）。启动时刻来自 `Options.StartedAt`，为零时取 `Serve` 被调用时注入时钟 `Clock` 的当前时间。
+4. **只读查询 RPC**：见下节“只读查询（M3.2b）”。
+5. **其余 RPC**（写操作与 `WatchEvents`）：继承 `UnimplementedKernelServiceHandler`，鉴权通过后返回 `CodeUnimplemented`。
+
+## 只读查询（M3.2b）
+
+六个只读 RPC 都只读、幂等，不写审计、不改任何状态。`api` 包不依赖其他内部包，数据来自 `Options` 里的四个小接口，由 daemon（M3.3）写适配器接上：
+
+| 接口 | 方法 | 来源（M3.3 适配） |
+| --- | --- | --- |
+| `HaltReader` | `HaltState()`（内存读取、不做 I/O） | `halt` |
+| `PluginReader` | `PluginCounts()`、`ListPlugins() []PluginInfo`（均为内存读取、不做 I/O） | `supervisor` |
+| `TaskReader` | `TaskCount(ctx)`、`ListTasks(ctx)`、`ListTaskRuns(ctx, taskID, limit)` | `scheduler.Store`（`List`、`Get`、`ListRunsDesc`）与调度计算 |
+| `AuditReader` | `ListAudit(ctx, afterSeq, limit, descending)`、`VerifyAudit(ctx)` | `audit.Log`（`List`、`Verify`） |
+
+适配器返回的值类型（`PluginInfo`、`TaskInfo`、`TaskRun`、`AuditRecord`、`AuditVerification`）与契约消息一一对应，服务端只做排序、校验与映射，不做存储访问。
+
+| RPC | 语义 |
+| --- | --- |
+| `ListPlugins` | 返回全部插件的状态快照，**按 `name` 升序（字节序）**，排序在服务端完成，不依赖来源顺序，也不修改来源返回的切片。`PluginState` 映射到契约枚举的六个值（`off`、`starting`、`active`、`paused`、`failed`、`incompatible`）；**不认识的状态映射为 `PLUGIN_STATE_UNSPECIFIED`**（记错误日志，客户端按“未知”处理），不当作任何一种已知状态。没有插件时返回空列表。 |
+| `ListTasks` | 返回注册的全部任务，**按 `id` 升序（字节序）**。`trigger_summary` 由适配器给出（人类可读的触发器概述）。**`next_run_ns` 只在任务已启用且适配器给出正数时设置**；未启用、没有可预期的下一次触发（日历不可用、计算失败等）或值非正时一律**留空（不设置）**，绝不用 `0` 代替，也不暴露未启用任务的值。读取失败为 `CodeInternal`，不报成空列表。 |
+| `ListTaskRuns` | 返回任务最近的运行记录，**按 `scheduled_for_ns` 倒序（最新在前）**。`task_id` 为空、适配器报 `ErrInvalidArgument`（格式不合法）、`limit` 越界为 `CodeInvalidArgument`；任务不存在（适配器报 `ErrNotFound`）为 `CodeNotFound`。`limit` 为 `0` 取默认 `50`，有效范围 1–500，**负数或大于 500 视为越界、不截断**。`started_at_ns` / `finished_at_ns` 是 `optional`：没有该时刻时不设置，不用 `0` 代替；`status` 原样透传。适配器返回的条数超过 `limit` 视为违约，按未知处理（`CodeInternal`），不静默放大响应。 |
+| `ListAudit` | 分页读取审计链。`descending = false`：返回 `seq > after_seq` 的最早 `limit` 条，按 `seq` 升序；`descending = true`：**忽略 `after_seq`**（服务端传 `0`），返回链尾最新的 `limit` 条，按 `seq` 降序。`after_seq` 为负、`limit` 越界（默认 `100`，有效范围 1–1000，不截断）为 `CodeInvalidArgument`。`payload_json` 是已脱敏的规范化 JSON，`hash_hex` 是 32 字节哈希的小写十六进制。适配器返回的条数超过 `limit` 同样按 `CodeInternal` 处理。 |
+| `VerifyAudit` | 校验整条链。**链校验不通过是正常响应**：`valid = false`，并带 `failed_seq` 与 `reason`；只有读库等 I/O 失败才是 `CodeInternal`。`valid = true` 时带 `record_count`、`tail_seq`、`tail_hash_hex`。 |
+| `GetHalt` | 返回当前全局急停状态（内存读取）。 |
+
+**错误映射口径**（`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit` 共用）：读取失败是“未知”，绝不报成空结果或 `valid = true`；`context.Canceled` / `DeadlineExceeded` 是 `CodeCanceled`；其余错误是 `CodeInternal`，**细节只写日志**，响应里只有固定文案，不回显数据库错误、路径或 SQL。
+
+**存储侧的配套只读方法**：
+- `audit.Log.List(ctx, afterSeq, limit, descending)`：在读池的一个快照里分页读取，不写库、不校验链；升序取 `seq > afterSeq` 的最早 `limit` 条，降序忽略 `afterSeq` 取最新 `limit` 条；`afterSeq` 为负或 `limit < 1` 返回 `ErrInvalidQuery`（不截断，上限由调用方决定）；读到列类型不符或 `prev_hash` / `hash` 长度不是 32 字节的行返回 `ErrCorruptRow`，**不跳过该行**；`ctx` 取消返回 ctx 错误，不把部分结果当完整页。
+- `scheduler.Store.ListRunsDesc(ctx, taskID, limit)`：按 `scheduled_for_ns` 倒序在 SQL 里 `LIMIT`；`task_id` 格式不合规或 `limit < 1` 返回 `ErrInvalid`；没有记录返回空切片，**不检查任务是否存在**（适配器要区分 `NotFound` 时先 `Get`）。
 
 ## 停机
 
@@ -86,11 +119,14 @@
 
 测试覆盖“有活跃流时 `Shutdown` 迅速返回”：M3.2a 里 `WatchEvents` 尚未实现，所以用测试专用的阻塞流 handler（`blockingStream`，经 `StreamContext` 等待，覆盖 HTTP/1.1 与 h2c 两种连接）断言 `Shutdown` 远小于传入超时返回、流以正常结束收场、返回后 handler 计数归零；M3.2d 实现 `WatchEvents` 后在真实事件流上补同样的断言。
 
+只读查询的测试（`query_test.go`，用假数据来源，经真实回环服务与 Connect 客户端调用，离线、不依赖 `sleep`）覆盖：`PluginState` 六个已知值与未知值的映射；`ListPlugins` 乱序来源按 `name` 排序且不改动来源切片；`ListTasks` 按 `id` 排序、`next_run_ns` 在未启用 / 为空 / 非正时留空；`ListTaskRuns` 与 `ListAudit` 的 `limit` 默认值、上下边界与越界（不截断）、`after_seq` 为负、降序时忽略 `after_seq`；`NotFound` / `InvalidArgument` / `Internal` / `Canceled` 的错误映射且响应不含底层错误文本；来源返回超过 `limit` 条按 `Internal`；`VerifyAudit` 的 `valid = false` 正常响应与 I/O 错误；`GetHalt`；全部只读 RPC 缺 Token 时为 `Unauthenticated`。存储侧 `audit/list_test.go` 与 `scheduler/store_test.go` 覆盖升降序、翻页、`limit` 边界、非法参数、只读不改链、`ctx` 取消与损坏行 fail-closed。
+
 ## 重要约束
 
 - **Token 只出现在状态文件与请求头里**：不得出现在日志、错误信息、审计 payload、panic 信息、`--json` 输出或测试失败输出中。本包的日志只记录远端地址、路径与拒绝原因类别；测试用捕获的 `slog` 输出断言对的 Token 与错的 Token 都不会出现。
 - **回环 + Token + Host / Origin 三层**：只监听回环不足以防止本机浏览器页面通过 DNS 重绑定或跨源请求访问，所以 Host 与 Origin 校验是必需的；任何一层都不能因为“另一层已经够了”而省略。
 - **时间可注入**：非测试代码不得直接调用 `time.Now` / `time.After` 等（`guard_test.go` 机械检查，`clock.go` 整文件豁免）。
+- **读取失败是未知，不是空**：所有只读 RPC 在数据来源返回错误时都报错（`CodeInternal` / `CodeCanceled`），不返回空列表或 `valid = true`；链校验失败不属于读取失败，是 `valid = false` 的正常响应。
 - **没有客户端专属后门**：所有客户端走同一个 `KernelService`；客户端类型只用于审计与展示。
 - **单包**：`kernel/internal/api` 不建子包（R16）。
 
@@ -107,13 +143,16 @@
 - Windows 上读者打开 `api.json` 期间，`Write` / `Remove` 可能因共享冲突失败并返回错误，不会静默覆盖。
 - 不提供 TLS（监听只在回环上）；h2c 只支持先验知识方式，不支持 HTTP/1.1 `Upgrade: h2c`。
 - 不限制并发连接数与单个客户端的请求速率。
-- 插件 / 任务 / 审计 / 急停 / 事件相关的 RPC 尚未实现（见上文）；写操作的审计（`actor = "user"`）与停用持久化的并发约束在 M3.2c 随实现补充到本文。
+- 写操作（插件启停暂停、`Halt` / `Resume`）与 `WatchEvents` 尚未实现（见上文）；写操作的审计（`actor = "user"`）与停用持久化的并发约束在 M3.2c 随实现补充到本文。
+- 只读查询没有真实适配器：`PluginReader` / `TaskReader` / `AuditReader` 目前只有测试里的假实现，真实的 `supervisor` / `scheduler` / `audit` / `halt` 适配（含 `trigger_summary` 与 `next_run_ns` 的计算、把 `scheduler.ErrNotFound` / `ErrInvalid` 映射到 `ErrNotFound` / `ErrInvalidArgument`）属 M3.3。
+- `ListAudit` 的升序翻页依赖调用方带回上一页最后一条的 `seq`；两次请求之间链只追加不删除，所以不会重复或漏记录，但降序的“最新 N 条”在两次请求之间可能已不是最新。
+- `VerifyAudit` 与 `audit.Verify` 一样发现不了链尾被整体截断（需外部锚点，见 [本地存储](storage.md)），并且校验整条链的耗时与链长成正比；本接口不限速。
 
 ## 验证命令
 
 ```sh
-go test ./kernel/apistate ./kernel/internal/api ./kernel/archtest
-go vet ./kernel/apistate ./kernel/internal/api
+go test ./kernel/apistate ./kernel/internal/api ./kernel/internal/audit ./kernel/internal/scheduler ./kernel/archtest
+go vet ./kernel/apistate ./kernel/internal/api ./kernel/internal/audit ./kernel/internal/scheduler
 node scripts/check-repo-guards.mjs
 ```
 
