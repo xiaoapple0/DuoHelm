@@ -70,6 +70,8 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0、Issue #20 的 M1 �
 | protobuf | 7.36.2 | 同上 |
 | protoc-gen-go | v1.36.12 | `proto/buf.gen.yaml` |
 | protoc-gen-go-grpc | v1.6.2 | `proto/buf.gen.yaml` |
+| protoc-gen-connect-go | v1.21.1 | `proto/buf.gen.yaml` |
+| connectrpc.com/connect | v1.21.1 | `go.mod`（运行库，必须与 protoc-gen-connect-go 同版本） |
 
 - **Go**：`go.mod` 的 `go` 行是构建与测试要求的最低版本，CI 的构建、测试 job 用 `go-version-file: go.mod` 读取它。内核与网关是纯 Go（无 CGO），CI 用 `CGO_ENABLED=0 go build ./kernel/... ./gateway/...` 验收。
 - **Buf、golangci-lint、go-task** 不需要预先安装：`Taskfile.yml` 与 CI 都经 `go run <模块>@<固定版本>` 调用它们，首次运行需要联网下载到 Go 模块缓存，之后走缓存。它们要求的 Go 版本可能比 `go.mod` 里的新，本机 `GOTOOLCHAIN` 保持默认的 `auto` 即可自动取用更新的工具链；设为 `local` 时则需要本机 Go 不低于这些工具要求的版本。

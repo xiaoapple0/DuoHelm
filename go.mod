@@ -3,6 +3,7 @@ module github.com/xiaoapple0/duohelm
 go 1.26.0
 
 require (
+	connectrpc.com/connect v1.21.1
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/pelletier/go-toml/v2 v2.4.3
 	golang.org/x/crypto v0.60.0

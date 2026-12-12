@@ -663,6 +663,15 @@ const TOOLCHAIN_SOURCES = [
   })),
   { tool: 'protoc-gen-go', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-go@(v\d+\.\d+\.\d+)(?![\w.-])/g },
   { tool: 'protoc-gen-go-grpc', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-go-grpc@(v\d+\.\d+\.\d+)(?![\w.-])/g },
+  { tool: 'protoc-gen-connect-go', file: 'proto/buf.gen.yaml', yaml: true, re: /protoc-gen-connect-go@(v\d+\.\d+\.\d+)(?![\w.-])/g },
+  // 生成器与运行库必须同版本：两行在 README 表里各查一次，任何一边漂移都会与表对不上。
+  // 只认 v1 模块路径（`connectrpc.com/connect` 后必须紧跟空白，`/v2` 不算）；以 `//` 开头的注释行不匹配。
+  {
+    tool: 'connectrpc.com/connect',
+    file: 'go.mod',
+    yaml: false,
+    re: /^[ \t]*(?:require[ \t]+)?connectrpc\.com\/connect[ \t]+(v\d+\.\d+\.\d+)(?:[ \t]*\/\/.*)?[ \t]*$/gm,
+  },
 ];
 
 /** 行文里会复述版本号的文档：除 README 的版本表外，这些文档里的 task 调用命令与 Node 要求也要与真源一致。 */

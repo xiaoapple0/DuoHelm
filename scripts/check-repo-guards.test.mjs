@@ -337,7 +337,17 @@ function lockFile(overrides = {}) {
 }
 
 const TOOLCHAIN_FILES = {
-  'go.mod': 'module example.com/demo\n\ngo 1.26.0\n\nrequire google.golang.org/grpc v1.85.0\n',
+  'go.mod': [
+    'module example.com/demo',
+    '',
+    'go 1.26.0',
+    '',
+    'require (',
+    '\tgoogle.golang.org/grpc v1.85.0',
+    '\tconnectrpc.com/connect v1.21.1',
+    ')',
+    '',
+  ].join('\n'),
   'Taskfile.yml': [
     "version: '3'",
     '',
@@ -356,6 +366,8 @@ const TOOLCHAIN_FILES = {
     '  - local: [go, run, google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12]',
     '    out: gen/go',
     '  - local: [go, run, google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2]',
+    '    out: gen/go',
+    '  - local: [go, run, connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.21.1]',
     '    out: gen/go',
     '',
   ].join('\n'),
@@ -396,6 +408,8 @@ const TOOLCHAIN_FILES = {
     '| go-task | v3.55.0 | `go.yml` |',
     '| protoc-gen-go | v1.36.12 | `proto/buf.gen.yaml` |',
     '| protoc-gen-go-grpc | v1.6.2 | `proto/buf.gen.yaml` |',
+    '| protoc-gen-connect-go | v1.21.1 | `proto/buf.gen.yaml` |',
+    '| connectrpc.com/connect | v1.21.1 | `go.mod`（须与 protoc-gen-connect-go 同版本） |',
     '| uv | 0.13.9 | `Taskfile.yml` |',
     '| Python | ≥ 3.11 | `sdk/python/pyproject.toml` |',
     '| ruff | 0.17.6 | pyproject |',
@@ -445,6 +459,8 @@ const SOURCE_DRIFT_CASES = [
   ['go-task', '.github/workflows/go.yml', 'v3.55.0', 'v3.56.0'],
   ['protoc-gen-go', 'proto/buf.gen.yaml', 'protoc-gen-go@v1.36.12', 'protoc-gen-go@v1.37.0'],
   ['protoc-gen-go-grpc', 'proto/buf.gen.yaml', 'protoc-gen-go-grpc@v1.6.2', 'protoc-gen-go-grpc@v1.7.0'],
+  ['protoc-gen-connect-go', 'proto/buf.gen.yaml', 'protoc-gen-connect-go@v1.21.1', 'protoc-gen-connect-go@v1.22.0'],
+  ['connectrpc.com/connect', 'go.mod', 'connectrpc.com/connect v1.21.1', 'connectrpc.com/connect v1.22.0'],
   ['Node.js', '.github/workflows/go.yml', 'node-version: 22', 'node-version: 24'],
 ];
 
@@ -457,6 +473,28 @@ for (const [tool, file, from, to] of SOURCE_DRIFT_CASES) {
     assert.match(errors[0], new RegExp(`README\\.md toolchain table lists ${tool.replace('.', '\\.')} `));
   });
 }
+
+test('toolchain guard reads the connect-go runtime version from go.mod in every require form, and only for the v1 module path', (t) => {
+  const withGoMod = (text) => checkToolchainDocs(makeToolchainRepo(t, { 'go.mod': text }));
+  const head = 'module example.com/demo\n\ngo 1.26.0\n\n';
+  // 单行 require、require 块、带 // indirect 的写法都读得到
+  assert.deepEqual(withGoMod(head + 'require connectrpc.com/connect v1.21.1\n'), []);
+  assert.deepEqual(withGoMod(head + 'require (\n\tconnectrpc.com/connect v1.21.1 // indirect\n)\n'), []);
+  // 另一个主版本的模块路径（/v2）、被注释掉的行都不算：按“读不到”报错，而不是当成匹配
+  for (const text of [
+    head + 'require connectrpc.com/connect/v2 v2.0.2\n',
+    head + '// require connectrpc.com/connect v1.21.1\n',
+    head + 'require google.golang.org/grpc v1.85.0\n',
+  ]) {
+    const errors = withGoMod(text);
+    assert.equal(errors.length, 1, errors.join('\n'));
+    assert.match(errors[0], /cannot read the connectrpc\.com\/connect version from go\.mod/);
+  }
+  // 同一文件里出现两个不同版本：冲突，不取其一
+  const conflict = withGoMod(head + 'require (\n\tconnectrpc.com/connect v1.21.1\n\tconnectrpc.com/connect v1.20.0\n)\n');
+  assert.equal(conflict.length, 1, conflict.join('\n'));
+  assert.match(conflict[0], /conflicting versions/);
+});
 
 test('toolchain guard fails when a README row is missing or duplicated, or README.md is gone', (t) => {
   const withoutRow = TOOLCHAIN_FILES['README.md'].replace(/^\| golangci-lint .*\n/m, '');

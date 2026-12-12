@@ -1,0 +1,400 @@
+syntax = "proto3";
+
+// 内核控制 API 契约。
+//
+// 桌面外壳、CLI、TUI 与将来的网页管理都只是内核的客户端，统一经本服务查看与操作内核，没有任何客户端专属的后门接口。
+// 线协议为 Connect（同一个服务同时支持 Connect、gRPC、gRPC-Web 三种线协议）。
+// 鉴权、监听与 Host / Origin 校验属于服务端实现，不在本契约里表达；这里只定义方法与消息的语义。
+//
+// 通用约定：
+//   - 所有时刻字段都是 Unix 纳秒（UTC），字段名以 `_ns` 结尾；“可选”的时刻用 proto3 `optional`，
+//     字段未设置表示“没有这个时刻”，绝不用 0 代替。
+//   - 所有计数、序号都是非负整数。
+//   - 错误经 Connect / gRPC 状态码返回：参数不合法为 InvalidArgument，对象不存在为 NotFound，
+//     当前状态不允许该操作为 FailedPrecondition，未接入的方法为 Unimplemented，内部 I/O 错误为 Internal。
+//     具体到每个方法的错误见各方法注释。
+//   - 演进规则：只追加字段、不改号、不复用号、不删字段（buf breaking 的 FILE 规则机械强制）。
+package duohelm.kernel.v1;
+
+// KernelService 是内核控制面。服务名 `duohelm.kernel.v1.KernelService` 与各方法名一经发布即固定
+// （方法路径含服务名与方法名，改名是破坏性变更）。
+service KernelService {
+  // GetStatus 返回内核整体状态摘要：版本、API 契约版本、启动时刻、急停状态、插件按状态的计数与调度任务数量。
+  // 只读、幂等。客户端可用 api_version 判断自己是否兼容当前内核。
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+
+  // ListPlugins 列出插件目录下的全部插件及其当前状态快照，按 name 升序排列。只读、幂等。
+  rpc ListPlugins(ListPluginsRequest) returns (ListPluginsResponse);
+
+  // StartPlugin 启动（或从暂停 / 停用状态恢复）名为 name 的插件，并清除它的“用户停用”标记。
+  // 幂等：已处于运行态时返回当前快照，不重复拉起。响应里的快照是操作返回时刻的状态，
+  // 启动是异步过程时 state 可能仍为 PLUGIN_STATE_STARTING，后续变化经 WatchEvents 观察。
+  // 插件不存在返回 NotFound；name 为空或不合法返回 InvalidArgument。
+  rpc StartPlugin(StartPluginRequest) returns (StartPluginResponse);
+
+  // StopPlugin 停用名为 name 的插件（有序退出并清理进程树），并把“用户停用”持久化，使内核重启后不再自动启动它。
+  // 幂等：已停用时返回当前快照。错误语义同 StartPlugin。
+  rpc StopPlugin(StopPluginRequest) returns (StopPluginResponse);
+
+  // PausePlugin 暂停名为 name 的插件：保持不自动重启，等待人工 StartPlugin 恢复。
+  // 幂等：已暂停时返回当前快照。错误语义同 StartPlugin。
+  rpc PausePlugin(PausePluginRequest) returns (PausePluginResponse);
+
+  // ListTasks 列出调度器里注册的全部任务，按 id 升序排列。只读、幂等。
+  rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
+
+  // ListTaskRuns 列出某个任务最近的运行记录，按 scheduled_for_ns 倒序（最新在前）。只读、幂等。
+  // task_id 为空返回 InvalidArgument；任务不存在返回 NotFound。
+  rpc ListTaskRuns(ListTaskRunsRequest) returns (ListTaskRunsResponse);
+
+  // ListAudit 分页读取审计链。只读、幂等。排序与分页语义见 ListAuditRequest。
+  rpc ListAudit(ListAuditRequest) returns (ListAuditResponse);
+
+  // VerifyAudit 校验审计链的完整性。只读、幂等。
+  // 链校验不通过是正常响应（valid = false，并给出首个出错的 failed_seq 与 reason），不是 RPC 错误；
+  // 只有读库等 I/O 错误才返回 Internal。
+  rpc VerifyAudit(VerifyAuditRequest) returns (VerifyAuditResponse);
+
+  // GetHalt 返回当前全局急停状态。只读、幂等。
+  rpc GetHalt(GetHaltRequest) returns (GetHaltResponse);
+
+  // Halt 触发全局急停。幂等：已处于急停时返回当前状态，不重复写审计、不改写已有的 since_ns / reason / by_client。
+  // 急停状态与它的审计在同一事务里持久化，内核重启后保持。
+  rpc Halt(HaltRequest) returns (HaltResponse);
+
+  // Resume 解除全局急停。幂等：未处于急停时返回当前状态。
+  // “解除需要人工确认”由客户端负责（CLI 交互确认或 --yes，TUI 二次确认）；本 API 不做任何交互，
+  // 任何带有效凭证的调用都会被执行。
+  rpc Resume(ResumeRequest) returns (ResumeResponse);
+
+  // WatchEvents 订阅内核事件（服务端流）。流一直保持到客户端取消或内核停机；
+  // 流内事件的 seq 单调递增（从 1 起），客户端据此发现丢失与乱序。不认识的总线事件不转发。
+  // topic_prefixes 里有不合法的前缀时返回 InvalidArgument。
+  rpc WatchEvents(WatchEventsRequest) returns (stream WatchEventsResponse);
+}
+
+// PluginState 是插件的统一状态，与插件托管的六种状态一一对应。
+enum PluginState {
+  // 零值：未设置或服务端未识别的状态。服务端不会主动返回它；客户端遇到它应按“未知”处理，不得当作任何一种已知状态。
+  PLUGIN_STATE_UNSPECIFIED = 0;
+  // 已停用（初始态，或经停用后）：没有进程、没有会话目录。
+  PLUGIN_STATE_OFF = 1;
+  // 正在拉起进程并等待就绪与握手；两次尝试之间的退避等待也算 starting（PluginInfo.in_backoff 为 true）。
+  PLUGIN_STATE_STARTING = 2;
+  // 握手成功，正常提供服务。
+  PLUGIN_STATE_ACTIVE = 3;
+  // 用户暂停，或运行期连续异常达上限后自动转入的“异常暂停”（PluginInfo.auto_paused 为 true）；不会自动重启。
+  PLUGIN_STATE_PAUSED = 4;
+  // 不可恢复的永久错误，不退避重试；原因见 reason。
+  PLUGIN_STATE_FAILED = 5;
+  // 在拉起进程之前就判定出的不兼容（契约版本不满足或当前平台不受支持）；原因见 reason。
+  PLUGIN_STATE_INCOMPATIBLE = 6;
+}
+
+// HaltState 是全局急停状态。内核中只有这一个急停开关。
+message HaltState {
+  // 是否处于急停。
+  bool halted = 1;
+  // 进入当前状态的时刻（Unix 纳秒）。halted = true 时必须大于 0；从未急停过时为 0。
+  int64 since_ns = 2;
+  // 触发急停时给出的原因（可为空）；未急停时为空。
+  string reason = 3;
+  // 发起方的客户端类型，例如 "cli"、"tui"；内核自身触发时为 "kernel"。未急停时为空。
+  string by_client = 4;
+}
+
+// PluginCounts 按状态汇总插件数量。每个字段对应 PluginState 的一个已知状态。
+message PluginCounts {
+  int32 off = 1;
+  int32 starting = 2;
+  int32 active = 3;
+  int32 paused = 4;
+  int32 failed = 5;
+  int32 incompatible = 6;
+}
+
+// PluginInfo 是一个插件的状态快照。
+message PluginInfo {
+  // 插件目录名（插件托管以它为键），在一个内核内唯一，StartPlugin 等操作用它定位插件。
+  string name = 1;
+  // 清单声明的插件 ID（反向域名格式）。清单损坏等读不到时为空。
+  string plugin_id = 2;
+  // 当前状态。
+  PluginState state = 3;
+  // 进入当前状态的人类可读原因（可为空），仅用于展示与诊断。
+  string reason = 4;
+  // state 为 PLUGIN_STATE_PAUSED 时，是否由“连续异常达上限”自动转入（而非用户暂停）。
+  bool auto_paused = 5;
+  // 当前连续失败的次数；成功就绪后清零。
+  int32 consecutive_failures = 6;
+  // 自内核启动以来拉起该插件进程的累计次数。
+  int32 launches = 7;
+  // 是否正处于两次启动尝试之间的退避等待（此时 state 为 PLUGIN_STATE_STARTING）。
+  bool in_backoff = 8;
+  // 是否被用户停用并持久化：true 表示内核重启后也不会自动启动它，直到 StartPlugin 清除。
+  bool disabled = 9;
+}
+
+// ---- GetStatus ----
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  // 内核版本（SemVer，或开发构建的版本串），仅用于展示与诊断，不参与兼容性判定。
+  string kernel_version = 1;
+  // 控制 API 契约版本，整数常量，当前为 1。不兼容的契约变更会提升它；客户端用它判断是否兼容。
+  int32 api_version = 2;
+  // 内核启动时刻（Unix 纳秒）。
+  int64 started_at_ns = 3;
+  // 当前全局急停状态。
+  HaltState halt = 4;
+  // 插件数量，按状态汇总。
+  PluginCounts plugins = 5;
+  // 调度器里注册的任务数量。
+  int32 task_count = 6;
+}
+
+// ---- 插件 ----
+
+message ListPluginsRequest {}
+
+message ListPluginsResponse {
+  // 全部插件，按 name 升序。
+  repeated PluginInfo plugins = 1;
+}
+
+message StartPluginRequest {
+  // 插件目录名（PluginInfo.name）。
+  string name = 1;
+}
+
+message StartPluginResponse {
+  // 操作返回时刻的插件快照。
+  PluginInfo plugin = 1;
+}
+
+message StopPluginRequest {
+  // 插件目录名（PluginInfo.name）。
+  string name = 1;
+}
+
+message StopPluginResponse {
+  // 操作返回时刻的插件快照。
+  PluginInfo plugin = 1;
+}
+
+message PausePluginRequest {
+  // 插件目录名（PluginInfo.name）。
+  string name = 1;
+}
+
+message PausePluginResponse {
+  // 操作返回时刻的插件快照。
+  PluginInfo plugin = 1;
+}
+
+// ---- 调度 ----
+
+// TaskInfo 是一个调度任务的快照。
+message TaskInfo {
+  // 任务 ID，在调度器内唯一。
+  string id = 1;
+  // 处理器名（handler）。
+  string handler = 2;
+  // 任务当前是否启用。
+  bool enabled = 3;
+  // 触发器的人类可读描述，仅用于展示，客户端不得解析它。
+  string trigger_summary = 4;
+  // 下一次触发时刻（Unix 纳秒）。没有可预期的下一次触发（例如任务未启用）时不设置。
+  optional int64 next_run_ns = 5;
+}
+
+message ListTasksRequest {}
+
+message ListTasksResponse {
+  // 全部任务，按 id 升序。
+  repeated TaskInfo tasks = 1;
+}
+
+// TaskRun 是一次任务触发的运行记录。
+message TaskRun {
+  // 运行 ID，在调度器内唯一。
+  string run_id = 1;
+  // 本次触发对应的计划时刻（Unix 纳秒）。
+  int64 scheduled_for_ns = 2;
+  // 实际开始执行的时刻。skipped、missed 没有开始时刻，此时不设置（不得用 0 代替）。
+  optional int64 started_at_ns = 3;
+  // 结束时刻。仍在运行（status 为 "running"）时不设置（不得用 0 代替）。
+  optional int64 finished_at_ns = 4;
+  // 运行状态：running、succeeded、failed、skipped、missed 之一。客户端遇到其他取值应原样展示，不得报错。
+  string status = 5;
+  // 状态的原因（可为空）。例如被急停拒绝放行时为 "gate_denied: halted"。
+  string reason = 6;
+}
+
+message ListTaskRunsRequest {
+  // 任务 ID，必填。
+  string task_id = 1;
+  // 最多返回的条数。0 表示默认值 50；上限 500，超过上限按 500 处理；负数返回 InvalidArgument。
+  int32 limit = 2;
+}
+
+message ListTaskRunsResponse {
+  // 运行记录，按 scheduled_for_ns 倒序（最新在前）。
+  repeated TaskRun runs = 1;
+}
+
+// ---- 审计 ----
+
+// AuditRecord 是审计链里的一条记录。
+message AuditRecord {
+  // 链内序号，从 1 起严格递增。
+  int64 seq = 1;
+  // 记录时刻（Unix 纳秒）。
+  int64 ts_ns = 2;
+  // 操作者，例如 "kernel"、"user"。
+  string actor = 3;
+  // 动作名，例如 "kernel.start"、"kernel.halt"。
+  string action = 4;
+  // 已脱敏的规范化 JSON 文本；服务端保证不含密钥与口令。
+  string payload_json = 5;
+  // 本条记录的链哈希（十六进制）。
+  string hash_hex = 6;
+}
+
+message ListAuditRequest {
+  // 仅在 descending = false 时有效：只返回 seq 大于它的记录（不含它本身）；0 表示从链头开始。
+  // 负数返回 InvalidArgument。
+  int64 after_seq = 1;
+  // 最多返回的条数。0 表示默认值 100；上限 1000，超过上限按 1000 处理；负数返回 InvalidArgument。
+  int32 limit = 2;
+  // false：返回 seq > after_seq 的最早 limit 条，按 seq 升序。
+  // true：忽略 after_seq，返回链尾最新的 limit 条，按 seq 降序（最新在前）。
+  bool descending = 3;
+}
+
+message ListAuditResponse {
+  // 审计记录，排序见 ListAuditRequest.descending。
+  repeated AuditRecord records = 1;
+}
+
+message VerifyAuditRequest {}
+
+message VerifyAuditResponse {
+  // 链校验是否通过。
+  bool valid = 1;
+  // 链内记录总数。
+  int64 record_count = 2;
+  // 链尾记录的 seq；链为空时为 0。
+  int64 tail_seq = 3;
+  // 链尾记录的哈希（十六进制）；链为空时为空串。
+  string tail_hash_hex = 4;
+  // valid = false 时，首个出错记录的 seq；valid = true 时为 0。
+  int64 failed_seq = 5;
+  // valid = false 时的出错原因（人类可读）；valid = true 时为空。
+  string reason = 6;
+}
+
+// ---- 急停 ----
+
+message GetHaltRequest {}
+
+message GetHaltResponse {
+  // 当前急停状态。
+  HaltState halt = 1;
+}
+
+message HaltRequest {
+  // 急停原因（可选），最长 256 字节，超过返回 InvalidArgument。
+  string reason = 1;
+}
+
+message HaltResponse {
+  // 操作后的急停状态；已处于急停时为既有状态（since_ns、reason、by_client 保持首次急停时的值）。
+  HaltState halt = 1;
+}
+
+message ResumeRequest {
+  // 解除原因（可选），最长 256 字节，超过返回 InvalidArgument。
+  string reason = 1;
+}
+
+message ResumeResponse {
+  // 操作后的急停状态；未处于急停时为当前状态。
+  HaltState halt = 1;
+}
+
+// ---- 事件流 ----
+
+// PluginStateChanged：插件状态发生变化。
+message PluginStateChanged {
+  // 插件目录名（PluginInfo.name）。
+  string name = 1;
+  // 插件 ID；读不到时为空。
+  string plugin_id = 2;
+  // 变化前的状态。
+  PluginState from = 3;
+  // 变化后的状态。
+  PluginState to = 4;
+  // 变化的人类可读原因（可为空）。
+  string reason = 5;
+}
+
+// TaskRunEvent：任务的一次运行进入新的状态。
+message TaskRunEvent {
+  // 任务 ID。
+  string task_id = 1;
+  // 运行 ID。
+  string run_id = 2;
+  // 运行状态，取值同 TaskRun.status。
+  string status = 3;
+  // 状态的原因（可为空）。
+  string reason = 4;
+  // 本次触发对应的计划时刻（Unix 纳秒）。
+  int64 scheduled_for_ns = 5;
+}
+
+// HaltChanged：全局急停状态发生变化（急停或解除）。
+message HaltChanged {
+  // 变化后的急停状态。
+  HaltState halt = 1;
+}
+
+// EventsDropped：本流因消费过慢而丢弃了事件。它占用一个 seq，告知客户端丢弃的条数，客户端应据此重新拉取全量状态。
+message EventsDropped {
+  // 本流自上一次 EventsDropped（或流开始）以来丢弃的事件条数，大于 0。
+  int64 dropped = 1;
+}
+
+// Heartbeat：保活事件，没有内容。服务端定期发送，使客户端能区分“内核安静”与“连接已死”。
+message Heartbeat {}
+
+// Event 是事件流里的一条事件。
+message Event {
+  // 流内单调递增的序号，从 1 起；每条流各自计数，不同流之间没有关系。
+  int64 seq = 1;
+  // 事件产生时刻（Unix 纳秒）。
+  int64 ts_ns = 2;
+  // 事件总线 Topic，例如 "plugin.state"、"kernel.halt"。
+  string topic = 3;
+  // 事件内容。服务端只发送下列已知类型；客户端遇到未设置的 payload（旧客户端遇到新类型时）应忽略该事件，但仍要用它的 seq 推进计数。
+  oneof payload {
+    PluginStateChanged plugin_state_changed = 4;
+    TaskRunEvent task_run = 5;
+    HaltChanged halt_changed = 6;
+    EventsDropped events_dropped = 7;
+    Heartbeat heartbeat = 8;
+  }
+}
+
+message WatchEventsRequest {
+  // 只订阅 Topic 以这些前缀开头（按事件总线的前缀规则匹配）的事件；为空表示订阅全部。
+  // 每个前缀必须符合事件总线 Topic 的命名规则（用 '.' 分隔的非空段，每段以小写字母开头，其后只含小写字母、数字与下划线），
+  // 否则返回 InvalidArgument。
+  repeated string topic_prefixes = 1;
+}
+
+message WatchEventsResponse {
+  // 流里的一条事件。
+  Event event = 1;
+}
