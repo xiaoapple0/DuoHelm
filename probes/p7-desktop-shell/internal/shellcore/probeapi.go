@@ -13,6 +13,7 @@ import (
 const (
 	ProbeInfoPath   = "/probe/info"
 	ProbeReportPath = "/probe/report"
+	ProbeReadyPath  = "/probe/ready"
 	maxReportBytes  = 512 << 10
 )
 
@@ -43,6 +44,8 @@ func (a *ProbeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"mode": a.Mode, "kernelAddr": st.Addr, "reportMs": a.ReportEvery.Milliseconds()})
 	case ProbeReportPath:
 		a.report(w, r)
+	case ProbeReadyPath:
+		a.ready(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -72,6 +75,26 @@ func (a *ProbeAPI) report(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	a.Log.Emit("page-report", map[string]any{"kind": rep.Kind, "stats": rep.Stats, "token_visible": visible, "dump_bytes": len(rep.Dump)})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ready 接收页面的“首屏就绪”通知：页面已渲染、首次 GetStatus 的结果已显示在页面上（7.4 冷启动的终点）。
+// 外壳写一条 first-screen 事件（带外壳自己的时间戳），测量程序用它减去自己记录的启动时刻。与 --page-report 无关，始终开启。
+func (a *ProbeAPI) ready(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "只接受 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
+	var rep struct {
+		PerfMs float64 `json:"perfMs"` // 页面自己的 performance.now()：页面加载起点到就绪的耗时，仅供参考
+		Epoch  float64 `json:"epoch"`
+	}
+	if err != nil || json.Unmarshal(raw, &rep) != nil || rep.PerfMs <= 0 {
+		http.Error(w, "上报格式不对", http.StatusBadRequest)
+		return
+	}
+	a.Log.Emit("first-screen", map[string]any{"page_perf_ms": rep.PerfMs, "epoch": rep.Epoch})
 	w.WriteHeader(http.StatusNoContent)
 }
 

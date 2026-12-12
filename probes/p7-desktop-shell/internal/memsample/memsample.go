@@ -1,9 +1,9 @@
 // Package memsample 汇总“外壳进程及其全部 WebView 子进程”的内存，并按 Issue 7.2-5 的口径判定：
 // 长流期间每 5 分钟采样一次；峰值 ≤ 200 MB；去掉前 30 分钟预热后，最后一小时的平均值不超过第二个半小时平均值的 120%。
 //
-// 口径（三平台各自的指标不同，见 README 的“测量口径”）：Windows 用 Private Working Set（任务管理器“内存”列同口径）；
-// Linux 用 PSS（/proc/<pid>/smaps_rollup，不可用时退回 RSS 并在 Metric 里注明）；macOS 本探针用 ps 的 RSS 近似
-// （Issue 7.4 指定的 Physical Footprint 留给 P7c 的正式测量脚本），且 WKWebView 的辅助进程是 XPC 服务、不是外壳的子进程，
+// 口径（三平台各自的指标不同，见 README 的“7.4 测量口径”）：Windows 用 Private Working Set（任务管理器“内存”列同口径）；
+// Linux 用 PSS（/proc/<pid>/smaps_rollup，不可用时退回 RSS 并在 Metric 里注明）；macOS 用 Physical Footprint（footprint 工具，
+// 取不到时按进程退回 ps 的 RSS 并在 Metric 里注明），且 WKWebView 的辅助进程是 XPC 服务、不是外壳的子进程，
 // 只能按进程名归入（只适合干净的机器 / runner）。
 package memsample
 
@@ -17,26 +17,37 @@ import (
 // PeakLimit 是 7.2-5 的内存峰值上限：200 MB，按 200×1024×1024 字节计。
 const PeakLimit = 200 << 20
 
+const rssFallbackMetric = "rss(首选指标不可用，退回 ps 的 RSS)"
+
+// withRSSFallback 取进程内存：首选指标（如 macOS 的 footprint）取不到时，退回枚举时拿到的 RSS 并在指标里注明；两者都没有才报错。
+func withRSSFallback(p procInfo, get func(procInfo) (uint64, string, error)) (uint64, string, error) {
+	b, metric, err := get(p)
+	if err != nil && p.rss > 0 {
+		return p.rss, rssFallbackMetric, nil
+	}
+	return b, metric, err
+}
+
+// ProcMem 是进程树里单个进程的内存。
+type ProcMem struct {
+	PID   int
+	Name  string
+	Bytes uint64
+}
+
 // Sample 是一次采样。
 type Sample struct {
 	At     time.Time
 	Bytes  uint64
-	Procs  int    // 计入的进程数
-	Metric string // 本次实际使用的指标（回退时与默认不同）
+	Procs  int       // 计入的进程数
+	Metric string    // 本次实际使用的指标（回退时与默认不同）
+	Detail []ProcMem // 按进程拆分（便于说明各进程各占多少）
 }
 
 type procInfo struct {
 	pid, ppid int
 	name      string
-	rss       uint64 // 仅 macOS 的 ps 路径填充
-}
-
-// memoryOf 优先用枚举进程时已经取得的内存（macOS 的 ps 一次给出所有进程的 RSS），没有再按进程逐个读取。
-func memoryOf(p procInfo) (uint64, string, error) {
-	if p.rss > 0 {
-		return p.rss, defaultMetric, nil
-	}
-	return memBytes(p)
+	rss       uint64 // 仅 macOS：枚举进程时 ps 给出的 RSS，footprint 取不到时的回退值
 }
 
 // Tree 返回以 root 为根的进程树（含 root 自己）的内存合计。
@@ -56,7 +67,7 @@ func Tree(root int) (Sample, error) {
 	}
 	s := Sample{At: time.Now(), Metric: defaultMetric}
 	for _, pid := range pids {
-		b, metric, err := memoryOf(byPID[pid])
+		b, metric, err := withRSSFallback(byPID[pid], memBytes)
 		if err != nil {
 			continue // 进程在枚举与读取之间退出：不计入，下一次采样自然更新
 		}
@@ -65,6 +76,7 @@ func Tree(root int) (Sample, error) {
 		}
 		s.Bytes += b
 		s.Procs++
+		s.Detail = append(s.Detail, ProcMem{PID: pid, Name: byPID[pid].name, Bytes: b})
 	}
 	if s.Procs == 0 {
 		return Sample{}, fmt.Errorf("进程树 %v 全部无法读取内存", pids)

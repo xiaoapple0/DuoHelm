@@ -1,12 +1,12 @@
 # p7-desktop-shell
 
-探针 P7（[Issue #61](https://github.com/xiaoapple0/duohelm/issues/61)）：桌面外壳按“**Wails v3（Go）+ 系统 WebView + 原生 HTML / CSS / JS 零构建前端**”实现，能否撑起一个常驻托盘、与内核进程解耦的交易工具外壳。Issue 把探针拆成三个 PR，**本目录目前有 P7a 与 P7b**：
+探针 P7（[Issue #61](https://github.com/xiaoapple0/duohelm/issues/61)）：桌面外壳按“**Wails v3（Go）+ 系统 WebView + 原生 HTML / CSS / JS 零构建前端**”实现，能否撑起一个常驻托盘、与内核进程解耦的交易工具外壳。Issue 把探针拆成三个 PR，**本目录有 P7a、P7b 与 P7c**：
 
 | 子任务 | 内容 | 状态 |
 |---|---|---|
 | **P7a** | 探针骨架、模拟内核 `mock-daemon`（状态文件 + 一元 `GetStatus`）、外壳最小窗口与托盘、**验证项 7.1 进程关系**、手动工作流 [`probe-p7.yml`](../../.github/workflows/probe-p7.yml) | 已合入（#64） |
-| **P7b** | `mock-daemon` 的服务端流 `WatchEvents` 与断线调试接口；外壳的同源 `/api` 代理（注入 Token、剥 `Origin`、逐帧 flush、内核崩溃后自动拉起并热切换目标）；Windows 的回环服务备选方案；零构建的 Connect 客户端；**验证项 7.2 同源代理与长流**；工作流里的缩短版长流回归 | 本 PR |
-| P7c | 验证项 7.3 打包形态、7.4 资源占用（正式的内存口径与 macOS Physical Footprint 脚本）、推荐结论 | 未做 |
+| **P7b** | `mock-daemon` 的服务端流 `WatchEvents` 与断线调试接口；外壳的同源 `/api` 代理（注入 Token、剥 `Origin`、逐帧 flush、内核崩溃后自动拉起并热切换目标）；Windows 的回环服务备选方案；零构建的 Connect 客户端；**验证项 7.2 同源代理与长流**；工作流里的缩短版长流回归 | 已合入（#65） |
+| **P7c** | 验证项 **7.3 打包形态**（方案乙实产：Windows NSIS、macOS DMG、Linux deb 与 AppImage，三个发行版容器里安装运行）、**7.4 资源占用**（阈值与口径实测前写定；三平台正式内存口径含 macOS Physical Footprint；冷启动；关窗销毁 WebView 与只隐藏的对照）、推荐结论 | 本 PR |
 
 本探针**不修改** [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md)：结论须经 Maintainer 确认后再回写“客户端形态：桌面外壳”行。探针是手动运行的一次性程序：不进入默认 CI 与发布物，不访问外网（模拟内核只监听 `127.0.0.1`），不使用任何真实凭证，不读写真实用户数据目录（外壳与内核都只接受显式传入的 `--state-dir`，WebView2 的用户数据目录也放在其中）。
 
@@ -17,11 +17,13 @@ cmd/mock-daemon/        模拟内核入口（纯 Go，无 CGO）
 cmd/shell/              Wails v3 外壳：窗口、托盘、关窗驻留托盘、单实例、拉起 mock-daemon
 cmd/check71/            验证项 7.1 的自动化检查程序（用真实构建出的外壳与内核逐条验证，输出结果表）
 cmd/check72/            验证项 7.2 的自动化检查程序（长流 + 定时注入断流 / 崩溃 + 内存采样，逐条判定并输出结果表）
+cmd/check74/            验证项 7.4 的实测程序（冷启动、空闲内存、关窗驻留托盘内存、安装包大小，与实测前写定的阈值逐项比较）
+packaging/              验证项 7.3 的打包与安装验证脚本（windows/ NSIS、macos/ DMG、linux/ deb + AppImage + 容器矩阵、common.sh、icon.png.b64）
 internal/apistate/      api.json 的原子读写与严格校验
 internal/connectwire/   Connect 流式分帧（1 字节标志 + 4 字节大端长度 + JSON）的编码与严格解码，Go 侧共用
 internal/mockdaemon/    模拟内核：回环随机端口、Token、epoch、GetStatus、WatchEvents 服务端流（环形缓冲 + afterSeq 续推）、
                         断流调试接口、--crash-after、Host / Origin / Authorization 校验
-internal/memsample/     外壳进程树的内存采样（Windows 私有工作集 / Linux PSS / macOS RSS）
+internal/memsample/     外壳进程树的内存采样（Windows 私有工作集 / Linux PSS / macOS Physical Footprint），按进程拆分
 internal/shellcore/     外壳里与 GUI 无关的部分：探测 / 拉起内核（含各平台脱离手段）、同源 /api 反向代理、回环服务备选方案、
                         页面观察结果上报、事件日志；可用普通 go test 测试
 internal/winjob/        仅 Windows：自建带 / 不带 BREAKAWAY_OK 的对照 Job Object
@@ -61,7 +63,7 @@ mkdir state                                                     # 状态目录�
 ./shell --state-dir state --daemon-bin ./mock-daemon            # 运行外壳：没有内核时由它拉起
 ```
 
-外壳参数：`--state-dir`、`--daemon-bin`（必填）；`--instance-id`（单实例标识，默认 `com.duohelm.probe.p7shell`；自动化检查用独立值，避免与真实运行的外壳冲突）；`--quit-after <时长>`（到时自行正常退出，自动化检查用）；`--proxy-mode auto|wails|loopback`（页面与 `/api` 的承载方式：`auto` 在 Windows 上用 `loopback`、其余平台用 `wails`，原因见“验证项 7.2”）；`--page-report <时长>`（页面每隔多久把观察结果上报给外壳并写入事件日志，0 为不上报，自动化检查用）；`--daemon-arg=<参数>`（可重复，追加给每次拉起的 `mock-daemon`，如 `--daemon-arg=--interval=1s`）。`mock-daemon` 参数：`--state-dir`（必填）、`--max-lifetime`、`--interval`（`WatchEvents` 每隔多久推一条，默认 1s，不得小于 10ms）、`--ring-size`（环形缓冲保留条数，默认 65536）、`--crash-after`（到时 `os.Exit(1)`，不清理状态文件，模拟内核崩溃）。外壳在 `--state-dir` 下写 `shell-events.jsonl`（JSON Lines 事件日志：拉起方式、复用、残留状态文件、第二实例转交等）与 `mock-daemon.log`。
+外壳参数：`--state-dir`、`--daemon-bin`（默认取外壳同目录下的 `mock-daemon`）；`--close-mode destroy|hide`（关窗驻留托盘的做法：`destroy` 销毁窗口与 WebView、点托盘时重建，默认；`hide` 只隐藏窗口）；`--close-window-after <时长>`（到时走与点击关闭按钮相同的路径关窗；7.4 内存测量用）；`--instance-id`（单实例标识，默认 `com.duohelm.probe.p7shell`；自动化检查用独立值，避免与真实运行的外壳冲突）；`--quit-after <时长>`（到时自行正常退出，自动化检查用）；`--proxy-mode auto|wails|loopback`（页面与 `/api` 的承载方式：`auto` 在 Windows 上用 `loopback`、其余平台用 `wails`，原因见“验证项 7.2”）；`--page-report <时长>`（页面每隔多久把观察结果上报给外壳并写入事件日志，0 为不上报，自动化检查用）；`--daemon-arg=<参数>`（可重复，追加给每次拉起的 `mock-daemon`，如 `--daemon-arg=--interval=1s`）。`mock-daemon` 参数：`--state-dir`（必填）、`--max-lifetime`、`--interval`（`WatchEvents` 每隔多久推一条，默认 1s，不得小于 10ms）、`--ring-size`（环形缓冲保留条数，默认 65536）、`--crash-after`（到时 `os.Exit(1)`，不清理状态文件，模拟内核崩溃）。外壳在 `--state-dir` 下写 `shell-events.jsonl`（JSON Lines 事件日志：拉起方式、复用、残留状态文件、第二实例转交等）与 `mock-daemon.log`。
 
 ### 自动化检查（验证项 7.1）
 
@@ -88,6 +90,28 @@ go build -o check72 ./cmd/check72
 
 长流的整日验证（Issue 要求 ≥ 5.5 小时）：触发工作流时把 `stream_duration` 设为 `330m`（单个 job 的上限是 360 分钟）；在自己的机器上跑则直接给 `--duration 330m --sample-every 5m`。
 
+### 打包与安装验证（验证项 7.3，方案乙）
+
+脚本在 [packaging/](packaging/)，由工作流的 7.3 步骤调用，也可以在对应平台上手动运行（都用 bash，Windows 用 Git Bash）：
+
+| 平台 | 产物 | 构建 | 安装 / 运行 / 卸载验证 |
+|---|---|---|---|
+| Windows | NSIS 安装包 `DuoHelmProbeP7-Setup.exe` | `makensis -DSHELL=… -DDAEMON=… -DOUTFILE=… packaging/windows/installer.nsi`（NSIS 3.x；Git Bash 里要设 `MSYS2_ARG_CONV_EXCL='*'`，否则 Windows 路径被改写） | `packaging/windows/verify-nsis.sh <安装包> <安装目录>`：静默安装（`/S /D=`）→ 校验文件与“应用和功能”卸载项 → 运行安装后的外壳 → 静默卸载 → 校验清理 |
+| macOS | DMG `DuoHelmProbeP7.dmg`（内含 `.app` 与 Applications 链接） | `packaging/macos/build-dmg.sh <shell> <mock-daemon> <输出.dmg>` | `packaging/macos/verify-dmg.sh <dmg> <安装目录>`：挂载 → 拷出 `.app` → 卸载镜像 → 运行 → 记录 `codesign` / `spctl` → 删除 |
+| Linux | deb 与 AppImage | `packaging/linux/docker-matrix.sh`：在 `ubuntu:22.04` 容器里构建外壳并打包（glibc 取三个目标里最老的），产物原样拿到 22.04 / 24.04 / Debian 12 容器里验证 | `packaging/linux/in-container.sh`（由上面的脚本在每个容器里运行）：`apt-get install` deb（依赖由 apt 解析）→ `dbus-run-session` + `xvfb-run` 下运行并核对 X 窗口树里有主窗口 → `apt-get remove` → 运行 AppImage（容器无 FUSE，用 `APPIMAGE_EXTRACT_AND_RUN=1`） |
+
+“运行验证”（`packaging/common.sh` 的 `verify_launch`）对每种安装后的外壳断言三件事：① 首屏就绪——页面在真实 WebView 里加载，首次 `GetStatus` 的结果显示在页面上后向外壳上报 `first-screen` 事件（与 7.4 冷启动的终点是同一个信号）；② Linux 上 `xwininfo -root -tree` 里有标题为“DuoHelm 探针 P7”的窗口；③ 强杀外壳后外壳拉起的内核仍存活。外壳的 `--daemon-bin` 默认取外壳同目录下的 `mock-daemon`（安装包里两者同目录）。容器里 WebKitGTK 的沙箱需要用户命名空间，容器默认不给，所以验证时设 `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1`（以及无 GPU 的 `WEBKIT_DISABLE_COMPOSITING_MODE=1`、`WEBKIT_DISABLE_DMABUF_RENDERER=1`），**这只是验证环境的设置，正式安装不能这样做**。
+
+### 自动化检查（验证项 7.4）
+
+```sh
+go build -o check74 ./cmd/check74
+./check74 --shell-bin ./shell --daemon-bin ./mock-daemon --work-dir "$(mktemp -d)" --summary result.md \
+  --package DuoHelmProbeP7-Setup.exe   # --package 可重复；Linux 同样放进 dbus-run-session + xvfb-run
+```
+
+依次测：冷启动（内核已运行 / 需外壳拉起内核各 1 次首次启动 + `--runs` 次，默认 5）、窗口打开的空闲内存、关窗销毁 WebView 后的内存、关窗只隐藏窗口后的内存，再与下一节写定的阈值逐项比较。外壳的 `--close-mode destroy|hide` 决定关窗做法（默认 `destroy`），`--close-window-after <时长>` 到时走与点击关闭按钮相同的路径关窗（`window.Close()` → `WindowClosing` 钩子）。**超过阈值（`OVER`）只记录、不使退出码非 0**——这是要写进结论的发现，不是工具故障；没有测成（`ERROR`）一律使退出码非 0，`--enforce` 才让 `OVER` 也非 0。
+
 ### 测试与静态检查
 
 ```sh
@@ -102,13 +126,13 @@ go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --conf
 
 ### 三平台手动实测（GitHub Actions）
 
-手动触发 [`Probe P7 (manual)`](../../.github/workflows/probe-p7.yml)（只有 `workflow_dispatch`，没有 `push` / `pull_request` 触发器）。三个平台依次：`gofmt`、单元测试、`go vet`、`go test -race`（Linux / macOS）、固定版本 `golangci-lint`、前端 `node --test "web/*.test.mjs"`、构建（`mock-daemon` 用 `CGO_ENABLED=0`）、`check71`、7.2 的三次运行（一次 3 分钟对照 + 一次主运行，见下）、核对无残留进程；结果表写进 Job Summary。工作流现已在 `main` 上，用 `gh workflow run probe-p7.yml --ref <分支> [-f stream_duration=330m]` 直接触发（P7a 合入前采用的是 Issue 允许的“一次性分支覆盖 `probe-p1.yml`”做法，现已不需要）。`stream_duration` 默认 `20m`（缩短版长流回归：每 2 分钟注入一次同实例断流、每 7 分钟崩溃一次、每分钟采样内存），经环境变量传入并先按 `^[1-9][0-9]{0,3}[mh]$` 严格校验，范围 1–345 分钟（job 上限 360 分钟）；≥ 2 小时的运行按 Issue 每 5 分钟采样一次。
+手动触发 [`Probe P7 (manual)`](../../.github/workflows/probe-p7.yml)（只有 `workflow_dispatch`，没有 `push` / `pull_request` 触发器）。三个平台依次：`gofmt`、单元测试、`go vet`、`go test -race`（Linux / macOS）、固定版本 `golangci-lint`、前端 `node --test "web/*.test.mjs"`、构建（`mock-daemon` 用 `CGO_ENABLED=0`）、`check71`、7.2 的三次运行（一次 3 分钟对照 + 一次主运行，见下）、核对无残留进程；结果表写进 Job Summary。P7c 起工作流多了两个布尔输入：`run_71_72`（7.1 / 7.2）与 `run_73_74`（7.3 打包与安装验证、7.4 资源占用），默认都开，重跑其中一部分时可以关掉另一部分（如 `gh workflow run probe-p7.yml --ref <分支> -f run_71_72=false` 只跑 7.3 / 7.4）。7.3 / 7.4 的步骤接在构建之后：Windows 装 NSIS 打包并静默安装验证；macOS 打 DMG 并挂载安装验证；Linux 经 `docker-matrix.sh` 在 Ubuntu 22.04 容器里构建并打 deb / AppImage，再在三个发行版容器里验证；最后三个平台各跑一次 `check74`。工作流现已在 `main` 上，用 `gh workflow run probe-p7.yml --ref <分支> [-f stream_duration=330m]` 直接触发（P7a 合入前采用的是 Issue 允许的“一次性分支覆盖 `probe-p1.yml`”做法，现已不需要）。`stream_duration` 默认 `20m`（缩短版长流回归：每 2 分钟注入一次同实例断流、每 7 分钟崩溃一次、每分钟采样内存），经环境变量传入并先按 `^[1-9][0-9]{0,3}[mh]$` 严格校验，范围 1–345 分钟（job 上限 360 分钟）；≥ 2 小时的运行按 Issue 每 5 分钟采样一次。
 
 ### 手动项（无法在 runner 上自动化）
 
 下面两项涉及真实桌面交互，`check71` 不覆盖，需要在真机上手动做并回写“实测结论”：
 
-1. **托盘交互**：运行外壳 → 托盘出现图标，右键（或 macOS 点击）菜单有“显示窗口”“退出外壳”；点窗口的关闭按钮后窗口消失但托盘与进程仍在（驻留托盘）；点“显示窗口”窗口重新出现；点“退出外壳”进程退出，**内核继续运行**（再用 `curl` 或 `check71` 的同款请求确认）。
+1. **托盘交互**：运行外壳 → 托盘出现图标，右键（或 macOS 点击）菜单有“显示窗口”“退出外壳”；点窗口的关闭按钮后窗口消失但托盘与进程仍在（驻留托盘；默认销毁 WebView 窗口，`--close-mode hide` 则只隐藏）；点“显示窗口”窗口重新出现（销毁模式下是重建）；点“退出外壳”进程退出，**内核继续运行**（再用 `curl` 或 `check71` 的同款请求确认）。
 2. **窗口激活**：外壳已运行时，再次执行同一条启动命令：第二个进程立刻退出（退出码 3），已运行外壳的窗口被唤到前台（窗口被关闭驻留托盘时，会重新显示）。`check71` 只能断言“转交事件已送达、第二实例以专用退出码退出”，不能断言窗口真的到了前台。
 
 ## 通过标准
@@ -142,6 +166,43 @@ P7b 的“通过”要求下列各项成立（`check72` 里每项对应一行，
 | 7.2-cleanup | 检查结束时，拉起过的全部外壳与内核都已退出 |
 
 `mock-daemon` 本身的通过标准（单元测试覆盖）：`Host` 不等于实际绑定的 `127.0.0.1:<端口>`、带 `Origin`（含空值）、缺失 / 错误 / 重复的 `Authorization` 一律拒绝；`api.json` 缺失字段、未知字段、多余内容、非回环地址、`epoch` 超出 JS 安全整数范围都按“损坏”报错，不能与“文件不存在”混淆。
+
+### 7.3 打包形态：通过条件与阈值
+
+Issue 的实产基准是方案乙（2026-12-11 经 Maintainer 确认）。每个平台的每种产物都要**实际产出、安装、运行、卸载**，表里记录大小、依赖的系统包、安装与卸载步骤和遇到的问题：
+
+| 编号 | 条件 |
+|---|---|
+| 7.3-1 | Windows：NSIS 安装包产出，静默安装后文件与卸载项齐全，安装后的外壳首屏就绪且强杀后内核存活，静默卸载后文件与卸载项清理干净；MSI 能用 Wails v3 自带工具产出则一并记录，不能则写明 |
+| 7.3-2 | macOS：DMG 产出，挂载 → 拷出 `.app` → 卸载镜像后运行 `.app` 里的外壳，首屏就绪且强杀后内核存活；删除 `.app` 即卸载 |
+| 7.3-3 | Linux：在 Ubuntu 22.04、Ubuntu 24.04、Debian 12 三个容器里都能 `apt-get install` deb（依赖由 apt 解析）、`xvfb-run` 下显示主窗口且首屏就绪、卸载无残留，AppImage 同样能运行；Fedora 能做则做，不做写明 |
+| 7.3-4 | 某平台方案乙不可行时，记录原因并对该平台改用方案甲实产（方案甲只写文字对比，见“实测结论”） |
+
+签名、公证、自动更新只记录需要什么（P8 前置清单见“实测结论”），不在探针里实现。
+
+### 7.4 阈值与测量口径（实测前写定）
+
+下面的阈值与口径取自 Issue 的建议值，**在任何 7.4 实测之前写定**（本节随工具一起在实测之前提交）；实测值超出时如实写“超出”并分析原因与可接受性，不回头改阈值。“MB”按 MiB（2^20 字节）计。
+
+| 编号 | 指标 | 阈值 | 比较方式 |
+|---|---|---|---|
+| 7.4-1 | 外壳安装包大小（不含 Python 运行时与插件） | ≤ 30 MB | 每个安装包文件各自与阈值比较 |
+| 7.4-2 | 外壳空闲内存：窗口打开、一条 `WatchEvents` 流保持中 | ≤ 200 MB | 窗口首屏就绪后稳定 30 秒，每 2 秒采样 1 次共 5 次，取合计的中位数 |
+| 7.4-3 | 外壳内存：关窗驻留托盘（默认做法：**销毁 WebView 窗口**，只留 Go 主进程与托盘） | ≤ 100 MB | 关窗后稳定 30 秒，同上采样 |
+| 7.4-3h | 对照：关窗只隐藏窗口的内存 | 不设阈值 | 只记录与销毁做法的差异，作为正式实现的依据 |
+| 7.4-4 | 冷启动到首屏：**内核已运行**时，从外壳进程启动到首屏渲染完成且首次 `GetStatus` 的结果显示在页面上 | 中位数 ≤ 2 秒 | 第 1 次启动（含 WebView 用户数据初始化）单独记录、不计入；之后 5 次取中位数 |
+| 7.4-4s | 冷启动到首屏：**需要外壳先拉起 `mock-daemon`** | 只记录 | 每次先结束内核并删除 `api.json`，同样 5 次取中位数 |
+| 7.4-5 | `mock-daemon` 空闲内存 | 只记录 | 它不代表真实内核 |
+
+**统一的内存口径**（外壳进程**及其全部 WebView 子进程**按进程树汇总；外壳拉起的 `mock-daemon` 在进程表里是外壳的子进程，但内核不属于外壳，**从合计里剔除**、单独记 7.4-5，表里按进程列出每个进程的占用）：
+
+| 平台 | 指标 | 说明 |
+|---|---|---|
+| Windows | Private Working Set（`PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize`） | 与任务管理器“内存”列同口径；`msedgewebview2.exe` 是外壳的后代进程 |
+| macOS | Physical Footprint（`footprint -p <pid>`，Activity Monitor“内存”列同口径） | WKWebView 的 WebContent / Networking / GPU 进程是 launchd 管理的 XPC 服务，不在外壳进程树里，只能按进程名（`com.apple.WebKit.*`）归入，只适合干净的机器 / runner；`footprint` 取不到时按进程退回 `ps` 的 RSS 并在指标名里注明 |
+| Linux | PSS（`/proc/<pid>/smaps_rollup` 的 `Pss`） | WebKitGTK 的辅助进程是外壳的子进程；`smaps_rollup` 不可用时退回 RSS 并注明 |
+
+冷启动的起点是测量程序在 `exec` 外壳**之前**记下的挂钟时刻，终点是外壳收到页面“首屏就绪”通知时写进 `shell-events.jsonl` 的 `first-screen` 事件时间戳（同一台机器，时钟一致）。页面的就绪条件：首次 `GetStatus` 的结果已写进 DOM，且之后经过两次 `requestAnimationFrame`（至少完成一次绘制）才通知。Windows 的 Wails 窗口默认带 WebView2 用户数据目录初始化，所以第 1 次启动单独记录。
 
 ### 接口与状态文件约定
 

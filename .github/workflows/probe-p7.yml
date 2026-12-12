@@ -6,6 +6,9 @@ name: Probe P7 (manual)
 # P7b：验证项 7.2（同源 /api 代理与服务端流）：默认 20 分钟的缩短版长流回归（定时注入同实例断流与实例崩溃、定时采样外壳总内存），
 # 另有 3 分钟的对照运行（Windows：Wails 自定义协议模式，记录其缓冲流式响应；Linux / macOS：回环服务模式，验证备选方案可用）。
 # 整日长流（Issue 要求 ≥ 5.5 小时）：触发时把 stream_duration 设为 330m（hosted runner 单 job 上限 360 分钟，timeout-minutes 已按此设置）。
+# P7c：验证项 7.3（方案乙打包形态实产并安装运行：Windows NSIS、macOS DMG、Linux deb + AppImage；Linux 在 Ubuntu 22.04 容器里构建，
+# 并在 Ubuntu 22.04 / 24.04 / Debian 12 容器里安装、xvfb-run 显窗、卸载）与 7.4（资源占用：冷启动、空闲内存、关窗驻留托盘内存、安装包大小）。
+# 两组步骤各有开关（run_71_72 / run_73_74），重跑其中一部分时可以关掉另一部分。
 # 结果打印在日志与 Job Summary 里，由人工回写 probes/p7-desktop-shell/README.md 的“实测结论”。
 #
 # 探针不访问外网（模拟内核只监听 127.0.0.1），不读写真实用户数据目录：检查程序给外壳与内核全部传入临时目录。
@@ -17,6 +20,14 @@ on:
         description: "7.2 长流持续时间（如 20m、330m；默认 20 分钟的缩短版）"
         required: false
         default: "20m"
+      run_71_72:
+        description: "运行 7.1 / 7.2（进程关系、同源代理与长流）"
+        type: boolean
+        default: true
+      run_73_74:
+        description: "运行 7.3 / 7.4（打包形态实产与资源占用）"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -113,6 +124,7 @@ jobs:
           CGO_ENABLED=0 go build -o "$BIN/mock-daemon$EXE" ./cmd/mock-daemon
           go build -o "$BIN/check71$EXE" ./cmd/check71
           go build -o "$BIN/check72$EXE" ./cmd/check72
+          go build -o "$BIN/check74$EXE" ./cmd/check74
           if [ "$RUNNER_OS" = "Windows" ]; then CGO_ENABLED=0 go build -o "$BIN/shell$EXE" ./cmd/shell; else CGO_ENABLED=1 go build -o "$BIN/shell$EXE" ./cmd/shell; fi
           echo "P7_BIN=$BIN" >> "$GITHUB_ENV"
           echo "P7_EXE=$EXE" >> "$GITHUB_ENV"
@@ -123,14 +135,14 @@ jobs:
 
       # 验证项 7.1 的自动化检查。Linux 在同一条 D-Bus 会话与同一个 X 显示里运行全部外壳实例（单实例靠 D-Bus）。
       - name: 7.1 进程关系（Linux：dbus-run-session + xvfb-run）
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && inputs.run_71_72
         run: |
           dbus-run-session -- xvfb-run -a "$P7_BIN/check71" \
             --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
             --work-dir "$RUNNER_TEMP/p7-work" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 7.1 进程关系（Windows / macOS）
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && inputs.run_71_72
         run: |
           "$P7_BIN/check71$P7_EXE" \
             --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" \
@@ -141,7 +153,7 @@ jobs:
       # 7.2 的各步骤不因前面某一步失败而被跳过（例如内存超限的对照运行不应让主运行拿不到数据）：只要构建成功都运行，
       # job 仍会因任一步失败而变红。
       - name: 7.2 参数
-        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_71_72 }}
         env:
           STREAM_DURATION: ${{ inputs.stream_duration }}
         run: |
@@ -158,21 +170,21 @@ jobs:
       # 对照运行（3 分钟）。Windows：Wails 自定义协议模式——Wails v3.1.0 的 Windows 响应写入层只缓冲，预期页面收不到流，
       # 用 --record-only 如实记录（不判定）；Linux / macOS：回环服务模式，验证备选方案在这两个平台同样可用（必须通过）。
       - name: 7.2 对照运行（Windows：wails 模式只记录）
-        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_71_72 && runner.os == 'Windows' }}
         run: |
           "$P7_BIN/check72$P7_EXE" --proxy-mode wails --record-only --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
             --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" \
             --work-dir "$RUNNER_TEMP/p7-work72-wails" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 7.2 对照运行（Linux：loopback 模式）
-        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_71_72 && runner.os == 'Linux' }}
         run: |
           dbus-run-session -- xvfb-run -a "$P7_BIN/check72" --proxy-mode loopback --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
             --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
             --work-dir "$RUNNER_TEMP/p7-work72-loopback" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 7.2 对照运行（macOS：loopback 模式）
-        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_71_72 && runner.os == 'macOS' }}
         run: |
           "$P7_BIN/check72" --proxy-mode loopback --duration 3m --drop-every 30s --crash-after 90s --sample-every 30s \
             --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
@@ -180,24 +192,86 @@ jobs:
 
       # 主运行：--proxy-mode auto（Windows 用回环服务，Linux / macOS 用 Wails 资源处理器），同实例断流每 2 分钟一次，崩溃每 7 分钟一次。
       - name: 7.2 同源代理与长流（Linux：dbus-run-session + xvfb-run）
-        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_71_72 && runner.os == 'Linux' }}
         run: |
           dbus-run-session -- xvfb-run -a "$P7_BIN/check72" --proxy-mode auto --duration "$P7_DURATION" --sample-every "$P7_SAMPLE" \
             --shell-bin "$P7_BIN/shell" --daemon-bin "$P7_BIN/mock-daemon" \
             --work-dir "$RUNNER_TEMP/p7-work72-auto" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 7.2 同源代理与长流（Windows / macOS）
-        if: ${{ !cancelled() && steps.build.conclusion == 'success' && runner.os != 'Linux' }}
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_71_72 && runner.os != 'Linux' }}
         run: |
           "$P7_BIN/check72$P7_EXE" --proxy-mode auto --duration "$P7_DURATION" --sample-every "$P7_SAMPLE" \
             --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" \
             --work-dir "$RUNNER_TEMP/p7-work72-auto" --summary "$GITHUB_STEP_SUMMARY"
 
+      # ---- P7c：7.3 打包形态实产（方案乙）与 7.4 资源占用 ----
+      - name: 7.3 / 7.4 参数
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_73_74 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/p7-pkg" "$RUNNER_TEMP/p7-installed"
+          echo "P7_PKG=$RUNNER_TEMP/p7-pkg" >> "$GITHUB_ENV"
+          echo "P7_INSTALLED=$RUNNER_TEMP/p7-installed" >> "$GITHUB_ENV"
+          echo "### 7.3 打包形态（方案乙）：实产、安装、运行、卸载" >> "$GITHUB_STEP_SUMMARY"
+          printf '| 项目 | 结果 | 说明 |\n|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+
+      # NSIS：runner 上没有就用 Chocolatey 装（版本记入日志）。Wails v3.1.0 自带工具只提供 MSIX（wails3 tool msix），不产出 MSI，
+      # 所以这里不做 MSI（见 README）。MSYS2_ARG_CONV_EXCL 防止 Git Bash 改写传给 makensis 的 Windows 路径。
+      - name: 7.3 打包与安装验证（Windows：NSIS）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_73_74 && runner.os == 'Windows' }}
+        run: |
+          MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe"
+          if [ ! -x "$MAKENSIS" ]; then choco install nsis -y --no-progress > "$RUNNER_TEMP/choco.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/choco.log"; exit 1; }; fi
+          "$MAKENSIS" -VERSION
+          export MSYS2_ARG_CONV_EXCL='*'
+          "$MAKENSIS" -V2 "-DSHELL=$(cygpath -w "$P7_BIN/shell.exe")" "-DDAEMON=$(cygpath -w "$P7_BIN/mock-daemon.exe")" \
+            "-DOUTFILE=$(cygpath -w "$P7_PKG/DuoHelmProbeP7-Setup.exe")" packaging/windows/installer.nsi
+          unset MSYS2_ARG_CONV_EXCL
+          ls -l "$P7_PKG"; sha256sum "$P7_PKG/DuoHelmProbeP7-Setup.exe"
+          bash packaging/windows/verify-nsis.sh "$P7_PKG/DuoHelmProbeP7-Setup.exe" "$P7_INSTALLED/DuoHelmProbeP7"
+
+      - name: 7.3 打包与安装验证（macOS：DMG）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_73_74 && runner.os == 'macOS' }}
+        run: |
+          packaging/macos/build-dmg.sh "$P7_BIN/shell" "$P7_BIN/mock-daemon" "$P7_PKG/DuoHelmProbeP7.dmg"
+          shasum -a 256 "$P7_PKG/DuoHelmProbeP7.dmg"
+          packaging/macos/verify-dmg.sh "$P7_PKG/DuoHelmProbeP7.dmg" "$P7_INSTALLED"
+
+      # Linux：在 Ubuntu 22.04 容器里构建并打 deb / AppImage（glibc 取最老的），再在 22.04 / 24.04 / Debian 12 容器里安装、xvfb-run 显窗、卸载。
+      - name: 7.3 打包与安装验证（Linux：deb + AppImage，三个发行版容器）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_73_74 && runner.os == 'Linux' }}
+        run: |
+          mkdir -p "$P7_PKG/linux"
+          rc=0
+          packaging/linux/docker-matrix.sh . "$(go env GOROOT)" "$P7_PKG/linux" || rc=$?
+          cat "$P7_PKG/linux/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          { echo; echo "外壳链接的系统库所属的包（ldd → dpkg -S）："; cat "$P7_PKG/linux/deps.md" 2>/dev/null; echo; } >> "$GITHUB_STEP_SUMMARY"
+          ls -l "$P7_PKG/linux"; sha256sum "$P7_PKG/linux/"*.deb "$P7_PKG/linux/"*.AppImage || true
+          exit "$rc"
+
+      # 7.4 实测：用上一步产出的二进制（Windows / macOS 与打包的是同一份构建产物；Linux 是 22.04 容器里构建、随 deb 发布的那份）。
+      # 阈值与口径在 README 的“7.4 阈值与测量口径”里实测前写定；超阈值只记录（OVER），没测成才让步骤失败。
+      - name: 7.4 资源占用（Linux：dbus-run-session + xvfb-run）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_73_74 && runner.os == 'Linux' }}
+        run: |
+          shell="$P7_PKG/linux/shell"; daemon="$P7_PKG/linux/mock-daemon"
+          if [ ! -x "$shell" ]; then shell="$P7_BIN/shell"; daemon="$P7_BIN/mock-daemon"; fi
+          pkgs=(); for p in "$P7_PKG/linux/"*.deb "$P7_PKG/linux/"*.AppImage; do [ -f "$p" ] && pkgs+=(--package "$p"); done
+          dbus-run-session -- xvfb-run -a "$P7_BIN/check74" --shell-bin "$shell" --daemon-bin "$daemon" "${pkgs[@]}" \
+            --work-dir "$RUNNER_TEMP/p7-work74" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: 7.4 资源占用（Windows / macOS）
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' && inputs.run_73_74 && runner.os != 'Linux' }}
+        run: |
+          pkgs=(); for p in "$P7_PKG"/*.exe "$P7_PKG"/*.dmg; do [ -f "$p" ] && pkgs+=(--package "$p"); done
+          "$P7_BIN/check74$P7_EXE" --shell-bin "$P7_BIN/shell$P7_EXE" --daemon-bin "$P7_BIN/mock-daemon$P7_EXE" "${pkgs[@]}" \
+            --work-dir "$RUNNER_TEMP/p7-work74" --summary "$GITHUB_STEP_SUMMARY"
+
       # 失败时把各场景的事件日志与进程输出打到日志里，便于区分“GUI 起不来”与“脱离失败”。
       - name: 失败时输出各场景日志
         if: failure()
         run: |
-          for f in "$RUNNER_TEMP"/p7-work/*/shell-events.jsonl "$RUNNER_TEMP"/p7-work/*/shell-*.out "$RUNNER_TEMP"/p7-work/*/mock-daemon.log "$RUNNER_TEMP"/p7-work72-*/stream/shell.out "$RUNNER_TEMP"/p7-work72-*/stream/mock-daemon.log; do
+          for f in "$RUNNER_TEMP"/p7-work/*/shell-events.jsonl "$RUNNER_TEMP"/p7-work/*/shell-*.out "$RUNNER_TEMP"/p7-work/*/mock-daemon.log "$RUNNER_TEMP"/p7-work72-*/stream/shell.out "$RUNNER_TEMP"/p7-work72-*/stream/mock-daemon.log "$RUNNER_TEMP"/p7-work74/*/shell.out; do
             [ -f "$f" ] || continue
             echo "::group::$f"; tail -n 40 "$f"; echo "::endgroup::"
           done
@@ -210,8 +284,8 @@ jobs:
             left=$(tasklist 2>/dev/null | grep -i -E "^(mock-daemon|shell).exe" || true)
             if [ -n "$left" ]; then echo "残留进程:"; echo "$left"; taskkill //F //IM mock-daemon.exe //IM shell.exe || true; exit 1; fi
           else
-            left=$(pgrep -fl "$RUNNER_TEMP/p7-bin/" || true)
-            if [ -n "$left" ]; then echo "残留进程:"; echo "$left"; pkill -9 -f "$RUNNER_TEMP/p7-bin/" || true; exit 1; fi
+            left=$(pgrep -fl "$RUNNER_TEMP/p7-(bin|pkg|installed)/" || true)
+            if [ -n "$left" ]; then echo "残留进程:"; echo "$left"; pkill -9 -f "$RUNNER_TEMP/p7-(bin|pkg|installed)/" || true; exit 1; fi
           fi
           echo "没有残留外壳 / 内核进程"
           # WebView 辅助进程（WebKitWebProcess / msedgewebview2）只列出供人工核对，不判失败：runner 上本来没有它们，
