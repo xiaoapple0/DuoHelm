@@ -147,3 +147,20 @@ func TestEvaluateFileHint(t *testing.T) {
 		t.Fatalf("文件的过宽错误不应带目录指引: %v", err)
 	}
 }
+
+// /setowner 是 icacls 的独立操作模式：所有者过宽时必须给出单独的一条命令，不能拼在 /inheritance、/grant 之后。
+func TestRepairHintSetOwnerIsSeparateCommand(t *testing.T) {
+	err := evaluate(descriptor{owner: other, aces: []ace{allow(me, 0)}}, me, `C:\d`, true)
+	if !errors.Is(err, ErrInsecure) {
+		t.Fatalf("所有者过宽应被拒绝: %v", err)
+	}
+	msg := err.Error()
+	want := `icacls "C:\d" /setowner "%USERNAME%"`
+	if !strings.Contains(msg, want) {
+		t.Fatalf("应含独立的 setowner 命令 %q: %s", want, msg)
+	}
+	first, _, _ := strings.Cut(msg, "；所有者另用")
+	if strings.Contains(first, "/setowner") {
+		t.Errorf("/setowner 不应出现在第一条 icacls 命令里: %s", first)
+	}
+}

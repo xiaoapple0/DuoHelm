@@ -28,10 +28,14 @@ func SetPrivateDir(path string) error {
 	if err != nil {
 		return err
 	}
+	system := mustWellKnown(windows.WinLocalSystemSid)
 	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
 		fullControl(user, windows.TRUSTEE_IS_USER),
-		fullControl(mustWellKnown(windows.WinLocalSystemSid), windows.TRUSTEE_IS_WELL_KNOWN_GROUP),
+		fullControl(system, windows.TRUSTEE_IS_WELL_KNOWN_GROUP),
 	}, nil)
+	// TrusteeValueFromSID 只把 SID 的地址存成 uintptr，不让 GC 看到引用：SetEntriesInAcl 读完之前必须保证两个 SID 存活。
+	runtime.KeepAlive(user)
+	runtime.KeepAlive(system)
 	if err != nil {
 		return fmt.Errorf("winacl: 构造 DACL: %w", err)
 	}

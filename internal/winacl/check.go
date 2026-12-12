@@ -119,11 +119,12 @@ func repairHint(path string, isDir bool, offenders []string, badOwner bool) stri
 	for _, sid := range offenders {
 		hint += fmt.Sprintf(` /remove "*%s"`, sid)
 	}
-	if badOwner {
-		hint += ` /setowner "%USERNAME%"`
-	}
 	if isDir {
 		hint += "（目录内已有文件加 /T）"
+	}
+	if badOwner {
+		// /setowner 是独立的操作模式，不与 /inheritance、/grant 混在同一条命令里。
+		hint += fmt.Sprintf(`；所有者另用单独一条命令修正: icacls "%s" /setowner "%%USERNAME%%"`, path)
 	}
 	return hint
 }

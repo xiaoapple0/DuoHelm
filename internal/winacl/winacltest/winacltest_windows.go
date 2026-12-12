@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -42,6 +43,9 @@ func GrantUsers(t testing.TB, path string) {
 			TrusteeValue: windows.TrusteeValueFromSID(users),
 		},
 	}}, old)
+	// TrusteeValueFromSID 只存地址（uintptr），old 指向 sd 内部：SetEntriesInAcl 读完之前必须保证 users 与 sd 存活。
+	runtime.KeepAlive(users)
+	runtime.KeepAlive(sd)
 	if err != nil {
 		t.Fatalf("构造 DACL: %v", err)
 	}
