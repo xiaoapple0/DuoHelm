@@ -55,7 +55,7 @@ func TestGetStatusStartedAtOption(t *testing.T) {
 	src := &fakeSources{}
 	w := newFakeWriter()
 	explicit := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	srv, err := Serve(Options{DataDir: t.TempDir(), StartedAt: explicit, Clock: &fakeClock{t: testStart}, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w})
+	srv, err := Serve(Options{DataDir: t.TempDir(), StartedAt: explicit, Clock: newFakeClock(testStart), Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,33 +80,6 @@ func TestGetStatusTaskCountFailureIsInternal(t *testing.T) {
 	}
 	if !strings.Contains(e.logs.String(), "secret/path") {
 		t.Errorf("内部错误应该写进日志: %s", e.logs.String())
-	}
-}
-
-// 尚未实现的 RPC（事件流属 M3.2d）在通过鉴权后返回 CodeUnimplemented；只读查询已实现（见 query_test.go），写操作已实现（见 write_test.go）。
-func TestUnimplementedRPCsAfterAuth(t *testing.T) {
-	e := newEnv(t, nil)
-	c := e.client()
-	ctx := context.Background()
-	calls := map[string]func() error{
-		"WatchEvents": func() error {
-			st, err := c.WatchEvents(ctx, connect.NewRequest(&kernelv1.WatchEventsRequest{}))
-			if err != nil {
-				return err
-			}
-			defer func() { _ = st.Close() }()
-			for st.Receive() {
-			}
-			return st.Err()
-		},
-	}
-	if len(calls) != 1 {
-		t.Fatalf("应覆盖全部 1 个尚未实现的 RPC，实际 %d", len(calls))
-	}
-	for name, call := range calls {
-		if err := call(); !isUnimplemented(err) {
-			t.Errorf("%s: err = %v，期望 CodeUnimplemented", name, err)
-		}
 	}
 }
 
@@ -420,7 +393,7 @@ func TestIPv6Loopback(t *testing.T) {
 	src := &fakeSources{}
 	w := newFakeWriter()
 	dir := t.TempDir()
-	srv, err := Serve(Options{DataDir: dir, ListenAddr: "[::1]:0", Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w})
+	srv, err := Serve(Options{DataDir: dir, ListenAddr: "[::1]:0", Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents()})
 	if err != nil {
 		t.Skipf("本机没有可用的 IPv6 回环，跳过: %v", err)
 	}
@@ -447,7 +420,7 @@ func TestListenAddrMustBeLoopbackLiteral(t *testing.T) {
 		t.Run(addr, func(t *testing.T) {
 			testsandbox.New(t)
 			dir := t.TempDir()
-			srv, err := Serve(Options{DataDir: dir, ListenAddr: addr, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w})
+			srv, err := Serve(Options{DataDir: dir, ListenAddr: addr, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents()})
 			if err == nil {
 				_ = srv.Shutdown(context.Background())
 				t.Fatalf("监听地址 %q 必须被拒绝", addr)
@@ -464,7 +437,7 @@ func TestOptionsValidation(t *testing.T) {
 	src := &fakeSources{}
 	w := newFakeWriter()
 	dir := t.TempDir()
-	full := Options{DataDir: dir, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w}
+	full := Options{DataDir: dir, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents()}
 	without := func(mut func(*Options)) Options {
 		o := full
 		mut(&o)
@@ -480,6 +453,7 @@ func TestOptionsValidation(t *testing.T) {
 		"没有 Disabled":  without(func(o *Options) { o.Disabled = nil }),
 		"没有 Recorder":  without(func(o *Options) { o.Recorder = nil }),
 		"没有 HaltCtl":   without(func(o *Options) { o.HaltCtl = nil }),
+		"没有 Events":    without(func(o *Options) { o.Events = nil }),
 		"数据目录不存在":      without(func(o *Options) { o.DataDir = dir + "/missing" }),
 		"Token 随机源失败":  without(func(o *Options) { o.tokenSource = strings.NewReader("short") }),
 	}

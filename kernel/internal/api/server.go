@@ -107,6 +107,9 @@ type Options struct {
 	Recorder  AuditWriter
 	HaltCtl   HaltController
 
+	// Events 是事件流 WatchEvents（M3.2d）的订阅来源，必填。
+	Events EventSource
+
 	// tokenSource 是 Token 随机源，nil 为 crypto/rand.Reader；仅供测试注入失败。
 	tokenSource io.Reader
 }
@@ -235,6 +238,8 @@ func validateOptions(o *Options) error {
 		return errors.New("api: Recorder 不能为空")
 	case o.HaltCtl == nil:
 		return errors.New("api: HaltCtl 不能为空")
+	case o.Events == nil:
+		return errors.New("api: Events 不能为空")
 	}
 	if o.ListenAddr == "" {
 		o.ListenAddr = DefaultListenAddr
