@@ -1,6 +1,6 @@
 # 进程内事件总线（Eventbus）
 
-本参考文档描述内核的进程内发布订阅事件总线 `kernel/internal/eventbus`（M2.3）。它描述当前已落地的实现：总线本身，以及调度器（M2.7c）发布的运行事件（见下文“Topic 清单”），以及 `duohelm daemon`（M2.8b）发布的插件状态变化事件；daemon 没有订阅者接入。
+本参考文档描述内核的进程内发布订阅事件总线 `kernel/internal/eventbus`（M2.3）。它描述当前已落地的实现：总线本身，以及调度器（M2.7c）发布的运行事件（见下文“Topic 清单”），以及 `duohelm daemon`（M2.8b）发布的插件状态变化事件，还有全局急停 `kernel/internal/halt`（M3.1）发布的 `kernel.halt` 事件；daemon 没有订阅者接入。
 
 ## 职责与边界
 
@@ -55,6 +55,7 @@
 | --- | --- | --- | --- |
 | `scheduler.run.started` / `scheduler.run.finished` / `scheduler.run.skipped` / `scheduler.run.missed` | `scheduler.Engine`（M2.7c） | `scheduler.RunEvent`（按值） | 运行记录每次状态变化、在 `sched_run` 提交之后发布；字段与时机见 [scheduler.md](scheduler.md) 的“事件”一节 |
 | `plugin.state` | `duohelm daemon`（M2.8b，`kernel/cmd/duohelm/pluginstate.go`） | `main.PluginStateEvent`（按值：`PluginID`、`PluginDir`、`From`、`To`、`Reason`） | 某个插件的 Supervisor 发生一次状态变化，在对应的 `plugin.state` 审计提交之后发布；`PluginID` 在清单读不出时为空串，`PluginDir` 是插件目录名。事件不保证送达（见上文丢弃语义），需要可靠记录请读审计 |
+| `kernel.halt` | `halt.Controller`（M3.1，`kernel/internal/halt`） | `halt.State`（按值：`Halted`、`SinceNs`、`Reason`、`ByClient`） | 全局急停或解除成功后、在对应审计与 `halt_state` 的事务提交之后发布（急停与解除共用，由 `Halted` 区分）；已处于目标状态的幂等调用不发布。目前没有 daemon 装配（M3.3）。契约见 [halt.md](halt.md) |
 
 ## 失败与兼容行为
 

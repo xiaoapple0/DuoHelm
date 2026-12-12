@@ -22,7 +22,7 @@
 - **负责**（M2.7c）：
   - `Clock` / `Timer` 可注入时钟接口与 `SystemClock`；
   - `Engine`（`NewEngine` / `Start` / `Stop` / `Reload`）：触发循环、检查链、同任务防重叠、handler 的超时与 panic 处理、`sched_run` 的状态流转、`run_id` 生成；
-  - 放行检查接口 `Gate` 与默认实现 `AllowAll`；
+  - 放行检查接口 `Gate` 与默认实现 `AllowAll`（全局急停 `kernel/internal/halt` 的 `Controller` 实现了它，见 [halt.md](halt.md)；daemon 装配它属 M3.3，目前 daemon 仍用默认 `AllowAll`）；
   - 事件发布（`scheduler.run.{started,finished,skipped,missed}`，Payload 为 `RunEvent`）；
   - 内核重启恢复（遗留 `running` → `failed / kernel_restarted`，错过触发的补跑或 `missed`）；
   - `Store.FinishRun` / `Store.FailRunning`（运行记录的状态流转）。

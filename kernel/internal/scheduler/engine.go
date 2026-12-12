@@ -27,8 +27,8 @@ var (
 	ErrNotRunning = errors.New("scheduler: 引擎未在运行")
 )
 
-// Gate 是放行检查：到点的任务在调用 handler 之前必须被它放行。M2 只预留接口（全局急停 / 暂停属后续阶段），
-// 默认实现 [AllowAll] 永远放行，测试用假实现模拟“全局暂停”。
+// Gate 是放行检查：到点的任务在调用 handler 之前必须被它放行。默认实现 [AllowAll] 永远放行；全局急停由
+// kernel/internal/halt 的 Controller 实现（M3.1，daemon 装配属 M3.3），测试用假实现模拟“全局暂停”。
 // Allow 返回 false 时本次触发记为 skipped（reason 为 "gate_denied"，reason 非空时形如 "gate_denied: <reason>"），
 // 不调用 handler。Allow 必须不阻塞太久且并发安全；它 panic 按拒绝处理（fail-closed）。
 type Gate interface {

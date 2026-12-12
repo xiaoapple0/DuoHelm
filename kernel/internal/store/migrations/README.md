@@ -17,6 +17,7 @@
 | `0010` | `0010_audit.sql`（已落地） | `audit`（M2.4a） |
 | `0020` | `0020_config.sql`（已落地） | `config`（M2.5） |
 | `0030` | `0030_scheduler.sql`（已落地） | `scheduler`（M2.7b） |
+| `0040` | `0040_halt.sql`（已落地） | `halt`（M3.1） |
 
 ## 规则
 
