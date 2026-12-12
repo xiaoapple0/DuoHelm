@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"unicode"
 
 	"connectrpc.com/connect"
 
@@ -63,6 +64,7 @@ type AuditWriter interface {
 }
 
 // HaltController 执行全局急停与解除。已处于目标状态时必须幂等：返回当前状态，不写库、不写审计、不发事件。
+// 参数不合法（如 reason 含控制字符）时返回 [ErrInvalidArgument]（可用 %w 包装），服务端映射为 CodeInvalidArgument。
 type HaltController interface {
 	Halt(ctx context.Context, actor, client, reason string) (HaltState, error)
 	Resume(ctx context.Context, actor, client, reason string) (HaltState, error)
@@ -262,12 +264,28 @@ func effectiveError(done, persistMsg string, persistErr, auditErr error) error {
 	return connect.NewError(connect.CodeInternal, errors.New(msg))
 }
 
-// checkReason 校验 Halt / Resume 的 reason：最长 256 字节，越界不截断。合法 UTF-8 由 protobuf 的字符串字段编解码保证（非法值到不了这里）。
+// checkReason 校验 Halt / Resume 的 reason：最长 256 字节（越界不截断），且不得含控制字符（unicode.IsControl，含换行、制表符、NUL、ESC、DEL 与 C1），
+// 与 halt.Controller 的校验同一口径，避免非法值穿过 API 后被急停控制器拒绝、再被误报为 Internal。
+// 合法 UTF-8 由 protobuf 的字符串字段编解码保证（非法值到不了这里）。
 func checkReason(reason string) error {
 	if len(reason) > MaxHaltReasonBytes {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("reason 最长 256 字节"))
 	}
+	for _, r := range reason {
+		if unicode.IsControl(r) {
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("reason 不得含控制字符"))
+		}
+	}
 	return nil
+}
+
+// haltError 映射急停控制器返回的错误：适配器返回 [ErrInvalidArgument]（纵深防御，如适配器把 halt.ErrInvalid 转成它）为 InvalidArgument，
+// 其余按 [kernelHandler.internalError]（取消 / 超时为 Canceled，其他为 Internal）；底层错误文本都不回显给客户端。
+func (h *kernelHandler) haltError(op string, err error) error {
+	if errors.Is(err, ErrInvalidArgument) {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("reason 不合法"))
+	}
+	return h.internalError(op, err)
 }
 
 // Halt 触发全局急停：转发给 [HaltController]，actor 固定为 user，client 取自请求头。幂等与审计由急停控制器负责。
@@ -277,7 +295,7 @@ func (h *kernelHandler) Halt(ctx context.Context, req *connect.Request[kernelv1.
 	}
 	st, err := h.s.opts.HaltCtl.Halt(ctx, ActorUser, ClientFrom(ctx), req.Msg.GetReason())
 	if err != nil {
-		return nil, h.internalError("触发急停", err)
+		return nil, h.haltError("触发急停", err)
 	}
 	return connect.NewResponse(&kernelv1.HaltResponse{Halt: haltToProto(st)}), nil
 }
@@ -289,7 +307,7 @@ func (h *kernelHandler) Resume(ctx context.Context, req *connect.Request[kernelv
 	}
 	st, err := h.s.opts.HaltCtl.Resume(ctx, ActorUser, ClientFrom(ctx), req.Msg.GetReason())
 	if err != nil {
-		return nil, h.internalError("解除急停", err)
+		return nil, h.haltError("解除急停", err)
 	}
 	return connect.NewResponse(&kernelv1.ResumeResponse{Halt: haltToProto(st)}), nil
 }

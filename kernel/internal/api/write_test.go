@@ -764,6 +764,15 @@ func TestHaltReasonValidation(t *testing.T) {
 	bad := map[string]string{
 		"257 字节":      strings.Repeat("a", MaxHaltReasonBytes+1),
 		"多字节字符超过 256": strings.Repeat("急", MaxHaltReasonBytes/3+1), // 86 × 3 = 258 字节
+		// 与 halt.validateText 同一口径：unicode.IsControl 的字符一律拒绝，不触达急停控制器。
+		"换行":      "a\nb",
+		"回车":      "a\rb",
+		"制表符":     "a\tb",
+		"NUL":     "a\x00b",
+		"ESC":     "\x1b[31mred",
+		"DEL":     "a\x7fb",
+		"C1 控制字符": "a\u0085b",
+		"仅一个控制字符": "\n",
 	}
 	for _, reason := range bad {
 		_, err := c.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{Reason: reason}))
@@ -798,6 +807,24 @@ func TestHaltErrorMapping(t *testing.T) {
 	e.w.haltErr = context.Canceled
 	_, err = c.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{}))
 	wantErr(t, err, connect.CodeCanceled)
+}
+
+// 急停控制器（适配器）返回 ErrInvalidArgument（含 %w 包装）时映射为 InvalidArgument，而不是 Internal；不回显底层文本。
+func TestHaltInvalidArgumentMapping(t *testing.T) {
+	e := newWriteEnv(t)
+	c := e.client()
+	ctx := context.Background()
+	e.w.haltErr = fmt.Errorf("secret/path reason 非法: %w", ErrInvalidArgument)
+	_, err := c.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{Reason: "ok"}))
+	wantErr(t, err, connect.CodeInvalidArgument)
+	if strings.Contains(err.Error(), "secret/path") {
+		t.Errorf("响应不应回显底层错误: %v", err)
+	}
+	_, err = c.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{Reason: "ok"}))
+	wantErr(t, err, connect.CodeInvalidArgument)
+	if strings.Contains(err.Error(), "secret/path") {
+		t.Errorf("响应不应回显底层错误: %v", err)
+	}
 }
 
 func TestWriteRPCsRequireAuth(t *testing.T) {

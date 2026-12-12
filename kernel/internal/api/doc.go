@@ -8,7 +8,7 @@
 // 写 RPC（StartPlugin、StopPlugin、PausePlugin、Halt、Resume，见 write.go）：插件操作经 [PluginController] 执行，停用列表（plugins.disabled）经 [DisabledStore]
 // 在 Server.pluginMu 一把互斥锁内“读 → 改 → 写”，实际生效的操作经 [AuditWriter] 写 actor = user 的 plugin.start / plugin.stop / plugin.pause 审计（含 client）；
 // 失败与 StopPlugin 的幂等空操作不写审计；操作生效后的持久化与审计失败不回滚状态，而是返回写明“已生效但某步失败”的 CodeInternal。
-// Halt / Resume 校验 reason（最长 256 字节）后转发给 [HaltController]（actor 固定为 user），幂等与审计由急停控制器负责。
+// Halt / Resume 校验 reason（最长 256 字节、不含控制字符）后转发给 [HaltController]（actor 固定为 user），幂等与审计由急停控制器负责。
 // WatchEvents 仍返回 CodeUnimplemented，由 M3.2d 补齐。
 // 只读查询只做参数校验、排序、枚举映射与错误映射：读取失败一律是 CodeInternal（取消与超时是 CodeCanceled），细节只写日志，不报成空结果。
 //

@@ -119,9 +119,9 @@
 | `PluginController` | `Plugin(name)`（内存读取）、`Start`、`Stop`、`Pause` | `supervisor.Manager` |
 | `DisabledStore` | `LoadDisabled(ctx)`、`SaveDisabled(ctx, names)` | `config` 的 `kernel` 命名空间键 `plugins.disabled`（排好序、去重的 JSON 字符串数组） |
 | `AuditWriter` | `Record(ctx, actor, action, payload)` | `audit.Log` |
-| `HaltController` | `Halt` / `Resume(ctx, actor, client, reason)` | `halt.Controller` |
+| `HaltController` | `Halt` / `Resume(ctx, actor, client, reason)`（参数不合法返回 `ErrInvalidArgument`） | `halt.Controller` |
 
-适配器用 `api.ErrNotFound`（插件不存在）与 `ErrAlreadyRunning` / `ErrNotRunning` / `ErrNotStarted`（分别对应 `supervisor` 的同名错误；都可以用 `%w` 包装）告知服务端可预期的结果。
+适配器用 `api.ErrNotFound`（插件不存在）、`ErrInvalidArgument`（`HaltController` 的参数不合法）与 `ErrAlreadyRunning` / `ErrNotRunning` / `ErrNotStarted`（分别对应 `supervisor` 的同名错误；都可以用 `%w` 包装）告知服务端可预期的结果。
 
 ### 插件操作：错误映射
 
@@ -155,9 +155,9 @@
 
 ### `Halt` / `Resume`
 
-- 校验 `reason`（可选，**最长 256 字节**，超过为 `CodeInvalidArgument`、不截断；非法 UTF-8 到不了这里，protobuf 的字符串字段编解码已拒绝），随后转发给 `HaltController`：`actor` 固定为 `user`，`client` 取自请求头。参数不合法时不会触达急停控制器。
+- 校验 `reason`（可选，**最长 256 字节**，超过为 `CodeInvalidArgument`、不截断；**不得含控制字符**（`unicode.IsControl`：换行、回车、制表符、NUL、ESC、DEL 与 C1 控制字符），否则为 `CodeInvalidArgument`，与 `halt.Controller` 的 `validateText` 同一口径；非法 UTF-8 到不了这里，protobuf 的字符串字段编解码已拒绝），随后转发给 `HaltController`：`actor` 固定为 `user`，`client` 取自请求头。参数不合法时不会触达急停控制器。
 - **幂等由急停控制器负责**：已处于目标状态时返回当前状态，不写库、不写审计、不发事件，响应里是既有状态（`since_ns` / `reason` / `by_client` 保持首次的值）。`api` 不做自己的去重。
-- 控制器返回错误为 `CodeInternal`（取消 / 超时为 `CodeCanceled`），细节只写日志。
+- 控制器返回 `ErrInvalidArgument`（可用 `%w` 包装，纵深防御：适配器把 `halt.ErrInvalid` 转成它）为 `CodeInvalidArgument`，不回显底层文本；其他错误为 `CodeInternal`（取消 / 超时为 `CodeCanceled`），细节只写日志。
 - **“解除需要人工确认”由客户端负责**（CLI 交互确认 / `--yes`，TUI 二次确认），API 不做交互。
 
 ## 停机
@@ -172,7 +172,7 @@
 
 测试覆盖“有活跃流时 `Shutdown` 迅速返回”：M3.2a 里 `WatchEvents` 尚未实现，所以用测试专用的阻塞流 handler（`blockingStream`，经 `StreamContext` 等待，覆盖 HTTP/1.1 与 h2c 两种连接）断言 `Shutdown` 远小于传入超时返回、流以正常结束收场、返回后 handler 计数归零；M3.2d 实现 `WatchEvents` 后在真实事件流上补同样的断言。
 
-写操作的测试（`write_test.go`，用同时实现四个执行方接口的假实现 `fakeWriter`，经真实回环服务与 Connect 客户端调用，离线、不依赖 `sleep`）覆盖：启动 / 停止 / 暂停的成功路径与响应快照（`StartPlugin` / `StopPlugin` 的 `disabled` 由服务端覆盖）；停用列表保存时排序去重；`StartPlugin` 移出列表、`ErrNotStarted` 保留列表且带 `Status.Reason`、`ErrAlreadyRunning` 不改列表；`StopPlugin` 幂等（第二次不写配置不写审计）、“已 off 但不在列表”只补加入、“在列表但在运行”只停止；`NotFound` / `FailedPrecondition` / `Internal` / `InvalidArgument` / `Canceled` 的完整错误映射且响应不含底层错误文本；读取停用列表失败时不执行插件操作；持久化失败与审计失败的提示、状态不回滚、重试可补救；客户端在操作进行中取消后停用列表仍被保存；审计的 `actor` / `action` / `name` / `plugin_id` / `client`（`tui` / `desktop` / 缺失与伪造值为 `unknown`）；失败与幂等不写审计；`Halt` / `Resume` 的转发参数、`reason` 的 256 字节边界（含多字节字符）、控制器错误映射、未鉴权无副作用；以及多 goroutine 并发启停**不同插件**（48 个，最终列表完整、无丢更新）与**同一插件**（多轮，“在停用列表”与“状态为 off”一致）。并发用例在 Windows 本机只能跑普通模式，`-race` 须在 Linux / macOS 上运行。
+写操作的测试（`write_test.go`，用同时实现四个执行方接口的假实现 `fakeWriter`，经真实回环服务与 Connect 客户端调用，离线、不依赖 `sleep`）覆盖：启动 / 停止 / 暂停的成功路径与响应快照（`StartPlugin` / `StopPlugin` 的 `disabled` 由服务端覆盖）；停用列表保存时排序去重；`StartPlugin` 移出列表、`ErrNotStarted` 保留列表且带 `Status.Reason`、`ErrAlreadyRunning` 不改列表；`StopPlugin` 幂等（第二次不写配置不写审计）、“已 off 但不在列表”只补加入、“在列表但在运行”只停止；`NotFound` / `FailedPrecondition` / `Internal` / `InvalidArgument` / `Canceled` 的完整错误映射且响应不含底层错误文本；读取停用列表失败时不执行插件操作；持久化失败与审计失败的提示、状态不回滚、重试可补救；客户端在操作进行中取消后停用列表仍被保存；审计的 `actor` / `action` / `name` / `plugin_id` / `client`（`tui` / `desktop` / 缺失与伪造值为 `unknown`）；失败与幂等不写审计；`Halt` / `Resume` 的转发参数、`reason` 的 256 字节边界（含多字节字符）与控制字符（换行、回车、制表符、NUL、ESC、DEL、C1）拒绝、控制器错误映射（含 `ErrInvalidArgument`）、未鉴权无副作用；以及多 goroutine 并发启停**不同插件**（48 个，最终列表完整、无丢更新）与**同一插件**（多轮，“在停用列表”与“状态为 off”一致）。并发用例在 Windows 本机只能跑普通模式，`-race` 须在 Linux / macOS 上运行。
 
 只读查询的测试（`query_test.go`，用假数据来源，经真实回环服务与 Connect 客户端调用，离线、不依赖 `sleep`）覆盖：`PluginState` 六个已知值与未知值的映射；`ListPlugins` 乱序来源按 `name` 排序且不改动来源切片；`ListTasks` 按 `id` 排序、`next_run_ns` 在未启用 / 为空 / 非正时留空；`ListTaskRuns` 与 `ListAudit` 的 `limit` 默认值、上下边界与越界（不截断）、`after_seq` 为负、降序时忽略 `after_seq`；`NotFound` / `InvalidArgument` / `Internal` / `Canceled` 的错误映射且响应不含底层错误文本；来源返回超过 `limit` 条按 `Internal`；`VerifyAudit` 的 `valid = false` 正常响应与 I/O 错误；`GetHalt`；全部只读 RPC 缺 Token 时为 `Unauthenticated`。存储侧 `audit/list_test.go` 与 `scheduler/store_test.go` 覆盖升降序、翻页、`limit` 边界、非法参数、只读不改链、`ctx` 取消与损坏行 fail-closed。
 
