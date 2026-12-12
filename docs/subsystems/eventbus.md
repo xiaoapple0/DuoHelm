@@ -59,7 +59,7 @@
 
 ## 失败与兼容行为
 
-- `plugin.state` 事件的 Payload 类型 `PluginStateEvent` 目前定义在 `package main`（`kernel/cmd/duohelm`），其他包无法导入它做类型断言；daemon 现在没有订阅者。第一个订阅者出现时，该类型须移到订阅者与 daemon 都能导入的共享包里。
+- `plugin.state` 事件的 Payload 类型 `PluginStateEvent` 目前定义在 `package main`（`kernel/cmd/duohelm`），其他包无法导入它做类型断言；daemon 现在没有订阅者。第一个订阅者出现时，该类型须移到订阅者与 daemon 都能导入的共享包里。控制 API 的事件流（M3.2d）经 `api.EventSource` 小接口订阅、并在 `api` 里定义了自己的值类型（`api.PluginStateEvent` 等），但调用 `Subscribe("", 256)` 并把总线 Payload 转成这些类型的真实适配器属 M3.3，所以现在仍没有真实订阅者。
 - 没有可返回的错误：失败模式只有“编程错误 panic”与“缓冲区满丢弃”。
 - 不持久化：进程退出后事件全部消失；晚于事件发布才订阅的订阅者看不到该事件。
 - 投递代价与订阅数成正比（锁下线性扫描）；M2 的订阅者数量很少，不做索引优化，订阅者数量级显著增长时再评估。

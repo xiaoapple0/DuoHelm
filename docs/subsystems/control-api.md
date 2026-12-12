@@ -1,8 +1,8 @@
 # 控制 API（Control API）
 
-本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）与 Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
+本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）与 Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **目前实现到写操作**：服务端已实现 `GetStatus`、全部只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）与全部写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）；仅剩 `WatchEvents` 在通过鉴权后返回 `CodeUnimplemented`，由 M3.2d 补齐。`duohelm daemon` 也尚未装配它（属 M3.3）：现在没有任何调用方启动这个服务，也没有适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config` 接到 `api` 的数据来源与执行方接口上，也没有客户端（CLI / TUI，属 M3.4 / M3.5）读取状态文件。
+> **目前实现到事件流**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）与服务端流 `WatchEvents`。`duohelm daemon` 也尚未装配它（属 M3.3）：现在没有任何调用方启动这个服务，也没有适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，也没有客户端（CLI / TUI，属 M3.4 / M3.5）读取状态文件。
 
 ## 职责与边界
 
@@ -12,9 +12,11 @@
   - 会话 Token 的生成与鉴权、`Host` / `Origin` 校验、`DuoHelm-Client` 客户端类型解析（`kernel/internal/api`）；
   - 流级 context 与有序停机；
   - `GetStatus` 与六个只读查询 RPC 的参数校验、排序、枚举映射与错误映射（M3.2b）；
-  - 五个写 RPC（M3.2c）：插件启停暂停的错误映射、停用列表 `plugins.disabled` 的串行化读改写与持久化失败提示、`StopPlugin` 幂等、插件操作审计；`Halt` / `Resume` 的参数校验与转发。
+  - 五个写 RPC（M3.2c）：插件启停暂停的错误映射、停用列表 `plugins.disabled` 的串行化读改写与持久化失败提示、`StopPlugin` 幂等、插件操作审计；`Halt` / `Resume` 的参数校验与转发；
+  - 事件流 `WatchEvents`（M3.2d）：订阅前缀的严格校验与流内过滤、总线事件到契约事件的映射、流内 `seq`、丢弃通知与心跳。
 - **不负责**：
   - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（M3.3）写适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`eventbus` 接上；
+  - 事件的持久化与断线续传（事件总线本身不持久化，见下文“事件流”）；
   - 客户端：CLI / TUI / 桌面外壳 / 网页都只是客户端，统一走同一套 API，没有任何客户端专属的后门接口；
   - TLS、多用户 / 多凭据、远程访问（属 M4）。
 - **依赖方向**：`kernel/internal/api` **不导入任何其他 `kernel/internal` 包**，由 `archtest` 规则 **R16** 机械锁定（必须保持单包：子包依赖 `api` 本身也会被判为违规）；它可以依赖 `kernel/apistate`、生成的契约 `gen/go`、`connectrpc.com/connect` 与标准库。`kernel/apistate` 只依赖标准库，因为 CLI / TUI 要读它，受 R1（`kernel/cli`、`kernel/tui` 不得依赖 `kernel/internal`）约束。
@@ -29,13 +31,14 @@
 | 服务端契约（范围、依赖方向、安全模型、停机顺序、已知限制） | [`kernel/internal/api/doc.go`](../../kernel/internal/api/doc.go) 的包注释 |
 | `Serve`、`Options`、`Server`、`Shutdown`、`StreamContext`、Token 生成、监听地址校验 | [`kernel/internal/api/server.go`](../../kernel/internal/api/server.go) |
 | Host / Origin / Bearer 校验中间件与客户端类型解析 | [`kernel/internal/api/middleware.go`](../../kernel/internal/api/middleware.go) |
-| `GetStatus` 与尚未实现 RPC（`WatchEvents`）的 `Unimplemented` 实现 | [`kernel/internal/api/handler.go`](../../kernel/internal/api/handler.go) |
+| `GetStatus` 与 `kernelHandler`（各 RPC 实现分布在 `handler.go`、`query.go`、`write.go`、`events.go`） | [`kernel/internal/api/handler.go`](../../kernel/internal/api/handler.go) |
+| 事件流 `WatchEvents`、事件源接口 `EventSource` / `EventSubscription`、值类型 `SourceEvent` / `PluginStateEvent` / `TaskRunEvent`、前缀校验 `validTopicPrefix` 与过滤 `topicMatches`、`EventBufferSize` / `HeartbeatInterval`、Topic 常量 | [`kernel/internal/api/events.go`](../../kernel/internal/api/events.go) |
 | 写 RPC（`StartPlugin`、`StopPlugin`、`PausePlugin`、`Halt`、`Resume`）、执行方接口 `PluginController` / `DisabledStore` / `AuditWriter` / `HaltController`、`ErrAlreadyRunning` / `ErrNotRunning` / `ErrNotStarted`、`MaxHaltReasonBytes`、`ActorUser` | [`kernel/internal/api/write.go`](../../kernel/internal/api/write.go) |
 | 只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、数据来源的值类型、`ErrNotFound` / `ErrInvalidArgument`、条数上限与默认值常量 | [`kernel/internal/api/query.go`](../../kernel/internal/api/query.go) |
 | 数据来源接口 `HaltReader`、`PluginReader`、`TaskReader`、`AuditReader`、`Options` 与串行化写操作的 `Server.pluginMu` | [`kernel/internal/api/server.go`](../../kernel/internal/api/server.go) |
 | 审计分页读取 `Log.List`（`ErrInvalidQuery`、`ErrCorruptRow`） | [`kernel/internal/audit/list.go`](../../kernel/internal/audit/list.go) |
 | 运行记录倒序读取 `Store.ListRunsDesc` | [`kernel/internal/scheduler/store.go`](../../kernel/internal/scheduler/store.go) |
-| 可注入时钟 | [`kernel/internal/api/clock.go`](../../kernel/internal/api/clock.go) |
+| 可注入时钟与定时器（`Clock.Now` / `Clock.NewTimer`，心跳用） | [`kernel/internal/api/clock.go`](../../kernel/internal/api/clock.go) |
 | 守卫（非测试代码不得直接读系统时间、不得导入其他 `kernel/internal` 包） | [`kernel/internal/api/guard_test.go`](../../kernel/internal/api/guard_test.go) |
 | 依赖方向规则 R16 | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
 
@@ -67,7 +70,7 @@
 ## 服务端主运行时路径
 
 1. **`api.Serve(Options)`**：
-   1. 校验选项：`DataDir`、`Halt`、`Plugins`、`Tasks`、`Audit`、`PluginCtl`、`Disabled`、`Recorder`、`HaltCtl` 必填；`ListenAddr` 默认 `127.0.0.1:0`，**只接受 IP 字面量 `127.0.0.1` 或 `::1` 加端口**，主机名（含 `localhost`）、通配地址、其他回环地址（如 `127.0.0.2`）、带 zone 的地址一律拒绝；
+   1. 校验选项：`DataDir`、`Halt`、`Plugins`、`Tasks`、`Audit`、`PluginCtl`、`Disabled`、`Recorder`、`HaltCtl`、`Events` 必填；`ListenAddr` 默认 `127.0.0.1:0`，**只接受 IP 字面量 `127.0.0.1` 或 `::1` 加端口**，主机名（含 `localhost`）、通配地址、其他回环地址（如 `127.0.0.2`）、带 zone 的地址一律拒绝；
    2. 生成 32 字节 `crypto/rand` Token（Base64URL 无填充）；
    3. `net.Listen`，并再核对一次实际地址是回环；
    4. 构造 `http.Server`：`ReadHeaderTimeout` 10 秒、`MaxHeaderBytes` 32 KiB，**不设置** `ReadTimeout` / `WriteTimeout`（会截断服务端流），`Protocols` 同时启用 HTTP/1.1 与未加密 HTTP/2（h2c，不新增依赖）；请求消息上限 1 MiB（`connect.WithReadMaxBytes`）；
@@ -80,7 +83,7 @@
 3. **`GetStatus`**：返回 `kernel_version`、`api_version`（整数常量 `1`）、`started_at_ns`、`halt`、`plugins` 计数与 `task_count`。数据经 `HaltReader`（内存读取、不做 I/O）、`PluginReader`、`TaskReader` 取得；`TaskCount` 返回错误时映射为 `CodeInternal`（细节只写日志，不回显给客户端，更不会报成 0 个任务）。启动时刻来自 `Options.StartedAt`，为零时取 `Serve` 被调用时注入时钟 `Clock` 的当前时间。
 4. **只读查询 RPC**：见下节“只读查询（M3.2b）”。
 5. **写 RPC**：见下节“写操作（M3.2c）”。
-6. **其余 RPC**（`WatchEvents`）：继承 `UnimplementedKernelServiceHandler`，鉴权通过后返回 `CodeUnimplemented`。
+6. **事件流 RPC**（`WatchEvents`）：见下节“事件流（M3.2d）”。契约里的全部 RPC 均已实现；`kernelHandler` 仍内嵌 `UnimplementedKernelServiceHandler`，契约将来新增而服务端尚未实现的 RPC 会在鉴权通过后返回 `CodeUnimplemented`。
 
 ## 只读查询（M3.2b）
 
@@ -160,6 +163,56 @@
 - 控制器返回 `ErrInvalidArgument`（可用 `%w` 包装，纵深防御：适配器把 `halt.ErrInvalid` 转成它）为 `CodeInvalidArgument`，不回显底层文本；其他错误为 `CodeInternal`（取消 / 超时为 `CodeCanceled`），细节只写日志。
 - **“解除需要人工确认”由客户端负责**（CLI 交互确认 / `--yes`，TUI 二次确认），API 不做交互。
 
+## 事件流（M3.2d）
+
+`WatchEvents` 是服务端流：客户端给出 `topic_prefixes`，服务端把内核事件转成契约里的 `Event` 持续推送，直到客户端取消、内核停机或事件源关闭。`api` 不导入 `eventbus`，订阅经小接口 `EventSource`，由 daemon（M3.3）的适配器接上：
+
+| 接口 / 类型 | 说明 |
+| --- | --- |
+| `EventSource.SubscribeEvents() EventSubscription` | 每条流调用一次。适配器的实现固定是事件总线的 `Subscribe("", EventBufferSize)`（**只订阅空前缀**，缓冲 256），再把总线事件转成 `SourceEvent` |
+| `EventSubscription` | `C() <-chan SourceEvent`、`Dropped() uint64`（订阅因缓冲区满丢弃的累计数）、`Close()`，语义与总线订阅一致 |
+| `SourceEvent{Topic, TsNs, Payload}` | `Payload` 必须是本包的值类型：`plugin.state` → `PluginStateEvent`，`scheduler.run.*` → `TaskRunEvent`，`kernel.halt` → `HaltState`（均按值）。适配器无法转换时把原 Payload 原样放进去，由服务端丢弃并记日志 |
+
+### 订阅与过滤
+
+- **严禁把客户端的字符串交给事件总线**：总线对非法前缀 `panic`。服务端先逐个校验 `topic_prefixes`——空串（表示全部），或用 `.` 分隔的非空段，每段以小写 ASCII 字母开头、其后只含小写字母、数字与 `_`；末尾 / 开头 / 连续的 `.`、大写、空白、控制字符、非 ASCII 一律不合法——任何一个不合法就返回 `CodeInvalidArgument`（信息只写第几个前缀不合法，不回显客户端传来的内容），**此时不会订阅，也不会创建定时器**。规则与 `eventbus` 的 Topic 命名一致，两边用同一批用例锁定口径（`events_test.go` 的 `TestValidTopicPrefix`）。
+- 校验通过后每条流**只订阅一次空前缀**，在流循环里按与事件总线相同的 `.` 边界规则过滤：前缀等于 Topic，或 Topic 以 `前缀 + "."` 开头（`plugin` 匹配 `plugin.state`，不匹配 `plugins.x`；`scheduler.run.fin` 不匹配 `scheduler.run.finished`）。前缀列表为空或含空串表示全部。
+- **事件映射**：
+
+| 总线 Topic | 契约事件 | 说明 |
+| --- | --- | --- |
+| `plugin.state` | `PluginStateChanged` | `from` / `to` 经与 `ListPlugins` 相同的映射；不认识的状态映射为 `PLUGIN_STATE_UNSPECIFIED`（记错误日志），事件仍转发 |
+| `scheduler.run.*`（`started` / `finished` / `skipped` / `missed` 等） | `TaskRunEvent` | `status` 等字段原样透传；Topic 恰为 `scheduler.run`（没有第三段）不转发 |
+| `kernel.halt` | `HaltChanged` | 携带变化后的完整急停状态 |
+
+- **不认识的 Topic 静默忽略；Topic 认识但 Payload 类型不符（含指针、`nil`）的事件丢弃**：第一次在日志里警告并写明 Topic 与实际类型，流结束时再记一条丢弃总数；不中断流，也不占用 `seq`。事件的 `ts_ns` 取总线给出的发布时刻。
+
+### `seq`、丢弃通知与心跳
+
+- **`seq`**：每条流各自从 1 起单调递增，每条**实际发送**的消息（事件、`EventsDropped`、`Heartbeat`）占一个；被过滤或丢弃的事件不占 `seq`。不同流之间没有关系。
+- **`EventsDropped`**：订阅的 `Dropped()` 比上次报告时增长，就在发送下一条消息**之前**先发一条 `EventsDropped{dropped = 增量}`（占一个 `seq`）。检测发生在每次从订阅读到事件时（**即使该事件随后因前缀不匹配被过滤**）和每次心跳到点时，所以空闲流最迟 30 秒内也会收到通知。丢弃发生在过滤之前，服务端无法知道被丢的事件是否匹配本流的前缀，因此它是保守信号：客户端据此重新取快照（`GetStatus` / `ListPlugins` / `ListTasks` 等）。
+- **`Heartbeat`**：流建立后每 `HeartbeatInterval`（30 秒，经注入的 `Clock.NewTimer`）发送一条，`ts_ns` 取注入时钟的当前时间；与是否有其他事件无关，每条心跳之后以“发送时刻 + 30 秒”重新计时（时钟一次跳过多个间隔也只发一条，不连发）。客户端 90 秒内没有收到任何消息（含心跳）即视为连接已死（看门狗在 `kernel/client`，M3.4a）。
+- **响应头何时发出**：服务端到第一条消息（事件或首个心跳，最迟约 30 秒）才写出响应，所以客户端的 `WatchEvents` 调用在那之前不会返回。客户端不能把“调用已返回”当作“订阅已建立”的信号；见下文“已知限制”。
+
+### 不支持断线续传与恢复策略
+
+事件总线不持久化、`seq` 只在流内有效，**不支持断线续传**，也没有“从某个 `seq` 继续”的参数。流断开（网络、内核重启、看门狗超时、`EventsDropped`）后，客户端的恢复策略固定为：
+
+1. 先用 `GetStatus` / `ListPlugins` / `ListTasks` / `GetHalt` 等取得最新**快照**；
+2. 再重新调用 `WatchEvents` 订阅（重连失败按指数退避）；
+3. 新流的 `seq` 从 1 重新开始，**不要**与旧流的 `seq` 比较或拼接。
+
+断线期间的事件不会补发；事件只用来触发局部刷新，权威状态永远以快照为准。
+
+### 结束与资源释放
+
+流在以下任一情形结束，结束前**一定**取消订阅（`Close`）并停止心跳定时器，不留 goroutine：
+
+- 客户端取消或断开（请求 context 结束）：正常结束；
+- 服务端 `Shutdown`：流 handler 经 `StreamContext` 派生，流级 context 被取消后立即正常结束（见下节“停机”）；
+- 订阅通道被关闭（事件总线停机）：缓冲事件读完后正常结束，客户端按“断线”处理；
+- `Send` 失败：流 context 已结束时视为正常结束，否则返回该错误。
+
 ## 停机
 
 `http.Server.Shutdown` 会等所有进行中的 handler 返回，包括长期不结束的服务端流，所以服务持有一个**流级 context**，所有流 handler 必须经 `Server.StreamContext(ctx)` 从它派生。`Server.Shutdown(ctx)` 的顺序固定为：
@@ -170,7 +223,9 @@
 
 `Shutdown` 幂等：重复调用返回第一次的结果。daemon 在 M3.3 里要把它放在“停止接受新请求”的位置，并在关闭 `store` 之前完成。
 
-测试覆盖“有活跃流时 `Shutdown` 迅速返回”：M3.2a 里 `WatchEvents` 尚未实现，所以用测试专用的阻塞流 handler（`blockingStream`，经 `StreamContext` 等待，覆盖 HTTP/1.1 与 h2c 两种连接）断言 `Shutdown` 远小于传入超时返回、流以正常结束收场、返回后 handler 计数归零；M3.2d 实现 `WatchEvents` 后在真实事件流上补同样的断言。
+测试覆盖“有活跃流时 `Shutdown` 迅速返回”两处：测试专用的阻塞流 handler（`blockingStream`，经 `StreamContext` 等待，覆盖 HTTP/1.1 与 h2c 两种连接）断言 `Shutdown` 远小于传入超时返回、流以正常结束收场、返回后 handler 计数归零；真实的 `WatchEvents` 流上（`TestShutdownWithActiveWatchEventsIsFast`）同样断言快速返回、流正常结束，并且 `Shutdown` 返回时全部订阅已 `Close`、全部心跳定时器已停止。
+
+事件流的测试（`events_test.go`，用假事件源 `fakeEvents` 与可手动推进的假时钟 `fakeClock`，经真实回环服务与 Connect 客户端调用，离线、不依赖 `sleep`）覆盖：前缀校验与过滤函数的表驱动用例（含 `.` 边界、大写、空白、控制字符、非 ASCII）；非法前缀返回 `InvalidArgument` 且不触达事件源、不创建定时器、不回显前缀；三类已知事件的字段映射与 `seq`；不认识的 Topic 与 Payload 类型不符（字符串、指针、`nil`、别的类型）被丢弃且不占 `seq`、有日志；不认识的插件状态；九组前缀过滤组合；`Dropped` 增长时先发 `EventsDropped`（只报增量、事件被过滤或流空闲时同样触发）；假时钟下 29 秒不发、30 秒发 `Heartbeat`、心跳后重新计时、时钟大步前进只发一条；多条流各自的 `seq` 与订阅；客户端断开后订阅被 `Close`、定时器停止、handler 退出（HTTP/1.1 与 h2c）；事件源关闭后流正常结束；未鉴权请求不订阅；`HeartbeatInterval` 与 `EventBufferSize` 的契约取值。
 
 写操作的测试（`write_test.go`，用同时实现四个执行方接口的假实现 `fakeWriter`，经真实回环服务与 Connect 客户端调用，离线、不依赖 `sleep`）覆盖：启动 / 停止 / 暂停的成功路径与响应快照（`StartPlugin` / `StopPlugin` 的 `disabled` 由服务端覆盖）；停用列表保存时排序去重；`StartPlugin` 移出列表、`ErrNotStarted` 保留列表且带 `Status.Reason`、`ErrAlreadyRunning` 不改列表；`StopPlugin` 幂等（第二次不写配置不写审计）、“已 off 但不在列表”只补加入、“在列表但在运行”只停止；`NotFound` / `FailedPrecondition` / `Internal` / `InvalidArgument` / `Canceled` 的完整错误映射且响应不含底层错误文本；读取停用列表失败时不执行插件操作；持久化失败与审计失败的提示、状态不回滚、重试可补救；客户端在操作进行中取消后停用列表仍被保存；审计的 `actor` / `action` / `name` / `plugin_id` / `client`（`tui` / `desktop` / 缺失与伪造值为 `unknown`）；失败与幂等不写审计；`Halt` / `Resume` 的转发参数、`reason` 的 256 字节边界（含多字节字符）与控制字符（换行、回车、制表符、NUL、ESC、DEL、C1）拒绝、控制器错误映射（含 `ErrInvalidArgument`）、未鉴权无副作用；以及多 goroutine 并发启停**不同插件**（48 个，最终列表完整、无丢更新）与**同一插件**（多轮，“在停用列表”与“状态为 off”一致）。并发用例在 Windows 本机只能跑普通模式，`-race` 须在 Linux / macOS 上运行。
 
@@ -199,7 +254,9 @@
 - Windows 上读者打开 `api.json` 期间，`Write` / `Remove` 可能因共享冲突失败并返回错误，不会静默覆盖。
 - 不提供 TLS（监听只在回环上）；h2c 只支持先验知识方式，不支持 HTTP/1.1 `Upgrade: h2c`。
 - 不限制并发连接数与单个客户端的请求速率。
-- `WatchEvents` 尚未实现（M3.2d）。
+- `WatchEvents` 没有真实事件源：`EventSource` 目前只有测试里的假实现，把事件总线的 `Subscribe("", 256)` 与 `plugin.state` / `scheduler.run.*` / `kernel.halt` 的 Payload 转成本包值类型的适配器属 M3.3（适配器的转发协程会在总线订阅之外多一层缓冲，丢弃计数仍取自总线订阅）。
+- 事件流不支持断线续传，也没有“订阅已建立”的确认消息（服务端到第一条消息才写响应头）：客户端先取快照再订阅时，两者之间发生的事件会丢；先订阅再取快照也做不到无缝，因为订阅是否建立无从得知。客户端应把事件当作刷新触发器，在重连、`EventsDropped` 与关键操作之后重新取快照。若要消除这个窗口，需要在契约里加入“订阅就绪”的约定（例如流建立后立即发一条 `Heartbeat`），属契约语义变更，不在 M3.2d 范围内。
+- `EventsDropped` 是保守信号：丢弃发生在前缀过滤之前，被丢的事件可能与本流的前缀无关。
 - 写操作同样没有真实适配器：`PluginController` / `DisabledStore` / `AuditWriter` / `HaltController` 目前只有测试里的假实现，`supervisor`、`config`、`audit`、`halt` 的真实适配属 M3.3；daemon 启动时跳过 `plugins.disabled` 中的插件（列表值不合法时拒绝启动）也属 M3.3，M3.2c 只负责写入。
 - 插件操作串行化在一把进程内互斥锁上，只在单个内核进程内有效（数据目录单实例锁保证只有一个内核）；`StartPlugin` 在锁内调用 `PluginController.Start`，若适配器的 `Start` 长时间阻塞，会阻塞其他插件的启停。
 - 停用列表保存失败时，内存里的插件状态与持久化的列表会暂时不一致（见上文“持久化失败”），内核不会自动重试，由客户端重试修复。

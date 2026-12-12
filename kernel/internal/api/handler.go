@@ -9,7 +9,7 @@ import (
 	"github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1/kernelv1connect"
 )
 
-// kernelHandler 实现 KernelService。只读查询在 query.go，写操作在 write.go；尚未实现的 WatchEvents 继承 Unimplemented 版本，返回 CodeUnimplemented（M3.2d 覆盖）。
+// kernelHandler 实现 KernelService。只读查询在 query.go，写操作在 write.go，事件流 WatchEvents 在 events.go。
 type kernelHandler struct {
 	kernelv1connect.UnimplementedKernelServiceHandler
 	s *Server
