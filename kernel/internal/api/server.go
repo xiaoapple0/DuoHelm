@@ -262,6 +262,7 @@ func (s *Server) Err() error {
 
 // StreamContext 返回从 ctx 派生、并在 [Server.Shutdown] 开始时被取消的 context。所有服务端流 handler 必须用它，
 // 否则 Shutdown 会一直等到那条流自己结束。调用方必须在流结束时调用返回的 cancel。
+// 取消经 context.AfterFunc 在独立 goroutine 里执行，所以 Shutdown 取消流级 context 之后，流 context 会很快（不保证同步）被取消。
 func (s *Server) StreamContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(s.streamCtx, cancel)

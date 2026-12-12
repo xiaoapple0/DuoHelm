@@ -665,10 +665,12 @@ func TestStreamContext(t *testing.T) {
 	if err := e.srv.Shutdown(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// 流 context 由 context.AfterFunc 在独立 goroutine 里取消，Shutdown 返回时不保证已经取消：只要求很快被取消。
+	// 这里的超时只是防止测试永远挂住，不是对延迟的断言。
 	select {
 	case <-ctx2.Done():
-	default:
-		t.Fatal("Shutdown 之后流 context 必须已被取消")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Shutdown 之后流 context 必须被取消")
 	}
 }
 
