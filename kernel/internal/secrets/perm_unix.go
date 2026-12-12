@@ -3,12 +3,17 @@
 package secrets
 
 import (
-	"io/fs"
+	"fmt"
 	"os"
 )
 
-// checkPrivateFile 校验已打开文件的权限（调用方传入的是同一个句柄的 Stat 结果）。
-func checkPrivateFile(name string, fi fs.FileInfo) error {
+// checkPrivateFile 校验已打开文件的权限：对调用方已经打开的这同一个句柄 Stat（符号链接会被跟随，检查的是打开的目标），
+// 不再按路径重新查找，所以不存在“检查一个对象、读取另一个对象”的间隙。
+func checkPrivateFile(name string, f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("secrets: 检查 %s 的权限: %w", name, err)
+	}
 	return checkPrivateMode(name, fi.Mode())
 }
 

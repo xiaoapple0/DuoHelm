@@ -23,7 +23,7 @@
 //   - [SetPrivateDir]：新建目录并一步设置受保护的私有 DACL（本包选择“新建并设权”，不对已存在的目录设权）；
 //   - [CheckPrivateDir]：以不跟随重解析点的方式打开目录并校验；
 //   - CheckPrivateHandle（仅 Windows，签名使用 windows.Handle）：校验调用方已打开的句柄，供“先打开、再按同一句柄校验”
-//     的调用方避免 TOCTOU。
+//     的调用方避免 TOCTOU（kernel/internal/secrets 校验口令文件与 secrets.enc 用它）。
 //
 // 校验过宽返回满足 errors.Is(err, [ErrInsecure]) 的错误，包含过宽的 SID 与区分目录 / 文件的 icacls 修复指引；
 // 本包从不自动修改已存在对象的权限。

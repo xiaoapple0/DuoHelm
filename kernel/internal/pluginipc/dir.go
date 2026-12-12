@@ -20,8 +20,8 @@ const (
 	dirEntropyBytes    = 6
 )
 
-// PrivateDir 是内核为一次插件启动创建的私有目录（POSIX 上 0700，属主为当前用户）：
-// 里面只放 UDS socket 与就绪文件，退出时必须 [PrivateDir.Close] 整体删除。
+// PrivateDir 是内核为一次插件启动创建的私有目录（POSIX 上 0700，属主为当前用户；Windows 上受保护的 DACL，
+// 只有当前用户与 SYSTEM 可访问，对子对象可继承）：里面只放 UDS socket 与就绪文件，退出时必须 [PrivateDir.Close] 整体删除。
 type PrivateDir struct {
 	path string
 
@@ -34,7 +34,7 @@ type dirOptions struct {
 	posixFallback string                                       // 默认 posixFallbackDir（Windows 为空）
 	maxSocketPath int                                          // 默认 MaxUDSPathLen
 	getuid        func() int                                   // 默认 currentUID
-	mkdirTemp     func(parent, pattern string) (string, error) // 默认 os.MkdirTemp；测试注入以模拟创建后被换成符号链接
+	mkdirTemp     func(parent, pattern string) (string, error) // 默认 mkdirTemp（POSIX os.MkdirTemp；Windows 一步建出带私有 DACL 的目录）；测试注入以模拟创建后被换成符号链接
 }
 
 func (o dirOptions) withDefaults() dirOptions {
@@ -51,7 +51,7 @@ func (o dirOptions) withDefaults() dirOptions {
 		o.getuid = currentUID
 	}
 	if o.mkdirTemp == nil {
-		o.mkdirTemp = os.MkdirTemp
+		o.mkdirTemp = mkdirTemp
 	}
 	return o
 }
@@ -63,8 +63,9 @@ func (o dirOptions) withDefaults() dirOptions {
 // 候选全部放不下返回 [ErrSocketPathTooLong]。只有“路径过长”才触发回退，base 不存在等其他错误原样返回，不会被掩盖。
 // TCP 传输不创建 socket，不回退。
 //
-// 创建后用 os.Lstat 校验目录不是符号链接、是目录，POSIX 上还校验权限恰为 0700 且属主是当前用户，
-// 校验失败会删除刚建的目录并返回 [ErrUnsafeDir]。
+// 创建后用 os.Lstat 校验目录不是符号链接 / 目录联接、是目录；POSIX 上还校验权限恰为 0700 且属主是当前用户，
+// Windows 上创建时就一步带上受保护的私有 DACL，并校验实际生效的 DACL 只允许当前用户、SYSTEM 与 Administrators
+// （不跟随重解析点，见 internal/winacl）。校验失败会删除刚建的目录并返回 [ErrUnsafeDir]。
 func NewPrivateDir(base string, t Transport) (*PrivateDir, error) {
 	return newPrivateDir(base, t, dirOptions{})
 }
@@ -164,7 +165,7 @@ func makePrivateDir(parent string, opt dirOptions) (*PrivateDir, error) {
 	return &PrivateDir{path: path}, nil
 }
 
-// verifyPrivateDir 用 Lstat 校验：不是符号链接、是目录；POSIX 上权限恰为 0700 且属主等于 uid。
+// verifyPrivateDir 用 Lstat 校验：不是符号链接、是目录；POSIX 上权限恰为 0700 且属主等于 uid，Windows 上 DACL 仅本人可访问（uid 不参与）。
 func verifyPrivateDir(path string, uid int) error {
 	fi, err := lstatDir(path)
 	if err != nil {

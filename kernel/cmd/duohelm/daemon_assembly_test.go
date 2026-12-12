@@ -320,7 +320,10 @@ func TestDaemonBrokenManifestIsAuditedAsKernelActor(t *testing.T) {
 func TestDaemonFileBackendWrongPassphraseRefusesWithoutKernelStart(t *testing.T) {
 	testsandbox.New(t)
 	dataDir := filepath.Join(t.TempDir(), "data")
-	pw := filepath.Join(t.TempDir(), "pw")
+	// 口令文件必须仅本人可访问（Windows 上校验 DACL）：放进私有目录，不依赖 t.TempDir() 继承自宿主 %TEMP% 的 ACE。
+	pwDir := filepath.Join(t.TempDir(), "pwdir")
+	mkPrivateDir(t, pwDir)
+	pw := filepath.Join(pwDir, "pw")
 	writeSecretFile(t, pw, "correct horse\n")
 	cfg := daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir, SecretsBackend: "file", SecretsPassphraseFile: pw}
 
