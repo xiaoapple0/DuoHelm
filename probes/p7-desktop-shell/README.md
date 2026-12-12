@@ -50,7 +50,7 @@ sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana
 export GOFLAGS=-tags=gtk3
 ```
 
-CI 实测环境（`ubuntu-latest` = Ubuntu 26.04.1）里装到的是 WebKit2GTK 2.52.6、GTK 3.24.52。Ubuntu 22.04 / Debian 12 的覆盖留给 P7c（打包形态）。Wails v3.1.0 另有实验性的 **purego 后端**（`-tags purego`，`CGO_ENABLED=0` 也能构建 Linux 外壳，运行时 `dlopen` GTK / WebKit），这会改变“外壳必须 CGO”的前提，本 PR 没有评估，留给 P7c 评估。
+CI 实测环境（`ubuntu-latest` = Ubuntu 26.04.1）里装到的是 WebKit2GTK 2.52.6、GTK 3.24.52。Ubuntu 22.04 / Debian 12 的安装与运行由 P7c 的 7.3 在容器里验证（见“验证项 7.3 结果”）。Wails v3.1.0 另有实验性的 **purego 后端**（`-tags purego`，`CGO_ENABLED=0` 也能构建 Linux 外壳，运行时 `dlopen` GTK / WebKit），这会改变“外壳必须 CGO”的前提，P7a、P7b、P7c 都没有评估（P7c 的打包与运行验证用的是 `-tags gtk3` 的 CGO 构建）。
 
 ### 构建与手动运行
 
@@ -100,7 +100,7 @@ go build -o check72 ./cmd/check72
 | macOS | DMG `DuoHelmProbeP7.dmg`（内含 `.app` 与 Applications 链接） | `packaging/macos/build-dmg.sh <shell> <mock-daemon> <输出.dmg>` | `packaging/macos/verify-dmg.sh <dmg> <安装目录>`：挂载 → 拷出 `.app` → 卸载镜像 → 运行 → 记录 `codesign` / `spctl` → 删除 |
 | Linux | deb 与 AppImage | `packaging/linux/docker-matrix.sh`：在 `ubuntu:22.04` 容器里构建外壳并打包（glibc 取三个目标里最老的），产物原样拿到 22.04 / 24.04 / Debian 12 容器里验证 | `packaging/linux/in-container.sh`（由上面的脚本在每个容器里运行）：`apt-get install` deb（依赖由 apt 解析）→ `dbus-run-session` + `xvfb-run` 下运行并核对 X 窗口树里有主窗口 → `apt-get remove` → 运行 AppImage（容器无 FUSE，用 `APPIMAGE_EXTRACT_AND_RUN=1`） |
 
-“运行验证”（`packaging/common.sh` 的 `verify_launch`）对每种安装后的外壳断言三件事：① 首屏就绪——页面在真实 WebView 里加载，首次 `GetStatus` 的结果显示在页面上后向外壳上报 `first-screen` 事件（与 7.4 冷启动的终点是同一个信号）；② Linux 上 `xwininfo -root -tree` 里有标题为“DuoHelm 探针 P7”的窗口；③ 强杀外壳后外壳拉起的内核仍存活。外壳的 `--daemon-bin` 默认取外壳同目录下的 `mock-daemon`（安装包里两者同目录）。容器里 WebKitGTK 的沙箱需要用户命名空间，容器默认不给，所以验证时设 `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1`（以及无 GPU 的 `WEBKIT_DISABLE_COMPOSITING_MODE=1`、`WEBKIT_DISABLE_DMABUF_RENDERER=1`），**这只是验证环境的设置，正式安装不能这样做**。
+“运行验证”（`packaging/common.sh` 的 `verify_launch`）对每种安装后的外壳断言三件事：① 首屏就绪——页面在真实 WebView 里加载，首次 `GetStatus` 的结果显示在页面上后向外壳上报 `first-screen` 事件（与 7.4 冷启动的终点是同一个信号）；② Linux 上 `xwininfo -root -tree`（在 `LC_ALL=C.UTF-8` 下，匹配标题里的 ASCII 部分 `P7`）里有主窗口；③ 强杀外壳后外壳拉起的内核仍存活。外壳的 `--daemon-bin` 默认取外壳同目录下的 `mock-daemon`（安装包里两者同目录）。容器里 WebKitGTK 的沙箱需要用户命名空间，容器默认不给，所以验证时设 `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1`（以及无 GPU 的 `WEBKIT_DISABLE_COMPOSITING_MODE=1`、`WEBKIT_DISABLE_DMABUF_RENDERER=1`），**这只是验证环境的设置，正式安装不能这样做**。
 
 ### 自动化检查（验证项 7.4）
 
@@ -222,7 +222,7 @@ Issue 的实产基准是方案乙（2026-12-11 经 Maintainer 确认）。每个
 | Wails v3 | v3.1.0 | v3.1.0 | v3.1.0 | v3.1.0 |
 | 外壳构建 | `CGO_ENABLED=0` | `CGO_ENABLED=0` | CGO | CGO，`-tags gtk3` |
 
-构建产物大小（仅记录，阈值属 P7c）：`mock-daemon` 约 8.9 MB（三平台，`CGO_ENABLED=0`）；外壳 Windows 约 17.0 MB、macOS（arm64）约 15.5 MB、Linux 约 16.5 MB。
+构建产物大小（P7b 时的记录；P7c 的安装包阈值与结果见“验证项 7.4 结果”）：`mock-daemon` 约 8.9 MB（三平台，`CGO_ENABLED=0`）；外壳 Windows 约 17.0 MB、macOS（arm64）约 15.5 MB、Linux 约 16.5 MB。
 
 ### 验证项 7.1 结果
 
@@ -266,10 +266,10 @@ CI 数据来自 [运行 48774153955](https://github.com/xiaoapple0/duohelm/actio
 
 - **Windows 上经 Wails 资源处理器的流式响应被缓冲，不能用**：延迟按一次缓冲周期（约 30 秒，即流被攒到连接结束）计，且重复复现（本机、CI 各一次）；改用回环 HTTP 服务后延迟降到毫秒级，7.2 全部通过。**这是本探针最重要的发现**，机制与源码依据见“同源代理的实现与取舍”。
 - **1a 不能单独说明不缓冲**：Windows wails 模式下页面累计收到的事件数照样达标（175 / 178 条），因为缓冲的流在每次断开时才一次性交付；只有 1b（延迟）与 1c（逐条到达）能发现它。这也是 1c 存在的原因。
-- **7.2-3 旧记录的有效性**：上表的 7.2-3 数据产生于“被测地址必须合法”的校验加入之前（当时页面不上报被测地址）。每一条记录里的 `simple-no-cors` 都是 `rejected=false、type=opaque、status=0`——这种不透明响应只会在请求真的发到了内核地址时出现（空地址拼出的 `http:///…` 会直接抛 `TypeError`），所以这些 PASS 不是空地址造成的假通过；新版本则把被测地址写进上报并由检查程序校验，本地 3 分钟运行记录为 `127.0.0.1:51000`。三平台 CI 上带地址的记录需要重新触发工作流（`Not run`）。
+- **7.2-3 旧记录的有效性**：上表的 7.2-3 数据产生于“被测地址必须合法”的校验加入之前（当时页面不上报被测地址）。每一条记录里的 `simple-no-cors` 都是 `rejected=false、type=opaque、status=0`——这种不透明响应只会在请求真的发到了内核地址时出现（空地址拼出的 `http:///…` 会直接抛 `TypeError`），所以这些 PASS 不是空地址造成的假通过；新版本则把被测地址写进上报并由检查程序校验，本地 3 分钟运行记录为 `127.0.0.1:51000`。**已补测**：P7c 在加入 7.3 / 7.4 与关窗销毁模式后又完整重跑了 7.1 / 7.2（[运行 48933396955](https://github.com/xiaoapple0/duohelm/actions/runs/48933396955)，3 分钟对照 + 20 分钟主运行）：三个平台的 7.2-3 都带着合法的被测地址（如 `127.0.0.1:49617`）上报并判 PASS；Windows 与 macOS 两个 job 全部成功，Linux 的 7.1 与 7.2 除 7.2-5 外全部 PASS，7.2-5 仍是已知的内存 FAIL（3 分钟 346.3 MB、20 分钟 371.5 MB，PSS，4 个进程，与上表 358–364 MB 同量级）。Windows 的 3 分钟 wails 对照里 7.2-1b 仍是 `--record-only` 记录的 P95 27933 ms（缓冲），回环模式的 20 分钟主运行 P95 0.5 ms。
 - macOS 与 Linux 上 wails 模式（20 分钟主运行，页面源 `wails://localhost`）流式响应不缓冲，P95 约 2 ms 与 0.6 ms；两个平台的回环模式（3 分钟对照）同样通过。
-- **Linux 7.2-5 内存 FAIL，原样记录、未放宽门槛**：外壳进程树合计 PSS 峰值 358.2 MB（3 分钟）与 363.9 MB（20 分钟）、中位数约 347–355 MB（4 个进程），明显高于 Issue 的 200 MB 上限。CI 环境是 `xvfb-run`（无 GPU，软件渲染）下的 WebKitGTK，各进程的占用**没有按进程拆分记录**，因此无法说明这部分有多少是软件渲染造成的、真实桌面是否更低（`Not covered`）；它同样**不构成**“Wails 不可用”的结论，只说明在这个环境下不满足 200 MB。样本是 3 分钟与 20 分钟，不足以判断是否随时间增长（20 个样本中位数 347.0 MB、峰值 363.9 MB，没有做趋势统计）。该项交给 P7c 的 7.4 与真机复测。
-- **macOS 内存用 `ps` 的 RSS 近似，会重复计入共享页，数值偏高**：峰值 199.3 MB / 194.0 MB 紧贴 200 MB 上限，通过只是勉强，正式口径（Physical Footprint）属 P7c。
+- **Linux 7.2-5 内存 FAIL，原样记录、未放宽门槛**：外壳进程树合计 PSS 峰值 358.2 MB（3 分钟）与 363.9 MB（20 分钟）、中位数约 347–355 MB（4 个进程），明显高于 Issue 的 200 MB 上限。CI 环境是 `xvfb-run`（无 GPU，软件渲染）下的 WebKitGTK，各进程的占用**没有按进程拆分记录**，因此无法说明这部分有多少是软件渲染造成的、真实桌面是否更低（`Not covered`）；它同样**不构成**“Wails 不可用”的结论，只说明在这个环境下不满足 200 MB。样本是 3 分钟与 20 分钟，不足以判断是否随时间增长（20 个样本中位数 347.0 MB、峰值 363.9 MB，没有做趋势统计）。P7c 的 7.4 已按进程拆分复测（345.3 MB，见“验证项 7.4 结果”），真机复测仍未做。
+- **macOS 内存用 `ps` 的 RSS 近似，会重复计入共享页，数值偏高**：峰值 199.3 MB / 194.0 MB 紧贴 200 MB 上限，通过只是勉强，正式口径（Physical Footprint）在 P7c 的 7.4 里测得 69.0 MB（见“验证项 7.4 结果”）。
 - **7.2-4b 的“新实例”次数以页面为准**：macOS 3 分钟对照里外壳拉起内核 3 次（即崩溃恢复 2 次）、页面只观察到 1 次新实例（`epoch` 变化）；判定规则允许页面次数在“拉起次数 − 2”到“拉起次数 − 1”之间（相邻两次崩溃都落在页面重连窗口内时，两次换实例会被合并成一次观察），并要求至少 1 次且每次恢复都 ≤ 35 秒。该次到底是合并观察还是漏记**没有进一步取证**（`Not covered`）；其余各次均为 2 次。
 
 ### 同源代理的实现与取舍（验证项 7.2）
@@ -294,16 +294,119 @@ CI 数据来自 [运行 48774153955](https://github.com/xiaoapple0/duohelm/actio
 ### 发现的问题与对正式实现的约束
 
 1. **单实例标识在 Linux 上必须是合法的 D-Bus 名字**：Wails 把 `UniqueID` 当 D-Bus 名字用，每个 `.` 分隔的元素必须以字母或下划线开头。探针第一次 CI 运行（[48768941557](https://github.com/xiaoapple0/duohelm/actions/runs/48768941557)）里，检查程序用了纯数字 pid 作元素，Linux 上外壳启动即报 `UniqueID … has an element starting with a digit ("16891"), which D-Bus does not allow` 并退出，Windows / macOS 同一代码全部通过——这是只有在 Linux CI 上才会暴露的平台差异，已用 `TestInstanceIDIsValidDBusName` 锁住。
-2. **Wails v3.1.0 的 Linux 默认是 GTK4 / WebKitGTK 6.0**，不是 Issue 假设的 WebKit2GTK 4.1；要 GTK3 必须带 `-tags gtk3`，且官方说明 GTK3 的保留期只到 v3.1。P7c 决定最低系统要求与打包形态时必须同时评估 GTK4 路径（各发行版是否提供 `libwebkitgtk-6.0`，本 PR **未核对**）与 purego 无 CGO 路径。
+2. **Wails v3.1.0 的 Linux 默认是 GTK4 / WebKitGTK 6.0**，不是 Issue 假设的 WebKit2GTK 4.1；要 GTK3 必须带 `-tags gtk3`，且官方说明 GTK3 的保留期只到 v3.1。P7c 的打包与运行验证选了 GTK3 路径（`-tags gtk3`，Ubuntu 22.04 / 24.04 与 Debian 12 都有 `libwebkit2gtk-4.1-0`）；GTK4 路径（各发行版是否提供 `libwebkitgtk-6.0`）与 purego 无 CGO 路径**仍未评估**，正式实现升级 Wails 前必须重新验证。
 3. **WebView2 的用户数据目录默认在 `%APPDATA%\<exe 名>`**（真实用户目录）。探针用 `Windows.WebviewUserDataPath` 重定向到 `--state-dir`；正式实现要有明确的数据目录策略。
 4. **Windows 向已关闭的回环端口发起连接，要约 2 秒才返回“连接被拒”**（SYN 重试）。判断“内核已不存在”的探测超时必须明显大于它（探针用 5 秒），否则“连接被拒”会被误判成“超时 = 状态未知”，残留状态文件永远不会被识别。同时 Windows 上 `errors.Is(err, syscall.ECONNREFUSED)` 不成立（Go 自造的编号），必须匹配 `WSAECONNREFUSED`（10061）。**手破复现**：只认 `syscall.ECONNREFUSED` 时 `TestEnsureRespawnsOnStaleStateFile` 真实 `FAIL`：`内核状态未知（不拉起第二个）: … connectex: No connection could be made because the target machine actively refused it.`
 5. **`application.New` 在第二个实例里会直接 `os.Exit(ExitCode)`**：单实例的第二个进程不会走到后面的任何代码，所以“拉起内核”必须放在 `ApplicationStarted` 之后，否则第二个实例会先去探测甚至拉起内核。
-6. **关窗驻留托盘**：`RegisterHook(events.Common.WindowClosing, …)` 里 `e.Cancel()` + `Hide()` 可行；真正退出（托盘“退出外壳”、`app.Quit()`）时必须先置“正在退出”标志，让钩子放行，否则会被自己取消。P7a 只实现“隐藏窗口”；“销毁 WebView 窗口”的做法与内存对照属 P7c。
+6. **关窗驻留托盘**：`RegisterHook(events.Common.WindowClosing, …)` 里 `e.Cancel()` + `Hide()` 可行；真正退出（托盘“退出外壳”、`app.Quit()`）时必须先置“正在退出”标志，让钩子放行，否则会被自己取消。P7a 只实现“隐藏窗口”；P7c 加上了“销毁 WebView 窗口”（`--close-mode destroy`，默认）与对照（`hide`）：钩子里不 `Cancel`，让窗口真正关闭；Windows 与 Linux 必须设 `DisableQuitOnLastWindowClosed: true`，否则最后一个窗口销毁后应用随之退出；托盘点击 / 单实例转交时重新创建窗口。内存对照见“验证项 7.4 结果”。
 7. 外壳只信任“连接被拒”这一种证据来判定内核已死；超时、非 200、响应不合规一律是“状态未知”，不拉起第二个内核（`TestEnsureDoesNotSpawnWhenStateUnknown`）。
 8. **Wails v3.1.0 在 Windows 上缓冲流式响应，经 Wails 资源处理器的 `/api` 代理无法承载服务端流**（阻断项，已实测并读源码核对，见“同源代理的实现与取舍”）：必须改用回环 HTTP 服务承载页面与 `/api/`，并为它补一整套访问控制（`Host` / `Origin` / `Sec-Fetch-Site` / 一次性钥匙换 `HttpOnly` + `SameSite=Strict` 会话 Cookie）。macOS 与 Linux 不受影响。
-9. **Linux 的外壳进程树内存（PSS）在 CI 的 `xvfb-run` 环境里是 358–364 MB，超过 Issue 的 200 MB 上限**（7.2-5 `FAIL`，原样记录、未放宽门槛）；macOS 的 RSS 近似值 194–199 MB 紧贴上限。P7c 的 7.4 必须用正式口径（Windows 私有工作集、Linux PSS 按进程拆分、macOS Physical Footprint）并在真机复测，再决定窗口驻留托盘时是否销毁 WebView。
+9. **Linux 的外壳进程树内存（PSS）在 CI 的 `xvfb-run` 环境里是 358–364 MB，超过 Issue 的 200 MB 上限**（7.2-5 `FAIL`，原样记录、未放宽门槛）；macOS 的 RSS 近似值 194–199 MB 紧贴上限。P7c 的 7.4 已按正式口径（Windows 私有工作集、Linux PSS 按进程拆分、macOS Physical Footprint）复测：Linux 空闲仍是 345.3 MB、销毁 WebView 后 172.3 MB，超出原阈值（见“验证项 7.4 结果”），真机复测仍未做。
 10. **“累计收到的事件数”不能证明不缓冲**：缓冲的流在断开时一次性交付全部事件，计数照样达标。判定“不缓冲”必须看每条事件的到达延迟与“在下一条发出前到达”（7.2-1b / 1c）。
 11. **崩溃恢复靠“请求失败时才发现”**：外壳没有独立的内核存活探测，页面的重连请求经代理失败（连接被拒或 401 / 403）才触发重新拉起；多个请求同时失败只会拉起一个内核（`revive(gen)` 按代际去重，拉起之间至少间隔 500 ms）。正式实现若需要在页面不活跃时也保持内核存活，要另做探活。
+
+### P7c 的实测环境与数据来源
+
+7.3 与 7.4 的数据来自 [运行 48932342443](https://github.com/xiaoapple0/duohelm/actions/runs/48932342443)（本 PR 分支，`run_71_72=false`、`run_73_74=true`，三个平台各一个 job，全部成功）。**每个数字都是一次 CI 运行里的单次测量**（7.4 的冷启动与内存各自取 5 次的中位数，但只跑了一轮工作流），runner 是共享虚拟机，没有在真机上复测。
+
+| 项 | Windows（CI） | macOS（CI） | Linux（CI） |
+|---|---|---|---|
+| 系统 | `windows-latest`（Windows Server 2025，image win25-vs2026 20261207.335.1） | `macos-latest`（macOS 26.7.3，arm64，image 20261207.0551.1） | 7.4 在 `ubuntu-latest` 宿主上测（Ubuntu 26.04.1 LTS，image ubuntu26 20261129.15.1）；7.3 在 `ubuntu:22.04`、`ubuntu:24.04`、`debian:12` 三个容器里验证（外壳在 22.04 容器里构建） |
+| WebView | WebView2（runner 预装，本次运行没有单独记录版本） | WKWebView（系统） | WebKit2GTK 2.52.6 / GTK 3.24.52（宿主，`-tags gtk3`）；容器里是各发行版自带的 `libwebkit2gtk-4.1-0` |
+| Go / Wails v3 | 1.26.0 / v3.1.0 | 1.26.0 / v3.1.0 | 1.26.0 / v3.1.0 |
+| 外壳大小（未打包） | 17.4 MB | 未记录 | 16.8 MB |
+
+### 验证项 7.3 结果（打包形态，方案乙）
+
+| 平台 | 产物 | 大小 | 安装 / 运行 / 卸载 | 依赖的系统组件 |
+|---|---|---|---|---|
+| Windows | NSIS 安装包 `DuoHelmProbeP7-Setup.exe` | 12.0 MB | 静默安装（`/S`）→ 文件与“应用和功能”卸载项齐全 → 安装后的外壳首屏就绪、强杀后内核存活 → 静默卸载后文件与卸载项都清干净：**PASS** | WebView2 运行时（runner 预装；安装包**没有**捆绑引导程序，见 P8 清单） |
+| Windows | MSI | 未产出 | Wails v3.1.0 的 `tool package` 覆盖 deb / rpm / archlinux / dmg，Windows 只有 MSIX，**没有 MSI**；第三方工具（如 WiX）未评估（`Not tried`） | — |
+| macOS | DMG `DuoHelmProbeP7.dmg` | 13.8 MB | 挂载 → 拷出 `.app` → 卸载镜像 → 运行 `.app` 里的外壳首屏就绪、强杀后内核存活 → 删除 `.app` 即卸载（探针不写 LaunchAgent）：**PASS** | 系统 WebKit |
+| Linux | deb `duohelm-probe-p7_0.0.1_amd64.deb` | 12.0 MB | `ubuntu:22.04`、`ubuntu:24.04`、`debian:12` 三个容器里 `apt-get install` 成功（依赖由 apt 解析）、`dbus-run-session` + `xvfb-run` 下首屏就绪且 X 窗口树里有主窗口、强杀外壳后内核存活、`apt-get remove` 后 `/opt` 与 `/usr/bin` 无残留：**三个发行版全部 PASS** | `Depends: libwebkit2gtk-4.1-0, libgtk-3-0 \| libgtk-3-0t64, libayatana-appindicator3-1` |
+| Linux | AppImage `DuoHelmProbeP7-x86_64.AppImage` | 13.5 MB | 三个容器里 `--appimage-extract-and-run` 运行，首屏就绪、窗口树里有主窗口、强杀后内核存活：**PASS**（见下“AppImage 的验证口径”） | 与 deb 相同：**不捆绑 WebKitGTK / GTK**（13.5 MB 即外壳加内核） |
+| Linux | Fedora / rpm | 未做 | 本 PR 没有 Fedora 容器与 rpm 打包（`Not tried`） | — |
+
+四种安装包（NSIS、DMG、deb、AppImage）都不超过 30 MB 阈值（7.4-1 全部 PASS）。**没有哪个平台需要退回方案甲。**
+
+**7.3 里发现并修掉的问题**（都在 [运行 48930501784](https://github.com/xiaoapple0/duohelm/actions/runs/48930501784)、[48931319342](https://github.com/xiaoapple0/duohelm/actions/runs/48931319342) 上先取得真实 `FAIL` 再修复）：
+
+1. **NSIS 卸载后“应用和功能”里的卸载项残留**：安装包与卸载程序必须都先 `SetRegView 64`（卸载程序是独立的 32 位 NSIS 进程，默认写 / 删 32 位注册表视图，`un.onInit` 里要单独设）；静默卸载要同步等待时必须用 `uninstall.exe /S _?=<安装目录>`（否则卸载程序会把自己复制到临时目录后立即返回，调用方以为卸完了）。Git Bash 里调用 `makensis` 还要设 `MSYS2_ARG_CONV_EXCL='*'` 并用 `cygpath -w` 传路径，否则 `/D…` 之类的参数被当成路径改写（报 “no files found”）。
+2. **macOS 自带的 BSD `install` 没有 `-D`**，`install -D` 退出码 71；改成 `mkdir -p` + `install -m755`。
+3. **Linux 构建 AppImage 的 `appimagetool` 依赖 `file` 命令**，构建容器里没有就失败；构建失败还不能拖垮其余发行版的验证（改为记录 `AppImage 构建 | FAIL` 后继续）。
+4. **macOS 自带 bash 3.2 把紧跟在 `$变量` 后面的全角字符当成变量名的一部分**（`$spid）` 报 `spid�: unbound variable`），脚本提前退出、内核没被清理，残留的 `mock-daemon` 又让工作流的“核对无残留进程”失败；变量统一加了花括号。
+5. **Linux 容器里 `xwininfo` 找不到中文窗口标题**：容器的 locale 是 POSIX，标题被转义输出，所有发行版的窗口树检查都误判失败；改在 `LC_ALL=C.UTF-8` 下查并匹配标题里的 ASCII 部分 `P7`。
+
+**AppImage 的验证口径与限制**：容器没有 FUSE，所以用 `--appimage-extract-and-run`（`APPIMAGE_EXTRACT_AND_RUN=1`）运行，没有走“挂载 SquashFS”的正常路径；每个容器里 AppImage 的验证都发生在 deb 已经装过 WebKitGTK **之后**，所以它只证明“在已装 WebKitGTK 4.1 的系统上能运行”，**不证明自包含**；由 AppImage 的运行时挂载点（FUSE 正常路径）里拉起内核、挂载点随外壳退出被卸载后内核能否继续存活，**没有验证**（`Not covered`），正式实现不要让内核二进制只存在于 AppImage 的挂载目录里。
+
+**依赖清单的口径**：deb 的 `Depends` 与 apt 实际装入的包以上表为准。工作流还用 `ldd` → `dpkg -S` 列出外壳实际链接的系统库所属的包（`deps.md`），三个发行版的结果只有 libc 等基础库、Ubuntu 24.04 为空，**没有列出 GTK / WebKit**；原因没有查（可能是运行时按名加载，也可能是 `dpkg -S` 在合并 `/usr` 的路径上没命中），这份清单**不能当作依赖清单使用**（`Not covered`）。
+
+**WebKitGTK 在容器里的运行设置**：容器默认不给用户命名空间，WebKitGTK 的沙箱起不来，验证时设了 `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1`、`WEBKIT_DISABLE_COMPOSITING_MODE=1`、`WEBKIT_DISABLE_DMABUF_RENDERER=1`；这些只用于容器验证，**正式安装不得带**。真实桌面会话（带 GPU、带沙箱、带窗口管理器）下的行为没有测（`Not covered`）。
+
+**macOS 签名状态（只记录）**：产物只有 Go 链接器附带的临时（ad-hoc）签名，`codesign -dv` 显示 `flags=0x20002(adhoc,linker-signed)`；`spctl --assess` 拒绝（`code has no resources but signature indicates they must be present`），这是未签名 / 未公证的预期结果，属 P8。
+
+### 验证项 7.4 结果（资源占用）
+
+阈值与口径见“7.4 阈值与测量口径（实测前写定）”，实测后没有改动。内存是外壳进程及其全部 WebView 子进程的合计（`mock-daemon` 单独记录、不计入）；“OVER”表示实测值高于阈值，是发现，不是工具故障。
+
+| 编号 | 指标（阈值） | Windows（Private Working Set） | macOS（Physical Footprint） | Linux（PSS） |
+|---|---|---|---|---|
+| 7.4-1 | 安装包 ≤ 30 MB | 12.0 MB，PASS | 13.8 MB，PASS | deb 12.0 MB、AppImage 13.5 MB，PASS |
+| 7.4-2 | 窗口打开、事件流保持中的空闲 ≤ 200 MB | 70.5 MB（7 个进程），PASS | 69.0 MB（5 个进程），PASS | **345.3 MB（3 个进程），OVER** |
+| 7.4-3 | 关窗销毁 WebView、驻留托盘 ≤ 100 MB | 6.8 MB（1 个进程），PASS | 59.8 MB（3 个进程），PASS | **172.3 MB（2 个进程），OVER** |
+| 7.4-3h | 对照：关窗只隐藏窗口（只记录） | 64.9 MB（7 个进程）；销毁少 58.1 MB（90%） | 59.0 MB（3 个进程）；销毁多 0.8 MB（无收益） | 338.6 MB（3 个进程）；销毁少 166.3 MB（49%） |
+| 7.4-4 | 冷启动到首屏 GetStatus，内核已运行，中位数 ≤ 2 s | 0.64 s，PASS | 1.59 s，PASS | 0.38 s，PASS |
+| 7.4-4s | 同上，需外壳拉起内核（只记录） | 0.62 s | 1.61 s | 0.38 s |
+| 7.4-4f | 第 1 次启动（含 WebView 用户数据初始化，只记录） | 0.69 s | 1.65 s | 2.30 s |
+| 7.4-5 | `mock-daemon` 空闲内存（只记录） | 2.1 MB | 47.5 MB | 7.0 MB |
+
+按进程拆分（取自 7.4 汇总里的 `<details>`）：
+
+- **Windows**：空闲时 `msedgewebview2.exe` 6 个进程合计约 64 MB（最大两个 24.7 / 19.5 MB），`shell.exe` 6.7 MB；销毁 WebView 后只剩 `shell.exe` 6.8 MB，WebView2 的全部进程都退出了；只隐藏则 WebView2 仍在（64.9 MB）。
+- **macOS**：空闲时 5 个进程，最大的是 `shell` 26.0 MB 与两个 `com.apple.WebKit.WebContent`（21.0 / 12.0 MB，其余进程更小）；**销毁窗口后 `WebContent` 与 `Networking` 两个 XPC 服务进程仍在**（28.0 + 5.8 MB，30 秒稳定期后），所以销毁与隐藏的合计几乎相同（59.8 与 59.0 MB）。XPC 服务由 launchd 管理，外壳销毁 WKWebView 后系统何时回收它们不受外壳控制。
+- **Linux**：空闲时 `WebKitWebProcess` 206.9 MB、`shell` 102.8 MB、`WebKitNetworkProcess` 35.6 MB；销毁窗口后 `WebKitWebProcess` 退出，剩 `shell` 131.3 MB 与 `WebKitNetworkProcess` 41.0 MB。
+
+**超阈值项的分析（不放宽阈值）**：
+
+- **Linux 空闲 345.3 MB（> 200 MB）与托盘驻留 172.3 MB（> 100 MB）**：与 7.2-5 的 358–364 MB 一致，是可复现的。外壳进程自己的 PSS 就有 100–130 MB（GTK 3、WebKitGTK、Mesa 等共享库的映射按比例摊入 PSS），`WebKitWebProcess` 又是 200 MB 量级；销毁 WebView 把总量砍掉约一半，但剩下的外壳进程加 `WebKitNetworkProcess` 仍然高于 100 MB。CI 的 `xvfb-run` 是无 GPU 的软件渲染，是否推高了这些数字、真实桌面是否更低，**没有对照实验**（`Not covered`）；PSS 对共享库的摊算方式也意味着同时有别的 GTK 程序在运行时数字会变小。结论只对“xvfb 下的 Wails v3 + WebKitGTK 4.1”成立：**按 Issue 的原阈值，Linux 不满足 200 MB / 100 MB，需要 Maintainer 决定是把 Linux 阈值放宽（并以真机为准复测），还是在正式实现里把“托盘驻留”做成不含 GTK 的独立极小进程**——后者**没有尝试**（`Not tried`）。
+- **macOS 销毁 WebView 没有收益（59.8 vs 59.0 MB）**：WebKit 的 XPC 服务在窗口销毁后 30 秒内没被回收。macOS 的总量本身低于 100 MB 阈值，所以通过，但**不能把“销毁 WebView 能释放内存”当作三平台通用结论**；是否会在更长时间后回收未观察（`Not covered`）。
+- **macOS 冷启动 1.59 s 离 2 s 阈值不远**：本 PR 调试期间的另一次 CI 运行里同一指标曾约 2.05 s（单次运行、当时是为了跑通 7.3 的中间版本，未保存为正式数据）。runner 是共享虚拟机，抖动明显；这个指标需要在真机上复测，**不能因这次 PASS 就认为稳定**。
+- **Linux 第 1 次启动 2.30 s**（只记录）：包含 WebKitGTK 首次初始化；之后 5 次只有 0.37–0.38 s。
+
+### 三平台 7.1–7.4 对比与推荐结论
+
+| 验证项 | Windows | macOS | Linux |
+|---|---|---|---|
+| 7.1 进程关系（自动化部分） | PASS | PASS | PASS |
+| 7.2 同源代理与长流 | **经 Wails 资源处理器的流式响应被缓冲（阻断）；改用回环 HTTP 服务后 PASS** | PASS（wails 模式不缓冲） | 功能 PASS；**内存 FAIL（358–364 MB）** |
+| 7.3 打包形态（方案乙） | PASS（NSIS；无 MSI） | PASS（DMG；未签名 / 未公证） | PASS（deb + AppImage × 三个发行版） |
+| 7.4 资源占用 | 全部 PASS | 全部 PASS（销毁无收益；冷启动裕度小） | 安装包与冷启动 PASS；**空闲与托盘驻留内存 OVER** |
+| 手动项（托盘交互、窗口激活）、真机长流 | 未实测 | 未实测 | 未实测 |
+
+**推荐：采用 Wails v3 作为桌面外壳**，带下面三个前提；如果 Maintainer 不接受任一前提，再按 Issue 约定的规则评估 Tauri 2（**本探针没有验证 Tauri 2**，也没有证据表明它在 Windows 上不缓冲或在 Linux 上更省内存）：
+
+1. **Windows 用回环 HTTP 服务承载页面与 `/api/`**（`--proxy-mode auto` 在 Windows 上已选它）：Wails v3.1.0 在 Windows 上缓冲流式响应，是 Wails 集成层的缺陷而不是 WebView2 的限制；回环服务有一整套访问控制（`Host` / `Origin` / `Sec-Fetch-Site` / 一次性钥匙换 `HttpOnly` + `SameSite=Strict` 会话 Cookie，详见“同源代理的实现与取舍”），7.2 的 Windows 数据、7.3 的安装后运行与 7.4 的 Windows 测量用的都是默认的 `auto`，即这条路径。按 Issue 的规则，**这个绕过成功不构成改用 Tauri 2 的理由**。
+2. **Linux 的内存阈值需要 Maintainer 在真机数据出来之后拍板**（见上“超阈值项的分析”）：Wails v3 + WebKitGTK 在 xvfb 下 7.2-5 与 7.4 两次独立测量都超过 200 MB，销毁 WebView 后仍超过 100 MB。
+3. **Linux 只支持 GTK3 / WebKitGTK 4.1 路径**（`-tags gtk3`）：Wails v3.1.0 默认是 GTK4 / WebKitGTK 6.0，官方说明 GTK3 的保留期只到 v3.1；GTK4 路径（各发行版是否提供 `libwebkitgtk-6.0`）和无 CGO 的 purego 路径**都没有评估**（`Not tried`），正式实现要在升级 Wails 前重新验证。
+
+**建议的打包方案**：沿用方案乙——Windows NSIS（MSI 视需要另评估）、macOS DMG、Linux deb（优先）+ AppImage（辅助）。**Linux 最低系统要求**（本 PR 实测覆盖）：Ubuntu 22.04 及以上、Debian 12 及以上，且能安装 `libwebkit2gtk-4.1-0`（GTK3）与 `libayatana-appindicator3-1`；外壳要在最老的目标发行版（22.04，glibc 最老）上构建，产物才能在 24.04 与 Debian 12 上运行；容器验证覆盖这三个发行版，真实桌面（含 GNOME / KDE 的托盘支持）没有测。
+
+**方案甲（轻量）与方案乙（完整）的文字对比**（方案甲没有实产）：
+
+| | 方案甲：轻量 | 方案乙：完整（本探针实产） |
+|---|---|---|
+| Windows | 免安装 exe：下载即用，但没有卸载项、没有开始菜单与开机自启入口、WebView2 缺失时无处引导安装、升级要用户手工替换 | NSIS 安装包：安装目录、“应用和功能”卸载项、静默安装 / 卸载（便于自动更新与企业部署），安装包 12.0 MB |
+| macOS | DMG | DMG（两个方案一样），公证与签名是共同的前置 |
+| Linux | 安装脚本 + 系统 WebKitGTK 4.1，不出系统包：脚本维护简单，但没有包管理器的依赖解析与卸载、升级靠脚本自己写 | deb（依赖由 apt 解析、可干净卸载、可走 apt 仓库升级）+ AppImage（免安装、但本探针的 AppImage 不捆绑 WebKitGTK，依赖仍在系统上），产物 12.0 / 13.5 MB |
+| 维护成本 | 产物少、脚本少，但“安装 / 卸载 / 升级”要自己造，且各平台行为不一致 | 每个平台一套打包脚本与验证（本探针的 `packaging/` 约 400 行脚本），但直接得到操作系统认可的安装 / 卸载 / 升级路径，与项目的分发规划一致 |
+
+**P8 前置清单（签名、公证、更新）**——本探针只记录需要什么，没有实现：
+
+- **Windows**：代码签名证书（OV / EV，影响 SmartScreen）；WebView2 运行时的分发策略（Evergreen 引导程序在线安装 / 离线独立安装包，当前安装包**没有捆绑**）；MSI 是否需要（Wails v3.1.0 只有 MSIX，需第三方工具）；自动更新如何在替换外壳时不误杀与外壳解耦的内核（内核脱离外壳存活是设计目标，更新器要有“先停内核再替换”的步骤）。
+- **macOS**：Apple Developer ID 证书、hardened runtime 与 entitlements（WKWebView 与回环网络访问）、`notarytool` 公证与 `stapler` 装订、DMG 本身也要签名；外壳与随附的内核二进制都要签名；更新框架（如 Sparkle）未评估。
+- **Linux**：deb 的 apt 仓库与 GPG 签名；AppImage 的更新机制（AppImageUpdate / zsync）与签名；Flatpak / Snap 未评估；各发行版的 WebKitGTK 版本差异需要持续的发行版矩阵验证。
+
+**本结论须经 Maintainer 确认**：确认后再回写 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“客户端形态：桌面外壳”一行，并据此另开桌面外壳实现 Issue。本 PR 不修改该决策文档。
 
 ### 没有覆盖的内容（诚实披露）
 
@@ -313,9 +416,11 @@ CI 数据来自 [运行 48774153955](https://github.com/xiaoapple0/duohelm/actio
 - **macOS 的 WebKit 数据目录**（`~/Library/WebKit`、`~/Library/Caches`）没有重定向到临时目录（改 `HOME` 可能影响 WKWebView）；只在一次性 runner 上运行，开发机上手动运行会写这些目录。Linux 的 `XDG_*_HOME` 由 `check71` 重定向到工作目录。
 - **Issue 要求的 ≥ 5.5 小时真机长流、系统睡眠 / 唤醒后的恢复未实测**：本 PR 只在 CI runner 与开发机上跑了 20 分钟的缩短版（外加 3 分钟对照），手动触发工作流把 `stream_duration` 设为 `330m` 即可跑长版，但**没有跑过**；因此 7.2-5“末小时 ≤ 第二个半小时均值的 120%”的趋势判定在所有记录里都是“未做”，不是通过；每 5 分钟采样的口径只在 ≥ 2 小时的运行里使用。睡眠 / 唤醒需要真机人工操作，CI 无法覆盖。
 - **回环服务方案的实测范围**：Windows 的 20 分钟主运行与 3 分钟对照（本机、CI）、macOS / Linux 的 3 分钟对照；没有在真实的“本机恶意程序”场景下做渗透测试，访问控制的正确性依据单元测试（逐项破坏每道守卫后测试真实 `FAIL`）；Tauri 2 在 Windows 上是否也缓冲流式响应**未验证**。
-- **Linux 的 7.2-5 内存 `FAIL` 与 macOS 的 RSS 近似**见“验证项 7.2 结果”；Ubuntu 22.04 / Debian 12 等旧发行版上的 WebKitGTK 行为未做。
-- 7.3 打包形态、7.4 资源占用、推荐结论、Windows 上的 `-race`（无 cgo 工具链；Linux / macOS 由工作流跑）、Ubuntu 22.04 / Debian 12 / Fedora 的构建与运行均**未做**，属 P7c 或超出本 PR。
+- **Linux 的 7.2-5 内存 `FAIL` 与 macOS 的 RSS 近似**见“验证项 7.2 结果”；7.4 的内存只在 `ubuntu-latest` 宿主（Ubuntu 26.04）上测，Ubuntu 22.04 / Debian 12 容器里只验证了安装、显窗与卸载，没有测内存。
+- Windows 本机的 `-race`（无 cgo 工具链；Linux / macOS 由工作流跑）、Fedora / rpm、MSI、签名 / 公证 / 自动更新、GTK4 路径与 purego 路径均**未做**；真机（带 GPU、窗口管理器与真实托盘）上的 7.3 / 7.4 复测未做，7.3 / 7.4 的所有数据都是 CI runner 与容器里的单次运行。
 - **WebView 辅助进程是否残留未判定**：外壳被强杀后 `WebKitWebProcess` / `WebKitNetworkProcess` / `msedgewebview2.exe` 是否留下，工作流只在“核对无残留进程”步骤里列出供人工查看，不判失败（它们无法按二进制路径限定归属）。“无残留”的口径仅指外壳与内核进程。
 - **嵌套 Job**：CI 上检查程序本身就在 runner 的外层 Job 里，7.1-3 的对照只证明内核脱离了对照用的内层 Job；“内核在任何 Job 内”的实测值记在 7.1-3 的 detail 里，不能读成“脱离了所有 Job”。
 - 本 PR 的探针代码（不含测试）约 1500 行，远超 Issue 建议的“约 500 行”：模拟内核、外壳、拉起 / 脱离逻辑、Windows Job 对照、`check71` 检查程序是 P7a 范围内相互依赖的整体，且 `check71` 本身占约 580 行。已在 PR 描述里说明，请 Maintainer 决定是否需要再拆。
 - P7b 在 P7a 之上又新增约 2300 行非测试代码（含 Go、前端 JS / HTML 与工作流，不含测试与文档），仍远超 Issue 建议的“约 500 行”：流式模拟内核、同源代理、回环服务、前端 Connect 客户端、`check72` 判定程序与进程树内存采样互相依赖，且回环服务是对 Windows 缓冲问题的必要绕过。请 Maintainer 决定是否需要再拆（例如把 `check72` 与 `memsample` 单独拆出）。
+- P7c 在 P7a、P7b 之上又新增约 1260 行非测试内容（Go 约 700 行：`check74` 测量与判定程序、`memsample` 的 macOS Physical Footprint、外壳的关窗销毁 / 隐藏模式与首屏就绪信号；打包与验证脚本约 400 行；工作流约 85 行；前端 12 行），仍远超 Issue 建议的“约 500 行”。三平台的安装包构建 / 安装验证脚本与 `check74` 是 7.3 / 7.4 的必要组成，且结论依赖它们互相印证。已在 PR 描述里说明，请 Maintainer 决定是否需要再拆。
+- **P7c 的 7.3 / 7.4 数据都是 CI runner 与容器里的单次运行**（见“P7c 的实测环境与数据来源”），没有真机、没有多轮重复；Linux 内存与 macOS 冷启动两项靠近或超过阈值，结论对“runner 的抖动”敏感。Linux 的 7.4 在宿主（Ubuntu 26.04）上测，不是在 22.04 / Debian 12 容器里测。
