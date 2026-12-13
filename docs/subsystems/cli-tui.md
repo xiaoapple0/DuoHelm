@@ -174,7 +174,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - `status` 的“自”时间戳、M3.4b 各表格的时间列与 `events` 的时间都按本机时区显示。
 - `events` 不自动重连，断开后需用户重新运行；它也不补发断线期间错过的事件（`EventsDropped` 之后同理，需重新查询快照）。
 - TUI（M3.5b）的事件流没有“从某序号续传”：重连靠“快照 + 重新订阅”，取到快照与订阅建立之间发生的变化可能漏掉，直到下一个事件或下一次重连才补上；断线期间界面显示的是旧数据，旧数据里的急停状态可能已过时（状态栏同时显示“正在重连”）。内核挂起而连接不断时，最长要等 90 秒（看门狗，服务端每 30 秒发一次心跳）才会进入“正在重连”。卡片按显示宽度截断，但终端对少数 Unicode 字符宽度的判定不一致时边框可能错位。
-- TUI 的颜色仅是辅助：无色终端（如 `TERM=dumb`）下状态靠文字、选中靠 `> ` 标记；Windows 与三平台终端下的实际渲染由 P9 探针（M3.6）在 Linux 容器内验证。
+- TUI 的颜色仅是辅助：无色终端（如 `TERM=dumb`）下状态靠文字、选中靠 `> ` 标记；无桌面 Linux 的 SSH + tmux 下的实际渲染（含 `TERM=xterm-256color`、`vt100`、`dumb`）由探针 P9（[probes/p9-cli-tui](../../probes/p9-cli-tui/README.md)，手动工作流 `probe-p9.yml`）验证，实测结论见该探针 README（尚待人工触发与 Maintainer 确认）；Windows 与 macOS 终端下的渲染目前没有探针覆盖。
 - `resume` 的终端检测只看标准输入：标准输入是终端而 stdout 被重定向时仍会提示并等待输入（提示写在 stderr）。
 - 表格按字符个数而不是显示宽度对齐，含中文的列在终端里可能略有错位（文本列都放在最后一列以减小影响）；人类输出不保证稳定，脚本请用 `--json`。
 - `kernel/client` 的“不依赖 `kernel/internal`”目前只有 `go list -deps` 的人工核对，专属 archtest 规则随 M3.7 加入。
@@ -185,4 +185,11 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 ```sh
 go test ./kernel/client/ ./kernel/cli/ ./kernel/tui/ ./kernel/apistate/ ./kernel/cmd/duohelm/
 go list -deps ./kernel/client ./kernel/cli ./kernel/tui | grep kernel/internal   # 期望无输出
+```
+
+探针 P9（独立模块，不在上面的命令范围内；运行方法见其 README）：
+
+```sh
+cd probes/p9-cli-tui && go test ./...                                  # 离线单元测试（假内核、假窗格）
+cd probes/p9-cli-tui && P9_DUOHELM_BIN=<duohelm 路径> go test ./...     # 另跑真实二进制的 CLI 全流程
 ```

@@ -1,0 +1,163 @@
+name: Probe P9 (manual)
+
+# 探针 P9（无桌面 Linux 与 SSH 验证）的手动实测。只允许手动触发（workflow_dispatch）：
+# 探针不是产品代码，绝不挂 push / pull_request，不进入默认 CI（约定见 probes/README.md）。
+# 结果打印在日志与 Job Summary 里，由人工回写 probes/p9-cli-tui/README.md 的“实测结论”。
+#
+# 运行位置：探针驱动程序（CGO_ENABLED=0）与被测 duohelm 一起拷进最小容器 debian:12-slim，在容器内以普通用户直接运行；
+# 工作流只负责构建、准备容器与拷贝。所以在任意 Linux 本机上也能不经 Docker 直接复现（见 README 的“运行方法”）。
+#   阶段一（cli）：容器里没有 ssh、tmux 与任何图形库，只装了 jq（--json 校验用）：静态链接核对 + daemon + CLI 全流程。
+#   阶段二（tui）：再装 openssh-server、openssh-client 与 tmux（--no-install-recommends，不带 xauth 等 X11 依赖），
+#                  用免密登录的 ssh -tt localhost 在 tmux 里运行 duohelm tui，依次按 H、R、y、q。
+#
+# 探针不访问外网（容器内除 apt 安装外只用回环），不读写真实用户数据目录，不使用任何凭证；
+# 容器里的 SSH 密钥是一次性生成、随容器销毁的。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # 容器镜像按 tag 引用（Issue 规定 debian:12-slim）；实际使用的摘要写在 Job Summary 里，回写 README 时一并记录。
+  P9_IMAGE: debian:12-slim
+
+jobs:
+  p9:
+    name: P9 no-desktop Linux + SSH (debian:12-slim)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 版本取自探针自己的 go.mod，与根模块同为 Go 1.26.0。
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: probes/p9-cli-tui/go.mod
+
+      - name: Runner info
+        run: |
+          {
+            echo "### Runner"
+            echo "- $RUNNER_OS $RUNNER_ARCH（image ${ImageOS:-?} ${ImageVersion:-?}）"
+            echo "- $(go version)"
+            echo "- 容器镜像（tag）：$P9_IMAGE"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # 被测二进制：与发布路径一致，纯 Go（CGO_ENABLED=0）。记录大小，并在宿主机上用 file / ldd 先留一份静态链接的证据；
+      # 容器内由探针自己用 debug/elf 再核对一次（无 PT_INTERP、无 DT_NEEDED）。
+      - name: 构建 duohelm（CGO_ENABLED=0）
+        run: |
+          mkdir -p "$RUNNER_TEMP/p9"
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/p9/duohelm" ./kernel/cmd/duohelm
+          {
+            echo "### duohelm 构建产物（宿主机）"
+            echo '```'
+            ls -l "$RUNNER_TEMP/p9/duohelm"
+            file "$RUNNER_TEMP/p9/duohelm"
+            ldd "$RUNNER_TEMP/p9/duohelm" 2>&1 || true
+            go version -m "$RUNNER_TEMP/p9/duohelm" | grep -E 'CGO_ENABLED|-tags|path|build' || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # 探针自己的检查：gofmt、vet、单元测试（纯离线；P9_DUOHELM_BIN 打开“真实二进制的 CLI 全流程”用例，
+      # 测试里的 daemon 与 CLI 子进程在用例结束前全部退出）、竞态检测与固定版本的 golangci-lint。
+      - name: 探针检查（gofmt / vet / test / race）
+        working-directory: probes/p9-cli-tui
+        env:
+          P9_DUOHELM_BIN: ${{ runner.temp }}/p9/duohelm
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "gofmt 需要整理:"; echo "$out"; exit 1; fi
+          go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+          CGO_ENABLED=1 go test -race -count=1 ./...
+
+      # 固定版本的 golangci-lint（版本读自 Taskfile.yml，与根 CI 同源）。
+      # setup-go 经 GITHUB_ENV 把 GOTOOLCHAIN 设为 local，会盖过 job 级 env；golangci-lint 要求的 Go 比 1.26.0 新，
+      # 所以在 setup-go 之后写 GITHUB_ENV 改回 auto（只影响下面的 go run 工具）。
+      - name: golangci-lint
+        working-directory: probes/p9-cli-tui
+        run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+          export GOTOOLCHAIN=auto
+          v=$(sed -n 's/^  GOLANGCI_LINT_VERSION: *//p' ../../Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 GOLANGCI_LINT_VERSION" >&2; exit 1; }
+          go run "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$v" run --config ../../.golangci.yml ./...
+
+      - name: 构建探针驱动（CGO_ENABLED=0）
+        working-directory: probes/p9-cli-tui
+        run: |
+          export GOTOOLCHAIN=local
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/p9/p9" .
+          file "$RUNNER_TEMP/p9/p9"
+
+      # 最小容器：只有 debian:12-slim 自带的包，再加 jq（libjq1 + libonig5，无图形依赖）。
+      # 创建普通用户 probe（密码字段 '*'：不能口令登录，但 sshd 允许公钥登录）；--init 让容器里有 init 进程回收僵尸。
+      - name: 准备最小容器与普通用户
+        run: |
+          docker run -d --init --name p9 "$P9_IMAGE" sleep infinity
+          {
+            echo "### 容器"
+            echo "- 镜像：$(docker image inspect --format '{{index .RepoDigests 0}}' "$P9_IMAGE" 2>/dev/null || echo "$P9_IMAGE（无摘要）")"
+            echo "- $(docker exec p9 sh -c '. /etc/os-release && echo "$PRETTY_NAME"')，内核 $(uname -r)（与宿主机共享）"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          docker exec p9 sh -c 'mkdir -p /opt/p9 && useradd -m -s /bin/bash -p "*" probe'
+          docker cp "$RUNNER_TEMP/p9/duohelm" p9:/opt/p9/duohelm
+          docker cp "$RUNNER_TEMP/p9/p9" p9:/opt/p9/p9
+          docker exec p9 chmod 0755 /opt/p9 /opt/p9/duohelm /opt/p9/p9
+          docker exec p9 sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends jq' > "$RUNNER_TEMP/apt-jq.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/apt-jq.log"; exit 1; }
+          docker exec p9 jq --version
+
+      # 阶段一：静态链接 + 普通用户运行 daemon + CLI 全流程。-strict：jq 与 dpkg-query 缺失记为 FAIL。
+      - name: 阶段一（cli）：静态链接与 CLI 全流程
+        run: |
+          rc=0
+          docker exec -u probe -w /home/probe -e HOME=/home/probe -e USER=probe p9 \
+            /opt/p9/p9 -phase cli -duohelm /opt/p9/duohelm -strict -work-dir /home/probe/p9-work -summary /home/probe/p9-cli.md || rc=$?
+          docker exec p9 cat /home/probe/p9-cli.md >> "$GITHUB_STEP_SUMMARY" || true
+          {
+            echo "### 容器内 ldd（静态链接应输出 not a dynamic executable）"
+            echo '```'
+            docker exec p9 ldd /opt/p9/duohelm 2>&1 || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      # 阶段二：装 sshd 与 tmux，配置一次性的免密登录，再跑 TUI 场景。
+      - name: 阶段二准备：安装 openssh-server / openssh-client / tmux，配置免密登录
+        run: |
+          docker exec p9 sh -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server openssh-client tmux' > "$RUNNER_TEMP/apt-ssh.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/apt-ssh.log"; exit 1; }
+          docker exec p9 sh -c 'mkdir -p /run/sshd; /usr/sbin/sshd || true'
+          docker exec p9 bash -c 'for i in $(seq 30); do (echo > /dev/tcp/127.0.0.1/22) 2>/dev/null && exit 0; sleep 1; done; echo "sshd 没有在 30 秒内监听 22 端口" >&2; exit 1'
+          docker exec -u probe -e HOME=/home/probe p9 bash -c '
+            set -e
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519
+            cp ~/.ssh/id_ed25519.pub ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+            printf "Host localhost\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n" > ~/.ssh/config
+            chmod 600 ~/.ssh/config'
+          docker exec p9 sh -c 'ssh -V 2>&1; tmux -V; dpkg-query -W -f "\${Package}\n" | wc -l | sed "s/^/已安装的包数：/"'
+
+      - name: 阶段二（tui）：ssh -tt localhost + tmux 下的 duohelm tui
+        run: |
+          rc=0
+          docker exec -u probe -w /home/probe -e HOME=/home/probe -e USER=probe p9 \
+            /opt/p9/p9 -phase tui -duohelm /opt/p9/duohelm -strict -terms xterm-256color,vt100,dumb -require-terms xterm-256color \
+            -work-dir /home/probe/p9-work -summary /home/probe/p9-tui.md || rc=$?
+          docker exec p9 cat /home/probe/p9-tui.md >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+
+      # 失败时把 daemon 日志打到日志里，便于区分“daemon 起不来”与“TUI 的问题”。
+      - name: 失败时输出 daemon 日志
+        if: failure()
+        run: |
+          for f in cli tui; do
+            echo "::group::$f daemon.log"
+            docker exec p9 sh -c "tail -n 60 /home/probe/p9-work/$f/daemon.log" 2>&1 || true
+            echo "::endgroup::"
+          done
+
+      - name: 清理容器
+        if: always()
+        run: docker rm -f p9 || true
