@@ -212,6 +212,9 @@ func (m Model) taskLines(w int) []string {
 		if len(t.tasks) > taskRows {
 			hint = 1 // 任务放不下时多一行“显示第 a-b 个”
 		}
+		if t.err != "" {
+			hint++ // 任务读取失败时多一行“读取任务失败，显示的是旧数据”
+		}
 		runRows = min(runRows, max(rows-taskRows-hint, 0))
 	}
 	first := max(t.selected-taskRows+1, 0)
@@ -261,7 +264,7 @@ func (m Model) taskPlaceholder(w int) string {
 	case t.loaded:
 		return dimStyle.Render("没有任务")
 	case m.conn != connConnected:
-		return dimStyle.Render("未连接，暂无任务数据（连接恢复后自动加载）")
+		return dimStyle.Render(trunc("未连接，暂无任务数据（连接恢复后自动加载）", w))
 	}
 	return dimStyle.Render("正在加载任务 …")
 }

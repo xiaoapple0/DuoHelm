@@ -397,6 +397,11 @@ func (m Model) onHalt(msg haltMsg) (tea.Model, tea.Cmd) {
 			m.notice, m.noticeErr = "已"+verb, false
 		}
 	}
+	if m.conn != connConnected && msg.err != nil {
+		// 未连接时急停失败（如重新拨号失败）：再对旧连接取快照必然失败，只会冲掉刚写入的失败提示并额外推高退避，
+		// 重连由已有的退避计划负责。
+		return m, nil
+	}
 	return m, m.requestRefresh()
 }
 

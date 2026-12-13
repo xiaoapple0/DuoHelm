@@ -313,9 +313,20 @@ func TestHaltWhileReconnectingRedialsFirst(t *testing.T) {
 	m2, _ = send(m2, watchEndMsg{link: m2.link})
 	api2.redialErr = errors.New("内核未运行")
 	m2, cmd = send(m2, key("H"))
-	m2, _ = send(m2, runCmd(cmd)...)
+	attempt, gen := m2.attempt, m2.gen
+	m2, followup := send(m2, runCmd(cmd)...)
 	if v := m2.View(); !strings.Contains(v, "急停失败: 内核未运行") || strings.Contains(v, haltedText) || len(api2.halts) != 0 {
 		t.Errorf("拨号失败时急停应失败:\n%s", v)
+	}
+	// 未连接且急停失败：不得再对旧连接取快照（它必然失败并进入 beginReconnect，冲掉失败提示、额外推高退避）。
+	if followup != nil {
+		t.Errorf("未连接且急停失败时不应触发刷新，得到后续命令: %v", runCmd(followup))
+	}
+	if m2.attempt != attempt {
+		t.Errorf("急停失败不应改变重连退避次数: %d → %d", attempt, m2.attempt)
+	}
+	if m2.gen == gen {
+		t.Errorf("急停结果返回应令在途快照作废（gen 应递增）")
 	}
 }
 

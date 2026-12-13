@@ -387,6 +387,43 @@ func TestTaskPanelLayoutBounds(t *testing.T) {
 	}
 }
 
+// 任务列表刷新失败会多出一行“显示的是旧数据”，运行记录填满剩余高度时总行数仍不得超出窗口；窄终端里“未连接”占位也不得超宽。
+func TestTaskPanelLayoutWithRefreshErrorAndNarrowPlaceholder(t *testing.T) {
+	testsandbox.New(t)
+	var runs []*kernelv1.TaskRun
+	for i := 0; i < 10; i++ {
+		runs = append(runs, &kernelv1.TaskRun{RunId: "run-" + string(rune('a'+i)), ScheduledForNs: taskBase, Status: "succeeded"})
+	}
+	api := &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}, tasks: twoTasks(),
+		runs: map[string][]*kernelv1.TaskRun{"daily": runs, "once": runs}}
+	for _, h := range []int{12, 14, 16, 20} {
+		m := openPanel(t, api, loaded(t, api, 80, h))
+		api.tasksErr = errors.New("超时")
+		ev := taskRunEvent()
+		ev.link = m.link
+		m, cmd := send(m, ev)
+		m = settle(t, m, cmd)
+		api.tasksErr = nil
+		v := m.View()
+		if !strings.Contains(v, "读取任务失败，显示的是旧数据") {
+			t.Fatalf("h=%d 前提不成立:\n%s", h, v)
+		}
+		if n := len(strings.Split(v, "\n")); n > h {
+			t.Errorf("h=%d：任务刷新失败时行数 %d 超出窗口高度\n%s", h, n, v)
+		}
+	}
+	// 窄终端、未连接且没有任务数据。
+	api2 := &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}, tasks: twoTasks(), runs: runsFor()}
+	m := loaded(t, api2, 20, 12)
+	m, _ = send(m, watchEndMsg{link: m.link})
+	m, _ = send(m, key("t"))
+	for _, l := range strings.Split(m.View(), "\n") {
+		if got := lipgloss.Width(l); got > 20 {
+			t.Errorf("未连接占位行宽 %d 超出 20: %q", got, l)
+		}
+	}
+}
+
 func TestTaskPanelEscapesServerText(t *testing.T) {
 	testsandbox.New(t)
 	api, m := newLoaded(t)

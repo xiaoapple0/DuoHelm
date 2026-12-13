@@ -160,10 +160,14 @@ func TestRunReconnectsToRestartedKernel(t *testing.T) {
 			ctxMu.Lock()
 			c := pctx
 			ctxMu.Unlock()
+			var done <-chan struct{} // pctx 尚未赋值（极早触发的重连）时为 nil channel，只等 gate
+			if c != nil {
+				done = c.Done()
+			}
 			select {
 			case <-gate:
 				return msg
-			case <-c.Done():
+			case <-done:
 				return nil
 			}
 		}
@@ -285,12 +289,14 @@ func TestRunWatchdogTimeoutReconnects(t *testing.T) {
 	fk.mu.Unlock()
 	tc := &testClock{now: testNow, created: make(chan struct{}, 16)}
 	gate := make(chan struct{})
+	stop := make(chan struct{}) // 测试结束时关闭，让还在等 gate 的退避命令退出，不靠挂钟超时
+	t.Cleanup(func() { close(stop) })
 	after := func(_ time.Duration, msg tea.Msg) tea.Cmd {
 		return func() tea.Msg {
 			select {
 			case <-gate:
 				return msg
-			case <-time.After(30 * time.Second):
+			case <-stop:
 				return nil
 			}
 		}
