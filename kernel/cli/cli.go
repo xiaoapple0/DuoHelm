@@ -12,6 +12,12 @@
 //	duohelm --version
 //	duohelm daemon <参数…>          参数原样交给 [Env.RunDaemon]（DisableFlagParsing），必须写在 daemon 之后
 //	duohelm status                  内核版本、已运行时长、急停状态、插件按状态计数、任务数
+//	duohelm plugin list             列出插件（NAME、PLUGIN ID、STATE、DISABLED、REASON）
+//	duohelm plugin start|stop|pause <插件名>
+//	duohelm task list               列出调度任务
+//	duohelm task runs <任务ID> [--limit N]
+//	duohelm audit tail [--limit N]  最新的审计记录，按 seq 升序（最新在最后）
+//	duohelm audit verify            校验审计链；不通过时退出码 1 并输出首个出错的 seq 与原因
 //	duohelm tui                     交给 [Env.RunTUI]
 //
 // 全局参数 --data-dir（客户端命令定位状态文件，默认与 daemon 相同）与 --json（结构化输出）适用于客户端命令。
@@ -24,7 +30,8 @@
 // # 输出
 //
 // 默认输出面向人阅读，不保证稳定；--json 输出 protojson（UseProtoNames、EmitUnpopulated）一个 JSON 文档，
-// 失败时 stdout 不输出任何内容、错误写在 stderr。Token 不会出现在任何输出里。
+// 失败时 stdout 不输出任何内容、错误写在 stderr（唯一的例外是 audit verify 校验不通过：它先把完整的校验结果写到 stdout，再以退出码 1 退出）。
+// 服务端给出的文本（原因、payload）里的控制字符在人类输出中转义，不会控制用户的终端。Token 不会出现在任何输出里。
 // 客户端类型固定为 cli（写入内核的操作审计）。
 //
 // # 已知限制
@@ -140,7 +147,7 @@ func newRootCmd(g *globals, env *Env, rawArgs []string) *cobra.Command {
 	root.Flags().BoolVar(&version, "version", false, "显示版本并退出")
 	root.PersistentFlags().StringVar(&g.dataDir, "data-dir", "", "数据目录，客户端命令据此找到内核状态文件（默认 <用户配置目录>/duohelm，与 daemon 相同）")
 	root.PersistentFlags().BoolVar(&g.json, "json", false, "输出 JSON（protojson，一条命令一个文档）")
-	root.AddCommand(newDaemonCmd(env, rawArgs), newStatusCmd(g, env), newTUICmd(g, env))
+	root.AddCommand(newDaemonCmd(env, rawArgs), newStatusCmd(g, env), newPluginCmd(g, env), newTaskCmd(g, env), newAuditCmd(g, env), newTUICmd(g, env))
 	return root
 }
 

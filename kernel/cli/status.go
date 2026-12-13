@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	kernelv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1"
+	"github.com/xiaoapple0/duohelm/kernel/client"
 )
 
 func newStatusCmd(g *globals, env *Env) *cobra.Command {
@@ -19,21 +20,16 @@ func newStatusCmd(g *globals, env *Env) *cobra.Command {
 		Short: "显示内核状态：版本、已运行时长、急停、插件与任务计数",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, err := g.dial(cmd, env)
-			if err != nil {
-				return err
-			}
-			defer c.Close()
-			ctx, cancel := context.WithTimeout(cmd.Context(), rpcTimeout)
-			defer cancel()
-			resp, err := c.GetStatus(ctx, connect.NewRequest(&kernelv1.GetStatusRequest{}))
-			if err != nil {
-				return fmt.Errorf("查询内核状态: %w", err)
-			}
-			if g.json {
-				return writeJSON(env.Stdout, resp.Msg)
-			}
-			return printStatus(env.Stdout, resp.Msg, env.Clock.Now())
+			return g.withClient(cmd, env, rpcTimeout, func(ctx context.Context, c *client.Client) error {
+				resp, err := c.GetStatus(ctx, connect.NewRequest(&kernelv1.GetStatusRequest{}))
+				if err != nil {
+					return fmt.Errorf("查询内核状态: %w", err)
+				}
+				if g.json {
+					return writeJSON(env.Stdout, resp.Msg)
+				}
+				return printStatus(env.Stdout, resp.Msg, env.Clock.Now())
+			})
 		},
 	}
 }
