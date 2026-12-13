@@ -42,15 +42,7 @@ func printStatus(w io.Writer, st *kernelv1.GetStatusResponse, now time.Time) err
 	fmt.Fprintf(&b, "已运行：%s\n", formatUptime(now.Sub(time.Unix(0, st.GetStartedAtNs()))))
 	if h := st.GetHalt(); h.GetHalted() {
 		b.WriteString("急停：!!! 已急停 !!!（调度器不会触发任务，用 duohelm resume 解除）\n")
-		if h.GetSinceNs() > 0 {
-			fmt.Fprintf(&b, "  自：%s\n", time.Unix(0, h.GetSinceNs()).Format("2006-01-02 15:04:05 -07:00"))
-		}
-		if h.GetReason() != "" {
-			fmt.Fprintf(&b, "  原因：%s\n", h.GetReason())
-		}
-		if h.GetByClient() != "" {
-			fmt.Fprintf(&b, "  发起方：%s\n", h.GetByClient())
-		}
+		b.WriteString(haltDetailLines(h)) // 原因与发起方是其他客户端给的文本，经 cell 转义
 	} else {
 		b.WriteString("急停：未急停\n")
 	}

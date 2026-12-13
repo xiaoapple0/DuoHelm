@@ -18,6 +18,10 @@
 //	duohelm task runs <任务ID> [--limit N]
 //	duohelm audit tail [--limit N]  最新的审计记录，按 seq 升序（最新在最后）
 //	duohelm audit verify            校验审计链；不通过时退出码 1 并输出首个出错的 seq 与原因
+//	duohelm halt [--reason 文本]    全局急停，立即执行不需要确认
+//	duohelm resume [--reason 文本] [--yes]
+//	                                解除急停；没有 --yes 时标准输入是终端才提示并要求输入 resume，不是终端以用法错误（退出码 2）拒绝
+//	duohelm events [--topic 前缀]...  持续打印内核事件直到 Ctrl+C（退出码 0）；断连或 90 秒无任何消息退出码 1；--json 为 JSON Lines
 //	duohelm tui                     交给 [Env.RunTUI]
 //
 // 全局参数 --data-dir（客户端命令定位状态文件，默认与 daemon 相同）与 --json（结构化输出）适用于客户端命令。
@@ -62,6 +66,12 @@ type Env struct {
 
 	// RunDaemon 运行 daemon 子命令；args 是 daemon 之后的原始参数（未经 cobra 解析），stderr 供它写日志。
 	// 它返回的 *UsageError 映射为退出码 2，其他错误为 1。nil 表示未接入：daemon 命令返回运行期错误。
+	// Stdin 是标准输入，只有 resume 的交互确认读它；nil 视为非终端（Fail-Closed）。
+	Stdin io.Reader
+	// IsTerminal 判断 Stdin 是否是交互终端（resume 在没有 --yes 时据此决定提示确认还是以用法错误拒绝）；
+	// 可注入以便测试三种确认路径，nil 视为非终端（Fail-Closed，即必须 --yes）。
+	IsTerminal func(io.Reader) bool
+
 	RunDaemon func(ctx context.Context, args []string, stderr io.Writer) error
 	// RunTUI 运行 tui 子命令；nil 表示未接入：tui 命令返回运行期错误。
 	RunTUI func(ctx context.Context, opts client.Options) error
@@ -147,7 +157,8 @@ func newRootCmd(g *globals, env *Env, rawArgs []string) *cobra.Command {
 	root.Flags().BoolVar(&version, "version", false, "显示版本并退出")
 	root.PersistentFlags().StringVar(&g.dataDir, "data-dir", "", "数据目录，客户端命令据此找到内核状态文件（默认 <用户配置目录>/duohelm，与 daemon 相同）")
 	root.PersistentFlags().BoolVar(&g.json, "json", false, "输出 JSON（protojson，一条命令一个文档）")
-	root.AddCommand(newDaemonCmd(env, rawArgs), newStatusCmd(g, env), newPluginCmd(g, env), newTaskCmd(g, env), newAuditCmd(g, env), newTUICmd(g, env))
+	root.AddCommand(newDaemonCmd(env, rawArgs), newStatusCmd(g, env), newPluginCmd(g, env), newTaskCmd(g, env), newAuditCmd(g, env),
+		newHaltCmd(g, env), newResumeCmd(g, env), newEventsCmd(g, env), newTUICmd(g, env))
 	return root
 }
 

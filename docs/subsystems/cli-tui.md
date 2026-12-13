@@ -2,13 +2,13 @@
 
 本参考文档描述 `duohelm` 二进制里的客户端侧：客户端基础包 `kernel/client`、命令行 `kernel/cli`（cobra）与二进制入口 `kernel/cmd/duohelm` 的接线。终端界面 `kernel/tui`（`duohelm tui`）属 M3.5，目前 `kernel/tui` 仍是占位包，`duohelm tui` 只是预留了入口。
 
-> **目前实现到 M3.4b**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`。`halt` / `resume` / `events`（M3.4c）尚未实现；控制 API 的服务端契约见 [控制 API](control-api.md)。
+> **目前实现到 M3.4c**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`。终端界面（M3.5）尚未实现；控制 API 的服务端契约见 [控制 API](control-api.md)。
 
 ## 职责与边界
 
 - **负责**：
   - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；
-  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出，以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）；
+  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
   - `kernel/apistate.DefaultDataDir()`：默认数据目录 `<os.UserConfigDir()>/duohelm` 的唯一实现，daemon 与客户端共用，避免两份实现漂移。
 - **不负责**：
   - 服务端、鉴权与状态文件的写入（[控制 API](control-api.md)）；
@@ -44,7 +44,9 @@
 | `duohelm task runs <任务ID> [--limit N]` | 任务最近的运行记录（内核顺序：最新在前），列 `RUN ID`、`STATUS`、`SCHEDULED`、`STARTED`、`FINISHED`、`REASON`（未设置的时刻为 `-`） | M3.4b |
 | `duohelm audit tail [--limit N]` | 审计链最新的若干条记录，**按 seq 升序**（最新在最后），列 `SEQ`、`TIME`、`ACTOR`、`ACTION`、`PAYLOAD` | M3.4b |
 | `duohelm audit verify` | 校验审计链；通过时输出记录数、链尾 seq 与哈希，不通过时退出码 1 并输出首个出错 seq 与原因 | M3.4b |
-| `duohelm halt`、`resume`、`events` | 急停、解除与事件跟随 | M3.4c |
+| `duohelm halt [--reason <文本>]` | 全局急停，立即执行不需要确认；输出已急停状态 | M3.4c |
+| `duohelm resume [--reason <文本>] [--yes]` | 解除急停；没有 `--yes` 时终端内要输入 `resume` 确认，非终端以用法错误拒绝 | M3.4c |
+| `duohelm events [--topic <前缀>]...` | 持续打印内核事件直到 Ctrl+C；`--json` 为 JSON Lines | M3.4c |
 
 全局参数（写在子命令前后均可，对客户端命令生效）：
 
@@ -60,15 +62,15 @@
 | 退出码 | 含义 |
 | --- | --- |
 | 0 | 成功 |
-| 1 | 运行期错误（包括其他 RPC 错误——如 `NotFound`、`FailedPrecondition`、`InvalidArgument`、`Internal`，事件流看门狗超时，`daemon` / `tui` 未接入，以及 `audit verify` 校验不通过） |
-| 2 | 用法错误：`cli.UsageError`，以及 cobra 自身的参数解析错误（未知参数、未知子命令、缺参数、参数个数不对）；用法错误时 stdout 不输出任何内容 |
+| 1 | 运行期错误（包括其他 RPC 错误——如 `NotFound`、`FailedPrecondition`、`InvalidArgument`、`Internal`，事件流看门狗超时，`daemon` / `tui` 未接入，`audit verify` 校验不通过，`resume` 在终端里没有输入 `resume`，以及 `events` 被断连 / 看门狗 / 内核关闭流结束） |
+| 2 | 用法错误：`cli.UsageError`（包括 `resume` 没有 `--yes` 且标准输入不是终端、`events --topic` 为空白），以及 cobra 自身的参数解析错误（未知参数、未知子命令、缺参数、参数个数不对）；用法错误时 stdout 不输出任何内容 |
 | 3 | 无法连接内核：未运行（状态文件不存在，或连接被拒绝——后者提示“状态文件可能残留自已退出的内核”）、状态文件非法、鉴权失败（提示“状态文件里的 Token 与运行中的内核不一致”） |
 
 cobra 的 `SilenceErrors` / `SilenceUsage` 已打开，错误统一由 `main` 以 `duohelm: <错误>` 打印到 stderr。`kernel/cmd/duohelm` 的 `usageError` 是 `cli.UsageError` 的别名，所以 `parseDaemonArgs` 返回的用法错误同样退出码 2。
 
 ## `--json` 约定
 
-输出 protojson（`UseProtoNames: true`、`EmitUnpopulated: true`），一条命令一个 JSON 文档（M3.4c 的 `events` 例外：每行一个 JSON）。protojson 会故意随机化空白，所以输出再经 `json.Indent` 规整为确定的两空格缩进。失败时 stdout 为空，错误在 stderr，退出码按上表；**唯一的例外**是 `audit verify` 校验不通过：校验不通过是正常响应（不是 RPC 错误），`--json` 下 stdout 先输出完整的响应文档（`valid=false`、`failed_seq`、`reason`），再以退出码 1 退出，错误同时写在 stderr。`plugin start|stop|pause --json` 输出各自的响应消息（`StartPluginResponse` 等，内含 `plugin` 快照），`audit tail --json` 输出 `ListAuditResponse`（`records` 已反转为 seq 升序）。默认的人类输出（表格 / 键值）不保证稳定，脚本请用 `--json`。
+输出 protojson（`UseProtoNames: true`、`EmitUnpopulated: true`），一条命令一个 JSON 文档（`events` 例外：每行一个 JSON，即 JSON Lines）。protojson 会故意随机化空白，所以输出再经 `json.Indent` 规整为确定的两空格缩进。失败时 stdout 为空，错误在 stderr，退出码按上表；**唯一的例外**是 `audit verify` 校验不通过：校验不通过是正常响应（不是 RPC 错误），`--json` 下 stdout 先输出完整的响应文档（`valid=false`、`failed_seq`、`reason`），再以退出码 1 退出，错误同时写在 stderr。`plugin start|stop|pause --json` 输出各自的响应消息（`StartPluginResponse` 等，内含 `plugin` 快照），`audit tail --json` 输出 `ListAuditResponse`（`records` 已反转为 seq 升序），`halt --json` / `resume --json` 输出 `HaltResponse` / `ResumeResponse`。默认的人类输出（表格 / 键值）不保证稳定，脚本请用 `--json`。
 
 ## 客户端类型与审计
 
@@ -78,16 +80,34 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`，由 `kernel/cli
 
 - **位置参数**：`plugin start|stop|pause` 要且只要一个插件名，`task runs` 要且只要一个任务 ID；缺少、多余、空串或纯空白都是用法错误（退出码 2），**不向内核发请求**。`plugin`、`task`、`audit` 单独使用或写未知子命令同样是用法错误。
 - **`--limit`**：`task runs` 与 `audit tail` 的 `--limit` 是 32 位整数（超出范围或非数字是用法错误），取值**原样交给内核**，客户端不复制内核的边界，避免与契约漂移。两者省略 `--limit` 时的行为不同：`task runs` 发 0，由内核取默认 50；`audit tail` 由 CLI 自己取默认 **20**（最新 20 条，区别于 `ListAudit` 面向通用分页的内核默认 100）。显式给出的值（含 `--limit 0`）一律原样发出：0 表示内核默认值（`task runs` 为 50、`audit tail` 为 100），负数与超过上限（`task runs` 500、`audit tail` 1000）由内核返回 `InvalidArgument`，退出码 1。
-- **`audit tail`**：以 `descending=true` 调用 `ListAudit`（取链尾最新的 limit 条、最新在前），再反转为 seq 升序输出，贴合 `tail` 的阅读习惯；`--json` 的 `records` 同样已反转。它不使用 `after_seq`，没有跟随（`-f`）模式，持续观察用 `events`（M3.4c）。
+- **`audit tail`**：以 `descending=true` 调用 `ListAudit`（取链尾最新的 limit 条、最新在前），再反转为 seq 升序输出，贴合 `tail` 的阅读习惯；`--json` 的 `records` 同样已反转。它不使用 `after_seq`，没有跟随（`-f`）模式，持续观察用 `events`。
 - **`audit verify`**：先输出结果再退出，见“`--json` 约定”里的例外。人类输出为“审计链校验：通过 / 失败”“记录数”“链尾 seq”“链尾哈希”，失败时追加“首个出错 seq”与“原因”；错误信息（stderr）也带出错 seq 与原因。
 - **`STATE`** 取值：`off`、`starting`、`active`、`paused`（自动暂停显示 `paused(auto)`）、`failed`、`incompatible`，枚举里未知的取值显示 `unknown`（`--json` 里仍是原始枚举值）。`DISABLED` 为 `yes` / `no`，是否持久化停用；空的 `PLUGIN ID`、`REASON` 等文本列显示 `-`。没有数据时输出一行说明（“没有插件”“没有任务”“没有运行记录”“审计链为空”）而不是只有表头。
 - **服务端文本转义**：`REASON`、`PAYLOAD`、插件名等来自内核乃至插件的文本在人类输出里经 `cell` 处理：不可打印字符（换行、制表符、终端转义序列、行 / 段分隔符、双向文本覆盖符等）转成可见的 `\xNN` / `\uNNNN`，既不会打乱表格，也不能控制用户的终端；普通空格与 CJK 文本原样保留。`--json` 输出保持原文（由 JSON 自身转义）。
 - **超时**：查询命令的一元调用 10 秒；`plugin start|stop|pause` 为 60 秒——停用要等插件有序退出，清单允许的最长 Shutdown 时限是 30 秒，沿用 10 秒会在内核仍在处理时由客户端先报超时。
 - **审计**：写操作经控制 API 审计为 `actor = user`、payload 的 `client` 为 `cli`；只读命令不产生审计。
 
+## 急停、解除与事件命令（M3.4c）
+
+- **`halt [--reason <文本>]`**：**立即执行，不需要确认**（急停只会让系统更安全，门槛应最低），不读标准输入。`--reason` 原样交给内核（最长 256 字节由内核校验，超长为 `InvalidArgument`，退出码 1）。成功后输出“已急停”与内核返回的状态（自 / 原因 / 发起方，文本经 `cell` 转义）；`--json` 输出 `HaltResponse`。幂等：已急停时输出既有状态（首次急停的时间、原因与发起方）。
+- **`resume [--reason <文本>] [--yes]`**：解除需要人工确认，由客户端负责（API 不做交互）。三条确认路径：
+  1. **`--yes`**：跳过确认，不读标准输入，终端与非终端都可用（脚本必须显式给出）；
+  2. **没有 `--yes` 且标准输入是终端**：在 **stderr** 输出提示（保证 `--json` 时 stdout 只有结果文档），读一行输入，去掉首尾空白后**区分大小写地等于 `resume`** 才继续；其他任何输入（含空行、`yes`、`RESUME`、EOF）都不解除，退出码 1，提示“已取消，未解除急停”，**不向内核发请求**；等待输入时收到停止请求（Ctrl+C）立即返回，同样不发请求；
+  3. **没有 `--yes` 且标准输入不是终端**：直接以用法错误拒绝（退出码 2，提示加 `--yes`），不读输入——即使管道里喂了 `resume` 也不接受，不静默执行，也不发请求。
+  “是否终端”经可注入的 `Env.IsTerminal(Env.Stdin)` 判断；`Env.Stdin` 或 `Env.IsTerminal` 为 nil 都按非终端处理（Fail-Closed，必须 `--yes`）。生产实现在 [`kernel/cmd/duohelm/terminal.go`](../../kernel/cmd/duohelm/terminal.go)：只有 `*os.File` 才可能是终端，用 `go-isatty` 判断，Windows 上 Git Bash / Cygwin 的伪终端（mintty）也算终端。解除成功输出“急停：已解除”；`--json` 输出 `ResumeResponse`。幂等：未急停时同样成功。
+- **契约核对（两个命令）**：`Halt` 成功后内核返回的状态必须是已急停、`Resume` 成功后必须是未急停；否则返回运行期错误（退出码 1，提示用 `duohelm status` 核对），不向用户报一个与内核实际状态矛盾的“成功”。
+- **`events [--topic <前缀>]...`**：持续打印内核事件。`--topic` 可重复，不写表示全部事件；前缀的命名规则由内核校验（非法返回 `InvalidArgument`，退出码 1），客户端只拒绝空串或纯空白的笔误（用法错误，退出码 2，不发请求）。
+  - **输出**：人类模式每个事件一行——本机时区时间、`#<seq>`、Topic 与内容（插件状态 `from → to` 与原因、任务运行状态与原因、急停 / 解除、…）；服务端文本经 `cell` 转义，保证一事件一行且不会控制终端。`--json` 为 **JSON Lines**：每个事件一行紧凑 JSON（protojson，`UseProtoNames`、`EmitUnpopulated`），stdout 始终是纯 JSON Lines。
+  - **不打印**：`Heartbeat`（只用于喂看门狗，两种模式都不输出）；没有可识别 payload 的事件（新服务端的新类型，按契约忽略）。
+  - **`EventsDropped`**：人类模式输出醒目的“!!! 本流因消费过慢丢弃了 N 条事件 … 请用 duohelm status / plugin list / task list 重新查询 !!!”；`--json` 模式它就是流里的一行（`events_dropped`），不额外插入非 JSON 文本。
+  - **结束与退出码**：收到停止请求（Ctrl+C / SIGTERM，由 `main` 取消 ctx）退出码 **0**；`kernel/client` 看门狗报 `ErrStreamIdle`（90 秒没有任何消息，含心跳）、流中途出错（连接断开）、内核正常关闭了流（停机）都是退出码 **1**，错误信息写明原因并说明“不会自动重连，请重新运行”（重连由 TUI 负责，CLI 不重连）；一开始就连不上内核或鉴权失败按 `client` 的分类退出码 **3**。若看门狗超时与停止请求同时发生，如实报告超时。
+  - **没有整体超时**：`events` 经 `globals.dial` 直接拨号（不经 `withClient` 的一元超时），流的生命周期由 ctx 与看门狗决定；退出前先 `Close` 流再关闭连接。输出写入失败（例如 stdout 管道已关闭）立即以运行期错误退出。
+- **审计**：`halt` / `resume` 在内核审计为 `kernel.halt` / `kernel.resume`（`actor = user`，payload 的 `client` 为 `cli`、`reason` 为 `--reason`）；`events` 是只读订阅，不产生审计。
+- **同类点**：`status` 的急停块与 `halt` 共用 `haltDetailLines`，急停原因与发起方是其他客户端写入的文本，因此 `status` 也经 `cell` 转义（M3.4a 起原先直接输出原文，M3.4c 一并修正）。
+
 ## 主运行时路径
 
-`duohelm status` 与 M3.4b 的各命令共用同一条路径：`Execute` → cobra 解析（`PersistentPreRun` 标记“已进入运行函数”，此前的错误一律映射为用法错误）→ `globals.withClient`（`client.Dial` 读状态文件、不发网络请求，再以 `context.WithTimeout` 限时调用，结束后关闭连接）→ 对应 RPC（`GetStatus`、`ListPlugins` 等）→ 人类输出或 `writeJSON`。任何一步的连接类错误都经 `kernel/client` 的拦截器分类，`ExitCode` 据此得到 3。
+`duohelm status` 与 M3.4b、`halt` / `resume` 的各命令共用同一条路径（`events` 经 `globals.dial` 直接拨号，不设整体超时，见“急停、解除与事件命令”）：`Execute` → cobra 解析（`PersistentPreRun` 标记“已进入运行函数”，此前的错误一律映射为用法错误）→ `globals.withClient`（`client.Dial` 读状态文件、不发网络请求，再以 `context.WithTimeout` 限时调用，结束后关闭连接）→ 对应 RPC（`GetStatus`、`ListPlugins` 等）→ 人类输出或 `writeJSON`。任何一步的连接类错误都经 `kernel/client` 的拦截器分类，`ExitCode` 据此得到 3。
 
 事件流 `Client.Watch`：立即返回 `EventStream`，在后台打开 `WatchEvents`（服务端到第一条消息才写响应头，最迟约 30 秒，所以 `WatchEvents` 调用本身可能阻塞，不能放在调用方的 goroutine 里），看门狗从调用 `Watch` 起计时。看门狗只在“最近一次消息 + 90 秒”到点时复核：期间有新消息就按新到期时刻重新计时，否则标记空闲并取消流，`Err()` 返回 `ErrStreamIdle`。`Receive` 同步更新“最近一次消息”时刻，所以假时钟下“收到消息”与“推进时钟”的先后是确定的。 `EventStream` 不是并发安全的：`Receive` / `Event` / `Err` / `Close` 都不得与 `Receive` 并发调用；要中断阻塞中的 `Receive` 请取消传给 `Watch` 的 ctx，待它返回 false 再 `Close`。
 
@@ -112,7 +132,9 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`，由 `kernel/cli
 ## 已知限制
 
 - `kernel/client` 不自动重连，也不做 `api_version` 协商。
-- `status` 的“自”时间戳与 M3.4b 各表格的时间列都按本机时区显示。
+- `status` 的“自”时间戳、M3.4b 各表格的时间列与 `events` 的时间都按本机时区显示。
+- `events` 不自动重连，断开后需用户重新运行；它也不补发断线期间错过的事件（`EventsDropped` 之后同理，需重新查询快照）。
+- `resume` 的终端检测只看标准输入：标准输入是终端而 stdout 被重定向时仍会提示并等待输入（提示写在 stderr）。
 - 表格按字符个数而不是显示宽度对齐，含中文的列在终端里可能略有错位（文本列都放在最后一列以减小影响）；人类输出不保证稳定，脚本请用 `--json`。
 - `kernel/client` 的“不依赖 `kernel/internal`”目前只有 `go list -deps` 的人工核对，专属 archtest 规则随 M3.7 加入。
 - Windows 不设置状态文件的 NTFS DACL（见 [控制 API](control-api.md) 的已知限制）。
