@@ -6,3 +6,8 @@ probes/ export-ignore
 *.py text eol=lf
 *.pyi text eol=lf
 uv.lock text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.d.ts text eol=lf

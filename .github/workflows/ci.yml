@@ -46,6 +46,10 @@ jobs:
           DUOHELM_REQUIRE_SHELLS: bash,powershell
         run: node --test "scripts/*.test.mjs"
 
+      # web/ 前端的离线单测：只用 node 内置 test runner，不做 npm 安装；与 Taskfile.yml 的 web:test 同一条命令
+      - name: Run web frontend tests
+        run: node --test "web/lib/*.test.mjs" "web/pages/*.test.mjs"
+
       # bash -n a.sh b.sh 只检查 a.sh（其余成为位置参数），必须逐个文件检查
       - name: Check shell script syntax
         run: |

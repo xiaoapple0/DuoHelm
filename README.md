@@ -14,6 +14,7 @@ DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0、Issue #20 的 M1 �
   - `proto/`、`gen/go/` 与 `gen/python/`：用 `buf` 管理的契约（`duohelm.plugin.v1` 的 `PluginLifecycle`、业务无关的 `duohelm.echo.v1` 的 `EchoService`，以及内核控制 API 契约 `duohelm.kernel.v1` 的 `KernelService`——M3.0 的契约与生成物；服务端见下文 `kernel/internal/api`，客户端见下文 `kernel/client`、`kernel/cli`（M3.4a / M3.4b / M3.4c）与 `kernel/tui`（M3.5a / M3.5b）），由 `scripts/generate-proto.mjs` 统一生成 Go 与 Python 代码（含 `protoc-gen-connect-go` 对全部含 `service` 的 proto 生成的 `*connect/` Go 子包）并入库（`gen/` 是纯生成目录，禁止手工修改），CI 校验它与重新生成的结果一致。
   - `internal/testsandbox`：零污染测试沙箱，把用户目录与临时目录重定向到测试私有目录，清理代理、Git 与 `DUOHELM_` 环境变量，并检查测试启动的后台任务与子进程在测试结束前退出。
   - `internal/winacl`：Windows 上“仅本人可访问”的 NTFS DACL 设置与校验（纯 Go，无 CGO）：`SetPrivateDir` 一步新建受保护的私有目录，`CheckPrivateDir` / `CheckPrivateHandle` 只校验实际生效的 DACL（白名单为当前用户、`SYSTEM`、`Administrators`，未知 ACE 类型 Fail-Closed，不跟随符号链接与目录联接）；已接入 `kernel/internal/store` 的数据目录、`kernel/internal/secrets` 的口令文件与 `secrets.enc`（按已打开的句柄校验）和 `kernel/internal/pluginipc` 的会话私有目录；非 Windows 平台是空桩。
+  - `web/`：零构建前端的嵌入包（根模块纯 Go、无 CGO，只依赖标准库 `embed` 与 `io/fs`；D1a 骨架，Issue #84）：`//go:embed` 逐个列出运行文件（不用目录通配，`*.test.mjs` 与 `*.d.ts` 不进入嵌入清单）并导出 `Files() fs.FS`；`web/lib/connect.js` 是零依赖 Connect JSON 客户端（`callUnary` 一元调用与 `watchEvents` 服务端流：增量解码分帧、拒绝压缩 / 未知标志 / 超过 4 MiB 的帧、识别结束帧、1s–30s 指数退避重连、可注入时钟的 90 秒看门狗、`EventsDropped` 与重连时回调通知上层重新取快照），`web/lib/types.d.ts` 声明 `KernelService` 的 JSON 类型；页面与主壳尚未实现，目前没有任何调用方；离线单测经 `task web:test` 运行（只需 Node.js ≥ 22，无 npm 安装）。
   - `internal/netguard`：受控拨号入口，项目自己的网络客户端经它拨号时只能连接本机回环，非回环目标在拨号前即被拒绝（不是整个进程的断网）。
   - `kernel/internal/store`：本地存储底座（M2.2a / M2.2b，纯 Go 驱动 `modernc.org/sqlite`，无 CGO）：数据目录（POSIX 上必须 `0700`、Windows 上 DACL 必须仅本人可访问，更宽即报错；新建时 Windows 一步设置受保护的私有 DACL）、`<数据目录>/duohelm.db`、每个连接都生效的 PRAGMA（WAL、外键、`busy_timeout`、`synchronous=FULL`）、只读的 `DB()`、唯一写入口 `WithWriteTx`（进程内串行、开始即取写锁、出错 / panic 回滚）与自研迁移器（`//go:embed migrations`、`schema_migrations`、高版本 Fail-Closed），以及 `<数据目录>/duohelm.lock` 单实例锁（排他、非阻塞的操作系统文件锁，同一目录第二次打开立即返回 `ErrLocked`，进程退出含强杀由系统自动释放）；`store` 自身不含业务表，各业务包带自己的迁移文件；契约见 [本地存储](docs/subsystems/storage.md)。
   - `kernel/internal/audit`：只追加审计哈希链（M2.4a / M2.4b，迁移 `0010_audit.sql`）：`audit_log` 表与拒绝 `UPDATE` / `DELETE` / 覆盖已有 `seq` 的触发器、`actor` / 点分小写 `action` 校验、`payload` 按“规范化（`UseNumber` 保 int64 精度）→ 在副本上递归按键名子串脱敏 → 序列化（≤ 64 KiB）”处理且不改入参、逐字节的 `duohelm.audit.v1` SHA-256 哈希链（固定向量测试锁定）、`Append` 与在调用方写事务内写入的 `AppendTx`（外层回滚不留记录）、时间经可注入时钟；链校验 `Verify`（读池快照内流式校验，逐行按 seq → 列类型 → `prev_hash` → `hash` 顺序检查，返回带首个出错 `seq` 与原因的 `VerifyError`）与链尾锚点 `Head`（已知边界：库内链发现不了末尾整体截断，需外部锚点比对），由 `duohelm daemon` 启动时校验、写 `kernel.start` / `kernel.stop` / `plugin.state`，`scheduler` 与 `config` 经它写审计；契约见 [本地存储](docs/subsystems/storage.md) 的“审计日志”一节。
@@ -108,10 +109,11 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 | `py:lint` | `ruff check` 与 `ruff format --check`（`sdk/python` 与 `plugins/sim-echo`） |
 | `py:typecheck` | `pyright`（`sdk/python` 与 `plugins/sim-echo`） |
 | `py:test` | `pytest`（`sdk/python` 与 `plugins/sim-echo/tests`；没有收集到用例即失败） |
+| `web:test` | `node --test "web/lib/*.test.mjs" "web/pages/*.test.mjs"`：`web/` 前端离线单测（无 npm 安装、无构建；要求 Node.js >= 22；`web/pages/` 尚无测试文件时该通配不匹配任何文件，不会报错） |
 
 ### 持续集成
 
-- `.github/workflows/ci.yml`：仓库治理守卫（Node），在 Linux 与 Windows 上运行，另有 PR 提交信息守卫。
+- `.github/workflows/ci.yml`：仓库治理守卫（Node），在 Linux 与 Windows 上运行（含 `web/` 前端的 `node --test` 离线单测，与 `task web:test` 同一条命令），另有 PR 提交信息守卫。
 - `.github/workflows/go.yml`：
   - Linux、Windows、macOS 三平台运行 `go build`、`go vet`、`gofmt -l`、`go test`，以及 `CGO_ENABLED=0` 的内核与网关构建；
   - 三平台在 `go test` 之前先装固定版本 uv 并执行 `uv sync --frozen --directory plugins/sim-echo`（supervisor 的 sim-echo 端到端测试直接启动该 `.venv`，测试本身不联网）；
