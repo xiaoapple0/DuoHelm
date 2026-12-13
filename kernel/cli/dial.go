@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"time"
@@ -22,6 +23,18 @@ func (g *globals) dial(cmd *cobra.Command, env *Env) (*client.Client, error) {
 		return nil, err
 	}
 	return client.Dial(cmd.Context(), client.Options{DataDir: g.dataDir, ClientType: client.TypeCLI, Clock: env.Clock})
+}
+
+// withClient 连接内核并在 timeout 内执行 fn（一元调用的超时在调用方，见 [rpcTimeout]），结束后关闭连接。
+func (g *globals) withClient(cmd *cobra.Command, env *Env, timeout time.Duration, fn func(ctx context.Context, c *client.Client) error) error {
+	c, err := g.dial(cmd, env)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
+	defer cancel()
+	return fn(ctx, c)
 }
 
 // writeJSON 把 protobuf 消息按 protojson（UseProtoNames、EmitUnpopulated）写成一个缩进的 JSON 文档。

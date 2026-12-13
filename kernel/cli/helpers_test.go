@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	kernelv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1"
 	"github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1/kernelv1connect"
@@ -45,6 +46,15 @@ type fakeKernel struct {
 
 	status    *kernelv1.GetStatusResponse
 	statusErr error
+
+	// 查询与插件操作（query_test.go 里的方法使用）；rpcErr 非 nil 时这些 RPC 都返回它。
+	plugins []*kernelv1.PluginInfo
+	tasks   []*kernelv1.TaskInfo
+	runs    []*kernelv1.TaskRun
+	audit   []*kernelv1.AuditRecord // 按 seq 升序存放
+	verify  *kernelv1.VerifyAuditResponse
+	rpcErr  error
+	reqs    []proto.Message // 按到达顺序记录这些 RPC 收到的请求
 }
 
 func startFakeKernel(t *testing.T) *fakeKernel {
