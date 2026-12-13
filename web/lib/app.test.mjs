@@ -595,6 +595,54 @@ test("缺少必需元素时 createApp 直接报错（不静默降级）", () => 
   assert.throws(() => createApp({ doc, win: new FakeWindow() }), /halt-button/);
 });
 
+test("stop：取消在途 GetStatus，晚到的响应不再改写状态栏", async () => {
+  let release;
+  const pending = new Promise((r) => (release = r));
+  const s = setup({ GetStatus: (_req, n) => (n === 1 ? pending : status({ halt: haltOn() })) });
+  const startedP = s.app.start();
+  await settle();
+  const first = s.call.calls.find((c) => c.method === "GetStatus");
+  assert.ok(first.opts.signal, "GetStatus 必须带取消信号");
+  assert.equal(first.opts.signal.aborted, false);
+  const before = s.el("status-halt").textContent;
+  await s.app.stop();
+  assert.equal(first.opts.signal.aborted, true, "stop() 必须取消在途 GetStatus");
+  release(status({ halt: haltOn() })); // 假 call 忽略 signal，模拟晚到响应
+  await startedP;
+  await settle();
+  assert.equal(s.el("status-halt").textContent, before, "停止后晚到的快照不得改写状态栏");
+  assert.equal(s.app.getState().api, "unknown");
+  assert.equal(s.call.count("GetStatus"), 1, "停止后不再继续刷新");
+  assert.equal(s.clock.timers.size, 0, "停止后不再安排轮询");
+});
+
+test("stop：在途 GetStatus 以取消失败收尾时不记为“内核未响应”", async () => {
+  let rejectIt;
+  const pending = new Promise((_res, rej) => (rejectIt = rej));
+  const s = setup({ GetStatus: () => pending });
+  const startedP = s.app.start();
+  await settle();
+  await s.app.stop();
+  rejectIt(new ConnectError("canceled", "调用已取消"));
+  await startedP;
+  await settle();
+  assert.equal(s.app.getState().api, "unknown");
+});
+
+test("解除：原因过长被截断时同样提示已截断（与急停一致）", async () => {
+  const s = await haltedApp({ Resume: { halt: {} } });
+  s.el("halt-button").click();
+  await settle();
+  const dialog = dialogOf(s);
+  dialog.find((n) => n.tagName === "INPUT").value = "停".repeat(200);
+  act(dialog, "confirm").click();
+  await settle();
+  const sent = s.call.calls.find((c) => c.method === "Resume").req.reason;
+  assert.ok(new TextEncoder().encode(sent).length <= REASON_MAX_BYTES);
+  assert.equal(s.el("status-halt").textContent, "未急停");
+  assert.match(s.el("status-notice").textContent, /已截断/);
+});
+
 test("stop：取消事件流、清除轮询、移除监听", async () => {
   const s = await started({ GetStatus: status() });
   assert.equal(s.win.listenerCount("hashchange"), 1);

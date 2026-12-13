@@ -153,6 +153,7 @@ export function confirmDialog(doc, opts) {
   dialog.className = danger ? "modal modal-danger" : "modal";
   dialog.setAttribute("role", "dialog");
   dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("tabindex", "-1"); // 可被点击聚焦，焦点留在弹窗内部而不是掉到 body
   const titleId = `dialog-title-${nextDialogId++}`;
   dialog.setAttribute("aria-labelledby", titleId);
 
@@ -208,6 +209,7 @@ export function confirmDialog(doc, opts) {
     const close = (confirmed) => {
       if (closed) return;
       closed = true;
+      doc.removeEventListener("keydown", onKeyDown);
       if (openDialogs.get(doc) === cancel) openDialogs.delete(doc);
       backdrop.remove();
       if (opener && typeof opener.focus === "function") opener.focus();
@@ -222,7 +224,9 @@ export function confirmDialog(doc, opts) {
     backdrop.addEventListener("click", (ev) => {
       if (ev.target === backdrop) cancel();
     });
-    dialog.addEventListener("keydown", (ev) => {
+    // 挂在 document 上而不是 dialog 上：点击弹窗标题 / 空白处或更高 z-index 的状态栏后，焦点会落到 body 或
+    // 弹窗外，此时键盘事件不经过 dialog；挂在 document 才能让 ESC 与 Tab 焦点陷阱始终有效。close() 时移除。
+    const onKeyDown = (ev) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -230,6 +234,8 @@ export function confirmDialog(doc, opts) {
         return;
       }
       if (ev.key === "Enter" && field && ev.target === field) {
+        // 中文等输入法组合态下的回车是“上屏 / 选词”，不是确认；keyCode 229 兼容旧 WebKit / Chromium。
+        if (ev.isComposing || ev.keyCode === 229) return;
         ev.preventDefault();
         close(true);
         return;
@@ -247,7 +253,8 @@ export function confirmDialog(doc, opts) {
         ev.preventDefault();
         first.focus();
       }
-    });
+    };
+    doc.addEventListener("keydown", onKeyDown);
 
     doc.body.append(backdrop);
     const target = initialFocus === "input" && field ? field : initialFocus === "confirm" ? confirmButton : cancelButton;
@@ -305,7 +312,9 @@ export function formatTimeNs(ns) {
   if (ns === undefined || ns === null || ns === "") return "—";
   let ms;
   try {
-    ms = Number(BigInt(ns) / 1_000_000n);
+    const big = BigInt(ns);
+    if (big <= 0n) return "—"; // proto3 时间戳零值是“未设置”，不是 1970 年
+    ms = Number(big / 1_000_000n);
   } catch {
     return "—";
   }

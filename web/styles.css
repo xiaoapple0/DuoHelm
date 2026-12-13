@@ -421,6 +421,10 @@ body {
   border-radius: 0.75rem;
 }
 
+.modal:focus {
+  outline: none; /* tabindex="-1" 的弹窗容器只用于接住点击后的焦点，不需要焦点环 */
+}
+
 .modal-danger {
   border-top: 5px solid var(--danger);
 }

@@ -109,9 +109,13 @@ export class FakeElement {
   /** 触发事件并向父级冒泡（stopPropagation 后停止）。 */
   dispatchEvent(ev) {
     if (!ev.target) ev.target = this;
+    let top = this;
     for (let n = this; n && !ev.propagationStopped; n = n.parent) {
+      top = n;
       for (const fn of [...(n.#listeners.get(ev.type) ?? [])]) fn(ev);
     }
+    // 已挂在文档树上的事件继续冒泡到 document（与真实 DOM 一致）
+    if (!ev.propagationStopped && top === this.ownerDocument.documentElement) this.ownerDocument.fire(ev);
     return !ev.defaultPrevented;
   }
 
@@ -152,8 +156,35 @@ export class FakeDocument {
     this.documentElement.append(this.body);
   }
 
+  #listeners = new Map();
+
   createElement(tag) {
     return new FakeElement(this, tag);
+  }
+
+  addEventListener(type, fn) {
+    if (!this.#listeners.has(type)) this.#listeners.set(type, []);
+    this.#listeners.get(type).push(fn);
+  }
+
+  removeEventListener(type, fn) {
+    this.#listeners.set(type, (this.#listeners.get(type) ?? []).filter((f) => f !== fn));
+  }
+
+  listenerCount(type) {
+    return (this.#listeners.get(type) ?? []).length;
+  }
+
+  /** 供元素冒泡到文档层时调用。 */
+  fire(ev) {
+    for (const fn of [...(this.#listeners.get(ev.type) ?? [])]) fn(ev);
+  }
+
+  /** 直接在文档上派发事件（焦点在 body 之外的无元素位置时的键盘事件）。 */
+  dispatchEvent(ev) {
+    if (!ev.target) ev.target = this.body;
+    this.fire(ev);
+    return !ev.defaultPrevented;
   }
 
   getElementById(id) {

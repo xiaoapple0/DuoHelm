@@ -240,6 +240,71 @@ test("confirmDialog：输入框里按回车确认", async () => {
   assert.deepEqual(await result, { confirmed: true, value: "ok" });
 });
 
+test("confirmDialog：输入法组合态（isComposing / keyCode 229）下的回车只是上屏，不得确认", async () => {
+  const doc = new FakeDocument();
+  const { dialog, result, backdrop } = openDialog(doc, { input: { label: "原因" }, initialFocus: "input" });
+  const input = dialog.find((n) => n.tagName === "INPUT");
+  input.value = "已排";
+  assert.equal(key(input, "Enter", { isComposing: true }).defaultPrevented, false);
+  assert.equal(key(input, "Enter", { keyCode: 229 }).defaultPrevented, false);
+  await settle();
+  assert.equal(backdrop.isConnected, true, "组合态回车不应关闭弹窗");
+  input.value = "已排查";
+  key(input, "Enter", { isComposing: false, keyCode: 13 }); // 组合结束后的回车才确认
+  assert.deepEqual(await result, { confirmed: true, value: "已排查" });
+});
+
+test("confirmDialog：弹窗带 tabindex=-1，焦点落在弹窗容器 / body / 弹窗外元素时 ESC 仍能关闭", async () => {
+  for (const place of ["dialog", "body", "outside"]) {
+    const doc = new FakeDocument();
+    const outside = doc.createElement("footer");
+    doc.body.append(outside);
+    const { dialog, result, backdrop, opener } = openDialog(doc);
+    assert.equal(dialog.getAttribute("tabindex"), "-1");
+    const from = { dialog, body: doc.body, outside }[place];
+    from.focus();
+    const ev = key(from, "Escape");
+    assert.equal(ev.defaultPrevented, true, place);
+    assert.deepEqual(await result, { confirmed: false, value: "" }, place);
+    assert.equal(backdrop.isConnected, false, place);
+    assert.equal(doc.activeElement, opener, place);
+  }
+});
+
+test("confirmDialog：焦点不在弹窗内的按钮上（body / 弹窗容器 / 弹窗外）时 Tab 与 Shift+Tab 被拉回弹窗", async () => {
+  const doc = new FakeDocument();
+  const outside = doc.createElement("button");
+  doc.body.append(outside);
+  const { dialog } = openDialog(doc);
+  const cancel = byAction(dialog, "cancel");
+  const confirm = byAction(dialog, "confirm");
+  for (const from of [doc.body, dialog, outside]) {
+    from.focus();
+    assert.equal(key(from, "Tab").defaultPrevented, true);
+    assert.equal(doc.activeElement, cancel, "Tab 回到第一个可聚焦元素");
+    from.focus();
+    assert.equal(key(from, "Tab", { shiftKey: true }).defaultPrevented, true);
+    assert.equal(doc.activeElement, confirm, "Shift+Tab 回到最后一个可聚焦元素");
+  }
+  cancel.click();
+});
+
+test("confirmDialog：关闭后移除 document 上的 keydown 监听，且不再响应按键", async () => {
+  const doc = new FakeDocument();
+  const { dialog, result } = openDialog(doc);
+  assert.equal(doc.listenerCount("keydown"), 1);
+  byAction(dialog, "cancel").click();
+  await result;
+  assert.equal(doc.listenerCount("keydown"), 0);
+
+  const second = openDialog(doc);
+  assert.equal(doc.listenerCount("keydown"), 1, "再次打开只有一个监听");
+  key(doc.body, "Escape");
+  await second.result;
+  assert.equal(doc.listenerCount("keydown"), 0);
+  assert.equal(key(doc.body, "Tab").defaultPrevented, false, "已关闭后的 Tab 不再被劫持");
+});
+
 test("confirmDialog：再次打开会先把上一个按取消关闭，同一时刻只有一个弹窗", async () => {
   const doc = new FakeDocument();
   const first = openDialog(doc);
@@ -315,7 +380,7 @@ test("formatTimeNs：int64 字符串 → 本地时间；缺失 / 非法为 —",
     formatTimeNs(ns),
     `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
   );
-  for (const bad of [undefined, null, "", "abc", "1.5", "99999999999999999999999999"]) {
+  for (const bad of [undefined, null, "", "abc", "1.5", "99999999999999999999999999", "0", 0, "-5"]) {
     assert.equal(formatTimeNs(bad), "—", String(bad));
   }
 });

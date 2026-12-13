@@ -285,8 +285,9 @@ export function createApp(env) {
   let currentRoute = null;
   const abort = new AbortController();
 
-  const api = (method, req) =>
-    call(method, req, { timeoutMs: CALL_TIMEOUT_MS, clock, ...(env.fetch ? { fetch: env.fetch } : {}) });
+  // extra.signal 仅用于可随 stop() 取消的只读调用（GetStatus）；Halt / Resume 不传，已发出的急停请求不被取消。
+  const api = (method, req, extra = {}) =>
+    call(method, req, { timeoutMs: CALL_TIMEOUT_MS, clock, ...(env.fetch ? { fetch: env.fetch } : {}), ...extra });
 
   // ----- 状态栏渲染（只写状态栏自己的元素；任何异常都不外抛） -----
   function renderStatus() {
@@ -345,11 +346,13 @@ export function createApp(env) {
         refreshAgain = false;
         const epoch = haltEpoch;
         try {
-          const res = await api("GetStatus", {});
+          const res = await api("GetStatus", {}, { signal: abort.signal });
+          if (stopped) return; // stop() 之后晚到的响应不再改写已停止实例的状态与 DOM
           const stale = epoch !== haltEpoch;
           dispatch({ type: "snapshot", res, keepHalt: stale });
           if (stale) refreshAgain = true;
         } catch {
+          if (stopped) return;
           dispatch({ type: "snapshotFailed" });
         }
       } while (refreshAgain && !stopped);
@@ -417,7 +420,7 @@ export function createApp(env) {
       input: { label: "解除原因（可选）", placeholder: "例如：已排查完毕", maxLength: REASON_MAX_BYTES },
     });
     if (!answer.confirmed || state.busy) return;
-    const { text } = truncateUtf8(cleanReason(answer.value), REASON_MAX_BYTES);
+    const { text, truncated } = truncateUtf8(cleanReason(answer.value), REASON_MAX_BYTES);
     dispatch({ type: "notice", notice: null });
     dispatch({ type: "busy", busy: "resuming" });
     try {
@@ -425,6 +428,7 @@ export function createApp(env) {
       const halt = normalizeHalt(res && res.halt);
       if (!halt || halt.halted) throw new Error("内核响应的状态仍是已急停");
       applyHalt(halt);
+      if (truncated) dispatch({ type: "notice", notice: { kind: "info", text: `原因超过 ${REASON_MAX_BYTES} 字节，已截断后提交` } });
     } catch (e) {
       failNotice("解除急停", e);
       refresh();

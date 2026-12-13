@@ -25,7 +25,7 @@ test("index.html 严格 CSP 友好：无内联脚本 / 内联事件 / 内联样�
   assert.equal(/\sstyle\s*=/i.test(html), false, "不得使用内联 style 属性");
   assert.equal(/<style\b/i.test(html), false);
   assert.equal(/javascript:/i.test(html), false);
-  assert.equal(/(?:src|href)\s*=\s*"(?:https?:)?\/\//i.test(html), false, "不得引用外链资源");
+  assert.equal(/(?:src|href)\s*=\s*["'](?:https?:)?\/\//i.test(html), false, "不得引用外链资源");
   assert.match(html, /<script type="module" src="app\.js"><\/script>/);
   const csp = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html);
   assert.ok(csp, "缺少 CSP meta");
@@ -72,7 +72,7 @@ test("styles.css：状态栏与急停按钮在任何宽度都不被隐藏或移�
 });
 
 test("styles.css：窄屏改为顶部紧凑导航（单列三行，状态栏最后一行）", () => {
-  const media = /@media \(max-width: 640px\)\s*\{([\s\S]*)\n\}\s*$/.exec(css);
+  const media = /@media \(max-width: 640px\)\s*\{([\s\S]*)\r?\n\}\s*$/.exec(css);
   assert.ok(media, "窄屏媒体查询应在文件末尾");
   assert.match(media[1], /grid-template-areas:\s*"nav"\s*"view"\s*"status"/);
   assert.match(media[1], /\.nav\s*\{[^}]*flex-direction:\s*row/);
