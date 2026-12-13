@@ -172,7 +172,7 @@ CREATE TABLE audit_log (
 
 ### 字段约定
 
-- `actor`：非空、不超过 256 字节、合法 UTF-8 且不含控制字符（含 NUL、换行与 C1 控制字符）。M2 只会写入 `kernel` 与 `plugin:<插件 id>`，`user` 等留给 M3。
+- `actor`：非空、不超过 256 字节、合法 UTF-8 且不含控制字符（含 NUL、换行与 C1 控制字符）。M2 只会写入 `kernel` 与 `plugin:<插件 id>`；M3 起控制 API 写操作（插件启停暂停、急停与解除、停用列表）以 `user` 为 actor，客户端类型记在 payload 的 `client` 里（见 [控制 API](control-api.md)、[全局急停](halt.md)）。
 - `action`：点分小写标识（每段以小写 ASCII 字母开头，其后只含小写字母、数字与下划线；不允许空段），不超过 256 字节，如 `kernel.start`、`config.change`、`plugin.state`、`scheduler.task.upsert`。
 - 时间戳：`ts_ns` 是可注入 `Clock` 的 Unix 纳秒（UTC），在写事务内取得写锁之后读取；时钟值超出 int64 纳秒可表示范围时拒绝写入。`audit` 的非测试代码不得直接使用系统时间（`guard_test.go` 机械检查）。
 - 不合规字段返回 `ErrInvalidEntry`，没有记录落库，也不消耗 `seq`。

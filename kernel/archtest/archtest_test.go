@@ -63,11 +63,12 @@ func TestRepoFollowsDependencyRules(t *testing.T) {
 // cleanFiles 是一个满足全部规则的最小模块，每条规则的来源范围都至少有一个包。
 func cleanFiles() map[string]string {
 	return map[string]string{
-		"go.mod":                    "module " + realModule + "\n\ngo 1.26\n",
-		"gen/go/duohelm/v1/gen.go":  "package v1\n",
-		"internal/lib/lib.go":       "package lib\n",
-		"kernel/cli/cli.go":         "package cli\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
-		"kernel/tui/tui.go":         "package tui\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
+		"go.mod":                   "module " + realModule + "\n\ngo 1.26\n",
+		"gen/go/duohelm/v1/gen.go": "package v1\n",
+		"internal/lib/lib.go":      "package lib\n",
+		// M3 的客户端：cli 导入 cobra、tui 导入 charmbracelet 是 R19、R20 允许的方向（干净模块同时是这两条规则的正向对照）。
+		"kernel/cli/cli.go":         "package cli\n\nimport (\n\t_ \"" + realModule + "/gen/go/duohelm/v1\"\n\t_ \"github.com/spf13/cobra\"\n)\n",
+		"kernel/tui/tui.go":         "package tui\n\nimport (\n\t_ \"" + realModule + "/gen/go/duohelm/v1\"\n\t_ \"github.com/charmbracelet/bubbletea\"\n\t_ \"github.com/charmbracelet/lipgloss\"\n)\n",
 		"kernel/internal/core/c.go": "package core\n",
 		// M1 的运行时层包（R6–R8）：supervisor 汇合 manifest、proctree、pluginipc；consumer 只依赖 supervisor
 		// （它经 supervisor 间接依赖 proctree，必须不被 R8 误报）。
@@ -89,9 +90,12 @@ func cleanFiles() map[string]string {
 		// M3 控制 API 服务端（R16）：只依赖生成契约与 kernel/apistate，不依赖任何其他 kernel/internal 包。
 		"kernel/apistate/a.go":     "package apistate\n",
 		"kernel/internal/api/a.go": importsOf("api", "gen/go/duohelm/v1", "kernel/apistate"),
-		// daemon 是 supervisor 与基础设施层唯一的汇合点，不受 R9–R11 约束。
-		"kernel/cmd/daemon/main.go": "package main\n\nimport (\n" + importLines("kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/config",
-			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler") + ")\n\nfunc main() {}\n",
+		// M3 的客户端连接（R1 的来源）与全局急停（R17、R18）：client 只依赖生成契约与 apistate；halt 只依赖 store、audit、eventbus、scheduler。
+		"kernel/client/c.go":        importsOf("client", "gen/go/duohelm/v1", "kernel/apistate"),
+		"kernel/internal/halt/h.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler"),
+		// duohelm（daemon 与客户端同一个二进制）是 supervisor、基础设施层、api 与 halt 唯一的汇合点，不受 R9–R11、R17 约束。
+		"kernel/cmd/duohelm/main.go": "package main\n\nimport (\n" + importLines("kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/config",
+			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/api", "kernel/internal/halt") + ")\n\nfunc main() {}\n",
 		"kernel/cmd/app/main.go": "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
 		"gateway/cmd/gw/main.go": "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
 		// 独立模块的探针：不属于根模块，根模块的包扫描不会进入（模块路径固定在 probes/ 下，README 三个小节齐全）
@@ -156,6 +160,17 @@ func importLines(paths ...string) string {
 // impExt 生成 import 一个外部模块包的源文件（go/build 不解析依赖，外部路径不需要真实存在）。
 func impExt(pkg, path string) string { return "package " + pkg + "\n\nimport _ \"" + path + "\"\n" }
 
+// importsExt 生成 import 多个外部模块包的源文件。
+func importsExt(pkg string, paths ...string) string {
+	var b strings.Builder
+	b.WriteString("package " + pkg + "\n\nimport (\n")
+	for _, p := range paths {
+		b.WriteString("\t_ \"" + p + "\"\n")
+	}
+	b.WriteString(")\n")
+	return b.String()
+}
+
 // impAs 生成属于指定包名的、只 import 一个包的源文件（同目录的 _test.go 必须与被测包同名）。
 func impAs(pkg, path string) string {
 	return "package " + pkg + "\n\nimport _ \"" + realModule + "/" + path + "\"\n"
@@ -183,6 +198,17 @@ var violationCases = []struct {
 	{"R1 仅 windows 才编译的文件里的违规", "R1", map[string]string{"kernel/cli/bad/bad_windows.go": imp("kernel/internal/core")}, "kernel/cli/bad → kernel/internal/core"},
 	{"R1 仅 arm64 才编译的文件里的违规", "R1", map[string]string{"kernel/cli/bad/bad_arm64.go": imp("kernel/internal/core")}, "kernel/cli/bad → kernel/internal/core"},
 	{"R1 仅 CGO 关闭才编译的文件里的违规", "R1", map[string]string{"kernel/cli/bad/bad_nocgo.go": "//go:build !cgo\n\n" + imp("kernel/internal/core")}, "kernel/cli/bad → kernel/internal/core"},
+	// R1 的来源在 M3.7 扩展到 kernel/apistate、kernel/client（客户端与内核共用的状态文件格式与连接层不得依赖内核内部实现）。
+	// apistate 被 api 依赖，所以 apistate 里的违规 import 同时让 api 经它间接依赖 kernel/internal（R16）。
+	{"R1 apistate 直接依赖 kernel/internal（api 经它间接依赖，同时违反 R16）", "R1+R16", map[string]string{"kernel/apistate/bad.go": impAs("apistate", "kernel/internal/core")}, "kernel/apistate → kernel/internal/core"},
+	{"R1 client 直接依赖 kernel/internal", "R1", map[string]string{"kernel/client/bad.go": impAs("client", "kernel/internal/core")}, "kernel/client → kernel/internal/core"},
+	{"R1 client 的子包依赖 kernel/internal", "R1", map[string]string{"kernel/client/sub/bad.go": imp("kernel/internal/core")}, "kernel/client/sub → kernel/internal/core"},
+	{"R1 apistate 的测试文件依赖 kernel/internal", "R1", map[string]string{"kernel/apistate/bad_test.go": impAs("apistate", "kernel/internal/core")}, "kernel/apistate → kernel/internal/core"},
+	{"R1 client 经非 internal 的 kernel 包间接依赖", "R1", map[string]string{
+		"kernel/client/bad.go": impAs("client", "kernel/shared"),
+		"kernel/shared/s.go":   imp("kernel/internal/core"),
+	}, "kernel/client → kernel/shared → kernel/internal/core"},
+	{"R1 apistate 依赖 halt（同时违反 R16、R17）", "R1+R16+R17", map[string]string{"kernel/apistate/bad.go": impAs("apistate", "kernel/internal/halt")}, "kernel/apistate → kernel/internal/halt"},
 	{"R2 gateway 直接依赖 kernel/internal", "R2", map[string]string{"gateway/bad/bad.go": imp("kernel/internal/core")}, "gateway/bad → kernel/internal/core"},
 	{"R2 gateway 经 kernel 包间接依赖", "R2", map[string]string{
 		"gateway/bad/bad.go": imp("kernel/shared"),
@@ -390,6 +416,47 @@ var violationCases = []struct {
 		"kernel/shared/s.go":       imp("kernel/internal/core"),
 	}, "kernel/internal/api → kernel/shared → kernel/internal/core"},
 	{"R16 api 依赖 halt 这类将来的适配对象", "R16", map[string]string{"kernel/internal/api/x.go": impAs("api", "kernel/internal/halt"), "kernel/internal/halt/h.go": "package halt\n"}, "kernel/internal/api → kernel/internal/halt"},
+
+	// R17：除 kernel/cmd/duohelm 与包自身外，任何包（含测试文件）不得直接导入 api 与 halt。
+	{"R17 其他 kernel 包导入 api", "R17", map[string]string{"kernel/shared/s.go": impAs("shared", "kernel/internal/api")}, "kernel/shared → kernel/internal/api"},
+	{"R17 其他 kernel 包导入 halt", "R17", map[string]string{"kernel/shared/s.go": impAs("shared", "kernel/internal/halt")}, "kernel/shared → kernel/internal/halt"},
+	{"R17 内部包导入 halt", "R17", map[string]string{"kernel/internal/core/x.go": impAs("core", "kernel/internal/halt")}, "kernel/internal/core → kernel/internal/halt"},
+	{"R17 scheduler 的测试文件导入 halt（应使用假 Gate）", "R17", map[string]string{"kernel/internal/scheduler/x_test.go": impAs("scheduler", "kernel/internal/halt")}, "kernel/internal/scheduler → kernel/internal/halt"},
+	{"R17 core 的外部测试包导入 halt", "R17", map[string]string{"kernel/internal/core/x_x_test.go": "package core_test\n\nimport _ \"" + realModule + "/kernel/internal/halt\"\n"}, "kernel/internal/core → kernel/internal/halt"},
+	{"R17 kernel/cmd 下的其他命令导入 api", "R17", map[string]string{"kernel/cmd/bad/main.go": imp("kernel/internal/api")}, "kernel/cmd/bad → kernel/internal/api"},
+	{"R17 kernel/cmd/duohelm 的子包不在豁免范围", "R17", map[string]string{"kernel/cmd/duohelm/sub/s.go": imp("kernel/internal/halt")}, "kernel/cmd/duohelm/sub → kernel/internal/halt"},
+	{"R17 gen 导入 halt", "R17", map[string]string{"gen/go/bad/bad.go": imp("kernel/internal/halt")}, "gen/go/bad → kernel/internal/halt"},
+	{"R17 根 internal 导入 api（同时违反 R3）", "R17+R3", map[string]string{"internal/bad/bad.go": imp("kernel/internal/api")}, "internal/bad → kernel/internal/api"},
+	{"R17 导入 halt 的子包", "R17", map[string]string{"kernel/shared/s.go": impAs("shared", "kernel/internal/halt/sub"), "kernel/internal/halt/sub/h.go": "package sub\n"}, "kernel/shared → kernel/internal/halt/sub"},
+
+	// R18：halt 只可依赖 store、audit、eventbus、scheduler，不得依赖 config、supervisor、proctree、pluginipc、secrets（也不得依赖 api）。
+	{"R18 halt 依赖 config", "R18", map[string]string{"kernel/internal/halt/x.go": impAs("halt", "kernel/internal/config")}, "kernel/internal/halt → kernel/internal/config"},
+	{"R18 halt 依赖 supervisor", "R18", map[string]string{"kernel/internal/halt/x.go": impAs("halt", "kernel/internal/supervisor")}, "kernel/internal/halt → kernel/internal/supervisor"},
+	{"R18 halt 依赖 pluginipc", "R18", map[string]string{"kernel/internal/halt/x.go": impAs("halt", "kernel/internal/pluginipc")}, "kernel/internal/halt → kernel/internal/pluginipc"},
+	{"R18 halt 依赖 secrets", "R18", map[string]string{"kernel/internal/halt/x.go": impAs("halt", "kernel/internal/secrets")}, "kernel/internal/halt → kernel/internal/secrets"},
+	{"R18 halt 依赖 api", "R18", map[string]string{"kernel/internal/halt/x.go": impAs("halt", "kernel/internal/api")}, "kernel/internal/halt → kernel/internal/api"},
+	{"R18 halt 依赖 proctree（同时违反 R8）", "R18+R8", map[string]string{"kernel/internal/halt/x.go": impAs("halt", "kernel/internal/proctree")}, "kernel/internal/halt → kernel/internal/proctree"},
+	{"R18 halt 的测试文件依赖 config", "R18", map[string]string{"kernel/internal/halt/x_test.go": impAs("halt", "kernel/internal/config")}, "kernel/internal/halt → kernel/internal/config"},
+	{"R18 halt 的子包依赖 secrets", "R18", map[string]string{"kernel/internal/halt/sub/s.go": imp("kernel/internal/secrets")}, "kernel/internal/halt/sub → kernel/internal/secrets"},
+
+	// R19：只有 kernel/cli/... 与 kernel/cmd/duohelm 可以直接导入 cobra。
+	{"R19 内部包导入 cobra", "R19", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/spf13/cobra")}, "kernel/internal/core → github.com/spf13/cobra"},
+	{"R19 tui 导入 cobra", "R19", map[string]string{"kernel/tui/x.go": impExt("tui", "github.com/spf13/cobra")}, "kernel/tui → github.com/spf13/cobra"},
+	{"R19 client 导入 cobra", "R19", map[string]string{"kernel/client/x.go": impExt("client", "github.com/spf13/cobra")}, "kernel/client → github.com/spf13/cobra"},
+	{"R19 导入 cobra 的子路径", "R19", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/spf13/cobra/doc")}, "kernel/internal/core → github.com/spf13/cobra/doc"},
+	{"R19 测试文件导入 cobra", "R19", map[string]string{"kernel/internal/audit/x_test.go": impExt("audit", "github.com/spf13/cobra")}, "kernel/internal/audit → github.com/spf13/cobra"},
+	{"R19 kernel/cmd/duohelm 的子包不在豁免范围", "R19", map[string]string{"kernel/cmd/duohelm/sub/s.go": impExt("sub", "github.com/spf13/cobra")}, "kernel/cmd/duohelm/sub → github.com/spf13/cobra"},
+	{"R19 gateway 导入 cobra", "R19", map[string]string{"gateway/bad/bad.go": impExt("bad", "github.com/spf13/cobra")}, "gateway/bad → github.com/spf13/cobra"},
+	{"R19 根 internal 导入 cobra", "R19", map[string]string{"internal/bad/bad.go": impExt("bad", "github.com/spf13/cobra")}, "internal/bad → github.com/spf13/cobra"},
+
+	// R20：只有 kernel/tui/... 可以直接导入 charmbracelet 的库。
+	{"R20 cli 导入 bubbletea", "R20", map[string]string{"kernel/cli/x.go": impExt("cli", "github.com/charmbracelet/bubbletea")}, "kernel/cli → github.com/charmbracelet/bubbletea"},
+	{"R20 kernel/cmd/duohelm 导入 lipgloss", "R20", map[string]string{"kernel/cmd/duohelm/ui.go": impExt("main", "github.com/charmbracelet/lipgloss")}, "kernel/cmd/duohelm → github.com/charmbracelet/lipgloss"},
+	{"R20 内部包导入 bubbles 子路径", "R20", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/charmbracelet/bubbles/textinput")}, "kernel/internal/core → github.com/charmbracelet/bubbles/textinput"},
+	{"R20 client 导入 charmbracelet", "R20", map[string]string{"kernel/client/x.go": impExt("client", "github.com/charmbracelet/x/ansi")}, "kernel/client → github.com/charmbracelet/x/ansi"},
+	{"R20 测试文件导入 bubbletea", "R20", map[string]string{"kernel/internal/audit/x_test.go": impExt("audit", "github.com/charmbracelet/bubbletea")}, "kernel/internal/audit → github.com/charmbracelet/bubbletea"},
+	{"R20 gateway 导入 lipgloss", "R20", map[string]string{"gateway/bad/bad.go": impExt("bad", "github.com/charmbracelet/lipgloss")}, "gateway/bad → github.com/charmbracelet/lipgloss"},
+	{"R20 根 internal 导入 charmbracelet", "R20", map[string]string{"internal/bad/bad.go": impExt("bad", "github.com/charmbracelet/lipgloss")}, "internal/bad → github.com/charmbracelet/lipgloss"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
@@ -452,7 +519,17 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 		{"scheduler 依赖子包 civil 与 manifest", map[string]string{"kernel/internal/scheduler/x.go": importsOf("scheduler", "kernel/internal/scheduler/civil", "kernel/internal/manifest")}},
 		{"secrets 的测试文件依赖 manifest", map[string]string{"kernel/internal/secrets/x_test.go": impAs("secrets", "kernel/internal/manifest")}},
 		{"eventbus 的测试文件只依赖标准库", map[string]string{"kernel/internal/eventbus/x_test.go": "package eventbus\n\nimport _ \"testing\"\n"}},
-		{"daemon 的测试文件同时依赖 supervisor 与基础设施层", map[string]string{"kernel/cmd/daemon/main_test.go": importsOf("main", "kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/eventbus")}},
+		{"daemon 的测试文件同时依赖 supervisor 与基础设施层", map[string]string{"kernel/cmd/duohelm/main_test.go": importsOf("main", "kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/eventbus")}},
+		// R1、R17–R20 的正向对照：合法的依赖方向、测试文件、子包与名字相近的路径不能被误报。
+		{"client 依赖生成契约与 apistate", map[string]string{"kernel/client/x.go": importsOf("client", "gen/go/duohelm/v1", "kernel/apistate")}},
+		{"cli 的测试文件与子包导入 cobra", map[string]string{"kernel/cli/x_test.go": impExt("cli", "github.com/spf13/cobra"), "kernel/cli/sub/s.go": impExt("sub", "github.com/spf13/cobra/doc")}},
+		{"kernel/cmd/duohelm 导入 cobra", map[string]string{"kernel/cmd/duohelm/cobra.go": impExt("main", "github.com/spf13/cobra")}},
+		{"tui 的测试文件与子包导入 charmbracelet", map[string]string{"kernel/tui/x_test.go": impExt("tui", "github.com/charmbracelet/lipgloss"), "kernel/tui/sub/s.go": impExt("sub", "github.com/charmbracelet/bubbles/textinput")}},
+		{"名字相近的 cobrax 与 charmbraceletx 不是被限制的库", map[string]string{"kernel/internal/core/x.go": importsExt("core", "github.com/spf13/cobrax", "github.com/charmbraceletx/bubbletea")}},
+		{"项目内名为 github.com/spf13/cobra 的路径不是外部库", map[string]string{"kernel/internal/core/x.go": impAs("core", "github.com/spf13/cobra")}},
+		{"kernel/cmd/duohelm 的测试文件依赖 api 与 halt", map[string]string{"kernel/cmd/duohelm/x_test.go": importsOf("main", "kernel/internal/api", "kernel/internal/halt")}},
+		{"halt 的子包依赖 halt 本身（包自身不受 R17 约束）", map[string]string{"kernel/internal/halt/sub/s.go": impAs("sub", "kernel/internal/halt")}},
+		{"halt 的测试文件依赖 store、audit、eventbus、scheduler、manifest", map[string]string{"kernel/internal/halt/x_test.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/manifest")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

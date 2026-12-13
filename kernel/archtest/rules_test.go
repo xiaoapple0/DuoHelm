@@ -48,8 +48,14 @@ const (
 	ruleSQLiteOnlyStore = "R15"
 )
 
-// M3 控制 API 的规则 ID（R16 接在 M2 的 R15 之后）。
-const ruleAPIStandalone = "R16"
+// M3 控制 API 与客户端的规则 ID（R16 接在 M2 的 R15 之后；M3.7 追加 R17–R20）。
+const (
+	ruleAPIStandalone   = "R16"
+	ruleAPIHaltConfined = "R17"
+	ruleHaltScope       = "R18"
+	ruleCobraScope      = "R19"
+	ruleCharmScope      = "R20"
+)
 
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
@@ -60,9 +66,9 @@ var infraPackages = []string{
 var importRules = []importRule{
 	{
 		ID:   "R1",
-		Desc: "kernel/cli、kernel/tui 不得依赖 kernel/internal（与内核交互走生成的契约 gen/go，本规则不限制其他包）",
+		Desc: "客户端 kernel/cli、kernel/tui、kernel/client 与状态文件格式 kernel/apistate 不得依赖 kernel/internal（与内核交互走生成的契约 gen/go 与 apistate，本规则不限制其他包）",
 		importClause: importClause{
-			From:      []string{"kernel/cli/...", "kernel/tui/..."},
+			From:      []string{"kernel/cli/...", "kernel/tui/...", "kernel/client/...", "kernel/apistate/..."},
 			Forbidden: []string{"kernel/internal/..."},
 		},
 	},
@@ -198,6 +204,58 @@ var importRules = []importRule{
 		importClause: importClause{
 			From:      []string{"kernel/internal/api/..."},
 			Forbidden: []string{"kernel/internal/..."},
+		},
+	},
+
+	// M3.7 收尾（Issue #63 M3.7，设计见 docs/subsystems/control-api.md、halt.md、cli-tui.md）。
+	{
+		// 只检查直接 import（含测试文件）：archtest 把测试依赖与生产依赖合并检查，无法写“只允许测试依赖”的例外，
+		// scheduler 的测试用假 Gate，不需要导入 halt。Except 里 api、halt 带 "/..."，包自身（含子包）不受本规则约束：
+		// api 依赖 halt 由 R16 抓，halt 依赖 api 由 R18 抓；kernel/cmd/duohelm 是精确匹配，它的子包不在豁免范围。
+		ID:   ruleAPIHaltConfined,
+		Desc: "除 kernel/cmd/duohelm 与包自身外，任何包（含测试文件）不得直接依赖 kernel/internal/api 与 kernel/internal/halt（它们只在 daemon 里汇合）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"kernel/cmd/duohelm", "kernel/internal/api/...", "kernel/internal/halt/..."},
+			Forbidden: []string{"kernel/internal/api/...", "kernel/internal/halt/..."},
+			Direct:    true,
+		},
+	},
+	{
+		// 白名单（store、audit、eventbus、scheduler 的 Gate 类型）以黑名单形式表达：列出其余全部会被误依赖的包。
+		// 只检查直接 import（含测试文件）：halt 经白名单里的包间接依赖 manifest 等是合法的，展开传递依赖会把
+		// “audit 依赖 secrets”这类别的规则已经抓到的违规重复算到 halt 头上。已知限制：黑名单不含将来新增的包，
+		// 也不含 manifest（scheduler 本身依赖它），这两类直接依赖由评审把关。
+		ID:   ruleHaltScope,
+		Desc: "halt 只依赖 store、audit、eventbus、scheduler，不得依赖 config、secrets、supervisor、proctree、pluginipc、api",
+		importClause: importClause{
+			From: []string{"kernel/internal/halt/..."},
+			Forbidden: []string{
+				"kernel/internal/config/...", "kernel/internal/secrets/...", "kernel/internal/supervisor/...",
+				"kernel/internal/proctree/...", "kernel/internal/pluginipc/...", "kernel/internal/api/...",
+			},
+			Direct: true,
+		},
+	},
+	{
+		// 与 R15 同型：来源是整个根模块，目标是外部模块，只检查直接 import；kernel/cmd/duohelm 精确匹配，不含子包。
+		ID:   ruleCobraScope,
+		Desc: "只有 kernel/cli（含子包）与 kernel/cmd/duohelm 可以直接导入 github.com/spf13/cobra（含其子路径）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"kernel/cli/...", "kernel/cmd/duohelm"},
+			Forbidden: []string{extPrefix + "github.com/spf13/cobra/..."},
+			Direct:    true,
+		},
+	},
+	{
+		ID:   ruleCharmScope,
+		Desc: "只有 kernel/tui（含子包）可以直接导入 github.com/charmbracelet/ 下的库（bubbletea、lipgloss、bubbles 及其依赖）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"kernel/tui/..."},
+			Forbidden: []string{extPrefix + "github.com/charmbracelet/..."},
+			Direct:    true,
 		},
 	},
 }

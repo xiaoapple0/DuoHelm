@@ -5,7 +5,10 @@
 // importRules，M1 起追加内核内部单向依赖时只需在表里加一行。
 //
 // 首批 4 条规则（Issue #7 M0.5，编号 R1–R4）：
-//  1. kernel/cli/...、kernel/tui/... 不得依赖 kernel/internal/...（与内核交互走生成的契约 gen/go/...，本规则只禁止依赖 kernel/internal，不限制其他包）；
+//  1. kernel/cli/...、kernel/tui/... 不得依赖 kernel/internal/...（与内核交互走生成的契约 gen/go/...，本规则只禁止依赖 kernel/internal，不限制其他包）。
+//     M3.7 把来源扩展到 kernel/client/...（客户端连接层）与 kernel/apistate/...（状态文件格式）：它们是客户端与内核共用的包，
+//     同样不得依赖内核内部实现。选择“扩展 R1 的来源”而不是新增一条规则，是因为四个包的约束与禁止目标完全相同；
+//     apistate 同时被 api 依赖，所以 apistate 里的违规 import 会让 R1 与 R16 一起报错（见反例的期望规则）；
 //  2. gateway/... 不得依赖 kernel/internal/...；
 //  3. 根 internal/... 不得依赖 kernel/...、gateway/...；
 //  4. kernel/...、gateway/...、gen/...、根 internal/... 不得依赖 probes/...，
@@ -35,6 +38,17 @@
 // M3 控制 API 追加 1 条规则（Issue #63 M3.2a，设计见 docs/subsystems/control-api.md）：
 //   - R16：控制 API 服务端 kernel/internal/api 不得依赖任何其他 kernel/internal 包（它在本包里定义小接口，由 daemon 写适配器接入）；
 //     与 R10 同理，它必须保持单个包，子包依赖 api 本身也会被判为违规。
+//
+// M3.7 收尾追加 4 条规则（Issue #63 M3.7，编号接在 R16 之后；设计见 docs/subsystems/control-api.md、halt.md、cli-tui.md）：
+//   - R17：除 kernel/cmd/duohelm 与包自身（api、halt 及各自子包）外，任何包不得直接导入 kernel/internal/api 与 kernel/internal/halt。
+//     只检查直接 import，且包含来源包自己的测试文件：archtest 把测试依赖与生产依赖合并检查，无法写“只允许测试依赖”的例外，
+//     scheduler 的测试用假 Gate，不需要导入 halt。kernel/cmd/duohelm 是精确匹配，它的子包不在豁免范围；
+//   - R18：kernel/internal/halt 只可依赖 store、audit、eventbus、scheduler（用于 Gate 类型），不得依赖 config、secrets、
+//     supervisor、proctree、pluginipc、api。只检查直接 import：白名单以黑名单形式表达，不含将来新增的包与 manifest
+//     （scheduler 本身依赖 manifest），这两类直接依赖由评审把关；
+//   - R19：只有 kernel/cli/...（含子包）与 kernel/cmd/duohelm（精确匹配）可以直接导入 github.com/spf13/cobra（含子路径）；
+//   - R20：只有 kernel/tui/...（含子包）可以直接导入 github.com/charmbracelet/ 下的库。
+//     R19、R20 与 R15 同型：来源是整个根模块，目标是外部模块（"ext:" 前缀），只检查直接 import（含测试文件）。
 //
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，

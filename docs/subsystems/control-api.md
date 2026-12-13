@@ -19,7 +19,7 @@
   - 事件的持久化与断线续传（事件总线本身不持久化，见下文“事件流”）；
   - 客户端：CLI / TUI / 桌面外壳 / 网页都只是客户端，统一走同一套 API，没有任何客户端专属的后门接口；
   - TLS、多用户 / 多凭据、远程访问（属 M4）。
-- **依赖方向**：`kernel/internal/api` **不导入任何其他 `kernel/internal` 包**，由 `archtest` 规则 **R16** 机械锁定（必须保持单包：子包依赖 `api` 本身也会被判为违规）；它可以依赖 `kernel/apistate`、生成的契约 `gen/go`、`connectrpc.com/connect` 与标准库。`kernel/apistate` 只依赖标准库，因为 CLI / TUI 要读它，受 R1（`kernel/cli`、`kernel/tui` 不得依赖 `kernel/internal`）约束。
+- **依赖方向**：`kernel/internal/api` **不导入任何其他 `kernel/internal` 包**，由 `archtest` 规则 **R16** 机械锁定（必须保持单包：子包依赖 `api` 本身也会被判为违规）；它可以依赖 `kernel/apistate`、生成的契约 `gen/go`、`connectrpc.com/connect` 与标准库。`kernel/apistate` 只依赖标准库，因为 CLI / TUI 要读它，受 R1（`kernel/cli`、`kernel/tui`、`kernel/client`、`kernel/apistate` 不得依赖 `kernel/internal`；M3.7 把后两者加入来源）约束。除 `kernel/cmd/duohelm` 与包自身外，任何包（含测试文件）不得导入 `kernel/internal/api` 与 `kernel/internal/halt`，由 R17 锁定；`api` 反向依赖 `halt` 由 R16 抓。
 
 ## 单一真相源（Source of Truth）
 
@@ -42,7 +42,7 @@
 | 守卫（非测试代码不得直接读系统时间、不得导入其他 `kernel/internal` 包） | [`kernel/internal/api/guard_test.go`](../../kernel/internal/api/guard_test.go) |
 | daemon 装配（启动 / 停机顺序、`--api`、`ready` 测试钩子）与适配器（`pluginAdapter`、`disabledList`、`taskAdapter`、`auditAdapter`、`haltAdapter`、`eventAdapter`） | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`kernel/cmd/duohelm/controlapi.go`](../../kernel/cmd/duohelm/controlapi.go) |
 | daemon 端到端测试（状态文件与鉴权、停用持久化与重启、急停拦截、事件流、审计与 Token 脱敏、非法 `plugins.disabled`、停机） | [`kernel/cmd/duohelm/daemon_api_test.go`](../../kernel/cmd/duohelm/daemon_api_test.go)、[`controlapi_test.go`](../../kernel/cmd/duohelm/controlapi_test.go) |
-| 依赖方向规则 R16 | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
+| 依赖方向规则 R1（含 `kernel/apistate`、`kernel/client`）、R16、R17、R18（`halt`）、R19（cobra）、R20（`charmbracelet`） | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
 
 ## 状态文件 `api.json`
 

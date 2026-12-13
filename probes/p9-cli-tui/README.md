@@ -2,7 +2,7 @@
 
 探针 P9（[Issue #63](https://github.com/xiaoapple0/duohelm/issues/63) 的 M3.6）：内核 + CLI + TUI 这**一个纯 Go 二进制**（`CGO_ENABLED=0`），能否在**没有任何图形库的 Linux** 上，经 **SSH 会话**完成安装（复制二进制）、启动内核、状态查看、插件查看、急停与解除；TUI 能否在 SSH 分配的伪终端里正常渲染与操作。结论用来决定 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 里“客户端形态：CLI 与 TUI”一行能否从“暂定，待 P9 验证”转为“已定”。
 
-本探针**不修改**该决策行：结论须经 Maintainer 确认后再回写（M3.7）。探针是手动运行的一次性程序：不进入默认 CI 与发布物，不访问外网（容器内除 `apt` 安装外只用回环），不使用任何凭证，数据目录、日志与 tmux 套接字都放在临时工作目录里。
+本探针与探针 PR 自身不修改该决策行：实测结论经 Maintainer 确认后，由 M3.7 回写（2026-12-13 已回写，见“实测结论”）。探针是手动运行的一次性程序：不进入默认 CI 与发布物，不访问外网（容器内除 `apt` 安装外只用回环），不使用任何凭证，数据目录、日志与 tmux 套接字都放在临时工作目录里。
 
 ## 目录结构
 
@@ -126,19 +126,48 @@ CGO_ENABLED=0 go build -o /tmp/p9 .
 
 ## 实测结论
 
-**尚未实测。** 本 PR 只交付探针与手动工作流；工作流文件合入默认分支后才能触发，实测由 Maintainer / 人工触发后把结果回写本节。
+**已于 2026-12-13 实测，全部必需检查通过，无遗留问题**（[工作流运行 49085661501](https://github.com/xiaoapple0/DuoHelm/actions/runs/49085661501)，`workflow_dispatch` 在 `main` 的 `902ceec` 上触发，约 2 分钟）。结论已经 Maintainer 确认，并据此把 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“客户端形态：CLI 与 TUI”一行改为已定（已落地）。
 
-本 PR 在 Windows 11（Go 1.26.7）上做过的、**不能替代**上面 Linux 实测的验证：
+### 实测环境
 
-- 离线单元测试：假内核（对 CLI 全流程注入 7 类缺陷，逐项确认对应检查会 FAIL）、脚本化假窗格（对 TUI 场景的 11 类缺陷逐项确认对应步骤 FAIL、其后步骤 SKIP）、手工构造的 ELF（`PT_INTERP`、`DT_NEEDED`、静态、非 ELF）；
-- 真实二进制：用 `P9_DUOHELM_BIN` 指向本机构建的 `duohelm.exe`，16 项 CLI 检查全部 PASS（说明探针期望的输出文案与真实 CLI 一致）；`--json` 的 5 个 jq 过滤式用 [gojq](https://github.com/itchyny/gojq)（jq 的 Go 实现）在真实输出上核对通过，并有一个必然失败的反例；
-- **未验证**：容器与 `debian:12-slim`、`/proc` 读取、`debug/elf` 对真实 Go 二进制的结果、`SIGTERM` 有序停机、`sshd` / `ssh -tt`、tmux 的 `send-keys` / `capture-pane`（含中文是否正确截取）、不同 `TERM` 下 TUI 的行为、RSS 与耗时数值。这些只有在 Linux 上手动触发工作流才能得到。
+- 宿主：GitHub Actions `ubuntu-26.04` runner（内核 `7.0.0-1020-azure`，容器与宿主共享内核）；
+- 容器：`debian:12-slim`（Debian GNU/Linux 12 bookworm），镜像 `debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`；阶段一 91 个、阶段二 117 个已安装的包，无任何 X11 / Wayland / GTK / Qt / WebKit 等图形库包，`DISPLAY` / `WAYLAND_DISPLAY` 均未设置；
+- 构建：Go 1.26.0 `linux/amd64`，`CGO_ENABLED=0`；
+- 工具：`tmux 3.3a`、`OpenSSH_9.2p1`（`ssh -tt localhost`）、`jq-1.6`；
+- `TERM`：`xterm-256color`（必需）、`vt100`、`dumb`（只记录）；普通用户 `uid=1000` 运行。
 
-实测后在本节写明（Issue 对本节的要求）：
+### 结果表
 
-1. **实测环境**：发行版与镜像摘要、内核版本、Go 版本、`tmux` 与 `ssh` 版本、各 `TERM`；
-2. **结果表**：阶段一 / 阶段二的全部检查项及判定，以及上面“实测数值”各项；
-3. **发现的问题**：若有，列出现象、影响，并标明是否需要在 M3.7 之前另开 Issue 修复；
-4. 标注：**须经 Maintainer 确认后，才能回写 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 的“客户端形态：CLI 与 TUI”一行**（本探针与本 PR 都不修改该行）。
+| 阶段 | 检查 | 结果 |
+| --- | --- | --- |
+| 一 | `env.*`（普通用户、无图形会话变量、无图形库包） | 3 项 PASS |
+| 一 | `bin.static`、`bin.cgo`（无 `PT_INTERP` / `DT_NEEDED`、`CGO_ENABLED=0`）、`daemon.no-so`（`/proc/<pid>/maps` 无 `.so`） | 3 项 PASS |
+| 一 | `cli.*`：daemon 启动、`--version`、`status`、`plugin list`、两份 `--json`、`halt`、急停后 `status`（文本与 JSON）、`resume` 无 `--yes` 被拒（退出码 2 且仍急停）、`resume --yes`、`audit verify`（文本与 JSON）、`audit tail --json` 含 `kernel.halt` 与 `kernel.resume`、`jq` 校验 5 份 `--json`、退出码 3（无内核）与 2（未知标志）、`SIGTERM` 有序停机、停机后 `status` 退出码 3 | 20 项 PASS（阶段一合计 PASS 26，FAIL / WARN / INFO / SKIP 均为 0） |
+| 二 | `env2.*`、`tui.tmux`、`tui.ssh`、`tui.ssh-login`、`tui.ssh-pty`（`ssh -tt` 分配 `/dev/pts/N`）、`tui.daemon-stop` | 8 项 PASS |
+| 二 | 三种 `TERM` 各自的 `login`、`render`、`halt`（按 `H`：`HALTED 已急停` 出现且内核真的已急停）、`resume`（按 `R` 再按 `y`：消失且内核已解除）、`quit`（退出码 0、画面不残留）、`restore`（规范模式 + 回显恢复、窗格仍可输入） | 18 项 PASS（阶段二合计 PASS 26，FAIL / WARN / SKIP 为 0，INFO 3） |
+
+### 实测数值（只记录，不判定）
+
+| 项 | 数值 |
+| --- | --- |
+| `duohelm` 二进制大小 | 32800419 字节（31.3 MiB） |
+| daemon 启动到 `status` 可用 | 58 ms（含 50 ms 轮询间隔） |
+| daemon 空闲 RSS（就绪后 2 秒，空插件目录） | 20.6 MiB |
+| daemon RSS 峰值（跑完 CLI 全流程后，`VmHWM`） | 28.9 MiB |
+| CLI 单次命令耗时（`status`，含拨号与一次 RPC，5 次） | 中位 4 ms，最小 3 ms，最大 4 ms |
+| TUI 冷启动（键入命令 → 首屏，上界） | `xterm-256color` 57 ms，`vt100` 56 ms，`dumb` 56 ms |
+| 急停状态栏红底转义（`capture-pane -p -e`） | `xterm-256color` 有；`vt100`、`dumb` 无（INFO） |
+
+### 发现的问题
+
+**没有需要在 M3.7 之前另开 Issue 的问题。** 唯一的观察是红底高亮在 `vt100` 与 `dumb` 下不出现：这与 TUI 契约一致（颜色仅是辅助，`HALTED 已急停` 固定文字在三种 `TERM` 下都出现并被断言，见 [CLI 与 TUI](../../docs/subsystems/cli-tui.md)），不是缺陷。
+
+### 本 PR 之前在 Windows 上做过的验证（不能替代上面的 Linux 实测）
+
+探针合入前在 Windows 11（Go 1.26.7）上做过：离线单元测试（假内核对 CLI 全流程注入 7 类缺陷、脚本化假窗格对 TUI 场景的 11 类缺陷、手工构造的 ELF 用例）、`P9_DUOHELM_BIN` 指向本机 `duohelm.exe` 的 16 项 CLI 检查全部 PASS、`--json` 的 5 个 jq 过滤式用 gojq 核对。
+
+### 结论
+
+无桌面 Linux 容器内不需要安装任何图形库即可完成安装后的全部 CLI 操作（状态、急停、解除、审计、有序停机），SSH + tmux 下 TUI 可渲染、可急停与解除、退出后终端恢复。“CLI 用 `cobra`，TUI 用 Bubble Tea，与内核同一二进制”的选择成立。
 
 未覆盖（不属于本探针范围）：打包（deb、systemd 服务）属 M4；插件运行时（Python / `uv`）——平台阶段不要求，本探针用空插件目录；Windows 与 macOS 终端下的 TUI 渲染；容器镜像按 tag 引用、未按摘要固定（实际摘要记在 Job Summary 里）。

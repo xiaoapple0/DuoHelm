@@ -2,7 +2,7 @@
 
 本参考文档描述内核的全局急停 `kernel/internal/halt`（M3.1）：一个持久化的内核级单一开关，处于急停时调度引擎拒绝放行任务触发。它描述当前已落地的实现：`Controller`（`Open` / `State` / `Halt` / `Resume` / `Allow`）、迁移 `0040_halt.sql`、`kernel.halt` / `kernel.resume` 审计与 `kernel.halt` 事件。
 
-> **已由 `duohelm daemon` 装配（M3.3）**：daemon 在启动时调用 `halt.Open`（读不出或行不合法即拒绝启动，Fail-Closed），并把同一个 `Controller` 设为 `scheduler.Options.Gate`；控制 API 的 `GetHalt`（M3.2b，经 `api.HaltReader` 小接口读取）与 `Halt` / `Resume`（M3.2c，经 `api.HaltController` 小接口转发，`actor` 固定为 `user`、`client` 取自请求头）由 `kernel/cmd/duohelm/controlapi.go` 的 `haltAdapter` 接到它上面。因此急停后调度器的触发会被拦截（记为跳过，原因 `halted`），并经事件总线发布 `kernel.halt`，由 `WatchEvents` 转发；装配细节见 [控制 API](control-api.md) 的“daemon 中的装配（M3.3）”。CLI、TUI 的接入属 M3.4 起。
+> **已由 `duohelm daemon` 装配（M3.3）**：daemon 在启动时调用 `halt.Open`（读不出或行不合法即拒绝启动，Fail-Closed），并把同一个 `Controller` 设为 `scheduler.Options.Gate`；控制 API 的 `GetHalt`（M3.2b，经 `api.HaltReader` 小接口读取）与 `Halt` / `Resume`（M3.2c，经 `api.HaltController` 小接口转发，`actor` 固定为 `user`、`client` 取自请求头）由 `kernel/cmd/duohelm/controlapi.go` 的 `haltAdapter` 接到它上面。因此急停后调度器的触发会被拦截（记为跳过，原因 `halted`），并经事件总线发布 `kernel.halt`，由 `WatchEvents` 转发；装配细节见 [控制 API](control-api.md) 的“daemon 中的装配（M3.3）”。CLI 的 `halt` / `resume`（M3.4c）与 TUI 的 `H` / `R`（M3.5b）已接入，见 [CLI 与 TUI](cli-tui.md)。
 
 ## 职责与边界
 
@@ -16,7 +16,7 @@
   - “解除需要人工确认”：由客户端负责（CLI 交互确认 / `--yes`，TUI 二次确认），本包不做交互；
   - 错过触发的补偿：解除后下一次到点的触发恢复正常，急停期间错过的触发按各任务自己的 misfire 策略处理（`halt` 不做补偿）；
   - CLI、TUI 的急停操作（`duohelm halt` / `resume` 已在 M3.4c 实现，见 [CLI 与 TUI](cli-tui.md)；TUI 的 `H` / `R` 已在 M3.5b 实现；`duohelm status` 已在 M3.4a 显示急停状态）；控制 API 的适配器在 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）。
-- **依赖方向**：只依赖 [`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`）、[`eventbus`](../../kernel/internal/eventbus/bus.go) 与 [`scheduler`](../../kernel/internal/scheduler/engine.go)（仅为 `Gate` 与 `Task` 类型）；**不依赖 `config`**、`supervisor`、`proctree`、`pluginipc`、`secrets`。这条依赖方向的 `archtest` 规则由 M3.7 统一加入，目前只靠代码评审与包的实际 import 保证。
+- **依赖方向**：只依赖 [`store`](../../kernel/internal/store/tx.go)（`WithWriteTx`）、[`audit`](../../kernel/internal/audit/audit.go)（`AppendTx`）、[`eventbus`](../../kernel/internal/eventbus/bus.go) 与 [`scheduler`](../../kernel/internal/scheduler/engine.go)（仅为 `Gate` 与 `Task` 类型）；**不依赖 `config`**、`supervisor`、`proctree`、`pluginipc`、`secrets`、`api`，由 `archtest` 规则 **R18** 机械锁定（只检查 `halt` 自己的直接 import，含测试文件；黑名单不含将来新增的包与 `manifest`——`scheduler` 本身依赖 `manifest`——这两类直接依赖由评审把关）。反过来，除 `kernel/cmd/duohelm` 与 `halt` 自身外，任何包（含测试文件）不得导入 `halt`，由 **R17** 锁定：`scheduler` 的测试用假 `Gate`，不需要导入它；`api` 经自己定义的小接口与它解耦，由 daemon 的 `haltAdapter` 接入。
 
 ### 为什么不经 `config`
 
