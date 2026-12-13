@@ -47,6 +47,7 @@ task generate:check
 task py:lint
 task py:typecheck
 task py:test
+task web:test
 CGO_ENABLED=0 go build ./kernel/... ./gateway/...
 ```
 
