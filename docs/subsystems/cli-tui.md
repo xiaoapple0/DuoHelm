@@ -77,7 +77,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`，由 `kernel/cli
 ## 查询与插件操作命令（M3.4b）
 
 - **位置参数**：`plugin start|stop|pause` 要且只要一个插件名，`task runs` 要且只要一个任务 ID；缺少、多余、空串或纯空白都是用法错误（退出码 2），**不向内核发请求**。`plugin`、`task`、`audit` 单独使用或写未知子命令同样是用法错误。
-- **`--limit`**：`task runs` 与 `audit tail` 的 `--limit` 是 32 位整数（超出范围或非数字是用法错误），默认 0，**原样交给内核**：0 表示内核默认值（`task runs` 为 50、`audit tail` 为 100），负数与超过上限（`task runs` 500、`audit tail` 1000）由内核返回 `InvalidArgument`，退出码 1。客户端不复制这些边界，避免与契约漂移。
+- **`--limit`**：`task runs` 与 `audit tail` 的 `--limit` 是 32 位整数（超出范围或非数字是用法错误），取值**原样交给内核**，客户端不复制内核的边界，避免与契约漂移。两者省略 `--limit` 时的行为不同：`task runs` 发 0，由内核取默认 50；`audit tail` 由 CLI 自己取默认 **20**（最新 20 条，区别于 `ListAudit` 面向通用分页的内核默认 100）。显式给出的值（含 `--limit 0`）一律原样发出：0 表示内核默认值（`task runs` 为 50、`audit tail` 为 100），负数与超过上限（`task runs` 500、`audit tail` 1000）由内核返回 `InvalidArgument`，退出码 1。
 - **`audit tail`**：以 `descending=true` 调用 `ListAudit`（取链尾最新的 limit 条、最新在前），再反转为 seq 升序输出，贴合 `tail` 的阅读习惯；`--json` 的 `records` 同样已反转。它不使用 `after_seq`，没有跟随（`-f`）模式，持续观察用 `events`（M3.4c）。
 - **`audit verify`**：先输出结果再退出，见“`--json` 约定”里的例外。人类输出为“审计链校验：通过 / 失败”“记录数”“链尾 seq”“链尾哈希”，失败时追加“首个出错 seq”与“原因”；错误信息（stderr）也带出错 seq 与原因。
 - **`STATE`** 取值：`off`、`starting`、`active`、`paused`（自动暂停显示 `paused(auto)`）、`failed`、`incompatible`，枚举里未知的取值显示 `unknown`（`--json` 里仍是原始枚举值）。`DISABLED` 为 `yes` / `no`，是否持久化停用；空的 `PLUGIN ID`、`REASON` 等文本列显示 `-`。没有数据时输出一行说明（“没有插件”“没有任务”“没有运行记录”“审计链为空”）而不是只有表头。

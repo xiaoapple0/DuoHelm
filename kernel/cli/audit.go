@@ -14,6 +14,9 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/client"
 )
 
+// defaultAuditTailLimit 是 `audit tail` 省略 --limit 时请求的条数（M3.4b 规格：最新 20 条）。
+const defaultAuditTailLimit int32 = 20
+
 func newAuditCmd(g *globals, env *Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "audit",
@@ -45,8 +48,9 @@ func newAuditCmd(g *globals, env *Env) *cobra.Command {
 			})
 		},
 	}
-	// 范围（默认 100、上限 1000）由内核裁决，越界得到 InvalidArgument；客户端不重复这套边界，避免两处漂移。
-	tail.Flags().Int32Var(&limit, "limit", 0, "最多显示的条数（0 表示内核默认值，越界由内核拒绝）")
+	// 省略 --limit 时取 CLI 自己的默认 20（Issue #63：最新 20 条，区别于 ListAudit 面向通用分页的默认 100）；
+	// 显式给出的任何值（含 0、负数、超上限）都原样交内核裁决，越界得到 InvalidArgument；客户端不重复内核的 1..1000 边界。
+	tail.Flags().Int32Var(&limit, "limit", defaultAuditTailLimit, "最多显示的最新记录条数（越界由内核拒绝）")
 	cmd.AddCommand(tail, &cobra.Command{
 		Use:   "verify",
 		Short: "校验审计链完整性；不通过时退出码为 1，并输出首个出错的 seq 与原因",

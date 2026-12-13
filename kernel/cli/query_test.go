@@ -481,10 +481,15 @@ func TestAuditTailAscending(t *testing.T) {
 	if len(reqs) != 1 || !proto.Equal(reqs[0], &kernelv1.ListAuditRequest{Limit: 3, Descending: true}) {
 		t.Errorf("请求 = %v，期望 descending=true、limit=3、不带 after_seq", reqs)
 	}
-	// 不给 --limit 时发 0（内核默认值）。
+	// 不给 --limit 时发 20（Issue #63 规格：audit tail 默认最新 20 条，不是内核 ListAudit 的默认 100）。
 	exec(t, Env{}, "--data-dir", dir, "audit", "tail")
-	if reqs = fk.requests(); !proto.Equal(reqs[1], &kernelv1.ListAuditRequest{Descending: true}) {
-		t.Errorf("请求 = %v", reqs[1])
+	if reqs = fk.requests(); !proto.Equal(reqs[1], &kernelv1.ListAuditRequest{Limit: 20, Descending: true}) {
+		t.Errorf("请求 = %v，期望省略 --limit 时 limit=20", reqs[1])
+	}
+	// 显式 --limit 0 仍原样交给内核裁决（不被 CLI 默认值吞掉）。
+	exec(t, Env{}, "--data-dir", dir, "audit", "tail", "--limit", "0")
+	if reqs = fk.requests(); !proto.Equal(reqs[2], &kernelv1.ListAuditRequest{Descending: true}) {
+		t.Errorf("请求 = %v，期望显式 --limit 0 原样发出", reqs[2])
 	}
 }
 
