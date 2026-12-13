@@ -116,3 +116,6 @@ func TestConcurrentReadersNeverSeePartialFile(t *testing.T) {
 	default:
 	}
 }
+
+// privateDir 在 POSIX 上不需要额外处理：状态文件的权限由 0600 保证，与数据目录的权限位无关。
+func privateDir(_ testing.TB, base string) string { return base }

@@ -46,7 +46,7 @@
 // # 已知限制
 //
 //   - 只有一个会话 Token，没有按客户端区分的凭据；同机其他能读取状态文件的同用户进程都能调用 API（POSIX 靠 0600 与 0700 数据目录，
-//     Windows 的 NTFS DACL 见 apistate 的已知限制）；
+//     Windows 靠 apistate 设置并校验的 NTFS DACL）；
 //   - 不提供 TLS：监听只在回环上，Token 与流量不离开本机；
 //   - h2c 只支持“先验知识”方式（客户端直接说 HTTP/2），不支持 HTTP/1.1 Upgrade: h2c；
 //   - 不限制并发连接数与单个客户端的请求速率。

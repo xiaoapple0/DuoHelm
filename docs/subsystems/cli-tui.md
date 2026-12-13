@@ -177,7 +177,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - TUI 的颜色仅是辅助：无色终端（如 `TERM=dumb`）下状态靠文字、选中靠 `> ` 标记；无桌面 Linux 的 SSH + tmux 下的实际渲染（含 `TERM=xterm-256color`、`vt100`、`dumb`）由探针 P9（[probes/p9-cli-tui](../../probes/p9-cli-tui/README.md)，手动工作流 `probe-p9.yml`）验证，2026-12-13 的实测在三种 `TERM` 下全部通过（结果与数值见该探针 README 的“实测结论”，结论已经 Maintainer 确认）；Windows 与 macOS 终端下的渲染目前没有探针覆盖。
 - `resume` 的终端检测只看标准输入：标准输入是终端而 stdout 被重定向时仍会提示并等待输入（提示写在 stderr）。
 - 表格按字符个数而不是显示宽度对齐，含中文的列在终端里可能略有错位（文本列都放在最后一列以减小影响）；人类输出不保证稳定，脚本请用 `--json`。
-- Windows 不设置状态文件的 NTFS DACL（见 [控制 API](control-api.md) 的已知限制）。
+- Windows 上读取状态文件时校验其 NTFS DACL 仅本人（含 `SYSTEM`、`Administrators`）可访问，过宽即按“状态文件无效”处理且不连接（见 [控制 API](control-api.md) 的 `Read` 与已知限制）；不会自动修改权限，错误信息带 `icacls` 修复指引。
 
 ## 验证命令
 

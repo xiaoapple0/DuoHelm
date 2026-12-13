@@ -11,9 +11,11 @@
 //
 // # 写入与读取
 //
-//   - [Write] 先写同目录的临时文件（权限 0600），fsync 后原子重命名到 api.json，读者不会读到半截文件；
+//   - [Write] 先写同目录的临时文件（POSIX 权限 0600；Windows 上在写入 Token 之前先给这个新文件设置受保护的仅本人 + SYSTEM DACL，
+//     再对同一个句柄复核，复核失败则返回错误且 Token 不落盘），fsync 后原子重命名到 api.json，读者不会读到半截文件；
 //   - [Read] 是 Fail-Closed 的：文件不存在返回 [ErrNotRunning]（唯一表示“内核没有在运行”的结果）；
-//     版本不认识、字段缺失 / 多余 / 重复 / 大小写不符、addr 不是回环地址、文件不是普通文件、POSIX 上权限比 0600 宽，
+//     版本不认识、字段缺失 / 多余 / 重复 / 大小写不符、addr 不是回环地址、文件不是普通文件、POSIX 上权限比 0600 宽、
+//     Windows 上实际生效的 NTFS DACL 允许了当前用户、SYSTEM、Administrators 之外的主体（或无法确认），
 //     都返回 [ErrInvalid]；其他读取失败返回带原因的普通错误。除“成功”以外的任何结果，调用方都不得尝试连接；
 //   - [Remove] 只删除内容仍是自己写入的那一份（比较 token），避免误删新实例写的文件。
 //
@@ -25,8 +27,12 @@
 //
 // # 依赖与已知限制
 //
-//   - 本包只依赖标准库，不依赖 kernel/internal/...：CLI / TUI 要读它，受 archtest R1 约束；
-//   - Windows 上 0600 不会设置 NTFS DACL，文件的访问控制依赖数据目录所在用户目录的默认 ACL（数据目录自身的私有化由 store 负责）；
+//   - 本包只依赖标准库，以及仅 Windows 才编译的根 internal/winacl 与 golang.org/x/sys/windows，不依赖 kernel/internal/...：
+//     CLI / TUI 要读它，受 archtest R1 约束；
+//   - Windows 上 os.Chmod 与 umask 不设置 NTFS DACL，所以改用 DACL 表达与 0600 等价的“仅本人可访问”：Read 对已打开的句柄调用
+//     winacl.CheckPrivateHandle（先打开、再校验同一个句柄，无 TOCTOU），过宽时返回的错误同时满足 errors.Is(err, ErrInvalid) 与
+//     errors.Is(err, winacl.ErrInsecure)，含真实路径与可复制的 icacls 修复指引；本包不自动修改已存在对象的权限，
+//     只对 Write 自己刚创建的临时文件设权。数据目录自身的私有化由 store 负责；
 //     Windows 上读者打开文件期间，Write / Remove 可能因共享冲突失败并返回错误，不会静默覆盖；
 //   - 本包不处理并发写入者：同一数据目录同一时刻只有一个内核实例（store 的数据目录单实例锁保证）；
 //   - Read 不检查 pid 是否存活：内核崩溃后遗留的 api.json 会读成功，连接失败时由调用方报“内核未响应”。
