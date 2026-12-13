@@ -1,19 +1,19 @@
 # CLI 与 TUI（客户端）
 
-本参考文档描述 `duohelm` 二进制里的客户端侧：客户端基础包 `kernel/client`、命令行 `kernel/cli`（cobra）与二进制入口 `kernel/cmd/duohelm` 的接线。终端界面 `kernel/tui`（`duohelm tui`，Bubble Tea + Lip Gloss）由 M3.5a 起提供骨架、状态栏与插件卡片墙，急停 / 解除、任务面板、事件流与断线重连属 M3.5b。
+本参考文档描述 `duohelm` 二进制里的客户端侧：客户端基础包 `kernel/client`、命令行 `kernel/cli`（cobra）与二进制入口 `kernel/cmd/duohelm` 的接线。终端界面 `kernel/tui`（`duohelm tui`，Bubble Tea + Lip Gloss）由 M3.5a 起提供骨架、状态栏与插件卡片墙，M3.5b 起提供急停 / 解除、任务面板、事件流驱动的刷新与断线重连。
 
-> **目前实现到 M3.5a**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`；M3.5a 起 `duohelm tui` 可用（状态栏、插件卡片墙、插件启停暂停、每 5 秒刷新）。TUI 的急停 / 解除、任务面板、事件流与断线重连（M3.5b）尚未实现；控制 API 的服务端契约见 [控制 API](control-api.md)。
+> **目前实现到 M3.5b**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`；M3.5a 起 `duohelm tui` 可用（状态栏、插件卡片墙、插件启停暂停）；M3.5b 起 TUI 另有急停（`H`）与解除（`R` 加二次确认）、任务面板（`t`）、“初始快照 + `WatchEvents` 事件流”驱动的刷新（不再轮询）以及断线后按 1s–30s 指数退避的自动重连（含重新读取状态文件）。控制 API 的服务端契约见 [控制 API](control-api.md)。
 
 ## 职责与边界
 
 - **负责**：
   - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；
-  - `kernel/tui`：M3.5a 的终端界面（见“终端界面（M3.5a）”一节）；`Run` 是 `duohelm tui` 的入口，由 `kernel/cmd/duohelm` 注入 `Env.RunTUI`；
+  - `kernel/tui`：M3.5a–b 的终端界面（见“终端界面（M3.5a / M3.5b）”一节）；`Run` 是 `duohelm tui` 的入口，由 `kernel/cmd/duohelm` 注入 `Env.RunTUI`；
   - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
   - `kernel/apistate.DefaultDataDir()`：默认数据目录 `<os.UserConfigDir()>/duohelm` 的唯一实现，daemon 与客户端共用，避免两份实现漂移。
 - **不负责**：
   - 服务端、鉴权与状态文件的写入（[控制 API](control-api.md)）；
-  - 自动重连（TUI，M3.5b；M3.5a 的 TUI 只显示“已断开”并等下一次定时刷新重试）；`client` 只在断线时返回可判别的错误；
+  - 自动重连：`kernel/client` 不重连，只在断线时返回可判别的错误；重连由 TUI 负责（M3.5b，见“断线重连”），CLI 的 `events` 不重连；
   - 版本协商：`GetStatus` 的 `api_version` 由调用方判断；
   - 桌面外壳与网页客户端（它们是同一套 API 的另外两个客户端，不在本文档）。
 - **依赖方向**：`kernel/client` 只依赖 `kernel/apistate`、`gen/go`、`connectrpc.com/connect`、`internal/netguard` 与标准库；`kernel/cli` 依赖 `kernel/client` 与 cobra，**不导入 `kernel/tui`**，也不导入 daemon 的实现（由 `kernel/cmd/duohelm` 注入）；`kernel/tui` 只依赖 `kernel/client`、`gen/go/...`、Bubble Tea、Lip Gloss 与标准库（不导入 `kernel/cli`，避免把 cobra 带进来）。三者都不得依赖 `kernel/internal/...`（`archtest` R1 机械约束 `kernel/cli` 与 `kernel/tui`；`kernel/client` 的专属规则随 M3.7 统一加入，目前由 `go list -deps` 核对）。
@@ -28,7 +28,7 @@
 | 命令树、全局参数、退出码 | [`kernel/cli/cli.go`](../../kernel/cli/cli.go)（`Execute`、`ExitCode`、`UsageError`） |
 | `status` 与 `--json` 输出 | [`kernel/cli/status.go`](../../kernel/cli/status.go)、[`dial.go`](../../kernel/cli/dial.go)（`writeJSON`） |
 | `plugin` / `task` / `audit` 子命令 | [`kernel/cli/plugin.go`](../../kernel/cli/plugin.go)、[`task.go`](../../kernel/cli/task.go)、[`audit.go`](../../kernel/cli/audit.go)；表格输出与转义在 [`render.go`](../../kernel/cli/render.go)（`cell`、`writeTable`）；统一的“拨号 + 超时 + 关闭”在 [`dial.go`](../../kernel/cli/dial.go)（`withClient`） |
-| TUI 的状态机、渲染、I/O 接口与入口 | [`kernel/tui/model.go`](../../kernel/tui/model.go)（`Model`、`Update`）、[`view.go`](../../kernel/tui/view.go)（`View`、状态栏、卡片墙）、[`io.go`](../../kernel/tui/io.go)（`API`、`NewAPI`）、[`run.go`](../../kernel/tui/run.go)（`Run`）、[`clean.go`](../../kernel/tui/clean.go)（服务端文本转义） |
+| TUI 的状态机、渲染、I/O 接口与入口 | [`kernel/tui/model.go`](../../kernel/tui/model.go)（`Model`、`Update`、连接代数与重连状态机、急停 / 解除确认）、[`view.go`](../../kernel/tui/view.go)（`View`、状态栏、卡片墙、提示行）、[`panel.go`](../../kernel/tui/panel.go)（任务面板）、[`watch.go`](../../kernel/tui/watch.go)（事件流泵 `pump` 与 goroutine 跟踪器）、[`io.go`](../../kernel/tui/io.go)（`API`、`NewAPI`、`Redial`）、[`run.go`](../../kernel/tui/run.go)（`Run`）、[`clean.go`](../../kernel/tui/clean.go)（服务端文本转义） |
 | 二进制入口与 daemon 接线 | [`kernel/cmd/duohelm/main.go`](../../kernel/cmd/duohelm/main.go) |
 | 默认数据目录 | [`kernel/apistate/datadir.go`](../../kernel/apistate/datadir.go) |
 
@@ -39,7 +39,7 @@
 | `duohelm --version` | 输出 `duohelm <版本>`，退出码 0 | M3.4a |
 | `duohelm daemon <参数…>` | 常驻内核；参数原样交给 `parseDaemonArgs`（cobra 子命令 `DisableFlagParsing`），必须写在 `daemon` 之后 | M3.4a（行为不变） |
 | `duohelm status` | 内核版本、API 版本、已运行时长、急停状态（已急停时以 `!!! 已急停 !!!` 醒目标出并列出时间、原因、发起方）、插件按状态计数、任务数 | M3.4a |
-| `duohelm tui` | 终端界面（见“终端界面（M3.5a）”）；`Env.RunTUI` 未注入时返回运行期错误（退出码 1）；内核未运行等拨号错误按退出码 3；正常退出（`q` / Ctrl+C）退出码 0 | 入口 M3.4a，实现 M3.5a |
+| `duohelm tui` | 终端界面（见“终端界面（M3.5a / M3.5b）”）；`Env.RunTUI` 未注入时返回运行期错误（退出码 1）；内核未运行等拨号错误按退出码 3；正常退出（`q` / Ctrl+C）退出码 0 | 入口 M3.4a，实现 M3.5a / M3.5b |
 | `duohelm plugin list` | 全部插件的表格，列 `NAME`、`PLUGIN ID`、`STATE`、`DISABLED`、`REASON`（按名称升序，即内核返回的顺序） | M3.4b |
 | `duohelm plugin start\|stop\|pause <插件名>` | 启动（恢复）、停用（持久化“用户停用”）、暂停；成功后输出该插件操作返回时刻的快照（同一张表，仅一行） | M3.4b |
 | `duohelm task list` | 任务表，列 `ID`、`HANDLER`、`ENABLED`、`NEXT RUN`、`TRIGGER`（没有下一次触发时 `NEXT RUN` 为 `-`） | M3.4b |
@@ -107,28 +107,42 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - **审计**：`halt` / `resume` 在内核审计为 `kernel.halt` / `kernel.resume`（`actor = user`，payload 的 `client` 为 `cli`、`reason` 为 `--reason`）；`events` 是只读订阅，不产生审计。
 - **同类点**：`status` 的急停块与 `halt` 共用 `haltDetailLines`，急停原因与发起方是其他客户端写入的文本，因此 `status` 也经 `cell` 转义（M3.4a 起原先直接输出原文，M3.4c 一并修正）。
 
-## 终端界面（M3.5a）
+## 终端界面（M3.5a / M3.5b）
 
 `duohelm tui [--data-dir <目录>]` 在备用屏幕里运行 Bubble Tea 程序，是内核的又一个客户端：与 CLI 走同一套控制 API，没有专属后门，客户端类型固定为 `tui`（内核把它写进操作审计的 `client` 字段）。关闭或崩溃的 TUI 不影响内核。
 
-- **结构（纯函数式 Model）**：`Model` 的 `Update` / `View` 是值接收者的纯函数，所有 I/O 经注入的 `API` 接口（`Snapshot`、`PluginOp`；生产实现 `NewAPI(*client.Client)`）与 `tea.Cmd` 完成，结果以消息回到 `Update`。测试直接构造消息驱动 `Update`、断言 `View` 的文本，**不依赖真实 TTY**；另有一个注入输入输出（`tea.WithInput` / `tea.WithOutput`）的程序循环用例经真实 `kernel/client` 对进程内假内核跑通“启动快照 → 渲染 → q 退出”。
-- **布局**：窗口宽度 ≥ 80 列时卡片墙多列（每 40 列一列，最多 4 列），更窄单列；自上而下是标题行（插件数；急停时追加原因与发起方）、卡片墙、提示行（操作反馈或最近一次刷新失败的原因）、**常驻底部的状态栏**、快捷键栏（最后一行）。已知窗口高度时状态栏贴底；卡片放不下时只显示包含选中卡片的那几行并给出“显示第 a-b 行，共 n 行”。每行都按显示宽度（CJK 占两列）截断，不会超出窗口宽度。
-- **状态栏**：从左到右是急停状态、连接状态（`已连接` / `正在连接` / `已断开`）、`内核 <版本>`、`刷新 <最近一次成功刷新的本机时间 HH:MM:SS>`（没有则 `-`）。**急停时排在最前的固定文字 `HALTED 已急停`，同时整条状态栏红底高亮——高亮不能替代文字**（无色终端、探针 P9 的 `tmux capture-pane` 断言都依赖这段文字）。未急停显示 `未急停`；**还没有得到第一份快照时显示 `急停状态未知`，不会冒充“未急停”**。
+- **结构（纯函数式 Model）**：`Model` 的 `Update` / `View` 是值接收者的纯函数，所有 I/O 经注入的 `API` 接口（`Snapshot`、`PluginOp`、`Halt`、`Resume`、`Tasks`、`TaskRuns`、`Watch`、`Redial`；生产实现 `NewAPI(*client.Client, redial)`）与 `tea.Cmd` 完成，结果以消息回到 `Update`。测试直接构造消息驱动 `Update`、断言 `View` 的文本，**不依赖真实 TTY**；另有注入输入输出（`tea.WithInput` / `tea.WithOutput`）的程序循环用例经真实 `kernel/client` 对进程内假内核跑通“启动 → 急停 / 解除 → 事件刷新 → 内核重启后重连 → 看门狗超时重连”。
+- **布局**：窗口宽度 ≥ 80 列时卡片墙多列（每 40 列一列，最多 4 列），更窄单列；自上而下是标题行（插件数或任务面板；急停时追加原因与发起方）、卡片墙或任务面板、提示行（确认提示、操作反馈或连接状态）、**常驻底部的状态栏**、快捷键栏（最后一行，随模式变化）。已知窗口高度时状态栏贴底；卡片或任务放不下时只显示包含选中项的那几行并给出“显示第 a-b 行 / 个，共 n 个”。每行都按显示宽度（CJK 占两列）截断，不会超出窗口宽度。
+- **状态栏**：从左到右是急停状态、连接状态（`已连接` / `正在连接` / `正在重连`）、`内核 <版本>`、`刷新 <最近一次成功取快照的本机时间 HH:MM:SS>`（没有则 `-`）。**急停时排在最前的固定文字 `HALTED 已急停`，同时整条状态栏红底高亮——高亮不能替代文字**（无色终端、探针 P9 的 `tmux capture-pane` 断言都依赖这段文字）。未急停显示 `未急停`；**还没有得到第一份快照时显示 `急停状态未知`，不会冒充“未急停”**（断线重连期间保留最后一次已知状态，同时连接状态显示 `正在重连`）。
 - **插件卡片**：名称、插件 ID、状态（`off` / `starting` / `active` / `paused` / `paused(auto)` / `failed` / `incompatible` / `unknown`，与 CLI 的 `STATE` 同一口径，同时用颜色区分）、是否已停用（`· 已停用`）、原因摘要（截断到卡片宽度；状态行与“显示第 a-b 行”提示同样截断，极窄终端里卡片也固定为 6 行高）。选中的卡片边框高亮，名称前加 `> `（不靠颜色也能看出）。
-- **快捷键**（M3.5a）：
+- **快捷键**：
 
   | 键 | 作用 |
   | --- | --- |
-  | 方向键 / `h` `j` `k` `l` | 选择卡片（左右 ±1，上下 ±列数，到边界夹住；向下落到不满的最后一行时选中最后一张） |
-  | `s` / `x` / `p` | 对选中的插件启动（恢复）/ 停用（持久化“用户停用”）/ 暂停 |
+  | 方向键 / `h` `j` `k` `l` | 选择卡片（左右 ±1，上下 ±列数，到边界夹住；向下落到不满的最后一行时选中最后一张）；任务面板里 `↑` `↓` / `k` `j` 选择任务，左右键无作用 |
+  | `s` / `x` / `p` | 对选中的插件启动（恢复）/ 停用（持久化“用户停用”）/ 暂停；任务面板打开时不生效（按键不会漏到插件操作） |
+  | `H` | 立即急停，**不需要确认**（急停是安全动作，宁可误触也不能让人在紧急时多按一次键） |
+  | `R` | 解除急停，**需要二次确认**（见下） |
+  | `t` | 切换任务面板（任务列表 + 选中任务的最近运行记录） |
   | `q` / `Ctrl+C` | 退出（退出码 0） |
 
-  `H`（急停）、`R`（解除）、`t`（任务面板）属 M3.5b，本阶段按键被忽略，也不在快捷键栏里显示。
-- **插件操作**：只对选中的插件、一次一个；上一个操作未完成、当前不是“已连接”、没有插件时只在提示行说明，**不发请求**。调用超时 60 秒（同 CLI 的 `plugin start|stop|pause`：停用要等插件有序退出）。成功后卡片直接更新为操作返回的快照；失败在提示行显示 `<动作> <插件> 失败: <内核原因>`，数据不变。提示行是一次性反馈，不会永久占住：刷新失败时（没有操作在进行）旧的操作反馈让位给“刷新失败，显示的是旧数据: …”；从“未连接 / 已断开”恢复为“已连接”时，此前遗留的错误提示（如“未连接，无法启动插件”）一并清除；连接一直正常时成功反馈保留到下一次操作或失败。操作完成会令此前已发出的刷新作废（它们可能比操作结果旧）并立即重新取一次快照，所以界面不会短暂回退到旧状态。
-- **数据刷新**：启动时取一次快照（`GetStatus` + `ListPlugins`，两次调用，不是原子快照；超时 10 秒），之后每 5 秒（`tea.Tick`）再取一次；上一次刷新还没回来时到点的 tick 只续订下一次定时、不重叠发起。刷新成功置为“已连接”，失败置为“已断开”：界面继续显示上一份快照并在提示行写明“刷新失败，显示的是旧数据: …”，下一次定时刷新成功后恢复；从未成功过时显示“无法获取内核状态: …”。选择按**插件名**在刷新后保持，不因列表增减而跳到别的插件；选中的插件消失时夹回范围内。**没有事件流、没有自动重连、没有“正在重连”状态**（M3.5b）。
-- **服务端文本转义**：插件名、插件 ID、原因、内核版本、急停原因与发起方、RPC 错误信息显示前都经 `clean` 转义不可打印字符（与 `kernel/cli` 的 `cell` 同一口径，各留一份是因为 `kernel/tui` 不能依赖带 cobra 的 `cli` 包），一条文本永远只占一行，也不能让插件控制用户的终端。
-- **时间**：`kernel/tui` 不直接读系统时间，“最近刷新时间”经注入的 `client.Clock`（`Config.Clock`，默认 `client.SystemClock`）；`guard_test.go` 按导入本地名机械检查。定时刷新用 `tea.Tick`，测试里直接投递消息。
-- **退出与终端**：`Run` 使用备用屏幕，退出后恢复原来的终端内容；收到停止信号（ctx 取消）时程序结束并返回 nil。在途的快照与插件操作 RPC 挂在 `run` 自己派生的 ctx 上，无论因 q / Ctrl+C、停止信号还是出错退出，返回前都会取消它们，不会撑到 10 / 60 秒的超时。标准输入输出不是终端时 Bubble Tea 报错，按运行期错误退出码 1。
+- **急停与解除（M3.5b）**：
+  - `H` 在任何连接状态下都可用，不被进行中的插件操作挡住：已连接时直接调用 `Halt`；未连接（正在重连或首次连接失败）时先重新读取状态文件并拨号再调用（内核可能已重启，旧连接上的 Token 失效），仍失败就在提示行写明原因，且此时不再对旧连接取快照（它必然失败，只会冲掉失败提示并额外推高重连退避，重连沿用已有的退避计划）。`H` / `R` 都不填写 `reason`（传空串，内核不记原因）；固定为 `tui` 的是客户端类型（请求头 `DuoHelm-Client`，内核记入审计的 `client` 字段）。
+  - `R` 只在“已连接、急停状态已知且为已急停、没有急停请求在途”时进入确认态，否则在提示行说明（“未连接，无法解除急停”“急停状态未知，无法解除急停”“当前未急停，无需解除”…），不发请求。确认态下提示行显示“确认解除急停？按 y 确认，按其他键取消”，**只有小写 `y` 才发出 `Resume`**；其他任何键（含 `q`）取消并提示“已取消，未解除急停”；`Ctrl+C` 仍然退出。等待确认期间状态变了（连接断开、事件或快照报告已解除）确认即作废，按 `y` 时再核对一次，不盲发。
+  - **契约核对**：`Halt` 成功后内核返回的状态必须是已急停、`Resume` 成功后必须是未急停（同 CLI）；否则提示“请求已返回，但内核报告的急停状态与操作不符，请以状态栏为准并核对 duohelm status”。
+  - **结果顺序**：每次急停 / 解除请求带递增序号，只有最近一次请求的结果更新提示与状态；任何一次返回都让在途快照作废并立即重取，最终以快照为准。`HaltChanged` 事件带完整急停状态，直接局部更新状态栏（不等快照），并同样令在途快照作废、重取一次核对。
+- **任务面板（M3.5b）**：`t` 打开后上半部分是任务表（ID、HANDLER、启用、下次运行、触发；`ListTasks`），下半部分是选中任务的最近 10 条运行记录（RUN ID、STATUS、计划、开始、结束、原因；`ListTaskRuns`）。打开时、连接恢复后、收到任务运行事件（`TaskRun`）与 `EventsDropped` 时重新取任务表，任务表回来后再按选中任务取运行记录；关闭时不发请求。选择按任务 ID 在刷新后保持，选中的任务消失时夹回范围内。每次查询带序号，只接受最近一次的结果，选中项变化后迟到的旧运行记录被丢弃。读取失败时保留旧数据并标出“读取任务失败，显示的是旧数据”；断线时仍可浏览已取到的数据，移动选择只提示“未连接，无法读取运行记录”，连接恢复后自动重取。高度不足时任务表与运行记录平分剩余行，运行记录放不下时只显示前几条。
+- **插件操作**：只对选中的插件、一次一个；上一个操作未完成、当前不是“已连接”、没有插件时只在提示行说明，**不发请求**。调用超时 60 秒（同 CLI 的 `plugin start|stop|pause`：停用要等插件有序退出）。成功后卡片直接更新为操作返回的快照；失败在提示行显示 `<动作> <插件> 失败: <内核原因>`，数据不变。提示行是一次性反馈，不会永久占住：刷新失败时（没有操作在进行）旧的操作反馈让位给连接状态；从未连接恢复为“已连接”时，此前遗留的错误提示（如“未连接，无法启动插件”）一并清除。操作完成会令此前已发出的刷新作废（它们可能比操作结果旧）并立即重新取一次快照，所以界面不会短暂回退到旧状态。
+- **数据刷新（M3.5b：事件驱动，不再轮询）**：启动时取一次快照（`GetStatus` + `ListPlugins`，两次调用，不是原子快照；超时 10 秒），**取到快照之后才订阅** `WatchEvents`（`kernel/client` 的 `Watch`，带 90 秒空闲看门狗），此后由事件驱动：
+  - `PluginStateChanged` → 重新取快照；`HaltChanged` → 直接更新急停状态并重取快照；`TaskRun` → 任务面板打开时重取任务数据；`EventsDropped`（本流消费过慢被丢弃了事件）→ 提示“事件流丢弃了 N 条事件，已重新取快照”并重取快照与任务数据；`Heartbeat` 与未知类型只用于喂看门狗，按契约忽略。
+  - 重取快照时已有一次在进行则只记下“回来后再取一次”（合并突发事件），不并发发请求。服务端没有“从某序号续传”，所以快照加订阅是唯一的恢复策略；订阅在取到快照之后建立，两者之间发生的变化可能漏掉，这个窗口由下一次事件或重连时的快照补上。
+  - 选择按**插件名**在刷新后保持，不因列表增减而跳到别的插件；选中的插件消失时夹回范围内。
+- **断线重连（M3.5b）**：事件流结束（内核关闭了流、连接中断）或看门狗报 `ErrStreamIdle`（90 秒没有任何消息，含心跳），或快照失败，界面立即进入 `正在重连`：状态栏与提示行写明原因（“事件流 90 秒没有收到任何消息（看门狗超时）”“内核关闭了事件流（可能已停机）”“事件流中断: …”或快照错误）与“N 秒后重试”，**继续显示旧数据**，界面保持可用（可以浏览、切换任务面板、退出）；需要连接的操作在提示行写“未连接 …”，不发请求（`H` 例外，见上）。
+  - **退避**：1s、2s、4s … 上限 30s 的指数退避；到点后**重新读取状态文件并拨号（`Redial`，内核重启后地址与 Token 都会变）→ 先取快照 → 再订阅事件流**，快照成功才算重连成功，退避在事件流送来第一条消息（含心跳）后才归零，所以“连上又立刻被断开”的循环不会把退避重置成 1 秒。重连失败（含重新拨号失败，如状态文件缺失）继续退避，并显示最近一次失败原因。
+  - **连接代数**：每次进入重连令连接代数加一，旧代的事件、流结束通知、快照结果与定时全部忽略；同时取消旧事件流，避免重连后两个流并存。
+- **服务端文本转义**：插件名、插件 ID、原因、任务 ID / handler / 触发摘要 / 运行原因、内核版本、急停原因与发起方、RPC 错误信息显示前都经 `clean` 转义不可打印字符（与 `kernel/cli` 的 `cell` 同一口径，各留一份是因为 `kernel/tui` 不能依赖带 cobra 的 `cli` 包），一条文本永远只占一行，也不能让插件控制用户的终端。
+- **时间**：`kernel/tui` 不直接读系统时间，“最近刷新时间”经注入的 `client.Clock`（`Config.Clock`，默认 `client.SystemClock`），退避定时经注入的 `Config.After`（生产实现是 `tea.Tick`，测试里直接投递消息）；`guard_test.go` 按导入本地名机械检查。看门狗用的是 `client.Clock`，端到端测试用假时钟推进 90 秒复现超时。
+- **退出与终端**：`Run` 使用备用屏幕，退出后恢复原来的终端内容；收到停止信号（ctx 取消）时程序结束并返回 nil。在途的快照、插件操作、急停与任务查询 RPC 以及事件流都挂在 `run` 自己派生的 ctx 上，无论因 q / Ctrl+C、停止信号还是出错退出，返回前都会取消它们，不会撑到超时；事件流的 goroutine 由跟踪器登记，退出时先取消再等待全部结束、最后才关闭连接，不遗留后台 goroutine。标准输入输出不是终端时 Bubble Tea 报错，按运行期错误退出码 1。
 
 ## 主运行时路径
 
@@ -159,7 +173,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - `kernel/client` 不自动重连，也不做 `api_version` 协商。
 - `status` 的“自”时间戳、M3.4b 各表格的时间列与 `events` 的时间都按本机时区显示。
 - `events` 不自动重连，断开后需用户重新运行；它也不补发断线期间错过的事件（`EventsDropped` 之后同理，需重新查询快照）。
-- TUI（M3.5a）靠 5 秒轮询刷新：内核状态变化最多延迟一个周期才显示，且没有事件流与自动重连（M3.5b）；刷新失败时界面保留旧数据并标出“已断开”，旧数据里的急停状态可能已过时。卡片按显示宽度截断，但终端对少数 Unicode 字符宽度的判定不一致时边框可能错位。
+- TUI（M3.5b）的事件流没有“从某序号续传”：重连靠“快照 + 重新订阅”，取到快照与订阅建立之间发生的变化可能漏掉，直到下一个事件或下一次重连才补上；断线期间界面显示的是旧数据，旧数据里的急停状态可能已过时（状态栏同时显示“正在重连”）。内核挂起而连接不断时，最长要等 90 秒（看门狗，服务端每 30 秒发一次心跳）才会进入“正在重连”。卡片按显示宽度截断，但终端对少数 Unicode 字符宽度的判定不一致时边框可能错位。
 - TUI 的颜色仅是辅助：无色终端（如 `TERM=dumb`）下状态靠文字、选中靠 `> ` 标记；Windows 与三平台终端下的实际渲染由 P9 探针（M3.6）在 Linux 容器内验证。
 - `resume` 的终端检测只看标准输入：标准输入是终端而 stdout 被重定向时仍会提示并等待输入（提示写在 stderr）。
 - 表格按字符个数而不是显示宽度对齐，含中文的列在终端里可能略有错位（文本列都放在最后一列以减小影响）；人类输出不保证稳定，脚本请用 `--json`。

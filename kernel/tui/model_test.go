@@ -42,6 +42,22 @@ type fakeAPI struct {
 	opResult  *kernelv1.PluginInfo
 	opErr     error
 	ops       []opCall
+
+	haltState *kernelv1.HaltState // Halt / Resume 返回的状态；nil 时按请求构造一致的状态
+	haltErr   error
+	halts     []string // 按调用顺序记录 halt / resume
+
+	tasks    []*kernelv1.TaskInfo
+	tasksErr error
+	runs     map[string][]*kernelv1.TaskRun
+	runsErr  error
+	runCalls []string // 每次 TaskRuns 的任务 ID
+
+	redials   int
+	redialErr error
+
+	streams []*fakeStream    // 每次 Watch 一条
+	watched chan *fakeStream // 非 nil 时 Watch 把新流送进来（容量须足够，不阻塞）
 }
 
 func (f *fakeAPI) Snapshot(context.Context) (Snapshot, error) {
@@ -57,6 +73,88 @@ func (f *fakeAPI) PluginOp(_ context.Context, op PluginOp, name string) (*kernel
 	f.ops = append(f.ops, opCall{op, name})
 	return f.opResult, f.opErr
 }
+
+func (f *fakeAPI) Halt(context.Context, string) (*kernelv1.HaltState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.halts = append(f.halts, "halt")
+	if f.haltState != nil || f.haltErr != nil {
+		return f.haltState, f.haltErr
+	}
+	return &kernelv1.HaltState{Halted: true, Reason: "", ByClient: "tui"}, nil
+}
+
+func (f *fakeAPI) Resume(context.Context, string) (*kernelv1.HaltState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.halts = append(f.halts, "resume")
+	if f.haltState != nil || f.haltErr != nil {
+		return f.haltState, f.haltErr
+	}
+	return &kernelv1.HaltState{Halted: false}, nil
+}
+
+func (f *fakeAPI) Tasks(context.Context) ([]*kernelv1.TaskInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tasks, f.tasksErr
+}
+
+func (f *fakeAPI) TaskRuns(_ context.Context, id string, limit int32) ([]*kernelv1.TaskRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runCalls = append(f.runCalls, fmt.Sprintf("%s:%d", id, limit))
+	return f.runs[id], f.runsErr
+}
+
+func (f *fakeAPI) Redial(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.redials++
+	return f.redialErr
+}
+
+func (f *fakeAPI) Watch(ctx context.Context) EventStream {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := &fakeStream{ctx: ctx, ch: make(chan *kernelv1.Event, 16), closed: make(chan struct{}), failed: make(chan error, 1)}
+	f.streams = append(f.streams, s)
+	if f.watched != nil {
+		f.watched <- s
+	}
+	return s
+}
+
+// fakeStream 是可编程的事件流：测试往 ch 里放事件，close(ch) 让流正常结束，fail 让它带错误结束；ctx 取消时结束。
+type fakeStream struct {
+	ctx    context.Context
+	ch     chan *kernelv1.Event
+	failed chan error
+	ev     *kernelv1.Event
+	err    error
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (s *fakeStream) Receive() bool {
+	select {
+	case ev, ok := <-s.ch:
+		if !ok {
+			return false
+		}
+		s.ev = ev
+		return true
+	case err := <-s.failed:
+		s.err = err
+		return false
+	case <-s.ctx.Done():
+		s.err = s.ctx.Err()
+		return false
+	}
+}
+func (s *fakeStream) Event() *kernelv1.Event { return s.ev }
+func (s *fakeStream) Err() error             { return s.err }
+func (s *fakeStream) Close() error           { s.once.Do(func() { close(s.closed) }); return nil }
 
 func plugin(name, id string, st kernelv1.PluginState, reason string) *kernelv1.PluginInfo {
 	return &kernelv1.PluginInfo{Name: name, PluginId: id, State: st, Reason: reason}
@@ -75,7 +173,7 @@ func threePlugins() []*kernelv1.PluginInfo {
 }
 
 func newModel(api API) Model {
-	return New(Config{API: api, Clock: fixedClock{testNow}, Tick: func() tea.Cmd { return func() tea.Msg { return tickMsg{} } }})
+	return New(Config{API: api, Clock: fixedClock{testNow}, After: func(_ time.Duration, msg tea.Msg) tea.Cmd { return func() tea.Msg { return msg } }})
 }
 
 // send 依次投递消息，返回最终 Model 与最后一次 Update 返回的命令。
@@ -129,9 +227,7 @@ func loaded(t *testing.T, api *fakeAPI, w, h int) Model {
 	if cmd != nil {
 		t.Fatal("WindowSizeMsg 不应产生命令")
 	}
-	m, cmd = send(m, tickMsg{})
-	msgs := runCmd(cmd)
-	for _, msg := range msgs {
+	for _, msg := range runCmd(m.Init()) {
 		if _, ok := msg.(snapshotMsg); ok {
 			m, _ = send(m, msg)
 		}
@@ -159,34 +255,22 @@ func TestMain(m *testing.M) {
 	m.Run()
 }
 
-func TestInitStartsSnapshotAndTick(t *testing.T) {
+func TestInitStartsSnapshotOnly(t *testing.T) {
 	testsandbox.New(t)
 	api := &fakeAPI{snap: Snapshot{Status: status("v9", false), Plugins: threePlugins()}}
 	m := newModel(api)
 	msgs := runCmd(m.Init())
-	var snaps, ticks int
-	for _, msg := range msgs {
-		switch msg.(type) {
-		case snapshotMsg:
-			snaps++
-		case tickMsg:
-			ticks++
-		}
+	if len(msgs) != 1 || api.snapCalls != 1 {
+		t.Fatalf("Init：消息 %v、快照调用 %d，期望只取一次快照（事件流在快照成功之后才订阅，也没有定时轮询）", msgs, api.snapCalls)
 	}
-	if snaps != 1 || ticks != 1 || api.snapCalls != 1 {
-		t.Errorf("Init：快照 %d、定时 %d、API 调用 %d，期望各 1 次", snaps, ticks, api.snapCalls)
+	if _, ok := msgs[0].(snapshotMsg); !ok {
+		t.Fatalf("Init 的消息 = %T，期望 snapshotMsg", msgs[0])
+	}
+	if len(api.streams) != 0 {
+		t.Error("快照之前不应订阅事件流")
 	}
 	if v := m.View(); !strings.Contains(v, "正在连接内核") || !strings.Contains(v, "急停状态未知") {
 		t.Errorf("首个快照之前的界面应显示连接中且急停状态未知:\n%s", v)
-	}
-}
-
-func TestDefaultRefreshIntervalIsFiveSeconds(t *testing.T) {
-	if refreshInterval != 5*time.Second {
-		t.Errorf("refreshInterval = %v，期望 5s", refreshInterval)
-	}
-	if New(Config{}).tick == nil {
-		t.Error("Tick 为 nil 时应有默认的定时刷新")
 	}
 }
 
@@ -368,7 +452,7 @@ func TestSelectionMovement(t *testing.T) {
 		m := loaded(t, api, 100, 0)
 		m, _ = send(m, key("l"), key("l")) // gamma
 		reordered := []*kernelv1.PluginInfo{plugins[2], plugins[0], plugins[1]}
-		m, _ = send(m, tickMsg{}, snapshotMsg{snap: Snapshot{Status: status("v1", false), Plugins: reordered}, at: testNow})
+		m, _ = send(m, snapshotMsg{snap: Snapshot{Status: status("v1", false), Plugins: reordered}, at: testNow})
 		if sel(m) != "gamma" || m.selected != 0 {
 			t.Errorf("选中 %q 下标 %d，期望 gamma 下标 0", sel(m), m.selected)
 		}
@@ -376,7 +460,7 @@ func TestSelectionMovement(t *testing.T) {
 	t.Run("选中的插件消失后夹回范围内", func(t *testing.T) {
 		m := loaded(t, api, 100, 0)
 		m, _ = send(m, key("l"), key("l"), key("l")) // delta，下标 3
-		m, _ = send(m, tickMsg{}, snapshotMsg{snap: Snapshot{Status: status("v1", false), Plugins: plugins[:2]}, at: testNow})
+		m, _ = send(m, snapshotMsg{snap: Snapshot{Status: status("v1", false), Plugins: plugins[:2]}, at: testNow})
 		if m.selected != 1 || sel(m) != "beta" {
 			t.Errorf("选中 %q 下标 %d，期望 beta 下标 1", sel(m), m.selected)
 		}
@@ -458,7 +542,7 @@ func TestPluginOps(t *testing.T) {
 	t.Run("未连接时不发请求", func(t *testing.T) {
 		api := &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}}
 		m := loaded(t, api, 100, 0)
-		m, _ = send(m, tickMsg{}, snapshotMsg{err: errors.New("连接被拒绝")})
+		m, _ = send(m, snapshotMsg{err: errors.New("连接被拒绝")})
 		m, cmd := send(m, key("s"))
 		if cmd != nil || len(api.ops) != 0 || !strings.Contains(m.View(), "未连接，无法启动插件") {
 			t.Errorf("cmd=%v ops=%v\n%s", cmd, api.ops, m.View())
@@ -486,7 +570,7 @@ func TestOpDuringRefreshDiscardsStaleSnapshot(t *testing.T) {
 	api.opResult = plugin("alpha", "demo.alpha", kernelv1.PluginState_PLUGIN_STATE_PAUSED, "用户暂停")
 	m := loaded(t, api, 100, 0)
 	// 刷新已发出（gen 0），随后操作完成（gen 1），旧刷新带着“操作之前”的数据回来。
-	m, refresh := send(m, tickMsg{})
+	m, refresh := send(m, pluginEvent())
 	staleMsgs := runCmd(refresh)
 	m, op := send(m, key("p"))
 	m, _ = send(m, runCmd(op)...)
@@ -504,76 +588,17 @@ func TestOpDuringRefreshDiscardsStaleSnapshot(t *testing.T) {
 	}
 }
 
-func TestTick(t *testing.T) {
-	testsandbox.New(t)
-	ticks := 0
-	api := &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}}
-	m := New(Config{API: api, Clock: fixedClock{testNow}, Tick: func() tea.Cmd { ticks++; return func() tea.Msg { return tickMsg{} } }})
-	m, cmd := send(m, tickMsg{})
-	if !m.refreshing || ticks != 1 {
-		t.Fatalf("refreshing=%v ticks=%d", m.refreshing, ticks)
-	}
-	msgs := runCmd(cmd)
-	if api.snapCalls != 1 {
-		t.Fatalf("快照调用 %d 次", api.snapCalls)
-	}
-	// 上一次刷新未返回时再来一个 tick：不重叠发起，但继续续订定时。
-	m, cmd = send(m, tickMsg{})
-	if ticks != 2 {
-		t.Errorf("ticks = %d，期望 2", ticks)
-	}
-	for _, msg := range runCmd(cmd) {
-		if _, ok := msg.(snapshotMsg); ok {
-			t.Error("刷新进行中不应再发起快照")
-		}
-	}
-	if api.snapCalls != 1 {
-		t.Errorf("快照调用 %d 次，期望仍为 1", api.snapCalls)
-	}
-	for _, msg := range msgs {
-		if _, ok := msg.(snapshotMsg); ok {
-			m, _ = send(m, msg)
-		}
-	}
-	if m.refreshing {
-		t.Error("快照回来后应清除 refreshing")
-	}
-	m, cmd = send(m, tickMsg{})
-	runCmd(cmd)
-	if api.snapCalls != 2 {
-		t.Errorf("下一次 tick 应发起新快照，调用 %d 次", api.snapCalls)
-	}
-}
-
-func TestRefreshFailureAndRecovery(t *testing.T) {
-	testsandbox.New(t)
-	api := &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}}
-	m := loaded(t, api, 100, 0)
-	later := testNow.Add(5 * time.Second)
-	m, _ = send(m, tickMsg{}, snapshotMsg{err: errors.New("读取内核状态: 连接被拒绝"), at: later})
-	v := m.View()
-	for _, want := range []string{"已断开", "刷新失败，显示的是旧数据: 读取内核状态: 连接被拒绝", "alpha", "刷新 " + testNow.Format("15:04:05")} {
-		if !strings.Contains(v, want) {
-			t.Errorf("断开后缺少 %q:\n%s", want, v)
-		}
-	}
-	m, _ = send(m, tickMsg{}, snapshotMsg{snap: api.snap, at: later})
-	v = m.View()
-	if !strings.Contains(v, "已连接") || strings.Contains(v, "刷新失败") || !strings.Contains(v, "刷新 "+later.Format("15:04:05")) {
-		t.Errorf("恢复后:\n%s", v)
-	}
-}
-
-// TestStaleNoticeDoesNotMaskRefreshFailure 锁定提示行的优先级：操作反馈只是一次性提示，
-// 之后的刷新失败必须让位给“刷新失败，显示的是旧数据”，而不是被旧提示永久遮蔽；恢复连接后旧的错误提示也要清掉。
-func TestStaleNoticeDoesNotMaskRefreshFailure(t *testing.T) {
+// TestStaleNoticeDoesNotMaskConnectionLoss 锁定提示行的优先级：操作反馈只是一次性提示，
+// 之后的连接中断必须让位给“与内核的连接已断开”，而不是被旧提示永久遮蔽；恢复连接后旧的错误提示也要清掉。
+func TestStaleNoticeDoesNotMaskConnectionLoss(t *testing.T) {
 	testsandbox.New(t)
 	newAPI := func() *fakeAPI {
 		api := &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}}
 		api.opResult = plugin("alpha", "demo.alpha", kernelv1.PluginState_PLUGIN_STATE_OFF, "")
 		return api
 	}
-	t.Run("成功提示之后刷新失败", func(t *testing.T) {
+	const lost = "与内核的连接已断开，显示的是旧数据: 连接被拒绝（1 秒后重试）"
+	t.Run("成功提示之后连接中断", func(t *testing.T) {
 		api := newAPI()
 		m := loaded(t, api, 100, 0)
 		m, cmd := send(m, key("x"))
@@ -581,42 +606,42 @@ func TestStaleNoticeDoesNotMaskRefreshFailure(t *testing.T) {
 		if !strings.Contains(m.View(), "已停用 alpha") {
 			t.Fatalf("操作成功提示缺失:\n%s", m.View())
 		}
-		m, _ = send(m, tickMsg{}, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
+		m, _ = send(m, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
 		v := m.View()
-		if !strings.Contains(v, "刷新失败，显示的是旧数据: 连接被拒绝") || strings.Contains(v, "已停用 alpha") {
-			t.Errorf("刷新失败应取代旧的成功提示:\n%s", v)
+		if !strings.Contains(v, lost) || strings.Contains(v, "已停用 alpha") {
+			t.Errorf("连接中断应取代旧的成功提示:\n%s", v)
 		}
 	})
-	t.Run("失败提示之后刷新失败", func(t *testing.T) {
+	t.Run("失败提示之后连接中断", func(t *testing.T) {
 		api := newAPI()
 		api.opErr = errors.New("not_found: 无此插件")
 		m := loaded(t, api, 100, 0)
 		m, cmd := send(m, key("x"))
 		m, _ = send(m, runCmd(cmd)...)
-		m, _ = send(m, tickMsg{}, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
+		m, _ = send(m, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
 		v := m.View()
-		if !strings.Contains(v, "刷新失败，显示的是旧数据: 连接被拒绝") || strings.Contains(v, "停用 alpha 失败") {
-			t.Errorf("刷新失败应取代旧的失败提示:\n%s", v)
+		if !strings.Contains(v, lost) || strings.Contains(v, "停用 alpha 失败") {
+			t.Errorf("连接中断应取代旧的失败提示:\n%s", v)
 		}
 	})
 	t.Run("断线时的未连接提示在恢复后清除", func(t *testing.T) {
 		api := newAPI()
 		m := loaded(t, api, 100, 0)
-		m, _ = send(m, tickMsg{}, snapshotMsg{err: errors.New("连接被拒绝")})
+		m, _ = send(m, snapshotMsg{err: errors.New("连接被拒绝")})
 		m, _ = send(m, key("s"))
 		if !strings.Contains(m.View(), "未连接，无法启动插件") {
 			t.Fatalf("未连接提示缺失:\n%s", m.View())
 		}
-		m, _ = send(m, tickMsg{}, snapshotMsg{snap: api.snap, at: testNow})
+		m, _ = send(m, snapshotMsg{link: m.link, gen: m.gen, snap: api.snap, at: testNow})
 		if v := m.View(); strings.Contains(v, "未连接，无法") || !strings.Contains(v, "已连接") {
 			t.Errorf("恢复连接后旧的未连接提示应清除:\n%s", v)
 		}
 	})
-	t.Run("操作进行中的刷新失败不抹掉进行中提示", func(t *testing.T) {
+	t.Run("操作进行中的连接中断不抹掉进行中提示", func(t *testing.T) {
 		api := newAPI()
 		m := loaded(t, api, 100, 0)
 		m, _ = send(m, key("x"))
-		m, _ = send(m, tickMsg{}, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
+		m, _ = send(m, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
 		if v := m.View(); !strings.Contains(v, "正在停用 alpha") {
 			t.Errorf("操作未完成时应保留进行中提示:\n%s", v)
 		}
@@ -626,7 +651,7 @@ func TestStaleNoticeDoesNotMaskRefreshFailure(t *testing.T) {
 		m := loaded(t, api, 100, 0)
 		m, cmd := send(m, key("x"))
 		m, _ = send(m, runCmd(cmd)...)
-		m, _ = send(m, tickMsg{}, snapshotMsg{gen: m.gen, snap: api.snap, at: testNow})
+		m, _ = send(m, snapshotMsg{gen: m.gen, snap: api.snap, at: testNow})
 		if !strings.Contains(m.View(), "已停用 alpha") {
 			t.Errorf("连接一直正常时成功提示不应被刷新抹掉:\n%s", m.View())
 		}
@@ -638,7 +663,7 @@ func TestFirstSnapshotFailure(t *testing.T) {
 	m := newModel(&fakeAPI{})
 	m, _ = send(m, tea.WindowSizeMsg{Width: 100}, snapshotMsg{err: errors.New("连接被拒绝")})
 	v := m.View()
-	if !strings.Contains(v, "无法获取内核状态: 连接被拒绝") || !strings.Contains(v, "已断开") || !strings.Contains(v, "急停状态未知") {
+	if !strings.Contains(v, "无法获取内核状态: 连接被拒绝") || !strings.Contains(v, "正在重连（1 秒后重试）") || !strings.Contains(v, "急停状态未知") {
 		t.Errorf("首次刷新失败:\n%s", v)
 	}
 }
@@ -696,7 +721,7 @@ func TestStatusBarStaysAtBottom(t *testing.T) {
 func TestKeyBarAlwaysVisible(t *testing.T) {
 	testsandbox.New(t)
 	m := loaded(t, &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}}, 100, 0)
-	for _, want := range []string{"hjkl 选择", "s 启动", "x 停用", "p 暂停", "q 退出"} {
+	for _, want := range []string{"hjkl 选择", "s 启动", "x 停用", "p 暂停", "H 急停", "R 解除", "t 任务", "q 退出"} {
 		if !strings.Contains(m.View(), want) {
 			t.Errorf("快捷键栏缺少 %q", want)
 		}
@@ -773,8 +798,8 @@ func TestUnknownInputIsIgnored(t *testing.T) {
 	testsandbox.New(t)
 	m := loaded(t, &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}}, 100, 0)
 	before := m.View()
-	// H / R / t 属 M3.5b，本阶段不响应；未知按键与消息不改变界面。
-	m, cmd := send(m, key("H"), key("R"), key("t"), key("z"), struct{}{})
+	// 未知按键与消息不改变界面。
+	m, cmd := send(m, key("z"), key("Z"), key("?"), struct{}{})
 	if cmd != nil || m.View() != before {
 		t.Errorf("cmd=%v，界面应不变:\n%s", cmd, m.View())
 	}

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -62,7 +63,7 @@ func (m Model) View() string {
 			body = append(body, "")
 		}
 	}
-	body = append(body, m.statusBar(w), trunc(dimStyle.Render("←↓↑→ / hjkl 选择   s 启动   x 停用   p 暂停   q 退出"), w))
+	body = append(body, m.statusBar(w), trunc(dimStyle.Render(m.keyHelp()), w))
 	return strings.Join(body, "\n")
 }
 
@@ -71,6 +72,8 @@ func (m Model) bodyLines(w int) []string {
 	plugins := m.plugins()
 	lines := []string{m.title(w)}
 	switch {
+	case m.tasks.open:
+		lines = append(lines, m.taskLines(w)...)
 	case m.snap == nil && m.refreshErr != "":
 		lines = append(lines, errStyle.Render(trunc("无法获取内核状态: "+m.refreshErr, w)))
 	case m.snap == nil:
@@ -84,27 +87,56 @@ func (m Model) bodyLines(w int) []string {
 	return strings.Split(strings.Join(lines, "\n"), "\n") // 卡片行本身是多行文本，展平后才能按行数补齐高度
 }
 
-// messageLine 是常驻的提示行：操作反馈优先，否则是最近一次刷新失败的原因（此时界面仍显示上一次的快照），没有则为空行。
+// messageLine 是常驻的提示行，优先级：解除急停的确认提示 > 操作反馈 > 连接中断的说明（此时界面仍显示上一次的快照）> 空行。
 func (m Model) messageLine(w int) string {
 	switch {
+	case m.confirm:
+		return errStyle.Bold(true).Render(trunc("确认解除急停？按 y 确认，按其他键取消", w))
 	case m.notice != "" && m.noticeErr:
 		return errStyle.Render(trunc(m.notice, w))
 	case m.notice != "":
 		return okStyle.Render(trunc(m.notice, w))
-	case m.refreshErr != "" && m.snap != nil:
-		return errStyle.Render(trunc("刷新失败，显示的是旧数据: "+m.refreshErr, w))
+	case m.conn == connReconnecting && m.snap != nil:
+		return errStyle.Render(trunc("与内核的连接已断开，显示的是旧数据: "+m.refreshErr+m.retryHint(), w))
+	case m.conn == connReconnecting:
+		return errStyle.Render(trunc("正在重连"+m.retryHint(), w))
 	}
 	return ""
 }
 
-// title 是标题行：插件总数；急停时追加原因与发起方。
+// retryHint 是重连提示的后缀：正在等待退避时写明还要多久重试，否则说明正在尝试。
+func (m Model) retryHint() string {
+	if m.retryIn > 0 {
+		return fmt.Sprintf("（%d 秒后重试）", int(m.retryIn/time.Second))
+	}
+	return "（正在重试 …）"
+}
+
+// keyHelp 是常驻底部的快捷键栏：随当前模式（确认解除、任务面板、卡片墙）变化。
+func (m Model) keyHelp() string {
+	switch {
+	case m.confirm:
+		return "y 确认解除急停   其他键取消"
+	case m.tasks.open:
+		return "↑↓/jk 选择任务   t 返回   H 急停   R 解除急停   q 退出"
+	}
+	return "←↓↑→/hjkl 选择  s 启动  x 停用  p 暂停  H 急停  R 解除  t 任务  q 退出"
+}
+
+// title 是标题行：插件总数（任务面板里是面板名与任务数）；急停时追加原因与发起方。
 func (m Model) title(w int) string {
 	s := "DuoHelm"
-	if m.snap != nil {
-		s += fmt.Sprintf("  插件 %d", len(m.snap.Plugins))
-		if h := m.snap.Status.GetHalt(); h.GetHalted() {
-			s += "  急停原因: " + orDash(clean(h.GetReason())) + "（发起方 " + orDash(clean(h.GetByClient())) + "）"
+	switch {
+	case m.tasks.open:
+		s += "  任务面板"
+		if m.tasks.loaded {
+			s += fmt.Sprintf("  任务 %d", len(m.tasks.tasks))
 		}
+	case m.snap != nil:
+		s += fmt.Sprintf("  插件 %d", len(m.snap.Plugins))
+	}
+	if m.halt.GetHalted() {
+		s += "  急停原因: " + orDash(clean(m.halt.GetReason())) + "（发起方 " + orDash(clean(m.halt.GetByClient())) + "）"
 	}
 	return titleStyle.Render(trunc(s, w))
 }
@@ -207,9 +239,9 @@ func (m Model) statusBar(w int) string {
 	var segs []string
 	halted := false
 	switch {
-	case m.snap == nil:
+	case m.halt == nil:
 		segs = append(segs, "急停状态未知")
-	case m.snap.Status.GetHalt().GetHalted():
+	case m.halt.GetHalted():
 		halted = true
 		segs = append(segs, haltedText)
 	default:
@@ -237,8 +269,8 @@ func connText(c connState) string {
 	switch c {
 	case connConnected:
 		return "已连接"
-	case connDisconnected:
-		return "已断开"
+	case connReconnecting:
+		return "正在重连"
 	}
 	return "正在连接"
 }

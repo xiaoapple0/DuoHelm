@@ -8,7 +8,7 @@
 //	duohelm status [--data-dir <目录>] [--json]
 //	duohelm plugin list|start|stop|pause <插件名> | task list|runs <任务ID> | audit tail|verify   （M3.4b，见 kernel/cli）
 //	duohelm halt [--reason 文本] | resume [--reason 文本] [--yes] | events [--topic 前缀]...         （M3.4c，见 kernel/cli）
-//	duohelm tui [--data-dir <目录>]                                                              （M3.5a，见 kernel/tui）
+//	duohelm tui [--data-dir <目录>]                                                              （M3.5a / M3.5b，见 kernel/tui）
 //
 // daemon 的参数仍由 [parseDaemonArgs] 解析（cobra 子命令设置了 DisableFlagParsing，原始参数原样交给它），
 // 必须写在 daemon 之后；status 等客户端子命令经 kernel/client 读取 <数据目录>/api.json 连接内核。
@@ -18,7 +18,7 @@
 // 启动事件总线、全局急停与调度器（急停控制器是调度器的 Gate），再启用插件目录下的全部插件（`plugins.disabled` 中的除外），
 // 最后默认启动控制 API（Connect，回环 + 会话 Token，写状态文件 api.json；--api=false 关闭）；
 // 收到 SIGINT / SIGTERM 后先关闭控制 API，再按相反顺序有序停机（插件并发停用并清理进程树）。
-// tui 经 cli.Env.RunTUI 注入 kernel/tui.Run（M3.5a）：kernel/cli 不导入 kernel/tui，Bubble Tea 只被这个二进制入口引入。
+// tui 经 cli.Env.RunTUI 注入 kernel/tui.Run（M3.5a / M3.5b）：kernel/cli 不导入 kernel/tui，Bubble Tea 只被这个二进制入口引入。
 package main
 
 import (
