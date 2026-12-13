@@ -55,6 +55,10 @@ type fakeKernel struct {
 	verify  *kernelv1.VerifyAuditResponse
 	rpcErr  error
 	reqs    []proto.Message // 按到达顺序记录这些 RPC 收到的请求
+
+	// 急停（halt_test.go）：Halt / Resume 返回的急停状态；事件流（events_test.go）：WatchEvents 的行为。
+	haltResp *kernelv1.HaltState
+	watch    func(ctx context.Context, req *kernelv1.WatchEventsRequest, send func(*kernelv1.WatchEventsResponse) error) error
 }
 
 func startFakeKernel(t *testing.T) *fakeKernel {

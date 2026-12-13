@@ -2,7 +2,7 @@
 
 本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）、Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）与 `duohelm daemon` 里的装配（`kernel/cmd/duohelm`，M3.3）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端，M3.4b 起 `plugin` / `task` / `audit` 子命令覆盖全部只读查询与插件写操作；`halt` / `resume` / `events`（M3.4c）与 TUI（M3.5）尚未实现。
+> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端，M3.4b 起 `plugin` / `task` / `audit` 子命令覆盖全部只读查询与插件写操作，M3.4c 起 `halt` / `resume` / `events` 覆盖急停、解除与事件流；TUI（M3.5）尚未实现。
 
 ## 职责与边界
 
