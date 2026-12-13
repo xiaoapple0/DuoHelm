@@ -239,6 +239,82 @@ test("翻页：失败时停留在原页并显示横幅，不丢掉已加载的�
   assert.equal(seqs(container)[0], "70");
 });
 
+test("翻页：第 1 页刷新在途时点“较旧”，刷新成功后仍然加载用户指定的页，不被旧页码覆盖", async () => {
+  const { container } = mount();
+  const gate = deferred();
+  const base = chain(120);
+  const t = makeCtx({
+    ListAudit: async (req, n) => {
+      if (n === 2) await gate.promise; // 事件触发的第 1 页刷新卡在途中
+      return base(req);
+    },
+  });
+  await render(container, t.ctx);
+  t.fire({ kind: "haltChanged" });
+  await settle();
+  action(container, "older").click(); // 刷新在途时用户翻页
+  gate.resolve();
+  await settle();
+  assert.match(text(container), /第 2 页/);
+  assert.equal(seqs(container)[0], "70");
+});
+
+test("翻页：第 1 页刷新在途时点“较旧”，刷新失败后仍然加载用户指定的页，不退回旧页码", async () => {
+  const { container } = mount();
+  const gate = deferred();
+  const base = chain(120);
+  const t = makeCtx({
+    ListAudit: async (req, n) => {
+      if (n === 2) {
+        await gate.promise;
+        throw new ConnectError("unavailable", "无法连接内核");
+      }
+      return base(req);
+    },
+  });
+  await render(container, t.ctx);
+  t.fire({ kind: "haltChanged" });
+  await settle();
+  action(container, "older").click();
+  gate.resolve();
+  await settle();
+  assert.match(text(container), /第 2 页/);
+  assert.equal(seqs(container)[0], "70");
+});
+
+test("翻页：翻到第 3 页的请求在途时点“回到最新”，不被在途页码覆盖", async () => {
+  const { container } = mount();
+  const gate = deferred();
+  const base = chain(200);
+  const t = makeCtx({
+    ListAudit: async (req, n) => {
+      if (n === 3) await gate.promise; // 第 3 页的请求卡在途中
+      return base(req);
+    },
+  });
+  await render(container, t.ctx);
+  action(container, "older").click();
+  await settle();
+  assert.match(text(container), /第 2 页/);
+  action(container, "older").click(); // 第 3 页在途
+  await settle();
+  action(container, "latest").click(); // 在途期间回到最新
+  gate.resolve();
+  await settle();
+  assert.match(text(container), /第 1 页/);
+  assert.equal(seqs(container)[0], "200");
+});
+
+test("翻页：第 1 页的“较旧”以 planPage 为准，链头不足一页但记录缺口时不显示可点却报错的按钮", async () => {
+  const { container } = mount();
+  // 链头 seq=30，本页 30 条但最旧一条是 5（缺 1..4）：旧口径会认为还有更旧的页，planPage(2) 却无锚点窗口。
+  const t = makeCtx({
+    ListAudit: () => ({ records: Array.from({ length: 26 }, (_, i) => REC(30 - i)) }),
+  });
+  await render(container, t.ctx);
+  assert.equal(action(container, "older").hasAttribute("disabled"), true);
+});
+
 test("记录不连续或条数与窗口不符时明确警告，而不是静默展示", async () => {
   const { container } = mount();
   const t = makeCtx({
@@ -408,6 +484,24 @@ test("校验：重新校验开始时清掉旧结果；校验之后又有新记�
   await settle();
   assert.doesNotMatch(text(verifyBox(container)), /此后又有新记录写入/);
   total = 15;
+  t.fire({ kind: "pluginStateChanged" });
+  await settle();
+  assert.match(text(verifyBox(container)), /此后又有新记录写入/);
+});
+
+test("校验：空链校验通过（省略 tail_seq）后又有新记录写入，同样提示需要重新校验", async () => {
+  const { container } = mount();
+  let total = 0;
+  const t = makeCtx({
+    ListAudit: (req) => (total === 0 ? {} : chain(total)(req)),
+    VerifyAudit: { valid: true },
+  });
+  await render(container, t.ctx);
+  action(container, "verify").click();
+  await settle();
+  assert.equal(verifyBox(container).getAttribute("data-valid"), "true");
+  assert.doesNotMatch(text(verifyBox(container)), /此后又有新记录写入/);
+  total = 2;
   t.fire({ kind: "pluginStateChanged" });
   await settle();
   assert.match(text(verifyBox(container)), /此后又有新记录写入/);

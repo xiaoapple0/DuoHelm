@@ -179,7 +179,8 @@ export async function render(container, ctx) {
   const nowNs = () => String(BigInt(Math.floor(ctx.now ? ctx.now() : Date.now())) * 1_000_000n);
 
   const state = { page: 1, top: null, rows: [], hasOlder: false, warn: "" };
-  let wantedPage = 1;
+  let wantedPage = 1; // 用户最近一次想看的页；在途请求完成时不得覆写它（否则会吞掉途中点击的翻页）
+  let inFlightPage = 1; // 当前（或最近一次）在途请求对应的页
   const expanded = new Set(); // 展开详情的 seq
   /** @type {{pending?: boolean, error?: string, result?: ReturnType<typeof mapVerify>, at?: string} | null} */
   let verify = null;
@@ -212,8 +213,10 @@ export async function render(container, ctx) {
     verifyBox.replaceChildren();
     if (!verify) return;
     const v = { ...verify };
-    if (v.result && v.result.tailSeqBig !== null && state.page === 1 && state.rows.length > 0) {
-      v.newerRecords = state.rows[0].seqBig > v.result.tailSeqBig;
+    // 空链校验通过时 tail_seq 被省略，此时链尾视为 0（任何新记录都比它新）。
+    const tail = v.result ? (v.result.tailSeqBig ?? (v.result.valid && v.result.recordCount === "0" ? 0n : null)) : null;
+    if (tail !== null && state.page === 1 && state.rows.length > 0) {
+      v.newerRecords = state.rows[0].seqBig > tail;
     }
     verifyBox.append(buildVerify(doc, v));
   }
@@ -281,6 +284,7 @@ export async function render(container, ctx) {
 
   async function fetchPage() {
     const page = wantedPage;
+    inFlightPage = page;
     const plan = planPage(page, state.top);
     if (!plan) throw new Error("无法确定要加载的页（缺少第 1 页的锚点）");
     const res = await ctx.call("ListAudit", plan.req, { signal: ctx.signal });
@@ -291,7 +295,7 @@ export async function render(container, ctx) {
     let top = state.top;
     if (page === 1) {
       top = rows.length > 0 ? rows[0].seqBig : null;
-      hasOlder = rows.length > 0 && rows[rows.length - 1].seqBig > 1n;
+      hasOlder = top !== null && planPage(2, top) !== null; // 与“较旧”实际要请求的窗口同一口径
       if (rows.length > PAGE_SIZE) warnings.push("内核返回的记录多于请求的条数");
     } else {
       hasOlder = plan.lo > 0n;
@@ -311,8 +315,7 @@ export async function render(container, ctx) {
     signal: ctx.signal,
     fetchData: fetchPage,
     apply(data) {
-      Object.assign(state, data);
-      wantedPage = data.page;
+      Object.assign(state, data); // 不动 wantedPage：途中若有新的翻页意图，留给刷新器的补刷去加载
       draw();
     },
     onRefreshOk() {
@@ -320,7 +323,8 @@ export async function render(container, ctx) {
       banner.textContent = "";
     },
     onRefreshError(e) {
-      wantedPage = state.page; // 翻页失败：停留在原来的页
+      // 翻页失败：停留在原来的页；但途中用户又指定了别的页时保留新意图（补刷会去加载它）
+      if (wantedPage === inFlightPage) wantedPage = state.page;
       banner.textContent = `加载失败：${errText(e)}（以下为上次成功加载的数据）`;
       banner.removeAttribute("hidden");
     },
