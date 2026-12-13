@@ -12,7 +12,7 @@ import (
 // 目录通配会把 *.test.mjs 与 *.d.ts 一并打进二进制。新增运行文件时必须在这里追加；embed_test.go 会核对
 // 磁盘上的运行文件与嵌入清单一致，漏列会失败。
 //
-//go:embed index.html styles.css app.js lib/connect.js lib/ui.js
+//go:embed index.html styles.css app.js lib/connect.js lib/ui.js pages/common.js pages/plugins.js pages/tasks.js pages/audit.js
 var files embed.FS
 
 // Files 返回前端静态资源的文件系统，根目录就是 web/ 本身（例如 "lib/connect.js"）。

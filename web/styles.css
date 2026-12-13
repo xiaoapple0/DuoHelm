@@ -461,6 +461,300 @@ body {
   gap: 0.5rem;
 }
 
+/* ---------- 页面通用：工具栏、横幅、空态、等宽字体 ---------- */
+
+.mono {
+  font-family: var(--mono);
+  font-size: 0.9em;
+}
+
+.page-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.page-toolbar .pager {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-right: auto;
+}
+
+.page-summary {
+  margin-right: auto;
+}
+
+.page-banner {
+  margin: 0 0 0.75rem;
+  padding: 0.5rem 0.75rem;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--warn);
+  border-left-width: 6px;
+  border-radius: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.page-banner[hidden] {
+  display: none;
+}
+
+.empty {
+  margin: 1rem 0;
+}
+
+.card-error {
+  margin: 0.5rem 0 0;
+  padding: 0.4rem 0.6rem;
+  color: var(--danger);
+  background: var(--surface-2);
+  border-left: 4px solid var(--danger);
+  border-radius: 0.4rem;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 徽章与标记：状态名称始终以文字呈现，颜色只是辅助 ---------- */
+
+.badge,
+.tag {
+  display: inline-block;
+  padding: 0.05rem 0.55rem;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.badge[data-state="active"],
+.badge[data-run-status="succeeded"] {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.badge[data-state="starting"],
+.badge[data-state="paused"],
+.badge[data-run-status="running"],
+.badge[data-run-status="skipped"],
+.badge[data-run-status="missed"] {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.badge[data-state="failed"],
+.badge[data-state="incompatible"],
+.badge[data-run-status="failed"] {
+  color: var(--danger);
+  border-color: var(--danger);
+  font-weight: 600;
+}
+
+.badge[data-state="unknown"] {
+  border-style: dashed;
+}
+
+/* ---------- 插件卡片墙 ---------- */
+
+.plugin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  gap: 0.75rem;
+}
+
+.plugin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.85rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  min-width: 0;
+}
+
+.plugin-card[data-state="failed"],
+.plugin-card[data-state="incompatible"] {
+  border-color: var(--danger);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 1.05rem;
+  overflow-wrap: anywhere;
+}
+
+.card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.card-info {
+  margin: 0;
+  display: grid;
+  gap: 0.2rem;
+}
+
+.card-row {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: 0.5rem;
+}
+
+.card-label {
+  color: var(--text-muted);
+}
+
+.card-value {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: auto;
+}
+
+/* ---------- 任务列表与表格 ---------- */
+
+.task-list {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.task-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  overflow: hidden;
+}
+
+.task-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.9rem;
+  width: 100%;
+  padding: 0.65rem 0.85rem;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.task-head[aria-expanded="true"] {
+  background: var(--surface-2);
+}
+
+.task-id {
+  font-weight: 600;
+}
+
+.task-meta {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.runs {
+  padding: 0.5rem 0.85rem 0.85rem;
+}
+
+.table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+}
+
+.data-table th,
+.data-table td {
+  padding: 0.35rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+.data-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cell-wrap {
+  min-width: 10rem;
+  overflow-wrap: anywhere;
+}
+
+.audit-body .data-table {
+  background: var(--surface);
+}
+
+.audit-detail td {
+  background: var(--surface-2);
+}
+
+.payload {
+  margin: 0 0 0.4rem;
+  padding: 0.5rem 0.65rem;
+  font-family: var(--mono);
+  font-size: 0.88rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 链校验结果 ---------- */
+
+.verify-slot:empty {
+  display: none;
+}
+
+.verify-result {
+  margin: 0 0 0.75rem;
+  padding: 0.65rem 0.85rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left-width: 6px;
+  border-radius: 0.5rem;
+}
+
+.verify-result[data-valid="true"] {
+  border-left-color: var(--ok);
+}
+
+.verify-result[data-valid="false"],
+.verify-result[data-valid="error"] {
+  border-left-color: var(--danger);
+}
+
+.verify-title {
+  margin: 0 0 0.35rem;
+  font-weight: 700;
+}
+
 /* ---------- 窄屏（手机）：侧栏变为顶部紧凑导航，状态栏仍是最后一行且常驻 ---------- */
 
 @media (max-width: 640px) {
