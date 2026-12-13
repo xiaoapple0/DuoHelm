@@ -18,7 +18,7 @@ import (
 func newDir(t *testing.T) string {
 	t.Helper()
 	testsandbox.New(t)
-	return t.TempDir()
+	return privateDir(t, t.TempDir())
 }
 
 // tokenOf 生成确定性的合法 token（32 字节，按 seed 填充）。

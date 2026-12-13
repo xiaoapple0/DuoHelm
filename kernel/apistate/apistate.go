@@ -120,6 +120,7 @@ func Path(dataDir string) string { return filepath.Join(dataDir, FileName) }
 
 // Write 校验 s 后把它原子地写成 <dataDir>/api.json：先在同目录创建临时文件（权限 0600）并写入、fsync，
 // 再重命名覆盖目标；任一步失败都会删除临时文件，原有的 api.json 保持不变。
+// 写入 Token 之前临时文件已被收紧到仅本人可访问（POSIX 0600；Windows 是受保护的私有 DACL，并经同一个句柄复核，复核失败则不写入）。
 // 写入的版本固定为 [Version]。dataDir 必须已存在。
 func Write(dataDir string, s State) error {
 	if dataDir == "" {
@@ -144,7 +145,7 @@ func Write(dataDir string, s State) error {
 		return fmt.Errorf("apistate: %s: %w", step, err)
 	}
 	if err := restrictFile(tmp); err != nil {
-		return fail("设置临时文件权限", err)
+		return fail("设置或确认临时文件权限", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		return fail("写临时文件", err)
@@ -185,7 +186,7 @@ func Read(dataDir string) (State, error) {
 		return State{}, fmt.Errorf("apistate: 打开状态文件: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	// 对已打开的句柄再检查一次：被读取的就是被校验的那个文件。不比较 Lstat 与句柄是否同一文件：
+	// 对已打开的句柄再检查一次（含权限：POSIX 权限位、Windows 的 NTFS DACL，都在读取内容之前）：被读取的就是被校验的那个文件。不比较 Lstat 与句柄是否同一文件：
 	// Write 的原子重命名随时可能合法地替换 api.json，那不是“被篡改”，只会让读者读到新的完整版本。
 	fi, err := f.Stat()
 	if err != nil {
@@ -194,7 +195,7 @@ func Read(dataDir string) (State, error) {
 	if !fi.Mode().IsRegular() {
 		return State{}, fmt.Errorf("%w: %s 不是普通文件（模式 %s）", ErrInvalid, FileName, fi.Mode().Type())
 	}
-	if err := checkFilePerm(fi); err != nil {
+	if err := checkFilePerm(f, fi); err != nil {
 		return State{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))

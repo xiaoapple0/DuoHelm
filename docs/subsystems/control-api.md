@@ -19,7 +19,7 @@
   - 事件的持久化与断线续传（事件总线本身不持久化，见下文“事件流”）；
   - 客户端：CLI / TUI / 桌面外壳 / 网页都只是客户端，统一走同一套 API，没有任何客户端专属的后门接口；
   - TLS、多用户 / 多凭据、远程访问（属 M4）。
-- **依赖方向**：`kernel/internal/api` **不导入任何其他 `kernel/internal` 包**，由 `archtest` 规则 **R16** 机械锁定（必须保持单包：子包依赖 `api` 本身也会被判为违规）；它可以依赖 `kernel/apistate`、生成的契约 `gen/go`、`connectrpc.com/connect` 与标准库。`kernel/apistate` 只依赖标准库，因为 CLI / TUI 要读它，受 R1（`kernel/cli`、`kernel/tui`、`kernel/client`、`kernel/apistate` 不得依赖 `kernel/internal`；M3.7 把后两者加入来源）约束。除 `kernel/cmd/duohelm` 与包自身外，任何包（含测试文件）不得导入 `kernel/internal/api` 与 `kernel/internal/halt`，由 R17 锁定；`api` 反向依赖 `halt` 由 R16 抓。
+- **依赖方向**：`kernel/internal/api` **不导入任何其他 `kernel/internal` 包**，由 `archtest` 规则 **R16** 机械锁定（必须保持单包：子包依赖 `api` 本身也会被判为违规）；它可以依赖 `kernel/apistate`、生成的契约 `gen/go`、`connectrpc.com/connect` 与标准库。`kernel/apistate` 只依赖标准库，以及仅 Windows 才编译的根 `internal/winacl`（DACL 校验，R3 允许；它不是 `kernel/internal`）与其依赖 `golang.org/x/sys/windows`，因为 CLI / TUI 要读它，受 R1（`kernel/cli`、`kernel/tui`、`kernel/client`、`kernel/apistate` 不得依赖 `kernel/internal`；M3.7 把后两者加入来源）约束。除 `kernel/cmd/duohelm` 与包自身外，任何包（含测试文件）不得导入 `kernel/internal/api` 与 `kernel/internal/halt`，由 R17 锁定；`api` 反向依赖 `halt` 由 R16 抓。
 
 ## 单一真相源（Source of Truth）
 
@@ -27,7 +27,7 @@
 | --- | --- |
 | 状态文件契约（格式、Fail-Closed 读取、Token 脱敏、已知限制） | [`kernel/apistate/doc.go`](../../kernel/apistate/doc.go) 的包注释 |
 | `State`、`Write`、`Read`、`Remove`、`Validate`、严格解析 | [`kernel/apistate/apistate.go`](../../kernel/apistate/apistate.go) |
-| POSIX 权限检查（`0600`）与 Windows 的空实现 | [`perm_unix.go`](../../kernel/apistate/perm_unix.go)、[`perm_windows.go`](../../kernel/apistate/perm_windows.go) |
+| POSIX 权限检查（`0600`）与 Windows 的 NTFS DACL 设置 / 校验（`winacl.CheckPrivateHandle`） | [`perm_unix.go`](../../kernel/apistate/perm_unix.go)、[`perm_windows.go`](../../kernel/apistate/perm_windows.go) |
 | 服务端契约（范围、依赖方向、安全模型、停机顺序、已知限制） | [`kernel/internal/api/doc.go`](../../kernel/internal/api/doc.go) 的包注释 |
 | `Serve`、`Options`、`Server`、`Shutdown`、`StreamContext`、Token 生成、监听地址校验 | [`kernel/internal/api/server.go`](../../kernel/internal/api/server.go) |
 | Host / Origin / Bearer 校验中间件与客户端类型解析 | [`kernel/internal/api/middleware.go`](../../kernel/internal/api/middleware.go) |
@@ -60,10 +60,10 @@
 | `pid` | 内核进程 ID，必须为正，仅供诊断 |
 | `started_at_ns` | 内核启动时刻（Unix 纳秒），必须为正 |
 
-- **`Write`**：先校验 `State`（与 `Read` 同一套），再在同目录用 `os.CreateTemp` 创建临时文件（POSIX `0600`），写入、`fsync`、关闭后原子重命名为 `api.json`，最后尽力 `fsync` 目录；任一步失败都会删除临时文件，原有 `api.json` 保持不变。读者因此不会读到半截文件。
+- **`Write`**：先校验 `State`（与 `Read` 同一套），再在同目录用 `os.CreateTemp` 创建临时文件（POSIX `0600`；Windows 上在写入 Token 之前先给这个新文件设置受保护的仅本人 + `SYSTEM` DACL，再用同一个句柄经 `winacl.CheckPrivateHandle` 复核，复核失败即返回错误、Token 不落盘，所以数据目录被放宽时文件也不会继承过宽的 ACE），写入、`fsync`、关闭后原子重命名为 `api.json`（文件保留这份 DACL），最后尽力 `fsync` 目录；任一步失败都会删除临时文件，原有 `api.json` 保持不变。读者因此不会读到半截文件。
 - **`Read`（Fail-Closed）**：
   - 文件不存在 → `ErrNotRunning`，这是**唯一**表示“内核未运行”的结果；
-  - `api.json` 不是普通文件（目录、符号链接，含悬空链接；先 `Lstat` 拒绝链接，再对已打开的句柄复查是普通文件与权限，不比较两次检查是否同一文件——`Write` 的原子重命名随时可能合法地替换它）、超过 4096 字节、POSIX 上权限比 `0600` 宽（任何组 / 其他用户权限位）、JSON 不是单个对象、字段缺失 / 多余 / 重复 / 键名大小写不符、类型不符、`version` 不认识、`addr` 不是规范的回环地址、`token` 不是 32 字节 Base64URL、`pid` 或 `started_at_ns` 非正 → `ErrInvalid`；
+  - `api.json` 不是普通文件（目录、符号链接，含悬空链接；先 `Lstat` 拒绝链接，再对已打开的句柄复查是普通文件与权限，不比较两次检查是否同一文件——`Write` 的原子重命名随时可能合法地替换它）、超过 4096 字节、POSIX 上权限比 `0600` 宽（任何组 / 其他用户权限位）、Windows 上已打开句柄的实际生效 DACL 允许了当前用户、`SYSTEM`、`Administrators` 之外的主体（如 `Users`、`Everyone`）或所有者不是当前用户 / `Administrators`（经 `winacl.CheckPrivateHandle` 校验同一个已打开的句柄，不按路径重查，无 TOCTOU；错误同时满足 `errors.Is(err, ErrInvalid)` 与 `errors.Is(err, winacl.ErrInsecure)`，含真实路径与可复制的 `icacls` 修复指引，不自动修改权限；读不到安全描述符、遇到无法解析的 ACE 同样拒绝）、JSON 不是单个对象、字段缺失 / 多余 / 重复 / 键名大小写不符、类型不符、`version` 不认识、`addr` 不是规范的回环地址、`token` 不是 32 字节 Base64URL、`pid` 或 `started_at_ns` 非正 → `ErrInvalid`；
   - 其他读取失败（权限不足等）返回带原因的普通错误；
   - **除“成功”外的任何结果，调用方都不得尝试连接**。解析器是自写的严格实现（逐键读取），不使用 `json.Unmarshal` 到结构体：后者键名大小写不敏感、重复键取末值、缺失字段取零值，与“字段固定、全部必填”不符。
 - **`Remove(dataDir, expect)`**：只有文件内容仍是自己写入的那一份（`token` 经 `crypto/subtle` 常量时间比较）才删除。文件不存在、或内容已是别的实例写的（token 不同）都返回 `nil` 且不删除，避免误删新实例的文件；文件存在但无法解析时返回错误且不删除（无法确认归属）。它不做权限检查，权限被改宽的文件仍能被写入者清理。“读 → 比较 → 删除”不是原子的，依赖 `store` 的数据目录单实例锁保证同一时刻只有一个写入者。
@@ -287,7 +287,7 @@
 
 ## 已知限制
 
-- 只有一个会话 Token，没有按客户端区分的凭据；同机其他能读取状态文件的同用户进程都能调用 API。POSIX 靠 `0600` 的状态文件与 `0700` 的数据目录；**Windows 上状态文件不设置 NTFS DACL**（依赖数据目录所在用户目录的默认 ACL，见 #62）。
+- 只有一个会话 Token，没有按客户端区分的凭据；同机其他能读取状态文件的同用户进程都能调用 API。POSIX 靠 `0600` 的状态文件与 `0700` 的数据目录；Windows 靠 NTFS DACL：`Write` 给状态文件设置仅本人 + `SYSTEM` 的受保护 DACL，`Read` 对已打开的句柄校验实际生效的 DACL，过宽即 `ErrInvalid`（数据目录自身的私有化由 `store` 负责）。
 - Windows 上读者打开 `api.json` 期间，`Write` / `Remove` 可能因共享冲突失败并返回错误，不会静默覆盖。
 - 不提供 TLS（监听只在回环上）；h2c 只支持先验知识方式，不支持 HTTP/1.1 `Upgrade: h2c`。
 - 不限制并发连接数与单个客户端的请求速率。
