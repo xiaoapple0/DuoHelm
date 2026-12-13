@@ -16,7 +16,7 @@
   - 自动重连：`kernel/client` 不重连，只在断线时返回可判别的错误；重连由 TUI 负责（M3.5b，见“断线重连”），CLI 的 `events` 不重连；
   - 版本协商：`GetStatus` 的 `api_version` 由调用方判断；
   - 桌面外壳与网页客户端（它们是同一套 API 的另外两个客户端，不在本文档）。
-- **依赖方向**：`kernel/client` 只依赖 `kernel/apistate`、`gen/go`、`connectrpc.com/connect`、`internal/netguard` 与标准库；`kernel/cli` 依赖 `kernel/client` 与 cobra，**不导入 `kernel/tui`**，也不导入 daemon 的实现（由 `kernel/cmd/duohelm` 注入）；`kernel/tui` 只依赖 `kernel/client`、`gen/go/...`、Bubble Tea、Lip Gloss 与标准库（不导入 `kernel/cli`，避免把 cobra 带进来）。三者都不得依赖 `kernel/internal/...`（`archtest` R1 机械约束 `kernel/cli` 与 `kernel/tui`；`kernel/client` 的专属规则随 M3.7 统一加入，目前由 `go list -deps` 核对）。
+- **依赖方向**：`kernel/client` 只依赖 `kernel/apistate`、`gen/go`、`connectrpc.com/connect`、`internal/netguard` 与标准库；`kernel/cli` 依赖 `kernel/client` 与 cobra，**不导入 `kernel/tui`**，也不导入 daemon 的实现（由 `kernel/cmd/duohelm` 注入）；`kernel/tui` 只依赖 `kernel/client`、`gen/go/...`、Bubble Tea、Lip Gloss 与标准库（不导入 `kernel/cli`，避免把 cobra 带进来）。三者都不得依赖 `kernel/internal/...`（`archtest` R1 机械约束 `kernel/cli`、`kernel/tui`、`kernel/client` 与 `kernel/apistate`，M3.7 把后两者加入来源）。第三方库的范围同样由规则锁定：只有 `kernel/cli`（含子包）与 `kernel/cmd/duohelm` 可以直接导入 cobra（R19），只有 `kernel/tui`（含子包）可以直接导入 `github.com/charmbracelet/...`（R20）；`kernel/cmd/duohelm` 是唯一可以导入 `kernel/internal/api` 与 `kernel/internal/halt` 的包（R17）。
 
 ## 单一真相源（Source of Truth）
 
@@ -174,10 +174,9 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - `status` 的“自”时间戳、M3.4b 各表格的时间列与 `events` 的时间都按本机时区显示。
 - `events` 不自动重连，断开后需用户重新运行；它也不补发断线期间错过的事件（`EventsDropped` 之后同理，需重新查询快照）。
 - TUI（M3.5b）的事件流没有“从某序号续传”：重连靠“快照 + 重新订阅”，取到快照与订阅建立之间发生的变化可能漏掉，直到下一个事件或下一次重连才补上；断线期间界面显示的是旧数据，旧数据里的急停状态可能已过时（状态栏同时显示“正在重连”）。内核挂起而连接不断时，最长要等 90 秒（看门狗，服务端每 30 秒发一次心跳）才会进入“正在重连”。卡片按显示宽度截断，但终端对少数 Unicode 字符宽度的判定不一致时边框可能错位。
-- TUI 的颜色仅是辅助：无色终端（如 `TERM=dumb`）下状态靠文字、选中靠 `> ` 标记；无桌面 Linux 的 SSH + tmux 下的实际渲染（含 `TERM=xterm-256color`、`vt100`、`dumb`）由探针 P9（[probes/p9-cli-tui](../../probes/p9-cli-tui/README.md)，手动工作流 `probe-p9.yml`）验证，实测结论见该探针 README（尚待人工触发与 Maintainer 确认）；Windows 与 macOS 终端下的渲染目前没有探针覆盖。
+- TUI 的颜色仅是辅助：无色终端（如 `TERM=dumb`）下状态靠文字、选中靠 `> ` 标记；无桌面 Linux 的 SSH + tmux 下的实际渲染（含 `TERM=xterm-256color`、`vt100`、`dumb`）由探针 P9（[probes/p9-cli-tui](../../probes/p9-cli-tui/README.md)，手动工作流 `probe-p9.yml`）验证，2026-12-13 的实测在三种 `TERM` 下全部通过（结果与数值见该探针 README 的“实测结论”，结论已经 Maintainer 确认）；Windows 与 macOS 终端下的渲染目前没有探针覆盖。
 - `resume` 的终端检测只看标准输入：标准输入是终端而 stdout 被重定向时仍会提示并等待输入（提示写在 stderr）。
 - 表格按字符个数而不是显示宽度对齐，含中文的列在终端里可能略有错位（文本列都放在最后一列以减小影响）；人类输出不保证稳定，脚本请用 `--json`。
-- `kernel/client` 的“不依赖 `kernel/internal`”目前只有 `go list -deps` 的人工核对，专属 archtest 规则随 M3.7 加入。
 - Windows 不设置状态文件的 NTFS DACL（见 [控制 API](control-api.md) 的已知限制）。
 
 ## 验证命令
