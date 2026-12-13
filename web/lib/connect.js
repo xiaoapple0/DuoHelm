@@ -68,8 +68,10 @@ function codeFromHttpStatus(status) {
 async function errorFromResponse(res) {
   const fallback = codeFromHttpStatus(res.status);
   let body = null;
+  // 读取响应体失败（含取消 / 超时的 AbortError）要向上抛，由调用方映射为 canceled / deadline_exceeded
+  const text = await res.text();
   try {
-    body = JSON.parse(await res.text());
+    body = JSON.parse(text);
   } catch {
     // 非 JSON 的错误响应（代理或网关页面）：只保留 HTTP 状态，不回显正文
   }
@@ -323,12 +325,12 @@ export function watchEvents(opts = {}) {
         }),
       );
       if (!res.ok) throw await race(errorFromResponse(res));
-      const contentType = res.headers.get("Content-Type") || "";
-      if (!contentType.startsWith("application/connect+json")) {
+      const mediaType = (res.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+      if (mediaType !== "application/connect+json") {
         throw new ConnectError("internal", "事件流响应的 Content-Type 不是 application/connect+json");
       }
       const encoding = res.headers.get("Connect-Content-Encoding");
-      if (encoding && encoding !== "identity") throw new ConnectError("internal", "拒绝压缩的事件流");
+      if (encoding && encoding.trim().toLowerCase() !== "identity") throw new ConnectError("internal", "拒绝压缩的事件流");
       if (!res.body) throw new ConnectError("internal", "事件流响应没有消息体");
 
       arm();
@@ -345,7 +347,6 @@ export function watchEvents(opts = {}) {
         if (!(value instanceof Uint8Array)) throw new ConnectError("internal", "事件流块不是字节数据");
         for (const frame of parser.push(value)) {
           arm();
-          backoffStep = 0;
           if (ended) throw new ConnectError("internal", "结束帧之后还有数据");
           if (frame.flags & FLAG_END_STREAM) {
             ended = true;
@@ -358,7 +359,11 @@ export function watchEvents(opts = {}) {
             }
             continue;
           }
-          dispatch(parseFramePayload(frame.payload));
+          const msg = parseFramePayload(frame.payload);
+          // 只有收到合法的流内消息（含 Heartbeat）才归零退避；结束帧（含带 error 的）与畸形帧不归零，
+          // 否则服务端反复返回流错误时会退化为固定 1s 重试
+          backoffStep = 0;
+          dispatch(msg);
         }
         if (ended) {
           // 结束帧是流的最后一帧：同一块里它之后的字节已在上面判为错误，这里不再等待连接关闭

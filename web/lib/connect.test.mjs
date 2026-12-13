@@ -232,6 +232,26 @@ test("callUnary: 调用方取消为 canceled，已取消的信号不发请求", 
   assert.equal(fetch.calls.length, before);
 });
 
+test("callUnary: 读取非 2xx 错误响应体期间取消或超时，仍为 canceled / deadline_exceeded", async () => {
+  const hangingBody = ({ init }) => {
+    const res = new Response("{}", { status: 503 });
+    res.text = () =>
+      new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new DOMException("x", "AbortError"))));
+    return res;
+  };
+  const ctl = new AbortController();
+  const p = callUnary("GetStatus", {}, { fetch: scriptedFetch([hangingBody]), signal: ctl.signal });
+  await settle();
+  ctl.abort();
+  await assert.rejects(p, (e) => e.code === "canceled");
+
+  const clock = new FakeClock();
+  const q = callUnary("GetStatus", {}, { fetch: scriptedFetch([hangingBody]), clock, timeoutMs: 1000 });
+  const settled = assert.rejects(q, (e) => e.code === "deadline_exceeded");
+  await clock.advance(1000);
+  await settled;
+});
+
 test("callUnary: 超过 timeoutMs 为 deadline_exceeded，成功后清掉定时器", async () => {
   const clock = new FakeClock();
   const hang = scriptedFetch([
@@ -462,10 +482,48 @@ test("watchEvents: 干净的结束帧也会重连；结束帧带 error 时按该
   await settle();
   assert.equal(rec.log.errors[1].code, "unavailable");
   assert.equal(rec.log.errors[1].message, "内核停机中");
-  // 第 2 次连接上没收到任何消息之外的数据帧？结束帧本身算消息，退避已归零
-  assert.equal(rec.log.statuses.at(-1)[1].delayMs, 1000);
-  await clock.advance(1000);
+  // 结束帧不是流内数据消息，不归零退避：第 1 次断线 1s，第 2 次（带 error 的结束帧）2s
+  assert.equal(rec.log.statuses.at(-1)[1].delayMs, 2000);
+  await clock.advance(1999);
+  assert.equal(conns.length, 2);
+  await clock.advance(1);
   assert.equal(conns.length, 3);
+  w.stop();
+  await w.done;
+});
+
+test("watchEvents: 连续收到带 error 的结束帧或畸形帧时，退避按 1s→2s→4s 递增而不是固定 1s", async () => {
+  const { w, rec, clock, conns } = watchWith(5);
+  await settle();
+  const errEnd = endFrame({ error: { code: "unavailable", message: "内核繁忙" } });
+  const malformed = new Uint8Array([0, 0, 0, 0, 3, 0x7b, 0x7b, 0x7b]);
+  const script = [errEnd, malformed, errEnd, endFrame({})];
+  for (let i = 0; i < script.length; i++) {
+    conns[i].push(script[i]);
+    await settle();
+    await clock.advance(1000 * 2 ** i);
+    assert.equal(conns.length, Math.min(i + 2, 5), `第 ${i + 1} 次失败后按 ${1000 * 2 ** i}ms 重连`);
+  }
+  assert.deepEqual(clock.backoffs.slice(0, 4), [1000, 2000, 4000, 8000]);
+  assert.equal(rec.log.errors.length, 4);
+  w.stop();
+  await w.done;
+});
+
+test("watchEvents: 合法数据帧（含心跳）归零退避，其后的结束帧错误重新从 1s 开始", async () => {
+  const { w, clock, conns } = watchWith(4);
+  await settle();
+  conns[0].push(endFrame({}));
+  await settle();
+  await clock.advance(1000);
+  conns[1].push(endFrame({}));
+  await settle();
+  await clock.advance(2000);
+  conns[2].push(heartbeat(1));
+  await settle();
+  conns[2].push(endFrame({ error: { code: "unavailable", message: "x" } }));
+  await settle();
+  assert.deepEqual(clock.backoffs.slice(0, 3), [1000, 2000, 1000]);
   w.stop();
   await w.done;
 });
@@ -517,10 +575,24 @@ test("watchEvents: 压缩帧、未知标志、超长帧、畸形 JSON 都被拒�
   }
 });
 
+test("watchEvents: 响应头按媒体类型规范化比较——大小写与参数可接受，前缀碰撞被拒绝", async () => {
+  const { w, rec, conns } = watchWith(1, {}, {
+    headers: { "Content-Type": "Application/Connect+JSON; charset=utf-8", "Connect-Content-Encoding": " Identity " },
+  });
+  await settle();
+  assert.deepEqual(statusNames(rec.log), ["connecting", "connected"]);
+  conns[0].push(haltEvent(1));
+  await settle();
+  assert.equal(rec.log.events.length, 1);
+  w.stop();
+  await w.done;
+});
+
 test("watchEvents: 响应 Content-Type 不对或带压缩编码时拒绝", async () => {
   for (const headers of [
     { "Content-Type": "application/json" },
     { "Content-Type": "text/html" },
+    { "Content-Type": "application/connect+jsonx" },
     { "Content-Type": "application/connect+json", "Connect-Content-Encoding": "gzip" },
   ]) {
     const { w, rec, conns } = watchWith(1, {}, { headers });

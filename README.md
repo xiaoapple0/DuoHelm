@@ -109,6 +109,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 | `py:lint` | `ruff check` 与 `ruff format --check`（`sdk/python` 与 `plugins/sim-echo`） |
 | `py:typecheck` | `pyright`（`sdk/python` 与 `plugins/sim-echo`） |
 | `py:test` | `pytest`（`sdk/python` 与 `plugins/sim-echo/tests`；没有收集到用例即失败） |
+| `web:test` | `node --test "web/lib/*.test.mjs" "web/pages/*.test.mjs"`：`web/` 前端离线单测（无 npm 安装、无构建；要求 Node.js >= 22；`web/pages/` 尚无测试文件时该通配不匹配任何文件，不会报错） |
 
 ### 持续集成
 
