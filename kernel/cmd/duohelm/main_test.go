@@ -5,6 +5,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/xiaoapple0/duohelm/internal/testsandbox"
+	"github.com/xiaoapple0/duohelm/kernel/cli"
+	"github.com/xiaoapple0/duohelm/kernel/client"
 )
 
 func TestRunVersion(t *testing.T) {
@@ -42,5 +46,22 @@ func TestRunRejectsUnsupportedArgs(t *testing.T) {
 				t.Errorf("run(%q) 出错时 stdout 应为空, 实际 %q", args, stdout.String())
 			}
 		})
+	}
+}
+
+// duohelm tui 必须真正接入 kernel/tui：没有状态文件（内核未运行）时由拨号报 ErrNotRunning（退出码 3），
+// 而不是“终端界面未接入这个构建”的运行期错误（退出码 1）。
+func TestRunTUIIsWired(t *testing.T) {
+	testsandbox.New(t)
+	var stdout, stderr bytes.Buffer
+	err := run(context.Background(), []string{"--data-dir", t.TempDir(), "tui"}, &stdout, &stderr)
+	if !errors.Is(err, client.ErrNotRunning) {
+		t.Fatalf("run(tui) = %v，期望 client.ErrNotRunning", err)
+	}
+	if code := cli.ExitCode(err); code != 3 {
+		t.Errorf("退出码 = %d，期望 3", code)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout 应为空，实际 %q", stdout.String())
 	}
 }
