@@ -9,10 +9,11 @@ import (
 	"testing"
 )
 
-// isNonRuntime 判断磁盘上的文件是否不属于运行时资源：Go 源码、node:test 测试与类型声明。
+// isNonRuntime 判断磁盘上的文件是否不属于运行时资源：Go 源码、node:test 测试、测试辅助（.testutil.mjs）与类型声明。
 func isNonRuntime(name string) bool {
 	return strings.HasSuffix(name, ".go") ||
 		strings.HasSuffix(name, ".test.mjs") ||
+		strings.HasSuffix(name, ".testutil.mjs") ||
 		strings.HasSuffix(name, ".d.ts")
 }
 
@@ -35,14 +36,14 @@ func walkFiles(t *testing.T, fsys fs.FS) []string {
 	return out
 }
 
-// 测试文件与类型声明不得进入嵌入清单：它们体积无用，也会把 node:test 夹具暴露给前端。
+// 测试文件、测试辅助与类型声明不得进入嵌入清单：它们体积无用，也会把 node:test 夹具暴露给前端。
 func TestEmbeddedFilesExcludeTestsAndTypes(t *testing.T) {
 	got := walkFiles(t, Files())
 	if len(got) == 0 {
 		t.Fatal("嵌入清单为空")
 	}
 	for _, p := range got {
-		if strings.HasSuffix(p, ".test.mjs") || strings.HasSuffix(p, ".d.ts") || strings.HasSuffix(p, ".go") {
+		if isNonRuntime(path.Base(p)) {
 			t.Errorf("嵌入清单含不应嵌入的文件 %q", p)
 		}
 	}

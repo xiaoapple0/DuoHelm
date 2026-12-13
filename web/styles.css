@@ -1,0 +1,518 @@
+/* 主壳样式：纯 CSS 变量主题（浅 / 深），无外链字体与 CDN，与严格 CSP（style-src 'self'）兼容。
+ * 主题：默认跟随 prefers-color-scheme；<html data-theme="light|dark"> 手动覆盖（由 app.js 按 localStorage 设置）。
+ * 深色变量需要在 @media 与 [data-theme="dark"] 两处各写一份（纯 CSS 无法复用），shell.test.mjs 核对两份一致。 */
+
+:root {
+  color-scheme: light dark;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --surface-2: #eceef2;
+  --text: #1c1f26;
+  --text-muted: #5b6270;
+  --border: #d3d7df;
+  --accent: #1f5fd1;
+  --accent-text: #ffffff;
+  --ok: #1a7f46;
+  --warn: #9a6700;
+  --danger: #b42318;
+  --danger-text: #ffffff;
+  --halt-bg: #b42318;
+  --halt-text: #ffffff;
+  --focus: #1f5fd1;
+  --font: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --nav-w: 11rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14161a;
+    --surface: #1d2026;
+    --surface-2: #272b33;
+    --text: #e6e8ec;
+    --text-muted: #9aa1ae;
+    --border: #3a3f4a;
+    --accent: #6ea0ff;
+    --accent-text: #0b1530;
+    --ok: #4cc27f;
+    --warn: #e3b341;
+    --danger: #ff7b72;
+    --danger-text: #1a0604;
+    --halt-bg: #8e1a10;
+    --halt-text: #ffffff;
+    --focus: #6ea0ff;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #14161a;
+  --surface: #1d2026;
+  --surface-2: #272b33;
+  --text: #e6e8ec;
+  --text-muted: #9aa1ae;
+  --border: #3a3f4a;
+  --accent: #6ea0ff;
+  --accent-text: #0b1530;
+  --ok: #4cc27f;
+  --warn: #e3b341;
+  --danger: #ff7b72;
+  --danger-text: #1a0604;
+  --halt-bg: #8e1a10;
+  --halt-text: #ffffff;
+  --focus: #6ea0ff;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 var(--font);
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+/* ---------- 布局骨架 ----------
+ * .shell 恒占满视口高度，第二行（状态栏）不参与滚动：只有 .view 自己滚动，
+ * 所以状态栏与急停按钮在任何宽度、任何页面都始终可见。 */
+
+.shell {
+  display: grid;
+  grid-template-columns: var(--nav-w) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "nav view"
+    "status status";
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.nav {
+  grid-area: nav;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem 0.75rem;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.brand {
+  font-weight: 700;
+  font-size: 1.1rem;
+  letter-spacing: 0.02em;
+  padding: 0 0.5rem;
+}
+
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nav-link {
+  display: block;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.nav-link:hover {
+  background: var(--surface-2);
+}
+
+.nav-link[aria-current="page"] {
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.nav-theme {
+  margin-top: auto;
+}
+
+.view {
+  grid-area: view;
+  min-height: 0;
+  overflow: auto;
+  padding: 1.25rem;
+}
+
+.view:focus {
+  outline: none;
+}
+
+.page-title {
+  margin: 0 0 0.75rem;
+  font-size: 1.35rem;
+}
+
+/* ---------- 按钮与区域错误提示 ---------- */
+
+.btn {
+  font: inherit;
+  padding: 0.45rem 0.9rem;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  cursor: pointer;
+}
+
+.btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.btn-ghost {
+  background: transparent;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--accent-text);
+  border-color: transparent;
+}
+
+.btn-danger {
+  background: var(--danger);
+  color: var(--danger-text);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.region-error {
+  padding: 1rem;
+  background: var(--surface);
+  border: 2px dashed var(--danger);
+  border-radius: 0.75rem;
+}
+
+.region-error-title {
+  margin: 0 0 0.25rem;
+  font-weight: 700;
+  color: var(--danger);
+}
+
+.region-error-detail {
+  margin: 0 0 0.75rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 底部状态栏与急停 ---------- */
+
+.statusbar {
+  grid-area: status;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.5rem 1rem calc(0.5rem + env(safe-area-inset-bottom, 0px));
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.status-items,
+.halt-zone {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.9rem;
+  min-width: 0;
+}
+
+.halt-zone {
+  flex: 1 1 22rem;
+  justify-content: flex-end;
+}
+
+.status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.conn-dot {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+/* 连接状态不只靠颜色：圆点形状（实心 / 空心 / 方形）加文字共同表达 */
+.status-conn[data-state="connected"] .conn-dot {
+  background: var(--ok);
+}
+
+.status-conn[data-state="connecting"] .conn-dot,
+.status-conn[data-state="reconnecting"] .conn-dot {
+  background: transparent;
+  border: 2px solid var(--warn);
+}
+
+.status-conn[data-state="unreachable"] .conn-dot {
+  background: var(--danger);
+  border-radius: 0.1rem;
+}
+
+.halt-badge {
+  padding: 0.15rem 0.6rem;
+  font-weight: 700;
+  border: 2px solid var(--border);
+  border-radius: 0.4rem;
+}
+
+.halt-badge[data-halt="unknown"] {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+
+.halt-detail {
+  min-width: 0;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.halt-reason {
+  flex: 1 1 8rem;
+  min-width: 6rem;
+  max-width: 16rem;
+  font: inherit;
+  padding: 0.4rem 0.6rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.halt-reason[hidden] {
+  display: none;
+}
+
+.btn-halt {
+  min-height: 2.5rem;
+  padding: 0.45rem 1.25rem;
+  font-weight: 700;
+  color: var(--danger-text);
+  background: var(--danger);
+  border-color: transparent;
+}
+
+/* 已急停：整条状态栏高亮，并用斜纹边框 + 固定文字“已急停 HALTED”表达，不依赖颜色 */
+.statusbar[data-halt="halted"] {
+  background: var(--halt-bg);
+  color: var(--halt-text);
+  border-top: 6px solid transparent;
+  border-image: repeating-linear-gradient(-45deg, #ffd23f 0 10px, #111 10px 20px) 6;
+}
+
+.statusbar[data-halt="halted"] .status-item,
+.statusbar[data-halt="halted"] .halt-detail {
+  color: var(--halt-text);
+}
+
+.statusbar[data-halt="halted"] .halt-badge {
+  background: #ffffff;
+  color: #8e1a10;
+  border-color: #ffffff;
+}
+
+.statusbar[data-halt="halted"] .btn-halt {
+  background: #ffffff;
+  color: #8e1a10;
+  border: 2px solid #ffffff;
+}
+
+.status-notice {
+  flex: 1 1 100%;
+  padding: 0.35rem 0.6rem;
+  border-radius: 0.4rem;
+  background: var(--surface-2);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.status-notice[data-kind="error"] {
+  border-left: 4px solid var(--danger);
+}
+
+.status-notice[hidden] {
+  display: none;
+}
+
+/* ---------- 确认弹窗 ----------
+ * 遮罩的 z-index 低于状态栏：即便弹窗打开，状态栏与急停按钮仍可点击。 */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgb(0 0 0 / 0.5);
+}
+
+.statusbar {
+  position: relative;
+  z-index: 30;
+}
+
+.modal {
+  width: min(28rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 1.25rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+}
+
+.modal-danger {
+  border-top: 5px solid var(--danger);
+}
+
+.modal-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.15rem;
+}
+
+.modal-message {
+  margin: 0 0 0.75rem;
+  color: var(--text-muted);
+}
+
+.modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-bottom: 1rem;
+}
+
+.modal-field input {
+  font: inherit;
+  padding: 0.45rem 0.6rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+/* ---------- 窄屏（手机）：侧栏变为顶部紧凑导航，状态栏仍是最后一行且常驻 ---------- */
+
+@media (max-width: 640px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "nav"
+      "view"
+      "status";
+  }
+
+  .nav {
+    flex-direction: row;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.4rem 0.6rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    overflow: auto hidden;
+  }
+
+  .brand {
+    padding: 0;
+  }
+
+  .nav-list {
+    flex-direction: row;
+    flex: 1 1 auto;
+  }
+
+  .nav-link {
+    padding: 0.35rem 0.6rem;
+    white-space: nowrap;
+  }
+
+  .nav-theme {
+    margin-top: 0;
+    padding: 0.3rem 0.5rem;
+    white-space: nowrap;
+  }
+
+  .view {
+    padding: 0.75rem;
+  }
+
+  .statusbar {
+    padding: 0.4rem 0.6rem calc(0.4rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .halt-zone {
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+
+  .btn-halt {
+    margin-left: auto;
+  }
+}

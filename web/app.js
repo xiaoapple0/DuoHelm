@@ -1,0 +1,559 @@
+// 主壳入口：路由、底部常驻状态栏（连接状态 / 内核版本 / 插件计数 / 急停）与一键急停 / 解除。
+//
+// 结构分两层，便于离线测试：
+//   - 纯函数：reduce（状态机）、connectionOf、viewModel（状态 → 展示数据）、routeFromHash，不碰 DOM；
+//   - createApp(env)：把状态机接到 DOM、Connect 客户端与事件流上，所有外部依赖（document / fetch 包装 /
+//     时钟 / 事件流）都由 env 注入。
+// 在没有 document 的环境（node:test）里导入本模块不会自启动；浏览器里加载页面时在文件末尾自动 start。
+//
+// 安全相关的取舍：
+//   - 急停是安全操作：点击立即调用 Halt，不弹确认；原因（可选）本地清洗并按 UTF-8 字节截断，
+//     绝不因为原因过长或含控制字符被服务端拒绝而急停失败。
+//   - 解除急停必须经二次确认。
+//   - 读不到状态就是“未知”，绝不显示成“未急停”（见 viewModel）。
+//   - 状态栏与页面区域互相隔离：页面渲染经 mountSafe，抛错只影响页面区域。
+
+import { callUnary, defaultClock, watchEvents } from "./lib/connect.js";
+import {
+  THEME_LABELS,
+  applyTheme,
+  cleanReason,
+  confirmDialog,
+  formatTimeNs,
+  loadThemePref,
+  mountSafe,
+  nextThemePref,
+  saveThemePref,
+  truncateUtf8,
+} from "./lib/ui.js";
+
+/** 周期性 GetStatus 的间隔：事件流只在 90 秒无消息后才判死，轮询让“内核未响应”更快显现。 */
+export const POLL_MS = 10_000;
+/** 一元调用（含 Halt / Resume）的超时。 */
+export const CALL_TIMEOUT_MS = 10_000;
+/** 服务端对急停 / 解除原因的长度上限（字节）。 */
+export const REASON_MAX_BYTES = 256;
+/** 固定的急停标记文字：不能只靠颜色表达。 */
+export const HALTED_TEXT = "已急停 HALTED";
+
+/** index.html 里 app.js 依赖的元素 id；shell.test.mjs 核对它们都存在。 */
+export const REQUIRED_IDS = [
+  "nav-list",
+  "theme-toggle",
+  "view",
+  "statusbar",
+  "status-conn",
+  "status-conn-text",
+  "status-version",
+  "status-plugins",
+  "status-halt",
+  "status-halt-detail",
+  "halt-reason",
+  "halt-button",
+  "status-notice",
+];
+
+const CONN_LABELS = {
+  connecting: "正在连接",
+  connected: "已连接",
+  reconnecting: "正在重连",
+  unreachable: "内核未响应",
+};
+
+// ---------- 状态机 ----------
+
+export function initialState() {
+  return {
+    // 事件流状态（watchEvents 的 status）：connecting | connected | reconnecting | failed | stopped
+    watch: "connecting",
+    // 最近一次 GetStatus 的结果：unknown | ok | failed
+    api: "unknown",
+    kernelVersion: null,
+    /** @type {{off: number, starting: number, active: number, paused: number, failed: number, incompatible: number} | null} */
+    plugins: null,
+    /** @type {{halted: boolean, sinceNs: string | null, reason: string, byClient: string} | null} null 表示未知 */
+    halt: null,
+    /** 正在进行的急停操作：null | "halting" | "resuming" */
+    busy: null,
+    /** @type {{kind: "error" | "info", text: string} | null} */
+    notice: null,
+  };
+}
+
+function count(v) {
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+}
+
+/** 把响应里的 PluginCounts 规范成数字（缺省即 0）；对象缺失返回 null（未知）。 */
+export function normalizePlugins(p) {
+  if (!p || typeof p !== "object") return null;
+  return {
+    off: count(p.off),
+    starting: count(p.starting),
+    active: count(p.active),
+    paused: count(p.paused),
+    failed: count(p.failed),
+    incompatible: count(p.incompatible),
+  };
+}
+
+/** 规范 HaltState：缺失 / 非对象 → null（未知，不等于“未急停”）；零值字段缺省为未急停。 */
+export function normalizeHalt(h) {
+  if (!h || typeof h !== "object" || Array.isArray(h)) return null;
+  return {
+    halted: h.halted === true,
+    sinceNs: typeof h.sinceNs === "string" || typeof h.sinceNs === "number" ? String(h.sinceNs) : null,
+    reason: typeof h.reason === "string" ? h.reason : "",
+    byClient: typeof h.byClient === "string" ? h.byClient : "",
+  };
+}
+
+/**
+ * 状态转换（纯函数，返回新对象）。action：
+ * - { type: "watch", status }：事件流状态变化；
+ * - { type: "snapshot", res, keepHalt }：GetStatus 成功；keepHalt 为 true 时不覆盖当前急停状态（快照发出之后急停状态已变过）；
+ * - { type: "snapshotFailed" }：GetStatus 失败；
+ * - { type: "halt", halt }：从 Halt / Resume 响应或 haltChanged 事件得到的急停状态；
+ * - { type: "busy", busy } / { type: "notice", notice }。
+ */
+export function reduce(state, action) {
+  switch (action.type) {
+    case "watch":
+      return { ...state, watch: action.status };
+    case "snapshot": {
+      const res = action.res && typeof action.res === "object" ? action.res : {};
+      return {
+        ...state,
+        api: "ok",
+        kernelVersion: typeof res.kernelVersion === "string" && res.kernelVersion ? res.kernelVersion : null,
+        plugins: normalizePlugins(res.plugins),
+        halt: action.keepHalt ? state.halt : normalizeHalt(res.halt),
+      };
+    }
+    case "snapshotFailed":
+      return { ...state, api: "failed" };
+    case "halt":
+      return { ...state, halt: normalizeHalt(action.halt) };
+    case "busy":
+      return { ...state, busy: action.busy };
+    case "notice":
+      return { ...state, notice: action.notice };
+    default:
+      return state;
+  }
+}
+
+/** 连接状态：connecting | connected | reconnecting | unreachable。一元调用失败优先于事件流状态。 */
+export function connectionOf(state) {
+  if (state.api === "failed") return "unreachable";
+  switch (state.watch) {
+    case "connected":
+      return "connected";
+    case "reconnecting":
+      return "reconnecting";
+    case "failed":
+    case "stopped":
+      return "unreachable";
+    default:
+      return "connecting";
+  }
+}
+
+/** 状态 → 展示数据（纯函数）。 */
+export function viewModel(state) {
+  const conn = connectionOf(state);
+
+  // 急停显示是 fail-closed 的：从未读到状态，或内核无响应时最后一次读到的是“未急停”，都显示“未知”，
+  // 不会让人误以为一切安全；最后一次读到“已急停”则继续显示已急停（更安全的方向），并标注可能过期。
+  let mode;
+  if (state.halt === null) mode = "unknown";
+  else if (state.halt.halted) mode = "halted";
+  else mode = conn === "unreachable" ? "unknown" : "running";
+
+  let badge;
+  let detail = "";
+  if (mode === "halted") {
+    badge = HALTED_TEXT;
+    const parts = [`自 ${formatTimeNs(state.halt.sinceNs)}`];
+    if (state.halt.byClient) parts.push(`来自 ${state.halt.byClient}`);
+    if (state.halt.reason) parts.push(`原因：${state.halt.reason}`);
+    if (conn === "unreachable") parts.push("内核未响应，状态可能已过期");
+    detail = parts.join(" · ");
+  } else if (mode === "running") {
+    badge = "未急停";
+  } else {
+    badge = "急停状态未知";
+  }
+
+  const busy = state.busy;
+  let button;
+  if (busy === "halting") button = { action: "halt", label: "正在急停…", disabled: true };
+  else if (busy === "resuming") button = { action: "resume", label: "正在解除…", disabled: true };
+  else if (mode === "halted") button = { action: "resume", label: "解除急停", disabled: false };
+  else button = { action: "halt", label: "急停", disabled: false };
+
+  const p = state.plugins;
+  let pluginsText = "插件 —";
+  let pluginsTitle = "";
+  if (p) {
+    const total = p.off + p.starting + p.active + p.paused + p.failed + p.incompatible;
+    const abnormal = p.failed + p.incompatible;
+    pluginsText = `插件 ${p.active}/${total} 活跃`;
+    if (abnormal > 0) pluginsText += ` · ${abnormal} 异常`;
+    pluginsTitle =
+      `未启用 ${p.off} · 启动中 ${p.starting} · 活跃 ${p.active} · 已暂停 ${p.paused} · 失败 ${p.failed} · 不兼容 ${p.incompatible}`;
+  }
+
+  return {
+    conn,
+    connLabel: CONN_LABELS[conn],
+    version: state.kernelVersion ? `内核 ${state.kernelVersion}` : "内核 —",
+    pluginsText,
+    pluginsTitle,
+    mode,
+    badge,
+    detail,
+    button,
+    showReason: mode !== "halted",
+    notice: state.notice,
+    title: mode === "halted" ? `${HALTED_TEXT} · DuoHelm` : "DuoHelm",
+  };
+}
+
+// ---------- 路由与页面 ----------
+
+function placeholder(title) {
+  return (container) => {
+    const doc = container.ownerDocument;
+    const h = doc.createElement("h1");
+    h.className = "page-title";
+    h.textContent = title;
+    const p = doc.createElement("p");
+    p.className = "muted";
+    p.textContent = "此页面将在后续版本提供。";
+    container.append(h, p);
+  };
+}
+
+/**
+ * 页面注册表。每项 { id, title, render(container, ctx) }；render 可返回 Promise，抛错由 mountSafe 隔离。
+ * 首项是默认首页。插件墙 / 任务 / 审计页在后续任务接入，替换这里的占位渲染即可。
+ */
+export const PAGES = [
+  { id: "plugins", title: "插件", render: placeholder("插件") },
+  { id: "tasks", title: "任务", render: placeholder("任务") },
+  { id: "audit", title: "审计", render: placeholder("审计") },
+];
+
+/** "#/tasks" → "tasks"；未知或缺失回到首页（首项）。 */
+export function routeFromHash(hash, pages) {
+  const m = /^#\/([a-z0-9_-]+)$/.exec(String(hash ?? ""));
+  const found = m && pages.find((p) => p.id === m[1]);
+  return (found ?? pages[0]).id;
+}
+
+// ---------- 装配 ----------
+
+function errMessage(e) {
+  return e && typeof e === "object" && "message" in e && e.message ? String(e.message) : String(e);
+}
+
+/**
+ * @param {{
+ *   doc: Document, win: Window, storage?: Storage, pages?: typeof PAGES,
+ *   call?: typeof callUnary, watch?: typeof watchEvents, confirm?: typeof confirmDialog,
+ *   clock?: typeof defaultClock, fetch?: typeof fetch,
+ * }} env
+ */
+export function createApp(env) {
+  const { doc, win, storage, pages = PAGES, call = callUnary, watch = watchEvents, confirm = confirmDialog } = env;
+  const clock = env.clock ?? defaultClock;
+
+  const els = {};
+  for (const id of REQUIRED_IDS) {
+    const el = doc.getElementById(id);
+    if (!el) throw new Error(`index.html 缺少元素 #${id}`);
+    els[id] = el;
+  }
+
+  let state = initialState();
+  let stopped = false;
+  let haltEpoch = 0; // 每次采纳新的急停状态加一，用于丢弃过期快照里的急停字段
+  let themePref = loadThemePref(storage);
+  let watcher = null;
+  let pollTimer = null;
+  let currentRoute = null;
+  const abort = new AbortController();
+
+  const api = (method, req) =>
+    call(method, req, { timeoutMs: CALL_TIMEOUT_MS, clock, ...(env.fetch ? { fetch: env.fetch } : {}) });
+
+  // ----- 状态栏渲染（只写状态栏自己的元素；任何异常都不外抛） -----
+  function renderStatus() {
+    try {
+      const vm = viewModel(state);
+      els["status-conn"].setAttribute("data-state", vm.conn);
+      els["status-conn-text"].textContent = vm.connLabel;
+      els["status-version"].textContent = vm.version;
+      els["status-plugins"].textContent = vm.pluginsText;
+      els["status-plugins"].setAttribute("title", vm.pluginsTitle);
+      els["status-halt"].textContent = vm.badge;
+      els["status-halt"].setAttribute("data-halt", vm.mode);
+      els["status-halt-detail"].textContent = vm.detail;
+      els.statusbar.setAttribute("data-halt", vm.mode);
+      els["halt-button"].textContent = vm.button.label;
+      els["halt-button"].setAttribute("data-action", vm.button.action);
+      els["halt-button"].setAttribute("aria-busy", vm.button.disabled ? "true" : "false");
+      toggleAttr(els["halt-button"], "disabled", vm.button.disabled);
+      toggleAttr(els["halt-reason"], "hidden", !vm.showReason);
+      const notice = els["status-notice"];
+      notice.textContent = vm.notice ? vm.notice.text : "";
+      notice.setAttribute("data-kind", vm.notice ? vm.notice.kind : "");
+      toggleAttr(notice, "hidden", !vm.notice);
+      doc.title = vm.title;
+    } catch (e) {
+      console.error("状态栏渲染失败", e);
+    }
+  }
+
+  function toggleAttr(el, name, on) {
+    if (on) el.setAttribute(name, "");
+    else el.removeAttribute(name);
+  }
+
+  function dispatch(action) {
+    state = reduce(state, action);
+    renderStatus();
+  }
+
+  function applyHalt(halt) {
+    haltEpoch++;
+    dispatch({ type: "halt", halt });
+  }
+
+  // ----- 快照刷新：合并并发请求，过期快照不覆盖较新的急停状态 -----
+  let refreshing = false;
+  let refreshAgain = false;
+  async function refresh() {
+    if (refreshing) {
+      refreshAgain = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      do {
+        refreshAgain = false;
+        const epoch = haltEpoch;
+        try {
+          const res = await api("GetStatus", {});
+          const stale = epoch !== haltEpoch;
+          dispatch({ type: "snapshot", res, keepHalt: stale });
+          if (stale) refreshAgain = true;
+        } catch {
+          dispatch({ type: "snapshotFailed" });
+        }
+      } while (refreshAgain && !stopped);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function schedulePoll() {
+    if (stopped) return;
+    pollTimer = clock.setTimeout(async () => {
+      pollTimer = null;
+      await refresh();
+      schedulePoll();
+    }, POLL_MS);
+  }
+
+  // ----- 事件流 -----
+  function onEvent(ev) {
+    if (ev.haltChanged) {
+      const halt = normalizeHalt(ev.haltChanged.halt);
+      if (halt) applyHalt(halt);
+      else refresh();
+    } else if (ev.pluginStateChanged) {
+      refresh();
+    }
+  }
+
+  // ----- 急停 / 解除 -----
+  function failNotice(what, e) {
+    dispatch({
+      type: "notice",
+      notice: { kind: "error", text: `${what}失败：${errMessage(e)}。可重试，或在终端运行 duohelm ${what === "急停" ? "halt" : "resume"}。` },
+    });
+  }
+
+  async function doHalt() {
+    if (state.busy) return;
+    const { text, truncated } = truncateUtf8(cleanReason(els["halt-reason"].value), REASON_MAX_BYTES);
+    dispatch({ type: "notice", notice: null });
+    dispatch({ type: "busy", busy: "halting" });
+    try {
+      const res = await api("Halt", text ? { reason: text } : {});
+      const halt = normalizeHalt(res && res.halt);
+      if (!halt || !halt.halted) throw new Error("内核响应的状态不是已急停");
+      applyHalt(halt);
+      els["halt-reason"].value = "";
+      if (truncated) dispatch({ type: "notice", notice: { kind: "info", text: `原因超过 ${REASON_MAX_BYTES} 字节，已截断后提交` } });
+    } catch (e) {
+      failNotice("急停", e);
+      refresh();
+    } finally {
+      dispatch({ type: "busy", busy: null });
+    }
+  }
+
+  async function doResume() {
+    if (state.busy) return;
+    const answer = await confirm(doc, {
+      title: "解除全局急停？",
+      message: "解除后调度器将恢复放行任务触发；急停期间错过的触发不会补偿。请确认已排除急停原因。",
+      confirmLabel: "解除急停",
+      cancelLabel: "保持急停",
+      danger: true,
+      input: { label: "解除原因（可选）", placeholder: "例如：已排查完毕", maxLength: REASON_MAX_BYTES },
+    });
+    if (!answer.confirmed || state.busy) return;
+    const { text } = truncateUtf8(cleanReason(answer.value), REASON_MAX_BYTES);
+    dispatch({ type: "notice", notice: null });
+    dispatch({ type: "busy", busy: "resuming" });
+    try {
+      const res = await api("Resume", text ? { reason: text } : {});
+      const halt = normalizeHalt(res && res.halt);
+      if (!halt || halt.halted) throw new Error("内核响应的状态仍是已急停");
+      applyHalt(halt);
+    } catch (e) {
+      failNotice("解除急停", e);
+      refresh();
+    } finally {
+      dispatch({ type: "busy", busy: null });
+    }
+  }
+
+  function onHaltClick() {
+    const run = viewModel(state).button.action === "resume" ? doResume : doHalt;
+    run().catch((e) => console.error("急停操作异常", e));
+  }
+
+  // ----- 主题 -----
+  function renderTheme() {
+    applyTheme(doc, themePref);
+    const label = `主题：${THEME_LABELS[themePref]}`;
+    els["theme-toggle"].textContent = label;
+    els["theme-toggle"].setAttribute("aria-label", `${label}（点击切换）`);
+  }
+
+  function onThemeClick() {
+    themePref = nextThemePref(themePref);
+    saveThemePref(storage, themePref);
+    renderTheme();
+  }
+
+  // ----- 导航与页面 -----
+  function renderNav() {
+    const list = els["nav-list"];
+    list.replaceChildren();
+    for (const page of pages) {
+      const li = doc.createElement("li");
+      const a = doc.createElement("a");
+      a.className = "nav-link";
+      a.setAttribute("href", `#/${page.id}`);
+      a.setAttribute("data-route", page.id);
+      a.textContent = page.title;
+      li.append(a);
+      list.append(li);
+    }
+  }
+
+  function markNav(id) {
+    for (const li of els["nav-list"].children) {
+      for (const a of li.children) {
+        if (a.getAttribute("data-route") === id) a.setAttribute("aria-current", "page");
+        else a.removeAttribute("aria-current");
+      }
+    }
+  }
+
+  function renderRoute() {
+    const id = routeFromHash(win.location.hash, pages);
+    currentRoute = id;
+    const page = pages.find((p) => p.id === id);
+    try {
+      markNav(id);
+    } catch (e) {
+      console.error("导航渲染失败", e);
+    }
+    return mountSafe(els.view, (container) => page.render(container, { call: api }));
+  }
+
+  const onHashChange = () => {
+    renderRoute();
+  };
+
+  return {
+    els,
+    getState: () => state,
+    viewModel: () => viewModel(state),
+    get route() {
+      return currentRoute;
+    },
+    refresh,
+    renderRoute,
+    haltNow: doHalt,
+    resumeFlow: doResume,
+
+    start() {
+      renderTheme();
+      renderNav();
+      renderStatus();
+      els["halt-button"].addEventListener("click", onHaltClick);
+      els["theme-toggle"].addEventListener("click", onThemeClick);
+      win.addEventListener("hashchange", onHashChange);
+      const first = renderRoute();
+      watcher = watch({
+        topicPrefixes: [],
+        signal: abort.signal,
+        clock,
+        ...(env.fetch ? { fetch: env.fetch } : {}),
+        onEvent,
+        onResync: () => {
+          refresh();
+        },
+        onStatusChange: (status) => dispatch({ type: "watch", status }),
+      });
+      const initial = refresh();
+      schedulePoll();
+      return Promise.all([first, initial]).then(() => undefined);
+    },
+
+    stop() {
+      stopped = true;
+      abort.abort();
+      if (pollTimer !== null) clock.clearTimeout(pollTimer);
+      pollTimer = null;
+      els["halt-button"].removeEventListener("click", onHaltClick);
+      els["theme-toggle"].removeEventListener("click", onThemeClick);
+      win.removeEventListener("hashchange", onHashChange);
+      return watcher ? watcher.done : Promise.resolve();
+    },
+  };
+}
+
+// ---------- 浏览器自启动 ----------
+
+function safeLocalStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    return undefined; // 隐私模式 / 被禁用：主题偏好只在本次会话内生效
+  }
+}
+
+if (typeof document !== "undefined" && typeof window !== "undefined" && document.getElementById("statusbar")) {
+  createApp({ doc: document, win: window, storage: safeLocalStorage() })
+    .start()
+    .catch((e) => console.error("主壳启动失败", e));
+}

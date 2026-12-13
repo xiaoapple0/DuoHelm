@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>DuoHelm</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <nav class="nav" aria-label="主导航">
+      <div class="brand">DuoHelm</div>
+      <ul id="nav-list" class="nav-list"></ul>
+      <button id="theme-toggle" type="button" class="btn btn-ghost nav-theme">主题</button>
+    </nav>
+
+    <main id="view" class="view" tabindex="-1">
+      <noscript><p class="region-error">需要启用 JavaScript 才能使用 DuoHelm 界面。</p></noscript>
+    </main>
+
+    <!-- 底部状态栏与急停：是 .shell 网格里独立的一行，不在滚动区内，任何宽度、任何页面常驻可见 -->
+    <footer id="statusbar" class="statusbar" data-halt="unknown" aria-label="系统状态与急停">
+      <div class="status-items">
+        <span id="status-conn" class="status-item status-conn" data-state="connecting" role="status">
+          <span class="conn-dot" aria-hidden="true"></span><span id="status-conn-text">正在连接</span>
+        </span>
+        <span id="status-version" class="status-item">内核 —</span>
+        <span id="status-plugins" class="status-item">插件 —</span>
+      </div>
+      <div class="halt-zone">
+        <span id="status-halt" class="halt-badge" data-halt="unknown">急停状态未知</span>
+        <span id="status-halt-detail" class="halt-detail"></span>
+        <label class="visually-hidden" for="halt-reason">急停原因（可选）</label>
+        <input id="halt-reason" class="halt-reason" type="text" maxlength="256" placeholder="急停原因（可选）" autocomplete="off">
+        <button id="halt-button" type="button" class="btn btn-halt" data-action="halt">急停</button>
+      </div>
+      <div id="status-notice" class="status-notice" role="alert" data-kind="" hidden></div>
+    </footer>
+  </div>
+</body>
+</html>
