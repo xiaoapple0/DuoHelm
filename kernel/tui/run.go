@@ -30,7 +30,11 @@ func run(ctx context.Context, opts client.Options, tick func() tea.Cmd, extra ..
 	if clock == nil {
 		clock = client.SystemClock
 	}
-	m := New(Config{API: NewAPI(c), Clock: clock, Ctx: ctx, Tick: tick})
+	// 在途的快照 / 插件操作 RPC 挂在 runCtx 上：无论程序因 q、Ctrl+C 还是出错退出，返回前都取消它们，
+	// 不让它们撑到各自的超时。是否因停止信号退出仍以入参 ctx 判断。
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	m := New(Config{API: NewAPI(c), Clock: clock, Ctx: runCtx, Tick: tick})
 	progOpts := append([]tea.ProgramOption{tea.WithContext(ctx), tea.WithAltScreen()}, extra...)
 	_, err = tea.NewProgram(m, progOpts...).Run()
 	if err != nil && ctx.Err() != nil && errors.Is(err, tea.ErrProgramKilled) {

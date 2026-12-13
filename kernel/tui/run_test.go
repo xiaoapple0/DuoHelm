@@ -36,6 +36,8 @@ type fakeKernel struct {
 	auths   map[string]bool
 	listed  chan struct{} // 第一次 ListPlugins 之后关闭
 	once    sync.Once
+
+	stopHook func(ctx context.Context) // 非 nil 时 StopPlugin 先调用它（用于让请求挂起）
 }
 
 func (f *fakeKernel) record(name string) {
@@ -60,8 +62,14 @@ func (f *fakeKernel) StartPlugin(_ context.Context, r *connect.Request[kernelv1.
 	return connect.NewResponse(&kernelv1.StartPluginResponse{Plugin: plugin(r.Msg.GetName(), "x", kernelv1.PluginState_PLUGIN_STATE_STARTING, "")}), nil
 }
 
-func (f *fakeKernel) StopPlugin(_ context.Context, r *connect.Request[kernelv1.StopPluginRequest]) (*connect.Response[kernelv1.StopPluginResponse], error) {
+func (f *fakeKernel) StopPlugin(ctx context.Context, r *connect.Request[kernelv1.StopPluginRequest]) (*connect.Response[kernelv1.StopPluginResponse], error) {
 	f.record("StopPlugin:" + r.Msg.GetName())
+	f.mu.Lock()
+	hook := f.stopHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
 	return connect.NewResponse(&kernelv1.StopPluginResponse{Plugin: plugin(r.Msg.GetName(), "x", kernelv1.PluginState_PLUGIN_STATE_OFF, "")}), nil
 }
 
@@ -151,6 +159,7 @@ func TestRunProgramLoop(t *testing.T) {
 	testsandbox.New(t)
 	fk, dir := startKernel(t)
 	in, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = in.Close() }) // 断言提前 Fatalf 时也要关管道
 	out := &syncBuf{}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -186,8 +195,6 @@ func TestRunProgramLoop(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("按 q 后程序没有退出")
 	}
-	_ = inW.Close()
-	_ = in.Close()
 	if !out.Contains("内核 v-e2e") || !out.Contains("已连接") {
 		t.Error("状态栏应显示内核版本与已连接")
 	}
@@ -195,6 +202,77 @@ func TestRunProgramLoop(t *testing.T) {
 	defer fk.mu.Unlock()
 	if len(fk.clients) != 1 || !fk.clients["tui"] {
 		t.Errorf("客户端类型 = %v，期望只有 tui", fk.clients)
+	}
+}
+
+// TestRunQuitCancelsInFlightCalls 锁定退出路径：按 q 退出时父 ctx 并没有被取消，
+// 在途的插件操作 RPC 必须由 run 自己派生的 ctx 及时中止，而不是挂到 60 秒的操作超时。
+func TestRunQuitCancelsInFlightCalls(t *testing.T) {
+	testsandbox.New(t)
+	fk, dir := startKernel(t)
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, cancelOnce sync.Once
+	fk.mu.Lock()
+	fk.stopHook = func(ctx context.Context) {
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-ctx.Done():
+			cancelOnce.Do(func() { close(cancelled) })
+		case <-release:
+		}
+	}
+	fk.mu.Unlock()
+	t.Cleanup(func() { close(release) }) // 先于 srv.Close 执行（后进先出），保证挂起的处理器一定能退出
+
+	in, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = in.Close() })
+	out := &syncBuf{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, client.Options{DataDir: dir}, func() tea.Cmd { return nil },
+			tea.WithInput(in), tea.WithOutput(out), tea.WithoutSignalHandler())
+	}()
+	wait := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case err := <-done:
+			t.Fatalf("%s前程序已结束: %v", what, err)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("等待%s超时", what)
+		}
+	}
+	for !out.Contains("demo.alpha") {
+		select {
+		case err := <-done:
+			t.Fatalf("程序提前结束: %v", err)
+		case <-time.After(5 * time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal("等待界面渲染超时")
+		}
+	}
+	if _, err := inW.Write([]byte("x")); err != nil { // 停用选中的 alpha：假内核让请求一直挂起
+		t.Fatal(err)
+	}
+	wait(started, "插件操作请求到达假内核")
+	if _, err := inW.Write([]byte("q")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run = %v，期望 nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("按 q 后程序没有退出")
+	}
+	wait(cancelled, "在途请求被取消")
+	if ctx.Err() != nil {
+		t.Fatal("测试前提不成立：父 ctx 不应已被取消")
 	}
 }
 

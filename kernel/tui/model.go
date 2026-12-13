@@ -151,9 +151,15 @@ func (m Model) onSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		m.conn = connDisconnected
 		m.refreshErr = clean(msg.err.Error())
+		if !m.opBusy {
+			m.clearNotice() // 旧的操作反馈让位给刷新失败的原因，否则它会永久遮蔽 refreshErr
+		}
 		return m, nil
 	}
 	snap := msg.snap
+	if m.conn != connConnected && m.noticeErr && !m.opBusy {
+		m.clearNotice() // 断线 / 启动期间留下的错误提示（如“未连接，无法…”）在恢复连接后已过期
+	}
 	m.conn = connConnected
 	m.snap = &snap
 	m.refreshedAt = msg.at
@@ -161,6 +167,8 @@ func (m Model) onSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 	m.reselect()
 	return m, nil
 }
+
+func (m *Model) clearNotice() { m.notice, m.noticeErr = "", false }
 
 func (m Model) onOp(msg opMsg) (tea.Model, tea.Cmd) {
 	m.opBusy = false

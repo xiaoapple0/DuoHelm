@@ -278,6 +278,39 @@ func TestLayoutColumns(t *testing.T) {
 	})
 }
 
+// TestNarrowCardsKeepFixedHeight 极窄终端里“paused(auto) · 已停用”与滚动提示行都会超出内宽，
+// 必须截断而不是折行，否则卡片高度超过 cardHeight，按高度计算的滚动窗口就会算错。
+func TestNarrowCardsKeepFixedHeight(t *testing.T) {
+	testsandbox.New(t)
+	long := plugin("alpha", "demo.alpha", kernelv1.PluginState_PLUGIN_STATE_PAUSED, "自动暂停")
+	long.AutoPaused, long.Disabled = true, true
+	api := &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: []*kernelv1.PluginInfo{long, threePlugins()[1], threePlugins()[2]}}}
+	for _, w := range []int{20, 24, 26, 30} {
+		m := loaded(t, api, w, 0)
+		lines := strings.Split(m.View(), "\n")
+		top := -1
+		for i, l := range lines {
+			if strings.HasPrefix(l, "╭") {
+				top = i
+				break
+			}
+		}
+		if top < 0 || top+cardHeight > len(lines) || !strings.HasPrefix(lines[top+cardHeight-1], "╰") {
+			t.Errorf("宽度 %d：第一张卡片高度不是 %d 行:\n%s", w, cardHeight, m.View())
+		}
+		// 高度放不下三张卡片时出现滚动提示，它同样不能超宽或折行。
+		m = loaded(t, api, w, chromeLines+cardHeight)
+		for _, l := range strings.Split(m.View(), "\n") {
+			if got := lipgloss.Width(l); got > w {
+				t.Errorf("宽度 %d：行宽 %d 超出: %q", w, got, l)
+			}
+		}
+		if strings.Count(m.View(), "╭") != 1 {
+			t.Errorf("宽度 %d：期望只显示一张卡片:\n%s", w, m.View())
+		}
+	}
+}
+
 func TestSelectionMovement(t *testing.T) {
 	testsandbox.New(t)
 	plugins := append(threePlugins(), plugin("delta", "demo.delta", kernelv1.PluginState_PLUGIN_STATE_OFF, ""))
@@ -529,6 +562,75 @@ func TestRefreshFailureAndRecovery(t *testing.T) {
 	if !strings.Contains(v, "已连接") || strings.Contains(v, "刷新失败") || !strings.Contains(v, "刷新 "+later.Format("15:04:05")) {
 		t.Errorf("恢复后:\n%s", v)
 	}
+}
+
+// TestStaleNoticeDoesNotMaskRefreshFailure 锁定提示行的优先级：操作反馈只是一次性提示，
+// 之后的刷新失败必须让位给“刷新失败，显示的是旧数据”，而不是被旧提示永久遮蔽；恢复连接后旧的错误提示也要清掉。
+func TestStaleNoticeDoesNotMaskRefreshFailure(t *testing.T) {
+	testsandbox.New(t)
+	newAPI := func() *fakeAPI {
+		api := &fakeAPI{snap: Snapshot{Status: status("v1", false), Plugins: threePlugins()}}
+		api.opResult = plugin("alpha", "demo.alpha", kernelv1.PluginState_PLUGIN_STATE_OFF, "")
+		return api
+	}
+	t.Run("成功提示之后刷新失败", func(t *testing.T) {
+		api := newAPI()
+		m := loaded(t, api, 100, 0)
+		m, cmd := send(m, key("x"))
+		m, _ = send(m, runCmd(cmd)...)
+		if !strings.Contains(m.View(), "已停用 alpha") {
+			t.Fatalf("操作成功提示缺失:\n%s", m.View())
+		}
+		m, _ = send(m, tickMsg{}, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
+		v := m.View()
+		if !strings.Contains(v, "刷新失败，显示的是旧数据: 连接被拒绝") || strings.Contains(v, "已停用 alpha") {
+			t.Errorf("刷新失败应取代旧的成功提示:\n%s", v)
+		}
+	})
+	t.Run("失败提示之后刷新失败", func(t *testing.T) {
+		api := newAPI()
+		api.opErr = errors.New("not_found: 无此插件")
+		m := loaded(t, api, 100, 0)
+		m, cmd := send(m, key("x"))
+		m, _ = send(m, runCmd(cmd)...)
+		m, _ = send(m, tickMsg{}, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
+		v := m.View()
+		if !strings.Contains(v, "刷新失败，显示的是旧数据: 连接被拒绝") || strings.Contains(v, "停用 alpha 失败") {
+			t.Errorf("刷新失败应取代旧的失败提示:\n%s", v)
+		}
+	})
+	t.Run("断线时的未连接提示在恢复后清除", func(t *testing.T) {
+		api := newAPI()
+		m := loaded(t, api, 100, 0)
+		m, _ = send(m, tickMsg{}, snapshotMsg{err: errors.New("连接被拒绝")})
+		m, _ = send(m, key("s"))
+		if !strings.Contains(m.View(), "未连接，无法启动插件") {
+			t.Fatalf("未连接提示缺失:\n%s", m.View())
+		}
+		m, _ = send(m, tickMsg{}, snapshotMsg{snap: api.snap, at: testNow})
+		if v := m.View(); strings.Contains(v, "未连接，无法") || !strings.Contains(v, "已连接") {
+			t.Errorf("恢复连接后旧的未连接提示应清除:\n%s", v)
+		}
+	})
+	t.Run("操作进行中的刷新失败不抹掉进行中提示", func(t *testing.T) {
+		api := newAPI()
+		m := loaded(t, api, 100, 0)
+		m, _ = send(m, key("x"))
+		m, _ = send(m, tickMsg{}, snapshotMsg{gen: m.gen, err: errors.New("连接被拒绝")})
+		if v := m.View(); !strings.Contains(v, "正在停用 alpha") {
+			t.Errorf("操作未完成时应保留进行中提示:\n%s", v)
+		}
+	})
+	t.Run("正常刷新保留成功提示", func(t *testing.T) {
+		api := newAPI()
+		m := loaded(t, api, 100, 0)
+		m, cmd := send(m, key("x"))
+		m, _ = send(m, runCmd(cmd)...)
+		m, _ = send(m, tickMsg{}, snapshotMsg{gen: m.gen, snap: api.snap, at: testNow})
+		if !strings.Contains(m.View(), "已停用 alpha") {
+			t.Errorf("连接一直正常时成功提示不应被刷新抹掉:\n%s", m.View())
+		}
+	})
 }
 
 func TestFirstSnapshotFailure(t *testing.T) {

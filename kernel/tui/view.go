@@ -97,7 +97,7 @@ func (m Model) messageLine(w int) string {
 	return ""
 }
 
-// title 是标题行：插件数与各状态计数；急停时追加原因与发起方。
+// title 是标题行：插件总数；急停时追加原因与发起方。
 func (m Model) title(w int) string {
 	s := "DuoHelm"
 	if m.snap != nil {
@@ -136,7 +136,7 @@ func (m Model) wall(w int, plugins []*kernelv1.PluginInfo) []string {
 		out = append(out, lipgloss.JoinHorizontal(lipgloss.Top, cards...))
 	}
 	if first > 0 || last < rows-1 {
-		out = append(out, dimStyle.Render(fmt.Sprintf("（显示第 %d-%d 行，共 %d 行）", first+1, last+1, rows)))
+		out = append(out, dimStyle.Render(trunc(fmt.Sprintf("（显示第 %d-%d 行，共 %d 行）", first+1, last+1, rows), w)))
 	}
 	return out
 }
@@ -156,7 +156,7 @@ func (m Model) card(p *kernelv1.PluginInfo, selected bool, w int) string {
 	lines := []string{
 		titleStyle.Render(trunc(name, inner)),
 		trunc("ID  "+orDash(clean(p.GetPluginId())), inner),
-		"状态 " + stateLine, // 状态名很短，整行不会超宽
+		trunc("状态 "+stateLine, inner), // paused(auto) 加“已停用”在极窄终端里也会超宽，截断以免卡片折行
 		trunc("原因 "+orDash(clean(p.GetReason())), inner),
 	}
 	st := cardStyle
