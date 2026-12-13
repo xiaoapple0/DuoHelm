@@ -35,9 +35,88 @@ type fakeKernel struct {
 	clients map[string]bool
 	auths   map[string]bool
 	listed  chan struct{} // 第一次 ListPlugins 之后关闭
+	srv     *httptest.Server
 	once    sync.Once
 
 	stopHook func(ctx context.Context) // 非 nil 时 StopPlugin 先调用它（用于让请求挂起）
+
+	halted       bool
+	haltReason   string               // 急停时 GetStatus 报告的原因
+	events       chan *kernelv1.Event // 测试往里放事件，默认的 WatchEvents 把它们转发给客户端
+	watchEntered chan struct{}        // 每次 WatchEvents 进入处理器时送一个值（容量 16，不阻塞）
+	// watchHook 非 nil 时替代默认的 WatchEvents（默认：先发一条心跳让响应头发出，再转发 events 直到连接结束）。
+	watchHook func(ctx context.Context, stream *connect.ServerStream[kernelv1.WatchEventsResponse]) error
+}
+
+func (f *fakeKernel) publish(ev *kernelv1.Event) {
+	select {
+	case f.events <- ev:
+	default:
+	}
+}
+
+func (f *fakeKernel) WatchEvents(ctx context.Context, _ *connect.Request[kernelv1.WatchEventsRequest], stream *connect.ServerStream[kernelv1.WatchEventsResponse]) error {
+	f.record("WatchEvents")
+	select {
+	case f.watchEntered <- struct{}{}:
+	default:
+	}
+	f.mu.Lock()
+	hook := f.watchHook
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, stream)
+	}
+	return f.defaultWatch(ctx, stream)
+}
+
+func (f *fakeKernel) defaultWatch(ctx context.Context, stream *connect.ServerStream[kernelv1.WatchEventsResponse]) error {
+	if err := stream.Send(&kernelv1.WatchEventsResponse{Event: &kernelv1.Event{Payload: &kernelv1.Event_Heartbeat{Heartbeat: &kernelv1.Heartbeat{}}}}); err != nil {
+		return err
+	}
+	for {
+		select {
+		case ev := <-f.events:
+			if err := stream.Send(&kernelv1.WatchEventsResponse{Event: ev}); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+func (f *fakeKernel) Halt(context.Context, *connect.Request[kernelv1.HaltRequest]) (*connect.Response[kernelv1.HaltResponse], error) {
+	f.record("Halt")
+	f.mu.Lock()
+	f.halted = true
+	f.mu.Unlock()
+	h := &kernelv1.HaltState{Halted: true, ByClient: "tui"}
+	f.publish(&kernelv1.Event{Topic: "kernel.halt", Payload: &kernelv1.Event_HaltChanged{HaltChanged: &kernelv1.HaltChanged{Halt: h}}})
+	return connect.NewResponse(&kernelv1.HaltResponse{Halt: h}), nil
+}
+
+func (f *fakeKernel) Resume(context.Context, *connect.Request[kernelv1.ResumeRequest]) (*connect.Response[kernelv1.ResumeResponse], error) {
+	f.record("Resume")
+	f.mu.Lock()
+	f.halted = false
+	f.mu.Unlock()
+	h := &kernelv1.HaltState{}
+	f.publish(&kernelv1.Event{Topic: "kernel.halt", Payload: &kernelv1.Event_HaltChanged{HaltChanged: &kernelv1.HaltChanged{Halt: h}}})
+	return connect.NewResponse(&kernelv1.ResumeResponse{Halt: h}), nil
+}
+
+// callCount 返回某个 RPC 被调用的次数。
+func (f *fakeKernel) callCount(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c == name {
+			n++
+		}
+	}
+	return n
 }
 
 func (f *fakeKernel) record(name string) {
@@ -48,7 +127,14 @@ func (f *fakeKernel) record(name string) {
 
 func (f *fakeKernel) GetStatus(context.Context, *connect.Request[kernelv1.GetStatusRequest]) (*connect.Response[kernelv1.GetStatusResponse], error) {
 	f.record("GetStatus")
-	return connect.NewResponse(status("v-e2e", false)), nil
+	f.mu.Lock()
+	halted, reason := f.halted, f.haltReason
+	f.mu.Unlock()
+	st := status("v-e2e", halted)
+	if halted && reason != "" {
+		st.Halt.Reason = reason
+	}
+	return connect.NewResponse(st), nil
 }
 
 func (f *fakeKernel) ListPlugins(context.Context, *connect.Request[kernelv1.ListPluginsRequest]) (*connect.Response[kernelv1.ListPluginsResponse], error) {
@@ -81,7 +167,15 @@ func (f *fakeKernel) PausePlugin(_ context.Context, r *connect.Request[kernelv1.
 // startKernel 启动假内核并写好状态文件，返回数据目录。
 func startKernel(t *testing.T) (*fakeKernel, string) {
 	t.Helper()
-	fk := &fakeKernel{clients: map[string]bool{}, auths: map[string]bool{}, listed: make(chan struct{})}
+	dir := t.TempDir()
+	return startKernelAt(t, dir, testToken), dir
+}
+
+// startKernelAt 启动假内核，把地址与 token 写进 dir 的状态文件（覆盖已有的，模拟内核重启后换了地址与 Token）。
+func startKernelAt(t *testing.T, dir, token string) *fakeKernel {
+	t.Helper()
+	fk := &fakeKernel{clients: map[string]bool{}, auths: map[string]bool{}, listed: make(chan struct{}),
+		events: make(chan *kernelv1.Event, 16), watchEntered: make(chan struct{}, 16)}
 	_, h := kernelv1connect.NewKernelServiceHandler(fk)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fk.mu.Lock()
@@ -91,12 +185,12 @@ func startKernel(t *testing.T) (*fakeKernel, string) {
 		h.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	dir := t.TempDir()
-	st := apistate.State{Addr: srv.Listener.Addr().String(), Token: testToken, PID: os.Getpid(), StartedAtNs: 1_700_000_000_000_000_000}
+	st := apistate.State{Addr: srv.Listener.Addr().String(), Token: token, PID: os.Getpid(), StartedAtNs: 1_700_000_000_000_000_000}
 	if err := apistate.Write(dir, st); err != nil {
 		t.Fatal(err)
 	}
-	return fk, dir
+	fk.srv = srv
+	return fk
 }
 
 // syncBuf 是并发安全的输出缓冲（Bubble Tea 的渲染在自己的 goroutine 里写）。
@@ -109,6 +203,12 @@ func (s *syncBuf) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.Write(p)
+}
+
+func (s *syncBuf) Count(sub string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Count(s.b.String(), sub)
 }
 
 func (s *syncBuf) Contains(sub string) bool {
@@ -127,7 +227,7 @@ func TestClientAPIAgainstFakeKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	api := NewAPI(c)
+	api := NewAPI(c, nil)
 	ctx := context.Background()
 	snap, err := api.Snapshot(ctx)
 	if err != nil || snap.Status.GetKernelVersion() != "v-e2e" || len(snap.Plugins) != 3 {
@@ -165,7 +265,7 @@ func TestRunProgramLoop(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, client.Options{DataDir: dir, ClientType: client.TypeCLI}, func() tea.Cmd { return nil },
+		done <- run(ctx, client.Options{DataDir: dir, ClientType: client.TypeCLI}, noRetry,
 			tea.WithInput(in), tea.WithOutput(out), tea.WithoutSignalHandler())
 	}()
 	select {
@@ -233,7 +333,7 @@ func TestRunQuitCancelsInFlightCalls(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, client.Options{DataDir: dir}, func() tea.Cmd { return nil },
+		done <- run(ctx, client.Options{DataDir: dir}, noRetry,
 			tea.WithInput(in), tea.WithOutput(out), tea.WithoutSignalHandler())
 	}()
 	wait := func(ch <-chan struct{}, what string) {
@@ -285,3 +385,6 @@ func TestRunDialErrors(t *testing.T) {
 		t.Error("纯空白数据目录应报错")
 	}
 }
+
+// noRetry 是不安排任何重连退避的 after：测试里的程序循环不留下未到点的定时器。
+func noRetry(time.Duration, tea.Msg) tea.Cmd { return nil }
