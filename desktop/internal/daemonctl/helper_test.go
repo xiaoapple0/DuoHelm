@@ -156,30 +156,101 @@ func helperEnvSet(t *testing.T) {
 	t.Setenv(helperEnv, "1")
 }
 
-// stopHelpersOnCleanup 在测试结束前通知本目录里所有 helper 退出并等它们真的退出；超时则强杀并让测试失败。
-// 必须在创建数据目录（t.TempDir）之后调用：Cleanup 后进先出，这样它先于目录删除运行。
+// launchRegistry 记录 Ensure 经 Options.onLaunch 登记的所有已拉起子进程（pid 与退出信号）。
+// 清理以它为准而不是以 helper 自己写的标记文件为准：标记文件在子进程冷启动慢于测试时根本还没出现，
+// 且 helper 的 defer 先删标记再退出进程，看到标记消失不等于进程已被回收。
+type launchRegistry struct {
+	mu    sync.Mutex
+	procs []launchedProc
+}
+
+type launchedProc struct {
+	pid  int
+	done <-chan struct{}
+}
+
+func (r *launchRegistry) add(pid int, done <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.procs = append(r.procs, launchedProc{pid, done})
+}
+
+func (r *launchRegistry) snapshot() []launchedProc {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]launchedProc(nil), r.procs...)
+}
+
+// waitAll 等所有已登记的子进程退出并被回收；到 timeout 仍未退出的强杀并再等 killWait。
+// killed 是被强杀的 pid，leaked 是强杀后仍没被回收的 pid。
+func (r *launchRegistry) waitAll(timeout, killWait time.Duration) (killed, leaked []int) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	procs := r.snapshot()
+	for i, p := range procs {
+		select {
+		case <-p.done:
+			continue
+		case <-deadline.C:
+		}
+		for _, q := range procs[i:] {
+			select {
+			case <-q.done:
+			default:
+				killed = append(killed, q.pid)
+				if proc, err := os.FindProcess(q.pid); err == nil {
+					_ = proc.Kill()
+				}
+			}
+		}
+		wait := time.NewTimer(killWait)
+		defer wait.Stop()
+		for _, q := range procs[i:] {
+			select {
+			case <-q.done:
+			case <-wait.C:
+				leaked = append(leaked, q.pid)
+			}
+		}
+		break
+	}
+	return killed, leaked
+}
+
+var (
+	registriesMu sync.Mutex
+	registries   = map[string]*launchRegistry{} // 数据目录 -> 登记表
+)
+
+func registryFor(dir string) *launchRegistry {
+	registriesMu.Lock()
+	defer registriesMu.Unlock()
+	r, ok := registries[dir]
+	if !ok {
+		r = &launchRegistry{}
+		registries[dir] = r
+	}
+	return r
+}
+
+// stopHelpersOnCleanup 在测试结束前通知本目录里所有 helper 退出，并等 Ensure 登记过的每个子进程都真的退出并被回收；
+// 超时则强杀并让测试失败。必须在创建数据目录（t.TempDir / testsandbox）之后调用：Cleanup 后进先出，这样它先于目录删除运行。
+// 数据目录的 Options 必须经 testOptions 取得（它把 onLaunch 接到本目录的登记表）。
 func stopHelpersOnCleanup(t *testing.T, dir string) {
 	t.Helper()
+	reg := registryFor(dir)
 	t.Cleanup(func() {
 		_ = touch(filepath.Join(dir, stopFile))
-		deadline := time.Now().Add(15 * time.Second)
-		for {
-			pids := aliveHelperPIDs(dir)
-			if len(pids) == 0 {
-				return
-			}
-			if time.Now().After(deadline) {
-				for _, pid := range pids {
-					if p, err := os.FindProcess(pid); err == nil {
-						_ = p.Kill()
-					}
-				}
-				t.Errorf("helper 进程 %v 在停止信号后 15 秒内没有退出，已强杀", pids)
-				time.Sleep(500 * time.Millisecond)
-				return
-			}
-			time.Sleep(20 * time.Millisecond)
+		killed, leaked := reg.waitAll(15*time.Second, 5*time.Second)
+		if len(killed) > 0 {
+			t.Errorf("helper 进程 %v 在停止信号后 15 秒内没有退出，已强杀", killed)
 		}
+		if len(leaked) > 0 {
+			t.Errorf("helper 进程 %v 强杀后 5 秒内仍未被回收", leaked)
+		}
+		registriesMu.Lock()
+		delete(registries, dir)
+		registriesMu.Unlock()
 	})
 }
 

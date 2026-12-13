@@ -1,6 +1,7 @@
 package guardtest
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -68,8 +69,14 @@ func scanDirectDials(root string) (found []string, scanned int, err error) {
 			switch {
 			case d.Name() == ".git" || d.Name() == "node_modules":
 				return filepath.SkipDir
-			case rel != "." && fileExists(filepath.Join(p, "go.mod")):
-				return filepath.SkipDir
+			case rel != ".":
+				isModule, err := hasGoMod(p)
+				if err != nil {
+					return err
+				}
+				if isModule {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
@@ -88,9 +95,20 @@ func scanDirectDials(root string) (found []string, scanned int, err error) {
 	return found, scanned, err
 }
 
-func fileExists(p string) bool {
-	_, err := os.Lstat(p)
-	return err == nil
+// hasGoMod 判断目录 dir 是否自带 go.mod（即独立模块）。只有普通文件才算；名为 go.mod 的目录或符号链接等非常规写法，
+// 以及除“不存在”之外的任何 Lstat 错误，一律返回错误（Fail-Closed），不能被当成“不是模块”而悄悄纳入或跳过扫描。
+func hasGoMod(dir string) (bool, error) {
+	p := filepath.Join(dir, "go.mod")
+	info, err := os.Lstat(p)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("检查 %s: %w", p, err)
+	case !info.Mode().IsRegular():
+		return false, fmt.Errorf("%s 存在但不是普通文件（%v）", p, info.Mode().Type())
+	}
+	return true, nil
 }
 
 func scanFile(fset *token.FileSet, file *ast.File, rel string) []string {
@@ -300,6 +318,16 @@ func TestScanDirectDialsFixtures(t *testing.T) {
 		}
 		if len(found) != 0 || scanned != 0 {
 			t.Errorf("应被豁免的位置被扫出: %v（扫描文件数 %d）", found, scanned)
+		}
+	})
+
+	t.Run("名为 go.mod 的目录是错误而不是模块边界", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "go.mod", "module fixture\n")
+		write(t, root, "pkg/go.mod/keep.txt", "x")
+		write(t, root, "pkg/x.go", `package x; import "net"; func f() { net.Dial("tcp", "a:1") }`)
+		if _, _, err := scanDirectDials(root); err == nil {
+			t.Error("pkg/go.mod 是目录：守卫必须报错（fail-closed），不能当成独立模块跳过整个 pkg")
 		}
 	})
 

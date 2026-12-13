@@ -6,7 +6,7 @@
 // 调一次 GetStatus（带 Token 与 DuoHelm-Client: desktop，默认超时 5 秒；这两步由 kernel/client 完成，与 CLI / TUI 同一口径）。结果只有四类：
 //   - 成功：复用已有内核，不拉起任何进程；
 //   - 状态文件不存在，或连接被拒绝（POSIX ECONNREFUSED / Windows WSAECONNREFUSED，即状态文件残留自已退出的内核）：拉起新的 duohelm daemon；
-//   - 状态文件无效（[apistate.ErrInvalid]）：先把它备份为 api.json.corrupt-<时间戳> 再拉起；
+//   - 状态文件无效（[apistate.ErrInvalid]）：先复核一次再把它备份为 api.json.corrupt-<时间戳> 后拉起（复核时若已被并发的另一个 Ensure 换成有效文件则改为复用，复核读取出错按状态未知处理）；
 //   - 其他一切（超时、非 200、鉴权失败、其他读取错误）：状态未知，返回 [ErrStateUnknown]，绝不拉起第二个实例。
 //
 // “状态未知”不等于“没有内核”：一个只是响应慢、或鉴权暂时对不上的内核，旁边再起一个 daemon 只会白白争抢数据目录。
@@ -121,6 +121,13 @@ type Options struct {
 	attempts []detachAttempt
 	// start 替换 cmd.Start；nil 表示直接启动。
 	start func(*exec.Cmd) error
+	// onLaunch 在每个子进程成功拉起后调用，done 在该子进程退出并被回收（cmd.Wait 返回）后关闭；
+	// 测试清理据此确认所有已拉起的进程都彻底退出，而不是靠它们自己写的标记文件。
+	onLaunch func(pid int, done <-chan struct{})
+	// beforeBackup 在判定状态文件无效之后、复核并备份之前调用，测试用它模拟并发的另一个 Ensure 在这个间隙里换掉状态文件。
+	beforeBackup func()
+	// readState 替换备份前复核用的 apistate.Read；nil 表示 apistate.Read。
+	readState func(dir string) (apistate.State, error)
 }
 
 // detachAttempt 是一种脱离外壳的拉起方案。fallback 判断“这次启动失败是否值得改用下一种方案”；nil 表示不回退。
@@ -145,11 +152,28 @@ func Ensure(ctx context.Context, opts Options) (Result, error) {
 		}
 		return Result{}, fmt.Errorf("%w: %w", ErrStateUnknown, p.err)
 	case probeInvalid:
-		moved, err := backupInvalid(o.DataDir, time.Now())
-		if err != nil {
-			return Result{}, fmt.Errorf("daemonctl: 状态文件无效（%w），且备份失败，不覆盖它: %w", p.err, err)
+		if o.beforeBackup != nil {
+			o.beforeBackup()
 		}
-		if moved != "" {
+		moved, err := backupInvalid(o.DataDir, time.Now(), o.readState)
+		switch {
+		case errors.Is(err, errStateReplaced):
+			// 并发的另一个 Ensure 已经换上了有效的状态文件：重新探测，能复用就不再拉起一个注定抢不到数据目录锁的进程。
+			switch p2 := probe(ctx, o.DataDir, o.ProbeTimeout); p2.kind {
+			case probeReady:
+				return Result{Outcome: Reused, State: p2.state, DataDir: o.DataDir}, nil
+			case probeUnknown:
+				if ctx.Err() != nil {
+					return Result{}, ctx.Err()
+				}
+				return Result{}, fmt.Errorf("%w: %w", ErrStateUnknown, p2.err)
+			}
+		case errors.Is(err, errBackupRead):
+			// 复核时读状态文件遇到 I/O 或权限等错误：无法确定它是什么，按状态未知处理，不拉起。
+			return Result{}, fmt.Errorf("%w: %w", ErrStateUnknown, err)
+		case err != nil:
+			return Result{}, fmt.Errorf("daemonctl: 状态文件无效（%w），且备份失败，不覆盖它: %w", p.err, err)
+		case moved != "":
 			o.Logger.Warn("状态文件无效，已备份后重新拉起 daemon", "backup", moved, "reason", p.err.Error())
 		}
 	case probeAbsent:
@@ -198,6 +222,9 @@ func (opts Options) normalize() (Options, error) {
 	}
 	if o.attempts == nil {
 		o.attempts = detachAttempts()
+	}
+	if o.readState == nil {
+		o.readState = apistate.Read
 	}
 	if o.start == nil {
 		o.start = func(c *exec.Cmd) error { return c.Start() }
@@ -253,13 +280,26 @@ func probe(ctx context.Context, dir string, timeout time.Duration) probeResult {
 	return probeResult{kind: probeUnknown, err: errors.New("状态文件在探测期间持续变化")}
 }
 
+var (
+	// errStateReplaced 表示复核时状态文件已变为有效（被并发的另一个 Ensure 换掉）。
+	errStateReplaced = errors.New("daemonctl: 状态文件已被替换为有效文件")
+	// errBackupRead 表示复核状态文件时读取失败，且不是“不存在”或“无效”。
+	errBackupRead = errors.New("daemonctl: 复核状态文件失败")
+)
+
 // backupInvalid 把无效的 api.json 改名为 api.json.corrupt-<时间戳>，返回备份路径。
 // 改名前再确认一次它仍然无效：并发的另一个 Ensure 可能已经备份并拉起了新内核，那时 api.json 是有效的新文件，不能再把它移走
-// （移走会让存活的内核没有状态文件、再也找不到）。文件已不存在或已变为有效返回 ("", nil)。
+// （移走会让存活的内核没有状态文件、再也找不到），此时返回 [errStateReplaced]，由调用方重新探测。
+// 文件已不存在返回 ("", nil)；复核读取遇到 ErrNotRunning / ErrInvalid 以外的错误返回 [errBackupRead]（状态未知，不是“没有”）。
 // “再确认”与改名之间仍有极小的间隙，由数据目录单实例锁保证至多一个内核存活；这里不引入额外的锁文件。
-func backupInvalid(dir string, now time.Time) (string, error) {
-	if _, err := apistate.Read(dir); !errors.Is(err, apistate.ErrInvalid) {
+func backupInvalid(dir string, now time.Time, read func(string) (apistate.State, error)) (string, error) {
+	switch _, err := read(dir); {
+	case err == nil:
+		return "", errStateReplaced
+	case errors.Is(err, apistate.ErrNotRunning):
 		return "", nil
+	case !errors.Is(err, apistate.ErrInvalid):
+		return "", fmt.Errorf("%w: %w", errBackupRead, err)
 	}
 	src := apistate.Path(dir)
 	base := src + ".corrupt-" + now.UTC().Format("20060102-150405.000")
@@ -324,6 +364,9 @@ func (o Options) launch() (*child, error) {
 		err := o.start(cmd)
 		if err == nil {
 			ch := &child{pid: cmd.Process.Pid, done: make(chan struct{})}
+			if o.onLaunch != nil {
+				o.onLaunch(ch.pid, ch.done)
+			}
 			go func() {
 				werr := cmd.Wait() // 回收子进程；等待在后台进行，不阻塞 Ensure
 				ch.mu.Lock()

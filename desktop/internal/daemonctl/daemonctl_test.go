@@ -42,7 +42,8 @@ func testOptions(t *testing.T, dir string, daemonArgs ...string) Options {
 	return Options{
 		DataDir: dir, DaemonBin: exe, DaemonArgs: daemonArgs,
 		ProbeTimeout: 3 * time.Second, ReadyTimeout: 30 * time.Second, PollInterval: 20 * time.Millisecond,
-		Logger: slog.New(slog.DiscardHandler),
+		Logger:   slog.New(slog.DiscardHandler),
+		onLaunch: registryFor(dir).add,
 	}
 }
 
@@ -427,9 +428,9 @@ func TestBackupInvalidLeavesValidFileAlone(t *testing.T) {
 	fk := startFakeKernel(t, "ok")
 	st := writeState(t, dir, fk.addr, testToken, os.Getpid())
 
-	moved, err := backupInvalid(dir, time.Now())
-	if err != nil || moved != "" {
-		t.Fatalf("backupInvalid = %q, %v；有效文件不应被备份", moved, err)
+	moved, err := backupInvalid(dir, time.Now(), apistate.Read)
+	if !errors.Is(err, errStateReplaced) || moved != "" {
+		t.Fatalf("backupInvalid = %q, %v；有效文件不应被备份，且应报告已被替换", moved, err)
 	}
 	if got, err := apistate.Read(dir); err != nil || got.Token != st.Token {
 		t.Errorf("有效状态文件应原样保留: %v", err)
@@ -443,7 +444,7 @@ func TestBackupInvalidNeverOverwritesExistingBackup(t *testing.T) {
 	if err := os.WriteFile(apistate.Path(dir), first, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p1, err := backupInvalid(dir, now)
+	p1, err := backupInvalid(dir, now, apistate.Read)
 	if err != nil || p1 == "" {
 		t.Fatalf("第一次备份: %q %v", p1, err)
 	}
@@ -451,7 +452,7 @@ func TestBackupInvalidNeverOverwritesExistingBackup(t *testing.T) {
 	if err := os.WriteFile(apistate.Path(dir), second, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p2, err := backupInvalid(dir, now) // 同一时刻：文件名冲突
+	p2, err := backupInvalid(dir, now, apistate.Read) // 同一时刻：文件名冲突
 	if err != nil || p2 == "" || p2 == p1 {
 		t.Fatalf("第二次备份: %q %v（第一次 %q）", p2, err, p1)
 	}
@@ -464,7 +465,148 @@ func TestBackupInvalidNeverOverwritesExistingBackup(t *testing.T) {
 		t.Errorf("备份文件名 = %q", filepath.Base(p1))
 	}
 	// 文件不存在：什么都不做。
-	if p, err := backupInvalid(dir, now); p != "" || err != nil {
+	if p, err := backupInvalid(dir, now, apistate.Read); p != "" || err != nil {
 		t.Errorf("没有状态文件时 backupInvalid = %q, %v，期望空与 nil", p, err)
 	}
+}
+
+// 判定无效之后、备份之前，并发的另一个 Ensure 已换上有效状态文件：重新探测并复用，不再拉起一个注定抢不到锁的进程。
+func TestEnsureReusesWhenInvalidStateReplacedBeforeBackup(t *testing.T) {
+	dir := newEnv(t)
+	fk := startFakeKernel(t, "ok")
+	if err := os.WriteFile(apistate.Path(dir), []byte("{这不是合法的状态文件"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := testOptions(t, dir, "--helper-mode=serve")
+	want := apistate.State{}
+	launches := 0
+	opts.start = func(c *exec.Cmd) error { launches++; return c.Start() }
+	opts.beforeBackup = func() {
+		if err := os.Remove(apistate.Path(dir)); err != nil {
+			t.Error(err)
+		}
+		want = writeState(t, dir, fk.addr, testToken, os.Getpid())
+	}
+	res, err := Ensure(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != Reused || res.State.StartedAtNs != want.StartedAtNs {
+		t.Errorf("Outcome = %v State=%v，期望复用被换上的有效内核", res.Outcome, res.State)
+	}
+	if launches != 0 {
+		t.Errorf("start 调用 %d 次，期望 0（已有有效内核时不得拉起）", launches) // 不查 helper 标记文件：被误拉起的进程可能还没来得及写
+	}
+	if n := len(markerNames(dir, "api.json.corrupt-")); n != 0 {
+		t.Errorf("有效的新状态文件不应被备份，备份数 = %d", n)
+	}
+}
+
+// 备份前复核读取状态文件遇到“既不是不存在、也不是无效”的错误（I/O、权限）：状态未知，拒绝拉起。
+func TestEnsureRefusesWhenRecheckReadFails(t *testing.T) {
+	dir := newEnv(t)
+	if err := os.WriteFile(apistate.Path(dir), []byte("{这不是合法的状态文件"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := testOptions(t, dir, "--helper-mode=serve")
+	errIO := errors.New("模拟 I/O 错误")
+	opts.readState = func(string) (apistate.State, error) { return apistate.State{}, errIO }
+	_, err := Ensure(context.Background(), opts)
+	if !errors.Is(err, ErrStateUnknown) || !errors.Is(err, errIO) {
+		t.Fatalf("err = %v，期望 ErrStateUnknown 且带底层原因", err)
+	}
+	if n := startedCount(dir); n != 0 {
+		t.Errorf("拉起的进程数 = %d，期望 0", n)
+	}
+	if n := len(markerNames(dir, "api.json.corrupt-")); n != 0 {
+		t.Errorf("状态未知时不得备份，备份数 = %d", n)
+	}
+}
+
+// onLaunch 对每个成功拉起的子进程调用一次，done 在子进程退出并被回收后才关闭；清理据此等待，不依赖 helper 写的标记文件。
+func TestLaunchReportsChildToOnLaunch(t *testing.T) {
+	dir := newEnv(t)
+	opts := testOptions(t, dir, "--helper-mode=hold")
+	opts.ReadyTimeout = 200 * time.Millisecond
+	var (
+		mu    sync.Mutex
+		pids  []int
+		dones []<-chan struct{}
+	)
+	opts.onLaunch = func(pid int, done <-chan struct{}) {
+		mu.Lock()
+		defer mu.Unlock()
+		pids, dones = append(pids, pid), append(dones, done)
+		registryFor(dir).add(pid, done) // 仍交给清理等待
+	}
+	if _, err := Ensure(context.Background(), opts); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("err = %v，期望 ErrNotReady", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(pids) != 1 || pids[0] <= 0 {
+		t.Fatalf("onLaunch 调用 %v，期望恰好一次且 pid 有效", pids)
+	}
+	select {
+	case <-dones[0]:
+		t.Fatal("hold 模式的子进程还在运行，done 不应已关闭")
+	default:
+	}
+	_ = touch(filepath.Join(dir, stopFile))
+	select {
+	case <-dones[0]:
+	case <-time.After(15 * time.Second):
+		t.Fatal("停止信号后子进程应退出并关闭 done")
+	}
+}
+
+// waitAll 必须等到“Ensure 登记过但还没来得及写任何标记文件”的子进程真正被回收，且对不退出的子进程强杀并回收。
+func TestLaunchRegistryWaitAll(t *testing.T) {
+	newHold := func(t *testing.T, dir string) (*exec.Cmd, <-chan struct{}) {
+		t.Helper()
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, "daemon", "--data-dir", dir, "--helper-mode=hold")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(done) }()
+		return cmd, done
+	}
+
+	t.Run("已登记但未写任何标记的子进程也被等到退出", func(t *testing.T) {
+		dir := newEnv(t)
+		cmd, done := newHold(t, dir) // 刚 Start：此刻目录里还没有任何 helper 标记
+		reg := &launchRegistry{}
+		reg.add(cmd.Process.Pid, done)
+		_ = touch(filepath.Join(dir, stopFile))
+		killed, leaked := reg.waitAll(15*time.Second, 5*time.Second)
+		if len(killed) != 0 || len(leaked) != 0 {
+			t.Fatalf("killed=%v leaked=%v，正常收到停止信号的子进程不应被强杀", killed, leaked)
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("waitAll 返回时子进程应已被回收")
+		}
+	})
+
+	t.Run("不退出的子进程被强杀并回收", func(t *testing.T) {
+		dir := newEnv(t) // 不写 stop 文件，helper 不会自己退出
+		cmd, done := newHold(t, dir)
+		reg := &launchRegistry{}
+		reg.add(cmd.Process.Pid, done)
+		killed, leaked := reg.waitAll(200*time.Millisecond, 10*time.Second)
+		if len(killed) != 1 || killed[0] != cmd.Process.Pid || len(leaked) != 0 {
+			t.Fatalf("killed=%v leaked=%v，期望强杀并回收该子进程", killed, leaked)
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("强杀后子进程应已被回收")
+		}
+	})
 }
