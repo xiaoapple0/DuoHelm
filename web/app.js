@@ -1,5 +1,7 @@
 // 主壳入口：路由、底部常驻状态栏（连接状态 / 内核版本 / 插件计数 / 急停）与一键急停 / 解除。
 //
+// 页面（插件 / 任务 / 审计）在 web/pages/ 下，由本模块按路由挂载，并把 WatchEvents 事件分发给当前页面做实时刷新。
+//
 // 结构分两层，便于离线测试：
 //   - 纯函数：reduce（状态机）、connectionOf、viewModel（状态 → 展示数据）、routeFromHash，不碰 DOM；
 //   - createApp(env)：把状态机接到 DOM、Connect 客户端与事件流上，所有外部依赖（document / fetch 包装 /
@@ -26,6 +28,9 @@ import {
   saveThemePref,
   truncateUtf8,
 } from "./lib/ui.js";
+import auditPage from "./pages/audit.js";
+import pluginsPage from "./pages/plugins.js";
+import tasksPage from "./pages/tasks.js";
 
 /** 周期性 GetStatus 的间隔：事件流只在 90 秒无消息后才判死，轮询让“内核未响应”更快显现。 */
 export const POLL_MS = 10_000;
@@ -222,28 +227,16 @@ export function viewModel(state) {
 
 // ---------- 路由与页面 ----------
 
-function placeholder(title) {
-  return (container) => {
-    const doc = container.ownerDocument;
-    const h = doc.createElement("h1");
-    h.className = "page-title";
-    h.textContent = title;
-    const p = doc.createElement("p");
-    p.className = "muted";
-    p.textContent = "此页面将在后续版本提供。";
-    container.append(h, p);
-  };
-}
-
 /**
  * 页面注册表。每项 { id, title, render(container, ctx) }；render 可返回 Promise，抛错由 mountSafe 隔离。
- * 首项是默认首页。插件墙 / 任务 / 审计页在后续任务接入，替换这里的占位渲染即可。
+ * 首项是默认首页。ctx（每次挂载一个新的）：
+ * - call(method, req, extra)：Connect 一元调用（已带超时与时钟；读取类调用应传 { signal: ctx.signal }）；
+ * - signal：页面被卸载（切换路由、重试、stop）时取消，晚到的响应不应再改写 DOM；
+ * - onLive(handler)：注册实时刷新处理器，handler({ kind, event? })，kind 为 "pluginStateChanged" | "taskRun" |
+ *   "haltChanged"（事件流上的对应事件）或 "resync"（重连成功或收到 eventsDropped，上层应全量刷新快照）；
+ *   每个页面只有一个处理器，卸载后自动失效。
  */
-export const PAGES = [
-  { id: "plugins", title: "插件", render: placeholder("插件") },
-  { id: "tasks", title: "任务", render: placeholder("任务") },
-  { id: "audit", title: "审计", render: placeholder("审计") },
-];
+export const PAGES = [pluginsPage, tasksPage, auditPage];
 
 /** "#/tasks" → "tasks"；未知或缺失回到首页（首项）。 */
 export function routeFromHash(hash, pages) {
@@ -283,6 +276,8 @@ export function createApp(env) {
   let watcher = null;
   let pollTimer = null;
   let currentRoute = null;
+  let viewCtl = null; // 当前页面的取消控制器：换页、重试、stop 时取消
+  let liveHandler = null; // 当前页面注册的实时刷新处理器
   const abort = new AbortController();
 
   // extra.signal 仅用于可随 stop() 取消的只读调用（GetStatus）；Halt / Resume 不传，已发出的急停请求不被取消。
@@ -371,13 +366,28 @@ export function createApp(env) {
   }
 
   // ----- 事件流 -----
+  // 事件分发给当前页面：处理器抛错只记日志，不影响状态栏与事件流。
+  function dispatchLive(info) {
+    const handler = liveHandler;
+    if (!handler) return;
+    try {
+      handler(info);
+    } catch (e) {
+      console.error("页面实时刷新失败", e);
+    }
+  }
+
   function onEvent(ev) {
     if (ev.haltChanged) {
       const halt = normalizeHalt(ev.haltChanged.halt);
       if (halt) applyHalt(halt);
       else refresh();
+      dispatchLive({ kind: "haltChanged", event: ev });
     } else if (ev.pluginStateChanged) {
       refresh();
+      dispatchLive({ kind: "pluginStateChanged", event: ev });
+    } else if (ev.taskRun) {
+      dispatchLive({ kind: "taskRun", event: ev });
     }
   }
 
@@ -490,7 +500,19 @@ export function createApp(env) {
     } catch (e) {
       console.error("导航渲染失败", e);
     }
-    return mountSafe(els.view, (container) => page.render(container, { call: api }));
+    if (viewCtl) viewCtl.abort();
+    const ctl = new AbortController();
+    viewCtl = ctl;
+    liveHandler = null;
+    const ctx = {
+      call: api,
+      signal: ctl.signal,
+      onLive(handler) {
+        if (viewCtl === ctl && !ctl.signal.aborted) liveHandler = handler;
+      },
+    };
+    // 点“重试”重新走一遍路由挂载（新的 ctx 与取消控制器），而不是复用已失败页面的旧 ctx
+    return mountSafe(els.view, (container) => page.render(container, ctx), () => renderRoute());
   }
 
   const onHashChange = () => {
@@ -523,8 +545,9 @@ export function createApp(env) {
         clock,
         ...(env.fetch ? { fetch: env.fetch } : {}),
         onEvent,
-        onResync: () => {
+        onResync: (info) => {
           refresh();
+          dispatchLive({ kind: "resync", reason: info && info.reason });
         },
         onStatusChange: (status) => dispatch({ type: "watch", status }),
       });
@@ -536,6 +559,8 @@ export function createApp(env) {
     stop() {
       stopped = true;
       abort.abort();
+      if (viewCtl) viewCtl.abort();
+      liveHandler = null;
       if (pollTimer !== null) clock.clearTimeout(pollTimer);
       pollTimer = null;
       els["halt-button"].removeEventListener("click", onHaltClick);

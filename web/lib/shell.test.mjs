@@ -115,7 +115,7 @@ test("styles.css：已急停的高亮不只靠颜色（斜纹边框 + 固定文�
 });
 
 test("运行脚本不使用 innerHTML / eval / 内联样式等与严格 CSP 冲突的写法", () => {
-  for (const f of ["../app.js", "../lib/ui.js"]) {
+  for (const f of ["../app.js", "../lib/ui.js", "../pages/common.js", "../pages/plugins.js", "../pages/tasks.js", "../pages/audit.js"]) {
     const src = read(f);
     for (const bad of [/\.innerHTML\b/, /\.outerHTML\b/, /insertAdjacentHTML/, /document\.write/, /\beval\s*\(/, /new Function\b/, /setAttribute\(\s*["']style["']/, /\.cssText\b/]) {
       assert.equal(bad.test(src), false, `${f} 含 ${bad}`);
