@@ -7,7 +7,7 @@
 ## 职责与边界
 
 - **负责**：
-  - 状态文件 `<数据目录>/api.json` 的格式、原子写、Fail-Closed 读取与按 Token 校验的删除（`kernel/apistate`）；
+  - 状态文件 `<数据目录>/api.json` 的格式、原子写、Fail-Closed 读取与按 Token 校验的删除（`kernel/apistate`）；同一套实现经 `WriteFile` / `ReadFile` / `RemoveFile` 接受调用方指定的文件名（须以 `.json` 结尾且有文件名主体、不含路径分隔符、冒号与 NUL；冒号在三平台一律拒绝，以免 Unix 上放过 `C:x.json`、Windows 上放过 NTFS 备用数据流；不合法则不写、不读、不删，读取返回 `ErrInvalid`；权限过宽的报错带实际文件名），语义与默认的 `api.json` 完全一致，供网关本机管理服务的 `gateway-api.json` 复用（Issue #85 G2c）；
   - 在回环地址上提供 HTTP/1.1 + h2c 的 Connect / gRPC / gRPC-Web 服务；
   - 会话 Token 的生成与鉴权、`Host` / `Origin` 校验、`DuoHelm-Client` 客户端类型解析（`kernel/internal/api`）；
   - 流级 context 与有序停机；
@@ -26,7 +26,7 @@
 | 领域 | 真相源 |
 | --- | --- |
 | 状态文件契约（格式、Fail-Closed 读取、Token 脱敏、已知限制） | [`kernel/apistate/doc.go`](../../kernel/apistate/doc.go) 的包注释 |
-| `State`、`Write`、`Read`、`Remove`、`Validate`、严格解析 | [`kernel/apistate/apistate.go`](../../kernel/apistate/apistate.go) |
+| `State`、`Write`、`Read`、`Remove`、`Validate`、严格解析，以及指定文件名的 `WriteFile` / `ReadFile` / `RemoveFile` / `ValidateFileName`（网关的 `gateway-api.json` 复用，Issue #85 G2c） | [`kernel/apistate/apistate.go`](../../kernel/apistate/apistate.go) |
 | POSIX 权限检查（`0600`）与 Windows 的 NTFS DACL 设置 / 校验（`winacl.CheckPrivateHandle`） | [`perm_unix.go`](../../kernel/apistate/perm_unix.go)、[`perm_windows.go`](../../kernel/apistate/perm_windows.go) |
 | 服务端契约（范围、依赖方向、安全模型、停机顺序、已知限制） | [`kernel/internal/api/doc.go`](../../kernel/internal/api/doc.go) 的包注释 |
 | `Serve`、`Options`、`Server`、`Shutdown`、`StreamContext`、Token 生成、监听地址校验 | [`kernel/internal/api/server.go`](../../kernel/internal/api/server.go) |

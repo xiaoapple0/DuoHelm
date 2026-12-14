@@ -168,3 +168,18 @@ func TestRemoveIgnoresWideDACL(t *testing.T) {
 		t.Fatalf("文件应已被删除: %v", err)
 	}
 }
+
+// 自定义文件名同样受 winacl.CheckPrivateHandle 校验：DACL 被放宽后 ReadFile 拒绝。
+func TestNamedFileRejectsWideDACL(t *testing.T) {
+	dir := newDir(t)
+	if err := WriteFile(dir, testGatewayName, goodState()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(dir, testGatewayName); err != nil {
+		t.Fatalf("私有 DACL 应通过: %v", err)
+	}
+	winacltest.GrantUsers(t, filepath.Join(dir, testGatewayName))
+	if _, err := ReadFile(dir, testGatewayName); !errors.Is(err, ErrInvalid) || !errors.Is(err, winacl.ErrInsecure) {
+		t.Fatalf("err = %v，期望同时满足 ErrInvalid 与 winacl.ErrInsecure", err)
+	}
+}
