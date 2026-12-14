@@ -62,6 +62,13 @@ type Manager struct {
 	clients map[string]*Client
 	pairing map[string]int // 正在进行的 Pair 目标 addr → 并发数；Pair 结束即移除
 	closed  bool
+
+	// 仅供测试：在并发窗口里确定性地插入其他操作，生产路径恒为 nil。调用时不持有任何锁。
+	hooks struct {
+		afterList    func() // syncClients 读完网关列表、重新加锁之前
+		afterDial    func() // Client.connect 拨号完成、挂载连接之前
+		pairSnapshot func() // Pair 读取 closed / locked / PeerStore 快照之后、据此判定之前
+	}
 }
 
 // NewManager 构造 Manager。它不连接任何网关：先 [Manager.Start]。
@@ -145,7 +152,7 @@ func (m *Manager) syncClients(ctx context.Context) error {
 		m.mu.Unlock()
 		return ErrManagerClosed
 	}
-	ps, locked := m.peers, m.cfg.Secrets == nil
+	ps := m.peers
 	m.mu.Unlock()
 
 	list, err := ps.ListPeers(ctx)
@@ -158,12 +165,18 @@ func (m *Manager) syncClients(ctx context.Context) error {
 			want[p.GatewayID] = p
 		}
 	}
+	if h := m.hooks.afterList; h != nil {
+		h()
+	}
 	var drop []*Client
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return ErrManagerClosed
 	}
+	// 锁序：全包统一 m.mu → c.mu，持有 c.mu 时绝不再取 m.mu（见 Client.connect）。
+	// locked 必须在这里（重新加锁之后）读取：读库期间可能发生了 Unlock，锁外的快照已过期。
+	locked := m.cfg.Secrets == nil
 	for id, c := range m.clients {
 		if _, ok := want[id]; !ok {
 			drop = append(drop, c)
@@ -181,8 +194,10 @@ func (m *Manager) syncClients(ctx context.Context) error {
 		}
 		m.clients[id] = c
 	}
+	m.mu.Unlock()
+	// 关闭连接不需要 m.mu，释放后同步执行：不留不受控的后台 goroutine。
 	for _, c := range drop {
-		go c.Close()
+		c.Close()
 	}
 	return nil
 }
@@ -296,8 +311,15 @@ func (m *Manager) Close() {
 	}
 }
 
-// ErrManagerClosed 表示 Manager 已 [Manager.Close]。
-var ErrManagerClosed = errors.New("gatewayclient: Manager 已关闭")
+// 连接挂载阶段的错误，用 errors.Is 判断。
+var (
+	// ErrManagerClosed 表示 Manager 已 [Manager.Close]。
+	ErrManagerClosed = errors.New("gatewayclient: Manager 已关闭")
+	// ErrClientRemoved 表示拨号期间该网关已被禁用或解除配对（Client 不再登记在 Manager 里）：新建的连接已关闭，不会挂到已移除的 Client 上。
+	ErrClientRemoved = errors.New("gatewayclient: 网关已被移除或禁用，放弃刚建立的连接")
+	// ErrConnectSuperseded 表示拨号期间同一 Client 的状态已被并发的连接、关闭或锁定改变：新建的连接已关闭。
+	ErrConnectSuperseded = errors.New("gatewayclient: 拨号期间 Client 状态已被并发操作改变，放弃刚建立的连接")
+)
 
 // Client 是到一个已配对网关的客户端：持有该网关的连接与 [State]。只有 [StateOnline] 时 [Client.Conn] 才返回连接。
 type Client struct {
@@ -409,7 +431,9 @@ func (c *Client) connect(ctx context.Context) error {
 
 	cert, err := m.Peers().LoadClientCert(ctx, p.GatewayID)
 	if err != nil {
-		if errors.Is(err, ErrSecretsUnavailable) {
+		// 仅在 Manager 此刻仍处于锁定态时才转 locked：m.Peers() 取到旧的无密钥库 PeerStore、随后 Unlock 完成的竞态下，
+		// 再置 locked 会让网关停在 locked 直到下一次解锁。
+		if errors.Is(err, ErrSecretsUnavailable) && m.Locked() {
 			c.setState(StateLocked)
 		}
 		return err
@@ -418,20 +442,37 @@ func (c *Client) connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if m.isClosed() || c.state != StateOffline {
-		_ = conn.Close()
-		return ErrManagerClosed
+	if h := m.hooks.afterDial; h != nil {
+		h()
 	}
-	c.conn, c.state = conn, StateReconciling
-	return nil
+	// 挂载连接：锁序 m.mu → c.mu，且必须在同一临界区内确认 Manager 未关闭、Client 仍登记在册、状态仍是 offline。
+	m.mu.Lock()
+	c.mu.Lock()
+	var attachErr error
+	switch {
+	case m.closed:
+		attachErr = ErrManagerClosed
+	case m.clients[p.GatewayID] != c:
+		attachErr = fmt.Errorf("%w（%s）", ErrClientRemoved, p.GatewayID)
+	case c.state != StateOffline:
+		attachErr = fmt.Errorf("%w（%s，当前 %s）", ErrConnectSuperseded, p.GatewayID, c.state)
+	default:
+		c.conn, c.state = conn, StateReconciling
+	}
+	c.mu.Unlock()
+	m.mu.Unlock()
+	if attachErr != nil {
+		_ = conn.Close()
+	}
+	return attachErr
 }
 
-func (m *Manager) isClosed() bool {
+// pairSnapshot 在单次加锁内读取 Pair 的判定依据：closed、密钥库是否可用与当时的 [PeerStore]。
+// 三者必须来自同一次快照，否则 Unlock 夹在读取之间会让判定与持久化用的 PeerStore 不一致。
+func (m *Manager) pairSnapshot() (ps *PeerStore, closed, locked bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.closed
+	return m.peers, m.closed, m.cfg.Secrets == nil
 }
 
 // dialPeer 向已配对网关建连并确认：服务端叶证书指纹必须等于配对时固定的指纹；之后用一次受保护的 GetGatewayStatus

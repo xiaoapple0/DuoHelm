@@ -37,6 +37,6 @@
 //     [ErrCorruptPeer]，绝不当作“没有这个网关”或“没有网关”。
 //   - 地址与名称、证书与私钥不匹配、指纹不合法都在写入之前拒绝（[ErrInvalid]），没有任何副作用。
 //
-// 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。本包只依赖 store、audit、secrets
-// 与根模块的 internal/gwcrypto（证书与指纹校验）。
+// 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。本包只依赖 store、audit、secrets、
+// 根模块的 internal/gwcrypto（证书与指纹校验）与 internal/egress（唯一的出站入口）。
 package gatewayclient

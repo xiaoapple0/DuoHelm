@@ -48,11 +48,16 @@ var (
 // 地址既非回环也非私网（也不是 100.64.0.0/10、fc00::/7 这类常见虚拟内网段）时，结果里带跨公网风险提示，建议使用 WireGuard / Tailscale。
 // 配对码与私钥不会出现在日志、审计或任何错误信息里。步骤 5 失败时网关已消耗配对码，错误满足 errors.Is(err, [ErrPairingPersist])。
 func (m *Manager) Pair(ctx context.Context, name, addr, pairingCode, expectedServerFingerprint string) (PairResult, error) {
-	ps := m.Peers()
-	if m.isClosed() {
+	// closed、locked 与后面持久化用的 PeerStore 取自同一次快照：通过检查的 PeerStore 一定带密钥库，
+	// 不会出现“网关已消耗配对码、内核却因拿着旧的无密钥库 PeerStore 而持久化失败”。
+	ps, closed, locked := m.pairSnapshot()
+	if h := m.hooks.pairSnapshot; h != nil {
+		h()
+	}
+	if closed {
 		return PairResult{}, ErrManagerClosed
 	}
-	if m.Locked() {
+	if locked {
 		return PairResult{}, ErrSecretsUnavailable
 	}
 	if err := validateName(name); err != nil {
@@ -75,6 +80,7 @@ func (m *Manager) Pair(ctx context.Context, name, addr, pairingCode, expectedSer
 		}
 	}
 
+	// 证书 CN 固定为 DefaultKernelID：身份由指纹而非 CN 认证，CN 只用于诊断；自定义 KernelID 不进证书，避免 CN 长度与字符约束影响配对。
 	id, err := gwcrypto.GenerateIdentity(DefaultKernelID, 0, m.clock)
 	if err != nil {
 		return PairResult{}, fmt.Errorf("gatewayclient: 生成客户端身份: %w", err)
