@@ -579,6 +579,8 @@ func TestSavePeerRejectsInvalidInput(t *testing.T) {
 		"addr 端口为 0":       func(np *NewPeer) { np.Addr = "gw:0" },
 		"addr 端口过大":        func(np *NewPeer) { np.Addr = "gw:65536" },
 		"addr 端口带加号":       func(np *NewPeer) { np.Addr = "gw:+80" },
+		"addr 端口带前导零":      func(np *NewPeer) { np.Addr = "gw:080" },
+		"addr 端口多个前导零":     func(np *NewPeer) { np.Addr = "gw:00443" },
 		"addr 端口非数字":       func(np *NewPeer) { np.Addr = "gw:http" },
 		"addr 主机含空白":       func(np *NewPeer) { np.Addr = "g w:80" },
 		"addr 含控制字符":       func(np *NewPeer) { np.Addr = "gw:80\r" },
@@ -806,6 +808,7 @@ func TestCorruptRowsFailClosed(t *testing.T) {
 		"gateway_id 非十六进制": func(r *row) { r.id = strings.Repeat("z", 32) },
 		"name 为空":          func(r *row) { r.name = "" },
 		"addr 非法":          func(r *row) { r.addr = "nohost" },
+		"addr 端口带前导零":      func(r *row) { r.addr = "gw:0080" },
 		"服务端指纹大写":          func(r *row) { r.srvFP = strings.ToUpper(good.ServerFingerprint) },
 		"服务端指纹为空":          func(r *row) { r.srvFP = "" },
 		"证书不是 PEM":         func(r *row) { r.cert = "x" },
@@ -901,5 +904,36 @@ func TestPersistsAcrossReopen(t *testing.T) {
 	}
 	if _, err := ps.LoadClientCert(context.Background(), np.GatewayID); err != nil {
 		t.Fatalf("LoadClientCert: %v", err)
+	}
+}
+
+// 非法 actor 由 audit 在写事务内拒绝：SavePeer 失败、表无行、私钥被回滚删除（不留孤儿私钥），审计链仍为空。
+func TestSavePeerInvalidActorLeavesNoOrphanKey(t *testing.T) {
+	for _, actor := range []string{"", "a\nb", strings.Repeat("a", audit.MaxActorBytes+1)} {
+		e := newEnv(t)
+		if _, err := e.ps.SavePeer(context.Background(), actor, newPeer(t, 1)); !errors.Is(err, audit.ErrInvalidEntry) {
+			t.Fatalf("actor=%q: err = %v，期望 audit.ErrInvalidEntry", actor, err)
+		}
+		if ids := e.sec.ids(); len(ids) != 0 {
+			t.Errorf("actor=%q: 残留孤儿私钥 %v", actor, ids)
+		}
+		if e.peerRows(t) != 0 {
+			t.Errorf("actor=%q: 表里不应有行", actor)
+		}
+		e.mustVerify(t, 0)
+	}
+}
+
+// 同一行两个指纹都不合法时，报错固定指向 server_fingerprint（不依赖 map 遍历顺序）。
+func TestValidateRowErrorIsDeterministic(t *testing.T) {
+	e := newEnv(t)
+	p := e.mustSave(t, newPeer(t, 1))
+	p.ServerFingerprint = strings.ToUpper(p.ServerFingerprint)
+	p.ClientFingerprint = strings.ToUpper(p.ClientFingerprint)
+	for i := 0; i < 200; i++ {
+		err := validateRow(p)
+		if err == nil || !strings.HasPrefix(err.Error(), "server_fingerprint") {
+			t.Fatalf("第 %d 次: err = %v，期望固定指向 server_fingerprint", i, err)
+		}
 	}
 }

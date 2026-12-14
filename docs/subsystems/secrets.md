@@ -1,6 +1,6 @@
 # 密钥库（Secrets）
 
-本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但目前没有读写条目的调用方。本文只记录当前已落地的实现。
+本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，且尚未被 daemon 装配（属后续 G3b），其余没有调用方。本文只记录当前已落地的实现。
 
 ## 职责与边界
 

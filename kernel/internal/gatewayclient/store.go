@@ -106,6 +106,7 @@ func NewPeerStore(st *store.Store, log *audit.Log, sec secrets.Store, clock Cloc
 // SavePeer 保存一个新配对的网关（恒为启用）并返回它。步骤：校验输入（含证书与私钥是否匹配）→ 先把私钥写入密钥库 →
 // 在同一个写事务里写 gateway_peers 与 gateway.pair 审计；事务失败则删除刚写入的私钥。actor 是审计的操作者。
 // 同一 gateway_id 已存在返回 [ErrPeerExists]，不改动已有私钥。审计 payload 不含私钥与私钥条目 id。
+// actor 由 audit 在写事务内校验（本包不复制它的规则以免口径分叉）：非法 actor 会先写入再回滚删除私钥，不留孤儿私钥。
 func (s *PeerStore) SavePeer(ctx context.Context, actor string, np NewPeer) (Peer, error) {
 	if s.sec == nil {
 		return Peer{}, ErrSecretsUnavailable
@@ -363,10 +364,11 @@ func validateRow(p Peer) error {
 	if err := validateAddr(p.Addr); err != nil {
 		return err
 	}
-	for name, fp := range map[string]string{"server_fingerprint": p.ServerFingerprint, "client_fingerprint": p.ClientFingerprint} {
-		canon, err := gwcrypto.ParseFingerprint(fp)
-		if err != nil || canon != fp {
-			return fmt.Errorf("%s 不是规范的 SHA-256 指纹", name)
+	// 固定顺序（不遍历 map），同一行有多处不合法时报错内容确定。
+	for _, f := range [...]struct{ name, fp string }{{"server_fingerprint", p.ServerFingerprint}, {"client_fingerprint", p.ClientFingerprint}} {
+		canon, err := gwcrypto.ParseFingerprint(f.fp)
+		if err != nil || canon != f.fp {
+			return fmt.Errorf("%s 不是规范的 SHA-256 指纹", f.name)
 		}
 	}
 	leaf, err := gwcrypto.ParseCertificatePEM([]byte(p.ClientCertPEM))
@@ -404,7 +406,7 @@ func validateName(name string) error {
 	return validateText("name", name, MaxNameBytes)
 }
 
-// validateAddr 要求 host:port：host 非空，port 是 1–65535 的纯十进制数字（不接受 "+80"、前导空白等 Atoi 会放过的写法）。
+// validateAddr 要求 host:port：host 非空，port 是 1–65535 的纯十进制数字（不接受 "+80"、前导空白、前导零等 Atoi 会放过的写法）。
 // 本包不判断地址是否回环或私网，那属于配对流程（G3a-1）的风险提示。
 func validateAddr(addr string) error {
 	if err := validateText("addr", addr, MaxAddrBytes); err != nil {
@@ -413,6 +415,9 @@ func validateAddr(addr string) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || host == "" || port == "" || len(port) > 5 {
 		return fmt.Errorf("%w: addr 必须是 host:port", ErrInvalid)
+	}
+	if port[0] == '0' { // 前导零（含 "0"）：规范写法不带，避免与按 host:port 精确匹配的出站白名单口径分歧
+		return fmt.Errorf("%w: addr 的端口必须是 1-65535 的十进制数字且不带前导零", ErrInvalid)
 	}
 	n := 0
 	for i := 0; i < len(port); i++ {
