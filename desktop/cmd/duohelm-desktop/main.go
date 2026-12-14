@@ -158,8 +158,11 @@ func runApp(cfg config, log *slog.Logger) error {
 			ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
 			defer cancel()
 			if err := prox.Ensure(ctx); err != nil {
-				log.Error("启动内核失败", "error", err.Error())
-				notify.Notify("DuoHelm 无法连接内核", "请检查 --daemon-bin 与 --plugins-dir；主窗口里可重试启动。")
+				// 启动等待期间用户点了“退出外壳”会取消 Ensure，那不是故障，不打错误日志也不弹通知。
+				if !ctl.quitting.Load() {
+					log.Error("启动内核失败", "error", err.Error())
+					notify.Notify("DuoHelm 无法连接内核", "请检查 --daemon-bin 与 --plugins-dir；主窗口会自动重连。")
+				}
 			}
 			// 无论内核是否就绪都要有窗口：前端自己处理“内核未运行”并提供启动入口。
 			ctl.Enable()

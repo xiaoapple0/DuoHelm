@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 )
 
 type fakeWindows struct {
@@ -57,6 +58,30 @@ func TestWindowCtlDestroyThenRecreate(t *testing.T) {
 	if f.created != 2 {
 		t.Errorf("旧窗口的迟到钩子破坏了新窗口登记: created=%d", f.created)
 	}
+}
+
+// raise 在非 UI 线程会同步等待 UI 线程；UI 线程的 WindowClosing 钩子同时要拿 mu。
+// Show 若持 mu 调用 raise，二者互相等待（AB-BA 死锁）。
+func TestWindowCtlShowDoesNotHoldLockAcrossRaise(t *testing.T) {
+	f := &fakeWindows{}
+	c := f.ctl(closeDestroy)
+	c.Enable()
+	c.Show()
+	w := f.last
+	closed := make(chan struct{})
+	w.raise = func() {
+		go func() { // 模拟 UI 线程上的 WindowClosing 钩子
+			defer close(closed)
+			c.closing(w)
+		}()
+		select {
+		case <-closed: // 模拟 InvokeSync：等 UI 线程跑完
+		case <-time.After(2 * time.Second):
+			// 不再等 closed：Show 随后返回并释放 mu，钩子 goroutine 自会结束。
+			t.Error("Show 持有 mu 跨越 raise：与 WindowClosing 钩子死锁")
+		}
+	}
+	c.Show()
 }
 
 func TestWindowCtlHideMode(t *testing.T) {

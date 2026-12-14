@@ -62,7 +62,7 @@ func runHalt(halt haltFunc, n notifier, log *slog.Logger) {
 func haltFailure(err error) string {
 	switch {
 	case errors.Is(err, client.ErrNotRunning):
-		return "内核没有运行，无需急停；请在主窗口启动内核。"
+		return "内核没有运行，无需急停；请检查并启动内核，主窗口会自动重连。"
 	case errors.Is(err, client.ErrUnauthenticated), errors.Is(err, client.ErrStateInvalid):
 		return "无法通过状态文件连接内核，请用命令行 duohelm halt 重试。"
 	}

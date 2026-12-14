@@ -40,14 +40,18 @@ func (c *windowCtl) Enable() {
 // Show 把主窗口带到前台；窗口不存在（首次或已被销毁）时先创建。
 func (c *windowCtl) Show() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.enabled || c.quitting.Load() {
+		c.mu.Unlock()
 		return
 	}
-	if c.cur != nil {
-		c.cur.raise()
+	if cur := c.cur; cur != nil {
+		// raise 在非 UI 线程会同步等待 UI 线程执行；而 UI 线程的 WindowClosing 钩子（closing）要拿 mu，
+		// 持锁调用 raise 会形成 AB-BA 死锁，所以必须先释放 mu。窗口恰好在此间被销毁时，前置一个已销毁窗口无害。
+		c.mu.Unlock()
+		cur.raise()
 		return
 	}
+	defer c.mu.Unlock()
 	w, err := c.create()
 	if err != nil {
 		c.log.Error("创建主窗口失败", "error", err.Error())
