@@ -21,7 +21,7 @@
 //
 // # 返回值
 //
-// [Result.Outcome] 区分 [Reused]（复用已有内核）与 [Started]（由本外壳拉起，供 D2b 判断崩溃后是否允许自动恢复）。
+// [Result.Outcome] 区分 [Reused]（复用已有内核）与 [Started]（由本外壳拉起，供 desktop/internal/proxy 判断崩溃后是否允许自动恢复）。
 // 判定依据是状态文件里的内核 PID 是否等于本次拉起的子进程 PID：并发的两次 Ensure 都拉起了进程时，
 // 只有抢到数据目录锁的那个内核存活，另一个子进程因锁而退出，它的 Ensure 最终复用存活者并报告 [Reused]。
 // 要求 DaemonBin 直接就是 daemon 进程（不经过会改变 PID 的包装脚本）；经包装脚本时只会误报 [Reused]，保守但不会误拉起。
