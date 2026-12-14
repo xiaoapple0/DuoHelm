@@ -27,7 +27,7 @@
 | Agent 运维、公开 Issue 信任边界与并发协作 SOP | [docs/agent-operations.md](../agent-operations.md) |
 | 仓库级机械守卫实现与自测（含工具链版本同步：Go / buf / golangci-lint / task / uv / Python 固定包与 `uv.lock`） | [scripts/check-repo-guards.mjs](../../scripts/check-repo-guards.mjs)、[scripts/check-repo-guards.test.mjs](../../scripts/check-repo-guards.test.mjs) |
 | Go（含 `protoc-gen-go-grpc` 与 `protoc-gen-connect-go` 产物）与 Python 契约统一生成入口及自测 | [scripts/generate-proto.mjs](../../scripts/generate-proto.mjs)、[scripts/generate-proto.test.mjs](../../scripts/generate-proto.test.mjs)、[scripts/check-generated.mjs](../../scripts/check-generated.mjs) |
-| Go / Python 三平台与 lint CI | [.github/workflows/go.yml](../../.github/workflows/go.yml)、[.github/workflows/python.yml](../../.github/workflows/python.yml)、[Taskfile.yml](../../Taskfile.yml) |
+| Go / Python / 桌面外壳（`desktop/` 独立模块）三平台与 lint CI | [.github/workflows/go.yml](../../.github/workflows/go.yml)、[.github/workflows/python.yml](../../.github/workflows/python.yml)、[.github/workflows/desktop.yml](../../.github/workflows/desktop.yml)、[Taskfile.yml](../../Taskfile.yml) |
 | 提交信息审计账本守卫 | [scripts/check-commit-messages.mjs](../../scripts/check-commit-messages.mjs)、[scripts/check-commit-messages.test.mjs](../../scripts/check-commit-messages.test.mjs) |
 | 助手脚本行为测试 | [scripts/helper-scripts.test.mjs](../../scripts/helper-scripts.test.mjs) |
 | 多 Agent Worktree 与测试锁脚本 | [scripts/new-worktree.sh](../../scripts/new-worktree.sh)、[scripts/new-worktree.ps1](../../scripts/new-worktree.ps1)、[scripts/with-suite-lock.sh](../../scripts/with-suite-lock.sh)、[scripts/with-suite-lock.ps1](../../scripts/with-suite-lock.ps1) |
