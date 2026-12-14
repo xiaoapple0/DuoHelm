@@ -57,6 +57,15 @@ const (
 	ruleCharmScope      = "R20"
 )
 
+// 桌面外壳与零构建前端的规则 ID（Issue #84 D3，接在 R20 之后；设计见 docs/subsystems/desktop-shell.md）。
+// R21、R23 在 importRules 里；R22 针对独立模块 desktop/，由 desktop_test.go 单独检查。
+const (
+	ruleWebStdlib     = "R21"
+	ruleDesktopScope  = "R22"
+	ruleWailsScope    = "R23"
+	wailsModulePrefix = "github.com/wailsapp/"
+)
+
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
 	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
@@ -258,6 +267,31 @@ var importRules = []importRule{
 			Direct:    true,
 		},
 	},
+
+	// Issue #84 D3：零构建前端嵌入包与桌面外壳（设计见 docs/subsystems/desktop-shell.md）。
+	{
+		// web 是桌面外壳与后续网页远程管理共用的纯静态资源包，只允许标准库（embed、io/fs）：不依赖项目内任何包（含 gen、internal、kernel、gateway）、
+		// 不依赖第三方库，也不得 import "C"（根模块无 CGO）。白名单以 nonStdlibPattern 表达，将来新增的包同样被覆盖。
+		// 只检查直接 import（含测试文件）：标准库之外没有可展开的传递依赖。
+		ID:   ruleWebStdlib,
+		Desc: "web 只能依赖标准库（不得依赖项目内任何包、第三方库或 import \"C\"）",
+		importClause: importClause{
+			From:      []string{"web/..."},
+			Forbidden: []string{nonStdlibPattern},
+			Direct:    true,
+		},
+	},
+	{
+		// Wails 需要 CGO 与系统 WebView，只能出现在独立模块 desktop/（它不属于根模块，扫描不进入）；根 go.mod 的 require 由 checkGoMod 检查。
+		// 与 R15、R19、R20 同型：来源是整个根模块，目标是外部模块，只检查直接 import。
+		ID:   ruleWailsScope,
+		Desc: "根模块任何包不得直接导入 github.com/wailsapp/ 下的库（Wails 只能出现在独立模块 desktop/，根模块保持纯 Go 无 CGO）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Forbidden: []string{extPrefix + "github.com/wailsapp/..."},
+			Direct:    true,
+		},
+	},
 }
 
 // violation 是一条违规。Rule 为规则 ID。
@@ -272,9 +306,27 @@ func (v violation) String() string { return v.Rule + ": " + v.Msg }
 // 目标可以是外部模块是为了锁定第三方依赖的使用范围（R15）；来源模式不会用到它。
 const extPrefix = "ext:"
 
+// nonStdlibPattern 是特殊的目标模式：匹配任何不属于标准库的 import 路径（项目内包、第三方库与 cgo 的伪包 "C"）。
+// 只用作 Forbidden，用来表达“只能依赖标准库”的白名单规则（R21）。
+const nonStdlibPattern = "nonstdlib"
+
+// isStdlibPath 判断 import 路径是否属于标准库：第一个路径段不含 "."（标准库路径不带域名，项目内包与第三方包都以域名开头）。
+// 空路径、cgo 的伪包 "C"（不是标准库，会引入 CGO）与以 "." / ".." 开头的相对路径都算非标准库（Fail-Closed）。
+func isStdlibPath(importPath string) bool {
+	if importPath == "" || importPath == "C" {
+		return false
+	}
+	first, _, _ := strings.Cut(importPath, "/")
+	return !strings.Contains(first, ".")
+}
+
 // matchPattern 判断 importPath 是否匹配 pattern。
-// 默认相对根模块（`kernel/cli/...`）；`...` 单独出现表示根模块的全部包；`ext:` 前缀表示绝对 import 路径。
+// 默认相对根模块（`kernel/cli/...`）；`...` 单独出现表示根模块的全部包；`ext:` 前缀表示绝对 import 路径；
+// nonStdlibPattern 匹配全部非标准库路径。
 func matchPattern(module, pattern, importPath string) bool {
+	if pattern == nonStdlibPattern {
+		return !isStdlibPath(importPath)
+	}
 	if abs, ok := strings.CutPrefix(pattern, extPrefix); ok {
 		return matchFull(abs, importPath)
 	}
@@ -395,7 +447,7 @@ func forbiddenChains(g *graph, src string, forbidden []string, direct bool) []st
 // trim 去掉依赖链里的模块路径前缀，让输出更短。
 func (g *graph) trim(s string) string { return strings.ReplaceAll(s, g.Module+"/", "") }
 
-// checkGoMod 检查根 go.mod 不得 require / replace 任何 probes/ 模块。
+// checkGoMod 检查根 go.mod 不得 require / replace 任何 probes/ 模块，也不得 require Wails（R23：Wails 只能在 desktop/ 独立模块里）。
 // replace 的目标若是本地目录（没有版本号），路径里出现 probes 目录段也算（如 ./probes/x、../probes/x）。
 func checkGoMod(mf *modFile) []violation {
 	var out []violation
@@ -403,6 +455,9 @@ func checkGoMod(mf *modFile) []violation {
 	for _, r := range mf.Require {
 		if isProbeModule(r.Path) {
 			out = append(out, violation{ruleNoProbes, fmt.Sprintf("go.mod 不得 require probes 模块：%s", r.Path)})
+		}
+		if strings.HasPrefix(r.Path, wailsModulePrefix) {
+			out = append(out, violation{ruleWailsScope, fmt.Sprintf("go.mod 不得 require Wails 模块（只能出现在 desktop/ 独立模块里）：%s", r.Path)})
 		}
 	}
 	for _, r := range mf.Replace {

@@ -53,8 +53,12 @@ var statFile = os.Stat
 
 // loadGraph 解析 root（根模块目录）下所有包。任何无法解析的目录都返回错误，不静默跳过。
 func loadGraph(root, module string) (*graph, error) {
+	return loadGraphIn(root, module, scanContexts())
+}
+
+// loadGraphIn 与 loadGraph 相同，但由调用方指定要解析的构建环境（desktop 模块要额外解析 -tags gtk3 的 Linux 环境）。
+func loadGraphIn(root, module string, ctxs []build.Context) (*graph, error) {
 	g := &graph{Module: module, Pkgs: map[string]*pkgInfo{}}
-	ctxs := scanContexts()
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err

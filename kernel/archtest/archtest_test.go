@@ -25,8 +25,13 @@ func checkRepo(root string) ([]violation, error) {
 	if err != nil {
 		return nil, err
 	}
+	desktopVs, err := checkDesktop(root, mf.Module.Path)
+	if err != nil {
+		return nil, err
+	}
 	out := append(checkImports(g, importRules), checkGoMod(mf)...)
-	return append(out, probeVs...), nil
+	out = append(out, probeVs...)
+	return append(out, desktopVs...), nil
 }
 
 // repoRoot 从当前测试目录向上找到声明 realModule 的 go.mod 所在目录。
@@ -98,6 +103,13 @@ func cleanFiles() map[string]string {
 			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/api", "kernel/internal/halt") + ")\n\nfunc main() {}\n",
 		"kernel/cmd/app/main.go": "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
 		"gateway/cmd/gw/main.go": "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
+		// Issue #84 D3：零构建前端嵌入包只依赖标准库（R21）；桌面外壳是独立模块 desktop/（R22），可以依赖根模块的 web、internal、
+		// kernel/apistate、kernel/client、gen/go 与 Wails（Wails 只能出现在这里，R23），但不得依赖 kernel/internal 与 probes。
+		"web/embed.go":      "package web\n\nimport (\n\t\"embed\"\n\t\"io/fs\"\n)\n\nvar (\n\t_ embed.FS\n\t_ fs.FS\n)\n",
+		"web/embed_test.go": "package web\n\nimport \"testing\"\n\nfunc TestFiles(*testing.T) {}\n",
+		"desktop/go.mod":    "module " + realModule + "/desktop\n\ngo 1.26\n\nrequire (\n\t" + realModule + " v0.0.0\n\tgithub.com/wailsapp/wails/v3 v3.1.0\n)\n\nreplace " + realModule + " => ..\n",
+		"desktop/cmd/app/main.go": "package main\n\nimport (\n" + importLines("web", "internal/lib", "kernel/apistate", "kernel/client", "gen/go/duohelm/v1") +
+			"\t_ \"github.com/wailsapp/wails/v3/pkg/application\"\n)\n\nfunc main() {}\n",
 		// 独立模块的探针：不属于根模块，根模块的包扫描不会进入（模块路径固定在 probes/ 下，README 三个小节齐全）
 		"probes/p1/go.mod":    "module " + realModule + "/probes/p1\n\ngo 1.26\n",
 		"probes/p1/p.go":      "package p1\n\nimport _ \"" + realModule + "/gen/go/duohelm/v1\"\n",
@@ -457,6 +469,68 @@ var violationCases = []struct {
 	{"R20 测试文件导入 bubbletea", "R20", map[string]string{"kernel/internal/audit/x_test.go": impExt("audit", "github.com/charmbracelet/bubbletea")}, "kernel/internal/audit → github.com/charmbracelet/bubbletea"},
 	{"R20 gateway 导入 lipgloss", "R20", map[string]string{"gateway/bad/bad.go": impExt("bad", "github.com/charmbracelet/lipgloss")}, "gateway/bad → github.com/charmbracelet/lipgloss"},
 	{"R20 根 internal 导入 charmbracelet", "R20", map[string]string{"internal/bad/bad.go": impExt("bad", "github.com/charmbracelet/lipgloss")}, "internal/bad → github.com/charmbracelet/lipgloss"},
+
+	// R21：web 只能依赖标准库。
+	{"R21 web 依赖生成契约 gen", "R21", map[string]string{"web/x.go": impAs("web", "gen/go/duohelm/v1")}, "web → gen/go/duohelm/v1"},
+	{"R21 web 依赖根 internal", "R21", map[string]string{"web/x.go": impAs("web", "internal/lib")}, "web → internal/lib"},
+	{"R21 web 依赖 kernel/apistate", "R21", map[string]string{"web/x.go": impAs("web", "kernel/apistate")}, "web → kernel/apistate"},
+	{"R21 web 依赖 gateway", "R21", map[string]string{"web/x.go": impAs("web", "gateway/shared"), "gateway/shared/s.go": "package shared\n"}, "web → gateway/shared"},
+	{"R21 web 依赖 probes", "R21", map[string]string{"web/x.go": impAs("web", "probes/p1")}, "web → probes/p1"},
+	{"R21 web 依赖第三方库", "R21", map[string]string{"web/x.go": impExt("web", "github.com/example/lib")}, "web → github.com/example/lib"},
+	{"R21 web 依赖 golang.org/x（准标准库也不行）", "R21", map[string]string{"web/x.go": impExt("web", "golang.org/x/sys/windows")}, "web → golang.org/x/sys/windows"},
+	{"R21 web 的子包依赖第三方库", "R21", map[string]string{"web/lib/x.go": impExt("lib", "github.com/example/lib")}, "web/lib → github.com/example/lib"},
+	{"R21 web 的测试文件依赖第三方库", "R21", map[string]string{"web/x_test.go": impExt("web", "github.com/example/lib")}, "web → github.com/example/lib"},
+	{"R21 web 的外部测试包依赖项目内包", "R21", map[string]string{"web/x_x_test.go": "package web_test\n\nimport _ \"" + realModule + "/internal/lib\"\n"}, "web → internal/lib"},
+	{"R21 web 仅 windows 才编译的文件里的违规", "R21", map[string]string{"web/x_windows.go": impAs("web", "internal/lib")}, "web → internal/lib"},
+	{"R21 web 仅 CGO 开启才编译的文件 import \"C\"", "R21", map[string]string{"web/cgo.go": "package web\n\n// #include <stdio.h>\nimport \"C\"\n"}, "web → C"},
+	{"R21 web 依赖 Wails（同时违反 R23）", "R21+R23", map[string]string{"web/x.go": impExt("web", "github.com/wailsapp/wails/v3/pkg/application")}, "web → github.com/wailsapp/wails/v3/pkg/application"},
+
+	// R22：desktop 模块不得依赖 kernel/internal 与 probes，且 desktop/go.mod 必须按约定复用根模块。
+	{"R22 desktop 依赖 kernel/internal", "R22", map[string]string{"desktop/cmd/bad/main.go": "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n"}, "cmd/bad → " + realModule + "/kernel/internal/core"},
+	{"R22 desktop 依赖 kernel/internal 的子包", "R22", map[string]string{"desktop/internal/x/x.go": impAs("x", "kernel/internal/scheduler/civil")}, "internal/x → " + realModule + "/kernel/internal/scheduler/civil"},
+	{"R22 desktop 依赖 probes", "R22", map[string]string{"desktop/internal/x/x.go": impAs("x", "probes/p1")}, "internal/x → " + realModule + "/probes/p1"},
+	{"R22 desktop 的测试文件依赖 kernel/internal", "R22", map[string]string{"desktop/cmd/app/main_test.go": impAs("main", "kernel/internal/api")}, "cmd/app → " + realModule + "/kernel/internal/api"},
+	{"R22 desktop 的外部测试包依赖 probes", "R22", map[string]string{"desktop/cmd/app/main_x_test.go": "package main_test\n\nimport _ \"" + realModule + "/probes/p1\"\n"}, "cmd/app → " + realModule + "/probes/p1"},
+	{"R22 desktop 仅 windows 才编译的文件里的违规", "R22", map[string]string{"desktop/internal/x/x_windows.go": impAs("x", "kernel/internal/core")}, "internal/x → " + realModule + "/kernel/internal/core"},
+	{"R22 desktop 仅 gtk3 tag 才编译的文件里的违规", "R22", map[string]string{"desktop/internal/x/x_gtk3.go": "//go:build gtk3\n\n" + impAs("x", "kernel/internal/core")}, "internal/x → " + realModule + "/kernel/internal/core"},
+	{"R22 desktop 经自己的中间包间接依赖 kernel/internal", "R22", map[string]string{
+		"desktop/cmd/bad/main.go":   "package main\n\nimport _ \"" + realModule + "/desktop/internal/mid\"\n\nfunc main() {}\n",
+		"desktop/internal/mid/m.go": impAs("mid", "kernel/internal/core"),
+	}, "cmd/bad → internal/mid → " + realModule + "/kernel/internal/core"},
+	{"R22 desktop 依赖 probes 的子包", "R22", map[string]string{"desktop/internal/x/x.go": impAs("x", "probes/p1/sub")}, "internal/x → " + realModule + "/probes/p1/sub"},
+	{"R22 desktop/go.mod 模块路径不在根模块的 desktop 下", "R22", map[string]string{
+		"desktop/go.mod": "module example.com/desktop\n\ngo 1.26\n\nreplace " + realModule + " => ..\n",
+	}, "desktop/go.mod 的模块路径是 \"example.com/desktop\""},
+	{"R22 desktop/go.mod require probes 模块", "R22", map[string]string{
+		"desktop/go.mod": "module " + realModule + "/desktop\n\ngo 1.26\n\nrequire " + realModule + "/probes/p1 v0.0.0\n\nreplace " + realModule + " => ..\n",
+	}, "desktop/go.mod 不得 require probes 模块"},
+	{"R22 desktop/go.mod replace probes 模块", "R22", map[string]string{
+		"desktop/go.mod": "module " + realModule + "/desktop\n\ngo 1.26\n\nreplace (\n\t" + realModule + " => ..\n\t" + realModule + "/probes/p1 => example.com/other v1.0.0\n)\n",
+	}, "desktop/go.mod 不得 replace probes 模块"},
+	{"R22 desktop/go.mod replace 到 probes 目录", "R22", map[string]string{
+		"desktop/go.mod": "module " + realModule + "/desktop\n\ngo 1.26\n\nreplace (\n\t" + realModule + " => ..\n\texample.com/dep => ../probes/p1\n)\n",
+	}, "desktop/go.mod 不得 replace 到 probes 目录"},
+	{"R22 desktop/go.mod 缺少对根模块的 replace", "R22", map[string]string{
+		"desktop/go.mod": "module " + realModule + "/desktop\n\ngo 1.26\n\nrequire " + realModule + " v0.0.0\n",
+	}, "desktop/go.mod 缺少 `replace " + realModule + " => ..`"},
+	{"R22 desktop/go.mod 把根模块 replace 到其他目录", "R22", map[string]string{
+		"desktop/go.mod": "module " + realModule + "/desktop\n\ngo 1.26\n\nreplace " + realModule + " => ../other\n",
+	}, "必须把根模块 replace 到 \"..\""},
+	{"R22 desktop/go.mod 把根模块 replace 到带版本的模块", "R22", map[string]string{
+		"desktop/go.mod": "module " + realModule + "/desktop\n\ngo 1.26\n\nreplace " + realModule + " => example.com/fork v1.0.0\n",
+	}, "必须把根模块 replace 到 \"..\""},
+
+	// R23：Wails 只能出现在 desktop/ 独立模块里，根模块保持纯 Go 无 CGO。
+	{"R23 根模块的内部包导入 Wails", "R23", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/wailsapp/wails/v3/pkg/application")}, "kernel/internal/core → github.com/wailsapp/wails/v3/pkg/application"},
+	{"R23 gateway 导入 Wails", "R23", map[string]string{"gateway/bad/bad.go": impExt("bad", "github.com/wailsapp/wails/v3")}, "gateway/bad → github.com/wailsapp/wails/v3"},
+	{"R23 根 internal 的测试文件导入 Wails", "R23", map[string]string{"internal/bad/bad_test.go": impExt("bad", "github.com/wailsapp/wails/v3/pkg/events")}, "internal/bad → github.com/wailsapp/wails/v3/pkg/events"},
+	{"R23 根模块仅 darwin 才编译的文件导入 Wails", "R23", map[string]string{"kernel/cmd/bad/main_darwin.go": impExt("main", "github.com/wailsapp/wails/v3")}, "kernel/cmd/bad → github.com/wailsapp/wails/v3"},
+	{"R23 根 go.mod require Wails", "R23", map[string]string{
+		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nrequire github.com/wailsapp/wails/v3 v3.1.0\n",
+	}, "go.mod 不得 require Wails 模块"},
+	{"R23 根 go.mod 在 require 块里间接引入 Wails", "R23", map[string]string{
+		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nrequire (\n\tgithub.com/wailsapp/go-webview2 v1.0.0 // indirect\n)\n",
+	}, "go.mod 不得 require Wails 模块"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
@@ -529,6 +603,22 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 		{"项目内名为 github.com/spf13/cobra 的路径不是外部库", map[string]string{"kernel/internal/core/x.go": impAs("core", "github.com/spf13/cobra")}},
 		{"kernel/cmd/duohelm 的测试文件依赖 api 与 halt", map[string]string{"kernel/cmd/duohelm/x_test.go": importsOf("main", "kernel/internal/api", "kernel/internal/halt")}},
 		{"halt 的子包依赖 halt 本身（包自身不受 R17 约束）", map[string]string{"kernel/internal/halt/sub/s.go": impAs("sub", "kernel/internal/halt")}},
+		// R21–R23 的正向对照：标准库、桌面外壳允许的依赖方向与名字相近的路径不能被误报。
+		{"web 的测试文件与子包只依赖标准库", map[string]string{
+			"web/x_test.go": "package web\n\nimport (\n\t_ \"net/http/httptest\"\n\t_ \"testing/fstest\"\n)\n",
+			"web/lib/x.go":  "package lib\n\nimport _ \"embed\"\n",
+		}},
+		{"desktop 的子包与测试文件依赖根模块的公开包、Wails 与自己的其他包", map[string]string{
+			"desktop/internal/mid/m.go":    "package mid\n",
+			"desktop/internal/x/x.go":      importsOf("x", "desktop/internal/mid", "web", "kernel/apistate", "kernel/client", "internal/lib"),
+			"desktop/internal/x/x_test.go": impExt("x", "github.com/wailsapp/wails/v3/pkg/application"),
+		}},
+		{"名字相近的 kernel/internalx 与 probesx 不是 desktop 的禁止目标", map[string]string{
+			"desktop/internal/x/x.go": importsOf("x", "kernel/internalx", "probesx"),
+			"kernel/internalx/i.go":   "package internalx\n",
+			"probesx/p.go":            "package probesx\n",
+		}},
+		{"名字相近的 wailsappx 不是 Wails", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/wailsappx/wails/v3")}},
 		{"halt 的测试文件依赖 store、audit、eventbus、scheduler、manifest", map[string]string{"kernel/internal/halt/x_test.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/manifest")}},
 	}
 	for _, tc := range cases {
@@ -648,6 +738,52 @@ func TestUnknownStateFailsClosed(t *testing.T) {
 			t.Fatal("无法解析的源码必须返回错误，而不是被跳过")
 		}
 	})
+	t.Run("desktop 模块消失", func(t *testing.T) {
+		files := cleanFiles()
+		delete(files, "desktop/go.mod")
+		delete(files, "desktop/cmd/app/main.go")
+		if _, err := checkRepo(writeModule(t, files)); err == nil {
+			t.Fatal("desktop/go.mod 读不到（未知）必须返回错误，而不是当作没有违规")
+		}
+	})
+	t.Run("desktop 模块没有任何包", func(t *testing.T) {
+		files := cleanFiles()
+		delete(files, "desktop/cmd/app/main.go")
+		vs, err := checkRepo(writeModule(t, files))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ruleIDs(vs); len(got) != 1 || got[0] != "R22" || !strings.Contains(vs[0].Msg, "没有匹配到任何包") {
+			t.Fatalf("desktop 没有任何包应由 R22 报告“没有匹配到任何包”，实际 %v", vs)
+		}
+	})
+	t.Run("desktop 源码无法解析", func(t *testing.T) {
+		files := cleanFiles()
+		files["desktop/cmd/app/broken.go"] = "这不是 Go 源码\n"
+		if _, err := checkRepo(writeModule(t, files)); err == nil {
+			t.Fatal("desktop 里无法解析的源码必须返回错误，而不是被跳过")
+		}
+	})
+	t.Run("desktop/go.mod 无法解析", func(t *testing.T) {
+		files := cleanFiles()
+		files["desktop/go.mod"] = "这不是 go.mod\n"
+		if _, err := checkRepo(writeModule(t, files)); err == nil {
+			t.Fatal("desktop/go.mod 无法解析必须返回错误")
+		}
+	})
+	t.Run("web 包消失", func(t *testing.T) {
+		files := cleanFiles()
+		delete(files, "web/embed.go")
+		delete(files, "web/embed_test.go")
+		vs, err := checkRepo(writeModule(t, files))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ruleIDs(vs); len(got) != 1 || got[0] != "R21" || !strings.Contains(vs[0].Msg, "web/...") ||
+			!strings.Contains(vs[0].Msg, "没有匹配到任何包") {
+			t.Fatalf("web 消失应由 R21 报告“没有匹配到任何包”，实际 %v", vs)
+		}
+	})
 	t.Run("go.mod 无法解析", func(t *testing.T) {
 		files := cleanFiles()
 		files["go.mod"] = "这不是 go.mod\n"
@@ -682,6 +818,16 @@ func TestMatchPattern(t *testing.T) {
 		{"ext:modernc.org/sqlite/...", m + "/modernc.org/sqlite", false},
 		{"ext:modernc.org/sqlite", "modernc.org/sqlite", true},
 		{"ext:modernc.org/sqlite", "modernc.org/sqlite/lib", false},
+		// nonStdlibPattern 匹配全部非标准库路径，与模块路径无关。
+		{nonStdlibPattern, "embed", false},
+		{nonStdlibPattern, "net/http/httptest", false},
+		{nonStdlibPattern, "unsafe", false},
+		{nonStdlibPattern, m + "/web", true},
+		{nonStdlibPattern, "golang.org/x/sys/windows", true},
+		{nonStdlibPattern, "C", true},
+		{nonStdlibPattern, "./local", true},
+		{nonStdlibPattern, "../up", true},
+		{nonStdlibPattern, "", true},
 	} {
 		if got := matchPattern(m, tc.pattern, tc.path); got != tc.want {
 			t.Errorf("matchPattern(%q, %q) = %v，期望 %v", tc.pattern, tc.path, got, tc.want)
