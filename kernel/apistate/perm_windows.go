@@ -58,7 +58,7 @@ func restrictFile(f *os.File) error {
 // 判定口径见 internal/winacl 的包注释：实际生效的 DACL 只允许当前用户、SYSTEM 与 Administrators，所有者须为
 // 当前用户或 Administrators；读取不到安全描述符、遇到无法解析的 ACE 类型这类“无法确认”的情况同样拒绝。
 // 不自动修改权限，修复由调用方按错误里的 icacls 指引手动完成。
-func checkFilePerm(f *os.File, _ os.FileInfo) error { return checkPrivateFile(f) }
+func checkFilePerm(f *os.File, _ os.FileInfo, _ string) error { return checkPrivateFile(f) }
 
 func checkPrivateFile(f *os.File) error {
 	err := winacl.CheckPrivateHandle(windows.Handle(f.Fd()))

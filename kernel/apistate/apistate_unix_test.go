@@ -5,6 +5,8 @@ package apistate
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -119,3 +121,26 @@ func TestConcurrentReadersNeverSeePartialFile(t *testing.T) {
 
 // privateDir 在 POSIX 上不需要额外处理：状态文件的权限由 0600 保证，与数据目录的权限位无关。
 func privateDir(_ testing.TB, base string) string { return base }
+
+// 自定义文件名同样 0600 创建，权限被改宽后 ReadFile 拒绝（与 api.json 同一口径）。
+func TestNamedFileUnixPermissions(t *testing.T) {
+	dir := newDir(t)
+	if err := WriteFile(dir, testGatewayName, goodState()); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, testGatewayName)
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("权限 = %#o，期望 0600", perm)
+	}
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ReadFile(dir, testGatewayName)
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), testGatewayName) {
+		t.Fatalf("err = %v，期望 ErrInvalid 且带文件名 %s", err, testGatewayName)
+	}
+}

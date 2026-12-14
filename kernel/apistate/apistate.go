@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -118,13 +119,33 @@ func (s State) Validate() error {
 // Path 返回数据目录下状态文件的路径。
 func Path(dataDir string) string { return filepath.Join(dataDir, FileName) }
 
+// ValidateFileName 检查自定义状态文件名：必须是非空的纯文件名（不含路径分隔符、NUL，不是 "." 或 ".."），
+// 且以 ".json" 结尾。网关（gateway-api.json）等同机服务经 [WriteFile] / [ReadFile] / [RemoveFile] 复用本包的格式与权限口径时用它约束文件名。
+func ValidateFileName(name string) error {
+	switch {
+	case name == "" || name == "." || name == "..":
+		return fmt.Errorf("apistate: 状态文件名 %q 不合法", name)
+	case strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) || filepath.Base(name) != name || filepath.VolumeName(name) != "":
+		return fmt.Errorf("apistate: 状态文件名 %q 不是纯文件名", name)
+	case !strings.HasSuffix(name, ".json"):
+		return fmt.Errorf("apistate: 状态文件名 %q 必须以 .json 结尾", name)
+	}
+	return nil
+}
+
 // Write 校验 s 后把它原子地写成 <dataDir>/api.json：先在同目录创建临时文件（权限 0600）并写入、fsync，
 // 再重命名覆盖目标；任一步失败都会删除临时文件，原有的 api.json 保持不变。
 // 写入 Token 之前临时文件已被收紧到仅本人可访问（POSIX 0600；Windows 是受保护的私有 DACL，并经同一个句柄复核，复核失败则不写入）。
 // 写入的版本固定为 [Version]。dataDir 必须已存在。
-func Write(dataDir string, s State) error {
+func Write(dataDir string, s State) error { return WriteFile(dataDir, FileName, s) }
+
+// WriteFile 与 [Write] 完全相同，只是文件名由 name 指定（须通过 [ValidateFileName]），供网关的 gateway-api.json 等复用同一套格式与权限口径。
+func WriteFile(dataDir, name string, s State) error {
 	if dataDir == "" {
 		return errors.New("apistate: 数据目录不能为空")
+	}
+	if err := ValidateFileName(name); err != nil {
+		return err
 	}
 	if err := s.Validate(); err != nil {
 		return err
@@ -134,7 +155,7 @@ func Write(dataDir string, s State) error {
 		return fmt.Errorf("apistate: 编码状态文件: %w", err)
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dataDir, FileName+".tmp-*") // CreateTemp 以 0600 创建
+	tmp, err := os.CreateTemp(dataDir, name+".tmp-*") // CreateTemp 以 0600 创建
 	if err != nil {
 		return fmt.Errorf("apistate: 创建临时文件: %w", err)
 	}
@@ -157,17 +178,23 @@ func Write(dataDir string, s State) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("apistate: 关闭临时文件: %w", err)
 	}
-	if err := os.Rename(tmpName, Path(dataDir)); err != nil {
+	if err := os.Rename(tmpName, filepath.Join(dataDir, name)); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("apistate: 重命名为 %s: %w", FileName, err)
+		return fmt.Errorf("apistate: 重命名为 %s: %w", name, err)
 	}
 	syncDir(dataDir) // 尽力而为：让重命名本身也落盘
 	return nil
 }
 
 // Read 读取并校验 <dataDir>/api.json。返回值语义见包注释：只有 err == nil 时 State 才可用于连接。
-func Read(dataDir string) (State, error) {
-	p := Path(dataDir)
+func Read(dataDir string) (State, error) { return ReadFile(dataDir, FileName) }
+
+// ReadFile 与 [Read] 完全相同，只是文件名由 name 指定（须通过 [ValidateFileName]，否则返回 [ErrInvalid]）。
+func ReadFile(dataDir, name string) (State, error) {
+	if err := ValidateFileName(name); err != nil {
+		return State{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	p := filepath.Join(dataDir, name)
 	lfi, err := os.Lstat(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return State{}, ErrNotRunning
@@ -176,7 +203,7 @@ func Read(dataDir string) (State, error) {
 		return State{}, fmt.Errorf("apistate: 检查状态文件: %w", err)
 	}
 	if !lfi.Mode().IsRegular() {
-		return State{}, fmt.Errorf("%w: %s 不是普通文件（模式 %s），不跟随符号链接", ErrInvalid, FileName, lfi.Mode().Type())
+		return State{}, fmt.Errorf("%w: %s 不是普通文件（模式 %s），不跟随符号链接", ErrInvalid, name, lfi.Mode().Type())
 	}
 	f, err := os.Open(p)
 	if errors.Is(err, os.ErrNotExist) {
@@ -193,9 +220,9 @@ func Read(dataDir string) (State, error) {
 		return State{}, fmt.Errorf("apistate: 检查状态文件: %w", err)
 	}
 	if !fi.Mode().IsRegular() {
-		return State{}, fmt.Errorf("%w: %s 不是普通文件（模式 %s）", ErrInvalid, FileName, fi.Mode().Type())
+		return State{}, fmt.Errorf("%w: %s 不是普通文件（模式 %s）", ErrInvalid, name, fi.Mode().Type())
 	}
-	if err := checkFilePerm(f, fi); err != nil {
+	if err := checkFilePerm(f, fi, name); err != nil {
 		return State{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
@@ -273,8 +300,14 @@ func parse(data []byte) (State, error) {
 // 文件已不存在返回 nil；内容已是别的实例写的（token 不同）也返回 nil 且不删除，避免误删新实例的文件；
 // 文件存在但无法读取或解析时返回错误且不删除（无法确认它是自己的）。
 // 这里的“读 → 比较 → 删除”不是原子的，依赖数据目录单实例锁保证同一时刻只有一个写入者。
-func Remove(dataDir string, expect State) error {
-	cur, err := readForRemove(dataDir)
+func Remove(dataDir string, expect State) error { return RemoveFile(dataDir, FileName, expect) }
+
+// RemoveFile 与 [Remove] 完全相同，只是文件名由 name 指定（须通过 [ValidateFileName]）。
+func RemoveFile(dataDir, name string, expect State) error {
+	if err := ValidateFileName(name); err != nil {
+		return err
+	}
+	cur, err := readForRemove(dataDir, name)
 	if errors.Is(err, ErrNotRunning) {
 		return nil
 	}
@@ -284,15 +317,16 @@ func Remove(dataDir string, expect State) error {
 	if subtle.ConstantTimeCompare([]byte(cur.Token), []byte(expect.Token)) != 1 {
 		return nil
 	}
-	if err := os.Remove(Path(dataDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("apistate: 删除 %s: %w", FileName, err)
+	if err := os.Remove(filepath.Join(dataDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("apistate: 删除 %s: %w", name, err)
 	}
 	return nil
 }
 
 // readForRemove 与 Read 同一口径，区别只在不做 POSIX 权限检查：权限被改宽的文件仍应能被它的写入者清理。
-func readForRemove(dataDir string) (State, error) {
-	lfi, err := os.Lstat(Path(dataDir))
+func readForRemove(dataDir, name string) (State, error) {
+	p := filepath.Join(dataDir, name)
+	lfi, err := os.Lstat(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return State{}, ErrNotRunning
 	}
@@ -300,9 +334,9 @@ func readForRemove(dataDir string) (State, error) {
 		return State{}, fmt.Errorf("apistate: 检查状态文件: %w", err)
 	}
 	if !lfi.Mode().IsRegular() {
-		return State{}, fmt.Errorf("%w: %s 不是普通文件", ErrInvalid, FileName)
+		return State{}, fmt.Errorf("%w: %s 不是普通文件", ErrInvalid, name)
 	}
-	data, err := os.ReadFile(Path(dataDir))
+	data, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return State{}, ErrNotRunning
 	}
