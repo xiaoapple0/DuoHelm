@@ -129,6 +129,9 @@ func TestOpenFailsClosedOnCorruptConfig(t *testing.T) {
 		"重复键":      `{"version":1,"allowed_methods":[],"max_calls_per_minute":1,"execution_disabled":true,"execution_disabled":false}`,
 		"大小写变体":    `{"version":1,"allowed_methods":[],"max_calls_per_minute":1,"Execution_Disabled":false}`,
 		"负上限":      `{"version":1,"allowed_methods":[],"max_calls_per_minute":-1,"execution_disabled":false}`,
+		"开关为null":  `{"version":1,"allowed_methods":[],"max_calls_per_minute":1,"execution_disabled":null}`,
+		"上限为null":  `{"version":1,"allowed_methods":[],"max_calls_per_minute":null,"execution_disabled":false}`,
+		"版本为null":  `{"version":null,"allowed_methods":[],"max_calls_per_minute":1,"execution_disabled":false}`,
 	}
 	for name, content := range cases {
 		_, dir := newStore(t)

@@ -94,16 +94,18 @@ func TestDecodeStrictRejectsAbnormalJSON(t *testing.T) {
 		N       int `json:"n"`
 	}
 	cases := map[string]string{
-		"空":     ``,
-		"非对象":   `[1]`,
-		"缺字段":   `{"version":1}`,
-		"多字段":   `{"version":1,"n":2,"x":3}`,
-		"重复键":   `{"version":1,"n":2,"n":3}`,
-		"重复键凑数": `{"version":1,"version":1}`,
-		"大小写变体": `{"version":1,"N":2}`,
-		"类型不符":  `{"version":1,"n":"2"}`,
-		"尾随内容":  `{"version":1,"n":2} {}`,
-		"尾随括号":  `{"version":1,"n":2}}`,
+		"空":       ``,
+		"非对象":     `[1]`,
+		"缺字段":     `{"version":1}`,
+		"多字段":     `{"version":1,"n":2,"x":3}`,
+		"重复键":     `{"version":1,"n":2,"n":3}`,
+		"重复键凑数":   `{"version":1,"version":1}`,
+		"大小写变体":   `{"version":1,"N":2}`,
+		"类型不符":    `{"version":1,"n":"2"}`,
+		"尾随内容":    `{"version":1,"n":2} {}`,
+		"尾随括号":    `{"version":1,"n":2}}`,
+		"数字为null": `{"version":1,"n":null}`,
+		"版本为null": `{"version":null,"n":2}`,
 	}
 	for name, in := range cases {
 		var d doc

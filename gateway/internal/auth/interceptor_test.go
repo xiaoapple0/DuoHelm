@@ -166,31 +166,7 @@ func TestServerHandshakeRejectsUnlistedFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handshake := func(clientCert tls.Certificate) error {
-		cc, sc := net.Pipe()
-		defer func() { _ = cc.Close(); _ = sc.Close() }()
-		_ = cc.SetDeadline(time.Now().Add(10 * time.Second))
-		_ = sc.SetDeadline(time.Now().Add(10 * time.Second))
-		clientCfg, err := gwcrypto.NewPinnedClientTLSConfig(clientCert, e.id.Fingerprint)
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan error, 1)
-		go func() {
-			c := tls.Client(cc, clientCfg)
-			err := c.Handshake()
-			if err == nil { // TLS 1.3：客户端握手先于服务端校验客户端证书完成，拒绝以后续读取的 alert 体现
-				_, err = c.Read(make([]byte, 1))
-			}
-			done <- err
-		}()
-		srvErr := tls.Server(sc, cfg).Handshake()
-		_ = sc.Close()
-		if cliErr := <-done; srvErr != nil && cliErr == nil {
-			t.Error("服务端拒绝时客户端不应读到正常数据")
-		}
-		return srvErr
-	}
+	handshake := func(clientCert tls.Certificate) error { return serverHandshake(t, cfg, e.id.Fingerprint, clientCert) }
 	cert := newClientCert(t)
 	if err := handshake(cert); !errors.Is(err, gwcrypto.ErrFingerprintMismatch) {
 		t.Errorf("无会话且不在白名单：期望指纹不匹配，得到 %v", err)
@@ -208,6 +184,46 @@ func TestServerHandshakeRejectsUnlistedFingerprint(t *testing.T) {
 	}
 	if err := handshake(cert); err != nil {
 		t.Errorf("加入白名单后应能握手: %v", err)
+	}
+}
+
+// serverHandshake 在内存管道上让 cfg 作服务端、出示 clientCert 的固定指纹客户端作对端，返回服务端的握手错误。
+func serverHandshake(t *testing.T, cfg *tls.Config, serverFingerprint string, clientCert tls.Certificate) error {
+	t.Helper()
+	cc, sc := net.Pipe()
+	defer func() { _ = cc.Close(); _ = sc.Close() }()
+	_ = cc.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = sc.SetDeadline(time.Now().Add(10 * time.Second))
+	clientCfg, err := gwcrypto.NewPinnedClientTLSConfig(clientCert, serverFingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		c := tls.Client(cc, clientCfg)
+		err := c.Handshake()
+		if err == nil { // TLS 1.3：客户端握手先于服务端校验客户端证书完成，拒绝以后续读取的 alert 体现
+			_, err = c.Read(make([]byte, 1))
+		}
+		done <- err
+	}()
+	srvErr := tls.Server(sc, cfg).Handshake()
+	_ = sc.Close()
+	if cliErr := <-done; srvErr != nil && cliErr == nil {
+		t.Error("服务端拒绝时客户端不应读到正常数据")
+	}
+	return srvErr
+}
+
+// 调用方经 opts 误传 WithPairingSession 不得覆盖绑定到 Pairing.Active 的会话回调：否则无会话时未列名证书也能完成握手。
+func TestNewServerTLSConfigOptsCannotOverrideSessionBinding(t *testing.T) {
+	e := newEnv(t)
+	cfg, err := NewServerTLSConfig(e.id.Certificate, e.peers, e.pairing, gwcrypto.WithPairingSession(func() bool { return true }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serverHandshake(t, cfg, e.id.Fingerprint, newClientCert(t)); !errors.Is(err, gwcrypto.ErrFingerprintMismatch) {
+		t.Errorf("无配对会话时未列名证书必须被拒，opts 不得覆盖会话回调: %v", err)
 	}
 }
 

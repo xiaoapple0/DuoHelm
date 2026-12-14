@@ -137,19 +137,24 @@ func TestUnpairPersistFailureKeepsWhitelist(t *testing.T) {
 func TestOpenFailsClosedOnCorruptPeers(t *testing.T) {
 	good := `{"version":1,"peers":[{"fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":1}]}`
 	cases := map[string]string{
-		"乱码":       "not json",
-		"空文件":      "",
-		"版本不认识":    `{"version":2,"peers":[]}`,
-		"缺peers":   `{"version":1}`,
-		"peers为空值": `{"version":1,"peers":null}`,
-		"未知字段":     `{"version":1,"peers":[],"x":1}`,
-		"重复顶层键":    `{"version":1,"peers":[],"peers":[]}`,
-		"大小写变体":    `{"Version":1,"peers":[]}`,
-		"条目未知字段":   `{"version":1,"peers":[{"fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":1,"x":1}]}`,
-		"条目缺字段":    `{"version":1,"peers":[{"fingerprint":"` + fpA + `"}]}`,
-		"大写指纹":     strings.Replace(good, fpA, strings.ToUpper(fpA), 1),
-		"重复指纹":     `{"version":1,"peers":[{"fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":1},{"fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":2}]}`,
-		"尾随内容":     good + "{}",
+		"乱码":        "not json",
+		"空文件":       "",
+		"版本不认识":     `{"version":2,"peers":[]}`,
+		"缺peers":    `{"version":1}`,
+		"peers为空值":  `{"version":1,"peers":null}`,
+		"未知字段":      `{"version":1,"peers":[],"x":1}`,
+		"重复顶层键":     `{"version":1,"peers":[],"peers":[]}`,
+		"大小写变体":     `{"Version":1,"peers":[]}`,
+		"条目未知字段":    `{"version":1,"peers":[{"fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":1,"x":1}]}`,
+		"条目缺字段":     `{"version":1,"peers":[{"fingerprint":"` + fpA + `"}]}`,
+		"大写指纹":      strings.Replace(good, fpA, strings.ToUpper(fpA), 1),
+		"重复指纹":      `{"version":1,"peers":[{"fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":1},{"fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":2}]}`,
+		"尾随内容":      good + "{}",
+		"条目重复键":     `{"version":1,"peers":[{"fingerprint":"evil","fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":1}]}`,
+		"条目大小写变体":   `{"version":1,"peers":[{"Fingerprint":"` + fpA + `","kernel_id":"k","paired_at_ns":1}]}`,
+		"条目字段为null": `{"version":1,"peers":[{"fingerprint":"` + fpA + `","kernel_id":null,"paired_at_ns":1}]}`,
+		"条目为null":   `{"version":1,"peers":[null]}`,
+		"条目非对象":     `{"version":1,"peers":[1]}`,
 	}
 	for name, content := range cases {
 		s, dir := newStore(t)

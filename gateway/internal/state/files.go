@@ -93,7 +93,7 @@ func readPrivateFile(dir, name string, maxSize int64) ([]byte, error) {
 }
 
 // decodeStrict 把 data 严格解码到 v：顶层键必须恰好等于 keys（大小写敏感、不重复、不多不少，encoding/json 默认的
-// 大小写不敏感匹配、重复键取末值与缺字段取零值都不接受），嵌套对象不允许未知字段，且 JSON 之后不得有多余内容。
+// 大小写不敏感匹配、重复键取末值、缺字段与 null 取零值都不接受），嵌套对象不允许未知字段，且 JSON 之后不得有多余内容。
 // 所有失败都满足 errors.Is(err, ErrCorrupt)，错误文本不回显文件内容。
 func decodeStrict(name string, data []byte, v any, keys ...string) error {
 	top := json.NewDecoder(bytes.NewReader(data))
@@ -117,6 +117,11 @@ func decodeStrict(name string, data []byte, v any, keys ...string) error {
 		var skip json.RawMessage
 		if err := top.Decode(&skip); err != nil {
 			return fmt.Errorf("%w: %s 的字段 %q 无法解析", ErrCorrupt, name, key)
+		}
+		// encoding/json 把 null 解码到 bool / 数字 / 字符串时静默保留零值：被改坏成 null 的开关会悄悄变成 false。
+		// 状态文件的任何顶层字段都不允许为 null。
+		if bytes.Equal(bytes.TrimSpace(skip), []byte("null")) {
+			return fmt.Errorf("%w: %s 的字段 %q 为 null", ErrCorrupt, name, key)
 		}
 	}
 	for _, k := range keys {

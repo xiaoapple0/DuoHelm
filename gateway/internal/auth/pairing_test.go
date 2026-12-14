@@ -356,3 +356,78 @@ func TestNewPairingValidatesConfig(t *testing.T) {
 		}
 	}
 }
+
+// blockingStore 让 AddPeer 在落盘前停住，用来把“已通过配对码校验、尚未写白名单”的 Pair 固定在这个窗口里。
+type blockingStore struct {
+	PeerStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingStore) AddPeer(p state.PairedKernel) error {
+	close(b.entered)
+	<-b.release
+	return b.PeerStore.AddPeer(p)
+}
+
+// Unpair（Cancel + ClearPeers）与在途 Pair 并发时，Cancel 必须等在途 Pair 落完盘，随后的 ClearPeers 才能看到并清掉它；
+// 否则 Unpair 返回成功后白名单里仍会冒出一个新配对的内核。
+func TestCancelWaitsForInFlightPair(t *testing.T) {
+	bs := &blockingStore{entered: make(chan struct{}), release: make(chan struct{})}
+	e := newEnv(t, func(c *PairingConfig) {
+		bs.PeerStore = c.Peers
+		c.Peers = bs
+	})
+	code := e.issue(t)
+	cert := newClientCert(t)
+
+	pairDone := make(chan error, 1)
+	go func() {
+		_, err := e.pairing.Pair(code, "k", peerOf(cert))
+		pairDone <- err
+	}()
+	<-bs.entered
+
+	cancelDone := make(chan struct{})
+	go func() {
+		e.pairing.Cancel()
+		close(cancelDone)
+	}()
+	select {
+	case <-cancelDone:
+		t.Fatal("Cancel 在在途 Pair 尚未落盘时就返回了：随后的 ClearPeers 会漏掉这个即将写入的内核")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(bs.release)
+	if err := <-pairDone; err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	select {
+	case <-cancelDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Pair 结束后 Cancel 仍未返回")
+	}
+	if n, err := e.store.ClearPeers(); err != nil || n != 1 {
+		t.Fatalf("Cancel 返回后 ClearPeers 应清掉刚配对的内核: n=%d err=%v", n, err)
+	}
+	if got := e.store.Peers(); len(got) != 0 {
+		t.Fatalf("Unpair 之后白名单应为空: %+v", got)
+	}
+}
+
+// 白名单指纹必须由握手证书本身算出：直接调用 Pair 时 PeerAuth.Fingerprint 与证书不一致，不得把错误指纹写进白名单。
+func TestPairDerivesFingerprintFromCertificate(t *testing.T) {
+	e := newEnv(t)
+	code := e.issue(t)
+	cert := newClientCert(t)
+	pa := peerOf(cert)
+	pa.Fingerprint = strings.Repeat("a", 64)
+	if _, err := e.pairing.Pair(code, "k", pa); err != nil {
+		t.Fatal(err)
+	}
+	got := e.store.Fingerprints()
+	if len(got) != 1 || got[0] != fpOf(cert) {
+		t.Fatalf("白名单应记录证书真实指纹 %s，得到 %v", fpOf(cert), got)
+	}
+}

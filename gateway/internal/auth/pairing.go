@@ -156,7 +156,7 @@ func (p *Pairing) CreatePairingCode(ttl time.Duration) (Issued, error) {
 	p.pairMu.Lock()
 	defer p.pairMu.Unlock()
 	if len(p.cfg.Peers.Peers()) > 0 {
-		p.Cancel()
+		p.cancelLocked()
 		return Issued{}, ErrAlreadyPaired
 	}
 	code, err := gwcrypto.GeneratePairingCode(p.cfg.ServerFingerprint)
@@ -170,8 +170,16 @@ func (p *Pairing) CreatePairingCode(ttl time.Duration) (Issued, error) {
 	return Issued{Code: code, ExpiresAt: exp}, nil
 }
 
-// Cancel 作废当前配对会话（若有）。
+// Cancel 作废当前配对会话（若有）。它会等待在途的 [Pairing.Pair]（含其白名单落盘）结束再返回，
+// 因此 Unpair 里 Cancel 之后的 ClearPeers 一定能看到并清掉在途配对写入的内核。锁序固定为 pairMu → mu。
 func (p *Pairing) Cancel() {
+	p.pairMu.Lock()
+	defer p.pairMu.Unlock()
+	p.cancelLocked()
+}
+
+// cancelLocked 作废会话；调用方必须已持有 pairMu。
+func (p *Pairing) cancelLocked() {
 	p.mu.Lock()
 	p.sess = nil
 	p.mu.Unlock()
@@ -213,6 +221,11 @@ func (p *Pairing) Pair(presentedCode, kernelID string, peer gwcrypto.PeerAuth) (
 	if !peer.Presented || peer.Certificate == nil || peer.Fingerprint == "" {
 		return Result{}, ErrNoClientCert
 	}
+	// 白名单指纹由握手证书本身算出，不信任 PeerAuth.Fingerprint 字段（直接调用 Pair 时它可能与证书不一致）。
+	fingerprint := gwcrypto.CertFingerprintSHA256(peer.Certificate)
+	if fingerprint == "" {
+		return Result{}, ErrNoClientCert
+	}
 	if _, err := gwcrypto.ParsePairingCode(presentedCode); err != nil {
 		return Result{}, fmt.Errorf("%w: 配对码格式不合法", ErrInvalidArgument)
 	}
@@ -226,14 +239,14 @@ func (p *Pairing) Pair(presentedCode, kernelID string, peer gwcrypto.PeerAuth) (
 		return Result{}, err
 	}
 	if len(p.cfg.Peers.Peers()) > 0 {
-		p.Cancel()
+		p.cancelLocked()
 		return Result{}, ErrAlreadyPaired
 	}
 	now := p.cfg.Clock.Now()
-	if err := p.cfg.Peers.AddPeer(state.PairedKernel{Fingerprint: peer.Fingerprint, KernelID: kernelID, PairedAtNs: now.UnixNano()}); err != nil {
+	if err := p.cfg.Peers.AddPeer(state.PairedKernel{Fingerprint: fingerprint, KernelID: kernelID, PairedAtNs: now.UnixNano()}); err != nil {
 		return Result{}, fmt.Errorf("%w: %w", ErrPersist, err)
 	}
-	p.Cancel() // 单次成功即销毁
+	p.cancelLocked() // 单次成功即销毁
 	return Result{GatewayID: p.gatewayID, ServerFingerprint: p.cfg.ServerFingerprint, CACertPEM: string(p.cfg.CACertPEM)}, nil
 }
 

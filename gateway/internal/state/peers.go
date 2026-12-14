@@ -65,7 +65,14 @@ func (p PairedKernel) validate() error {
 	return nil
 }
 
+// peersDoc 是读盘时的外层文档：条目保持原始 JSON，逐条交给 decodeStrict，使白名单条目与顶层同一严格口径。
 type peersDoc struct {
+	Version int               `json:"version"`
+	Peers   []json.RawMessage `json:"peers"`
+}
+
+// peersSaveDoc 是写盘时的外层文档。
+type peersSaveDoc struct {
 	Version int       `json:"version"`
 	Peers   []peerDoc `json:"peers"`
 }
@@ -95,7 +102,11 @@ func loadPeers(dir string) ([]PairedKernel, error) {
 		return nil, fmt.Errorf("%w: %s 的 peers 不是数组", ErrCorrupt, peersFile)
 	}
 	out := make([]PairedKernel, 0, len(doc.Peers))
-	for _, d := range doc.Peers {
+	for _, raw := range doc.Peers {
+		var d peerDoc
+		if err := decodeStrict(peersFile, raw, &d, "fingerprint", "kernel_id", "paired_at_ns"); err != nil {
+			return nil, fmt.Errorf("%w: %s 含非法条目: %w", ErrCorrupt, peersFile, err)
+		}
 		p := PairedKernel(d)
 		if err := p.validate(); err != nil {
 			return nil, fmt.Errorf("%w: %s 含非法条目: %w", ErrCorrupt, peersFile, err)
@@ -109,7 +120,7 @@ func loadPeers(dir string) ([]PairedKernel, error) {
 }
 
 func savePeers(dir string, peers []PairedKernel) error {
-	doc := peersDoc{Version: peersVersion, Peers: make([]peerDoc, 0, len(peers))}
+	doc := peersSaveDoc{Version: peersVersion, Peers: make([]peerDoc, 0, len(peers))}
 	for _, p := range peers {
 		doc.Peers = append(doc.Peers, peerDoc(p))
 	}
@@ -166,7 +177,7 @@ func (s *Store) RemovePeer(fingerprint string) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	cur := s.Peers()
-	next := slices.DeleteFunc(slices.Clone(cur), func(q PairedKernel) bool { return q.Fingerprint == fingerprint })
+	next := slices.DeleteFunc(cur, func(q PairedKernel) bool { return q.Fingerprint == fingerprint })
 	if len(next) == len(cur) {
 		return false, nil
 	}

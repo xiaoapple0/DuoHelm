@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"slices"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -106,11 +107,12 @@ func StatusError(err error) error {
 
 // NewServerTLSConfig 构造跨机监听器的服务端 TLS 配置（G1b 的可选客户端证书模式）：
 // 强制 TLS 1.3；出示了客户端证书就必须命中 peers 当前的白名单，或恰逢 pairing 有有效配对会话；未出示证书的连接握手放行，
-// 由 [UnaryServerInterceptor] / [StreamServerInterceptor] 限制为只能调用 Pair。opts 可追加 gwcrypto.WithClock。
+// 由 [UnaryServerInterceptor] / [StreamServerInterceptor] 限制为只能调用 Pair。opts 可追加 gwcrypto.WithClock；本包的 AllowNoClientCert 与会话回调排在 opts 之后，不会被 opts 覆盖。
 func NewServerTLSConfig(serverCert tls.Certificate, peers PeerStore, pairing *Pairing, opts ...gwcrypto.Option) (*tls.Config, error) {
 	if peers == nil || pairing == nil {
 		return nil, errors.New("auth: peers 与 pairing 都不能为 nil")
 	}
-	all := append([]gwcrypto.Option{gwcrypto.AllowNoClientCert(), gwcrypto.WithPairingSession(pairing.Active)}, opts...)
+	// 调用方的 opts 在前、本包必需的选项在后：后应用者生效，误传 WithPairingSession 不能覆盖绑定到 Pairing.Active 的回调。
+	all := append(slices.Clone(opts), gwcrypto.AllowNoClientCert(), gwcrypto.WithPairingSession(pairing.Active))
 	return gwcrypto.NewPinnedServerTLSConfig(serverCert, peers.Fingerprints, all...)
 }
