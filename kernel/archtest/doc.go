@@ -60,6 +60,12 @@
 //   - R23：Wails（github.com/wailsapp/...）只能出现在 desktop/：根模块任何包不得直接导入它，根 go.mod 不得 require 它
 //     （根模块保持纯 Go、无 CGO）。与 R15、R19、R20 同型。
 //
+// 显式非回环出站入口追加 1 条规则（Issue #85 G0a，编号接在 R23 之后；设计见 internal/egress 的包注释）：
+//   - R24：只有 kernel/internal/gatewayclient 与 internal/update（均为精确匹配，不含子包；含各自的测试文件）可以直接导入
+//     internal/egress，其余包出站只能经只连回环的 internal/netguard。只检查直接 import：它们的上游调用方（如 daemon）
+//     经它们间接使用 egress 是合法的。egress 自身及子包不受约束；规则表的禁止目标若不存在（目录被改名或搬走），
+//     规则会静默失效，由 TestEgressRuleTargetExists 判失败。
+//
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，
 // 这些基础设施包也会经它间接依赖运行时层，同时触发 R9。

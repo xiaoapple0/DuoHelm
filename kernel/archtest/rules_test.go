@@ -66,6 +66,9 @@ const (
 	wailsModulePrefix = "github.com/wailsapp/"
 )
 
+// 显式非回环出站入口的规则 ID（Issue #85 G0a，接在 R23 之后；设计见 internal/egress 的包注释）。
+const ruleEgressScope = "R24"
+
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
 	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
@@ -278,6 +281,23 @@ var importRules = []importRule{
 		importClause: importClause{
 			From:      []string{"web/..."},
 			Forbidden: []string{nonStdlibPattern},
+			Direct:    true,
+		},
+	},
+	// Issue #85 G0a：显式非回环出站入口 internal/egress（与 #87 的更新下载共用）。
+	{
+		// egress 是项目里唯一允许按白名单连接非回环地址的出站入口，谁能导入它必须收口：只有内核网关客户端与更新下载，
+		// 其他包（含 gateway、desktop 以外的全部根模块包）要出站只能经只连回环的 internal/netguard。
+		// 只检查直接 import（含测试文件）：gatewayclient 与 update 的上游调用方（如 daemon）经它们间接使用 egress 是合法的，
+		// 展开传递依赖会把这类合法依赖误报成违规；经任何其他中间包依赖 egress，那个中间包自己会被直接检查抓到。
+		// Except 里 gatewayclient 与 update 是精确匹配（不含子包：子包要用 egress 得先改这条规则）；egress 自身及子包不受约束。
+		// 目录不存在时 Except 照常生效；egress 目录本身消失则由 TestEgressRuleTargetExists 判失败，避免规则静默失效。
+		ID:   ruleEgressScope,
+		Desc: "只有 kernel/internal/gatewayclient 与 internal/update（含各自测试文件）可以直接导入 internal/egress（显式非回环出站入口；其余包只能经只连回环的 internal/netguard 出站）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"kernel/internal/gatewayclient", "internal/update", "internal/egress/..."},
+			Forbidden: []string{"internal/egress/..."},
 			Direct:    true,
 		},
 	},
