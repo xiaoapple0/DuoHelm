@@ -1,0 +1,460 @@
+package gatewayclient
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+
+	gatewayv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/gateway/v1"
+	"github.com/xiaoapple0/duohelm/internal/egress"
+	"github.com/xiaoapple0/duohelm/kernel/internal/audit"
+	"github.com/xiaoapple0/duohelm/kernel/internal/secrets"
+	"github.com/xiaoapple0/duohelm/kernel/internal/store"
+)
+
+const (
+	// DefaultKernelID 是 [ManagerConfig.KernelID] 为空时配对请求里自报的内核标识（仅供网关诊断，不参与认证）。
+	DefaultKernelID = "duohelm-kernel"
+	// PairActor 是配对写入的审计 actor：配对由用户发起。
+	PairActor = "user"
+
+	// allowlistReadTimeout 是出站白名单每次读取 gateway_peers 的时限。
+	allowlistReadTimeout = 5 * time.Second
+	// statusTimeout 是建连后确认网关身份的 GetGatewayStatus 调用的时限。
+	statusTimeout = 10 * time.Second
+)
+
+// ManagerConfig 是 [NewManager] 的参数。
+type ManagerConfig struct {
+	// Store 与 Audit 必填：已配对网关表与审计链。
+	Store *store.Store
+	Audit *audit.Log
+	// Secrets 是密钥库。nil 表示不可用（--secrets-backend none 或锁定态）：所有网关处于 [StateLocked]，配对与连接都 Fail-Closed，
+	// 之后经 [Manager.Unlock] 提供。
+	Secrets secrets.Store
+	// Clock 为 nil 时使用 [SystemClock]；用于配对时间与客户端证书的有效期。
+	Clock Clock
+	// KernelID 是配对请求里自报的内核标识，为空取 [DefaultKernelID]。
+	KernelID string
+	// Logger 为 nil 时丢弃日志。日志绝不含配对码、私钥或证书内容。
+	Logger *slog.Logger
+}
+
+// Manager 管理内核到全部已配对网关的连接：持有 [PeerStore]、出站白名单与每个网关一个 [Client]。可被多个 goroutine 并发使用。
+//
+// 本阶段（G3a-1）只提供单次建连与配对：[Manager.Start] 与 [Manager.Unlock] 对每个已启用网关各尝试一次连接，
+// 常驻心跳、断线重连与对账属 G3a-2。
+type Manager struct {
+	cfg    ManagerConfig
+	clock  Clock
+	log    *slog.Logger
+	policy egress.Policy // 唯一的出站入口 internal/egress 的策略；白名单由 [Manager.allowedTargets] 每次拨号重新求值
+
+	mu      sync.Mutex
+	peers   *PeerStore
+	clients map[string]*Client
+	pairing map[string]int // 正在进行的 Pair 目标 addr → 并发数；Pair 结束即移除
+	closed  bool
+}
+
+// NewManager 构造 Manager。它不连接任何网关：先 [Manager.Start]。
+func NewManager(cfg ManagerConfig) (*Manager, error) {
+	if cfg.Store == nil || cfg.Audit == nil {
+		return nil, errors.New("gatewayclient: NewManager 的 Store 与 Audit 不能为空")
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = SystemClock
+	}
+	if cfg.KernelID == "" {
+		cfg.KernelID = DefaultKernelID
+	}
+	log := cfg.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	ps, err := NewPeerStore(cfg.Store, cfg.Audit, cfg.Secrets, cfg.Clock)
+	if err != nil {
+		return nil, err
+	}
+	m := &Manager{cfg: cfg, clock: cfg.Clock, log: log, peers: ps, clients: map[string]*Client{}, pairing: map[string]int{}}
+	m.policy = egress.Policy{AllowFunc: m.allowedTargets}
+	return m, nil
+}
+
+// allowedTargets 是出站白名单：已启用的已配对网关的 addr，加上正在进行的 Pair 目标。其余目标（含回环）一律由 egress 拒绝。
+// 每次拨号重新求值，所以解除配对 / 禁用立即生效；读表失败时只保留 Pair 目标（Fail-Closed，绝不放宽）。
+func (m *Manager) allowedTargets() []string {
+	m.mu.Lock()
+	ps := m.peers
+	out := make([]string, 0, len(m.pairing))
+	for addr := range m.pairing {
+		out = append(out, addr)
+	}
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), allowlistReadTimeout)
+	defer cancel()
+	list, err := ps.ListPeers(ctx)
+	if err != nil {
+		m.log.Warn("读取已配对网关失败，出站白名单只保留正在进行的配对目标", "error", err)
+		return out
+	}
+	for _, p := range list {
+		if p.Enabled {
+			out = append(out, p.Addr)
+		}
+	}
+	return out
+}
+
+// Peers 返回当前的 [PeerStore]（解锁后会换成带密钥库的新实例，所以不要长期缓存）。
+func (m *Manager) Peers() *PeerStore {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.peers
+}
+
+// Locked 报告密钥库是否不可用。
+func (m *Manager) Locked() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg.Secrets == nil
+}
+
+// Start 为每个已启用的已配对网关创建 [Client] 并各尝试一次连接。密钥库不可用时所有网关为 [StateLocked]，不连接。
+// 读不到网关列表（含行不合法）返回错误，不创建任何 Client（状态未知不等于没有网关）。单个网关连接失败只记日志并保持 [StateOffline]。
+func (m *Manager) Start(ctx context.Context) error {
+	if err := m.syncClients(ctx); err != nil {
+		return err
+	}
+	m.connectAll(ctx)
+	return nil
+}
+
+// syncClients 让 clients 与 gateway_peers 里已启用的网关一致：新增缺少的，移除已不存在或已禁用的（并关闭其连接）。
+func (m *Manager) syncClients(ctx context.Context) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ErrManagerClosed
+	}
+	ps, locked := m.peers, m.cfg.Secrets == nil
+	m.mu.Unlock()
+
+	list, err := ps.ListPeers(ctx)
+	if err != nil {
+		return err
+	}
+	want := map[string]Peer{}
+	for _, p := range list {
+		if p.Enabled {
+			want[p.GatewayID] = p
+		}
+	}
+	var drop []*Client
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrManagerClosed
+	}
+	for id, c := range m.clients {
+		if _, ok := want[id]; !ok {
+			drop = append(drop, c)
+			delete(m.clients, id)
+		}
+	}
+	for id, p := range want {
+		if c, ok := m.clients[id]; ok {
+			c.setPeer(p)
+			continue
+		}
+		c := newClient(m, p)
+		if locked {
+			c.setState(StateLocked)
+		}
+		m.clients[id] = c
+	}
+	for _, c := range drop {
+		go c.Close()
+	}
+	return nil
+}
+
+// connectAll 对每个处于 offline 的 Client 各尝试一次连接；locked 的不连接。
+func (m *Manager) connectAll(ctx context.Context) {
+	for _, c := range m.Clients() {
+		if c.State() != StateOffline {
+			continue
+		}
+		if err := c.connect(ctx); err != nil {
+			m.log.Warn("连接网关失败", "gateway_id", c.GatewayID(), "error", err)
+		}
+	}
+}
+
+// Unlock 在密钥库可用后调用（例如 #86 的解锁事件）：换上 sec，把 [StateLocked] 的网关转为 [StateOffline] 并各自动尝试一次连接。
+// sec 为 nil 返回 [ErrInvalid]（要锁定请重启 daemon）。已经解锁时再次调用会换用新的 sec 并重新同步网关列表。
+func (m *Manager) Unlock(ctx context.Context, sec secrets.Store) error {
+	if sec == nil {
+		return fmt.Errorf("%w: Unlock 需要可用的密钥库", ErrInvalid)
+	}
+	ps, err := NewPeerStore(m.cfg.Store, m.cfg.Audit, sec, m.clock)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ErrManagerClosed
+	}
+	m.cfg.Secrets = sec
+	m.peers = ps
+	clients := make([]*Client, 0, len(m.clients))
+	for _, c := range m.clients {
+		clients = append(clients, c)
+	}
+	m.mu.Unlock()
+	for _, c := range clients {
+		c.unlocked()
+	}
+	if err := m.syncClients(ctx); err != nil {
+		return err
+	}
+	m.connectAll(ctx)
+	return nil
+}
+
+// WatchUnlock 阻塞地订阅解锁通知：每从 ch 收到一个密钥库就调用 [Manager.Unlock]，直到 ctx 结束或 ch 关闭。
+// 它是 #86 的密钥库解锁事件与本包之间的适配点；失败只记日志，等下一次通知再试。
+func (m *Manager) WatchUnlock(ctx context.Context, ch <-chan secrets.Store) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case sec, ok := <-ch:
+			if !ok {
+				return
+			}
+			if sec == nil {
+				continue
+			}
+			if err := m.Unlock(ctx, sec); err != nil {
+				m.log.Warn("密钥库解锁后连接网关失败", "error", err)
+			}
+		}
+	}
+}
+
+// Client 返回 gatewayID 对应的 [Client]。
+func (m *Manager) Client(gatewayID string) (*Client, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.clients[gatewayID]
+	return c, ok
+}
+
+// Clients 按 gateway_id 升序返回全部 [Client]。
+func (m *Manager) Clients() []*Client {
+	m.mu.Lock()
+	out := make([]*Client, 0, len(m.clients))
+	for _, c := range m.clients {
+		out = append(out, c)
+	}
+	m.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].GatewayID() < out[j].GatewayID() })
+	return out
+}
+
+// States 返回每个网关当前的 [State]。
+func (m *Manager) States() map[string]State {
+	out := map[string]State{}
+	for _, c := range m.Clients() {
+		out[c.GatewayID()] = c.State()
+	}
+	return out
+}
+
+// Close 关闭全部连接并拒绝之后的 Start / Unlock / Pair。幂等。
+func (m *Manager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	clients := make([]*Client, 0, len(m.clients))
+	for _, c := range m.clients {
+		clients = append(clients, c)
+	}
+	m.clients = map[string]*Client{}
+	m.mu.Unlock()
+	for _, c := range clients {
+		c.Close()
+	}
+}
+
+// ErrManagerClosed 表示 Manager 已 [Manager.Close]。
+var ErrManagerClosed = errors.New("gatewayclient: Manager 已关闭")
+
+// Client 是到一个已配对网关的客户端：持有该网关的连接与 [State]。只有 [StateOnline] 时 [Client.Conn] 才返回连接。
+type Client struct {
+	m *Manager
+
+	mu    sync.Mutex
+	peer  Peer
+	state State
+	conn  *grpc.ClientConn
+}
+
+func newClient(m *Manager, p Peer) *Client {
+	return &Client{m: m, peer: p, state: StateOffline}
+}
+
+// GatewayID 返回网关标识。
+func (c *Client) GatewayID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peer.GatewayID
+}
+
+// Peer 返回网关的配对记录快照。
+func (c *Client) Peer() Peer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peer
+}
+
+func (c *Client) setPeer(p Peer) {
+	c.mu.Lock()
+	c.peer = p
+	c.mu.Unlock()
+}
+
+// State 返回当前连接状态。
+func (c *Client) State() State {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state
+}
+
+func (c *Client) setState(s State) {
+	c.mu.Lock()
+	c.state = s
+	c.mu.Unlock()
+}
+
+// unlocked 把 locked 转为 offline；其他状态不变。
+func (c *Client) unlocked() {
+	c.mu.Lock()
+	if c.state == StateLocked {
+		c.state = StateOffline
+	}
+	c.mu.Unlock()
+}
+
+// Conn 返回可发起转发调用的连接。只有 [StateOnline] 返回连接，其余状态返回满足 errors.Is(err, [ErrGatewayOffline]) 的错误
+// （locked 另外满足 errors.Is(err, [ErrSecretsUnavailable])）。调用方不得缓存返回的连接：状态变化后须重新取。
+func (c *Client) Conn() (grpc.ClientConnInterface, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch c.state {
+	case StateOnline:
+		if c.conn != nil {
+			return c.conn, nil
+		}
+	case StateLocked:
+		return nil, fmt.Errorf("%w: 状态 %s: %w", ErrGatewayOffline, c.state, ErrSecretsUnavailable)
+	}
+	return nil, fmt.Errorf("%w: 状态 %s", ErrGatewayOffline, c.state)
+}
+
+// Close 关闭连接并回到 offline（locked 保持）。幂等。
+func (c *Client) Close() {
+	c.mu.Lock()
+	conn := c.conn
+	c.conn = nil
+	if c.state != StateLocked {
+		c.state = StateOffline
+	}
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+// connect 单次建连：读客户端证书 → 经 egress 拨号并固定服务端指纹 → 用 GetGatewayStatus 确认已被网关接受且身份正确。
+// 成功后停在 [StateReconciling]（连接已建立、尚未完成状态核对与急停同步，仍拒绝转发）；失败回到 [StateOffline]。
+// 密钥库不可用返回 [ErrSecretsUnavailable] 且不拨号；网关被禁用时不连接。
+func (c *Client) connect(ctx context.Context) error {
+	m := c.m
+	c.mu.Lock()
+	if c.state == StateLocked {
+		c.mu.Unlock()
+		return ErrSecretsUnavailable
+	}
+	p := c.peer
+	old := c.conn
+	c.conn = nil
+	c.state = StateOffline
+	c.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	if !p.Enabled {
+		return fmt.Errorf("%w: 网关 %s 已禁用", ErrInvalid, p.GatewayID)
+	}
+
+	cert, err := m.Peers().LoadClientCert(ctx, p.GatewayID)
+	if err != nil {
+		if errors.Is(err, ErrSecretsUnavailable) {
+			c.setState(StateLocked)
+		}
+		return err
+	}
+	conn, err := m.dialPeer(ctx, p, cert)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m.isClosed() || c.state != StateOffline {
+		_ = conn.Close()
+		return ErrManagerClosed
+	}
+	c.conn, c.state = conn, StateReconciling
+	return nil
+}
+
+func (m *Manager) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
+// dialPeer 向已配对网关建连并确认：服务端叶证书指纹必须等于配对时固定的指纹；之后用一次受保护的 GetGatewayStatus
+// 证明网关接受了我们的客户端证书，并核对返回的 gateway_id。任何一步失败都关闭连接并返回错误。
+func (m *Manager) dialPeer(ctx context.Context, p Peer, cert tls.Certificate) (*grpc.ClientConn, error) {
+	tlsCfg, err := newPinnedConfig(cert, p.ServerFingerprint, m.clock)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := m.openConn(ctx, p.Addr, tlsCfg)
+	if err != nil {
+		return nil, err
+	}
+	sctx, cancel := context.WithTimeout(ctx, statusTimeout)
+	defer cancel()
+	st, err := gatewayv1.NewGatewayControlServiceClient(conn).GetGatewayStatus(sctx, &gatewayv1.GetGatewayStatusRequest{})
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("gatewayclient: 确认网关 %s 身份失败: %w", p.GatewayID, err)
+	}
+	if st.GetGatewayId() != p.GatewayID {
+		_ = conn.Close()
+		return nil, fmt.Errorf("gatewayclient: 网关自报的 gateway_id 与配对记录不一致，拒绝连接（%s）", p.GatewayID)
+	}
+	return conn, nil
+}

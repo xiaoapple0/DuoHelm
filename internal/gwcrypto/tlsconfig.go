@@ -84,6 +84,51 @@ func NewPinnedClientTLSConfig(clientCert tls.Certificate, expectedServerFingerpr
 		return nil, fmt.Errorf("gwcrypto: 客户端自己的证书不可用: %w", err)
 	}
 
+	return newClientTLSConfig(clientCert, o, func(fp string) bool { return fingerprintInList(fp, []string{want}) }), nil
+}
+
+// NewPairingClientTLSConfig 构造“配对阶段”的客户端 TLS 配置：与 [NewPinnedClientTLSConfig] 相同（强制 TLS 1.3、出示 clientCert、
+// 绕过系统根证书池、校验有效期 / 用途 / 密钥类型），区别只在服务端身份的固定方式——配对时客户端手里只有配对码，
+// 还不知道完整指纹，所以：服务端叶证书指纹必须与 code 内嵌的前缀一致（[PairingCode.MatchesFingerprint]）；
+// expectedServerFingerprint 非空时还必须与它完全一致，为空表示用户没有另给完整指纹。
+// 没有任何跳过校验的选项：code 为零值（未经 [ParsePairingCode] 或 [GeneratePairingCode]）或 expectedServerFingerprint 非空却非法时返回错误。
+// 握手通过后，调用方应从连接状态取出实际的完整服务端指纹，作为之后固定的依据。
+func NewPairingClientTLSConfig(clientCert tls.Certificate, code PairingCode, expectedServerFingerprint string, opts ...Option) (*tls.Config, error) {
+	o := buildOptions(opts)
+	if o.allowNoClientCert || o.pairingActive != nil {
+		return nil, errors.New("gwcrypto: AllowNoClientCert 与 WithPairingSession 只适用于服务端")
+	}
+	if !code.ok {
+		return nil, fmt.Errorf("%w：配对码为空", ErrInvalidPairingCode)
+	}
+	var want string
+	if expectedServerFingerprint != "" {
+		var err error
+		if want, err = ParseFingerprint(expectedServerFingerprint); err != nil {
+			return nil, fmt.Errorf("gwcrypto: 期望的服务端指纹无效: %w", err)
+		}
+		if !code.MatchesFingerprint(want) {
+			return nil, fmt.Errorf("%w：配对码内嵌的指纹前缀与给定的完整指纹不一致", ErrFingerprintMismatch)
+		}
+	}
+	leaf, err := leafOf(clientCert)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkLeaf(leaf, o.clock.Now(), x509.ExtKeyUsageClientAuth); err != nil {
+		return nil, fmt.Errorf("gwcrypto: 客户端自己的证书不可用: %w", err)
+	}
+	return newClientTLSConfig(clientCert, o, func(fp string) bool {
+		if !code.MatchesFingerprint(fp) {
+			return false
+		}
+		return want == "" || fingerprintInList(fp, []string{want})
+	}), nil
+}
+
+// newClientTLSConfig 是两个客户端构造函数共用的核心：accept 判定规范化后的服务端叶证书指纹是否被接受。
+// 调用方负责在调用前校验 clientCert 自身。
+func newClientTLSConfig(clientCert tls.Certificate, o options, accept func(fingerprint string) bool) *tls.Config {
 	verify := func(certs []*x509.Certificate) error {
 		if len(certs) == 0 {
 			return fmt.Errorf("%w：服务端没有出示证书", ErrFingerprintMismatch)
@@ -91,7 +136,7 @@ func NewPinnedClientTLSConfig(clientCert tls.Certificate, expectedServerFingerpr
 		if err := checkLeaf(certs[0], o.clock.Now(), x509.ExtKeyUsageServerAuth); err != nil {
 			return err
 		}
-		if !fingerprintInList(CertFingerprintSHA256(certs[0]), []string{want}) {
+		if !accept(CertFingerprintSHA256(certs[0])) {
 			return ErrFingerprintMismatch
 		}
 		return nil
@@ -105,7 +150,7 @@ func NewPinnedClientTLSConfig(clientCert tls.Certificate, expectedServerFingerpr
 		InsecureSkipVerify:    true, //nolint:gosec // 由 VerifyPeerCertificate / VerifyConnection 做指纹固定校验
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error { return verifyRaw(raw, verify) },
 		VerifyConnection:      func(cs tls.ConnectionState) error { return verify(cs.PeerCertificates) },
-	}, nil
+	}
 }
 
 // NewPinnedServerTLSConfig 构造服务端 TLS 配置：强制 TLS 1.3，出示 serverCert，禁用会话票据（每次握手都重新校验），

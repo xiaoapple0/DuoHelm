@@ -1,6 +1,19 @@
-// Package gatewayclient 是内核侧的跨机网关客户端。本阶段（Issue #85 G1c）只落地已配对网关的持久化存储 [PeerStore]；
-// mTLS 拨号、配对流程、心跳与重连属后续子任务（G3a-1、G3a-2）。
+// Package gatewayclient 是内核侧的跨机网关客户端。目前落地：已配对网关的持久化存储 [PeerStore]（Issue #85 G1c），
+// 以及 [Manager] / [Client] 骨架、状态枚举 [State]、经 internal/egress 的 mTLS 指纹固定单次建连与配对流程 [Manager.Pair]（G3a-1）。
+// 心跳、断线 Fail-Closed 与重连对账属 G3a-2，daemon 装配属 G3b-1。
 //
+// # 连接管理（G3a-1）
+//
+//   - 状态：[StateLocked]（密钥库不可用，不连接）、[StateOffline]、[StateReconciling]（已建连、未完成对账与急停同步，仍拒绝转发）、
+//     [StateOnline]。只有 online 时 [Client.Conn] 返回连接，其余返回满足 errors.Is(err, [ErrGatewayOffline]) 的错误。
+//   - 出站只经 internal/egress：白名单是已启用的 gateway_peers.addr 加上正在进行的 [Manager.Pair] 目标，每次拨号重新求值；
+//     本包不直接调用 net.Dial*。服务端叶证书指纹在配对时固定，之后不使用系统根证书池。
+//   - 配对：本地校验（含“给定完整指纹必须匹配配对码内嵌前缀”）全部先于联网；握手强制校验服务端指纹前缀，冒名服务端收不到配对码；
+//     响应里的指纹与 gateway_id 必须与握手所见一致；配对码与私钥不进日志、审计与错误信息。
+//   - 密钥库不可用时所有网关为 locked，配对与连接 Fail-Closed；[Manager.Unlock] / [Manager.WatchUnlock] 是解锁通知的适配入口，
+//     解锁后自动尝试连接。
+//
+
 // # 持久化
 //
 // 已配对网关存放在迁移 0050_gateway.sql 创建的 gateway_peers 表。本包是唯一写它的地方：[PeerStore.SavePeer] 与
