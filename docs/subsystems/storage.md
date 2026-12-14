@@ -89,7 +89,7 @@
 - 迁移器只加载扩展名为 `.sql`（不区分大小写）的条目，`README.md` 等其他文件被忽略；**凡扩展名是 `.sql` 的条目**，文件名不合规、版本重复、版本为 `0000`、是目录或内容为空，`Open` 一律报错（`ErrInvalidMigration`），不会因拼错大小写之类被静默忽略。版本严格唯一、按数字升序应用，不要求连续。
 - 版本表 `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)` 由迁移器自己创建。
 - **每个迁移一个写事务**：任何一条语句失败，整个迁移回滚、不记入版本表，`Open` 返回错误（带迁移名），后续迁移不再执行。因此迁移文件里不要写 `BEGIN` / `COMMIT` / `ROLLBACK`；`PRAGMA foreign_keys` 在事务内是空操作，`VACUUM` 不能在事务内执行。
-- 编号预先分配（避免并行 PR 冲突）：`store` 不建业务表；`audit` 用 `0010_audit.sql`，`config` 用 `0020_config.sql`，`scheduler` 用 `0030_scheduler.sql`，`halt` 用 `0040_halt.sql`（四者均已落地；`sched_task` / `sched_run` 的契约见 [scheduler.md](scheduler.md)，`halt_state` 的契约见 [halt.md](halt.md)）。**迁移只增不改**：已合入 `main` 的迁移文件禁止修改或改名，需要调整时新增更大编号的迁移。
+- 编号预先分配（避免并行 PR 冲突）：`store` 不建业务表；`audit` 用 `0010_audit.sql`，`config` 用 `0020_config.sql`，`scheduler` 用 `0030_scheduler.sql`，`halt` 用 `0040_halt.sql`，`gatewayclient` 用 `0050_gateway.sql`（五者均已落地；`sched_task` / `sched_run` 的契约见 [scheduler.md](scheduler.md)，`halt_state` 的契约见 [halt.md](halt.md)，`gateway_peers` 见下文“已配对网关存储”一节）。**迁移只增不改**：已合入 `main` 的迁移文件禁止修改或改名，需要调整时新增更大编号的迁移。
 - 编号预先分配意味着合入顺序不一定递增：低于数据库已应用最高版本、但尚未应用的迁移**同样会被应用**（按版本升序）。
 
 ## 状态转换
@@ -289,3 +289,15 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 ```
 
 测试覆盖：命名空间与键的格式正反例（含空串、大小写、末尾换行、超长 129 字节、非 ASCII，对 `Get` / `Set` / `Delete` 全部拒绝且不落配置与审计）；值的合法与非法 JSON、恰好 64 KiB 与超 1 字节、值原样返回且调用方改切片不影响存储、错误文案不回显值；覆盖、命名空间隔离、`updated_at_ns` 取自假时钟；`List` 按字节序排序与命名空间隔离；`Delete` 不存在返回 `ErrNotFound` 且不写审计；审计 `payload` 逐字节比对（含首次 `Set`、覆盖、`delete`、插件 actor，且不含原值）；**审计失败的原子性**（在 `audit_log` 上建 `BEFORE INSERT` 触发器注入真实失败，`Set` 新键 / 覆盖与 `Delete` 后配置与审计都未变化，移除触发器后同样操作成功且链无空洞）与非法 `actor` 回滚；多次 `Set` / `Delete` 后 `audit.Verify` 通过且记录数吻合；并发写加并发读后配置与审计一致；读取失败（表被删）不被当作“不存在”；`config_kv` 的列定义与迁移版本。
+
+## 已配对网关存储（Issue #85 G1c：gateway_peers 与 PeerStore）
+
+`kernel/internal/gatewayclient` 的 `PeerStore` 在 `store`、`audit` 与 `secrets` 之上持久化“内核已配对的跨机网关”（迁移 `0050_gateway.sql`）。本阶段只有存储层；mTLS 拨号、配对流程与心跳属后续子任务，尚无调用方接入。
+
+- **表 `gateway_peers`**：`gateway_id`（主键，网关生成，服务端叶证书指纹前 16 字节的小写十六进制，32 字符）、`name`、`addr`（`host:port`）、`server_fingerprint`（固定的服务端叶证书 SHA-256 指纹）、`client_cert_pem`（内核客户端叶证书，公开信息）、`client_fingerprint`、`secret_key_id`（密钥库里私钥条目的 id，恒为 `gw.key.<gateway_id>`）、`enabled`（`CHECK IN (0, 1)`）、`paired_at_ns`。**私钥绝不进表、审计、日志或错误信息**：它只存入 `secrets`。
+- **`SavePeer`**：校验输入（含证书与私钥是否匹配，指纹由证书算出）→ 先写私钥 → 在同一个 `WithWriteTx` 里写表与 `gateway.pair` 审计；事务失败则回滚删除刚写入的私钥（确认表里没有该行才删；删除失败返回 `ErrKeyCleanup`）。同一 `gateway_id` 已存在返回 `ErrPeerExists`，不覆盖已有私钥。
+- **`DeletePeer`**：同一写事务里删表并写 `gateway.unpair` 审计，提交后删私钥（不受调用方 ctx 取消影响；条目已缺失不算错误，其他失败返回 `ErrKeyCleanup`，此时网关已解除配对）。
+- **`ListPeers` / `GetPeer` / `LoadClientCert`**：读取按动态类型严格校验整行（指纹规范、证书与指纹一致、`secret_key_id` 恰为 `gw.key.<gateway_id>`），不合法返回 `ErrCorruptPeer`，不当作“没有”；`LoadClientCert` 用表里的证书与密钥库里的私钥组装 `tls.Certificate`，二者不匹配同样是 `ErrCorruptPeer`。
+- **Fail-Closed**：密钥库不可用（`NewPeerStore` 收到 nil，对应 `--secrets-backend none`）时，`SavePeer`、`DeletePeer`、`LoadClientCert` 返回 `ErrSecretsUnavailable`，不写表、不写审计、不读私钥；`ListPeers` / `GetPeer` 只读公开信息，不受影响。
+- **审计**：`gateway.pair` payload 含 `gateway_id`、`name`、`addr`、`server_fingerprint`、`client_fingerprint`；`gateway.unpair` 含前四项；都不含私钥与私钥条目 id。
+- 真相源：[`kernel/internal/gatewayclient/store.go`](../../kernel/internal/gatewayclient/store.go)、[`doc.go`](../../kernel/internal/gatewayclient/doc.go)、[`0050_gateway.sql`](../../kernel/internal/store/migrations/0050_gateway.sql)；测试 [`store_test.go`](../../kernel/internal/gatewayclient/store_test.go) 与 `guard_test.go`（非测试代码不得直接读取系统时间）。`archtest` 对该包的依赖方向规则随后续网关架构守卫子任务（G4b）补充。

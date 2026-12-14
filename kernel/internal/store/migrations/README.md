@@ -18,6 +18,7 @@
 | `0020` | `0020_config.sql`（已落地） | `config`（M2.5） |
 | `0030` | `0030_scheduler.sql`（已落地） | `scheduler`（M2.7b） |
 | `0040` | `0040_halt.sql`（已落地） | `halt`（M3.1） |
+| `0050` | `0050_gateway.sql`（已落地） | `gatewayclient`（Issue #85 G1c） |
 
 ## 规则
 
