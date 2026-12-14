@@ -21,14 +21,25 @@ import (
 //   - net：Dial、DialTimeout、DialTCP、DialUDP、DialIP、DialUnix、Dialer；
 //   - net/http：DefaultClient、DefaultTransport、Get、Head、Post、PostForm、Transport（含字面量）；
 //     以及没有 Transport 字段的 http.Client{} 字面量和 new(http.Client)，它们会悄悄使用 DefaultTransport；
-//   - google.golang.org/grpc：Dial、DialContext、NewClient 的调用参数里必须出现 netguard.*（通常是
-//     grpc.WithContextDialer(netguard.GRPCDialer("tcp"))）；
+//   - google.golang.org/grpc：Dial、DialContext、NewClient 的调用参数里必须出现 netguard.* 或 egress.*
+//     （通常是 grpc.WithContextDialer(netguard.GRPCDialer("tcp"))；egress 是显式允许非回环白名单目标的另一个受控入口，
+//     谁能导入它由 archtest R24 锁定）；
 //   - http.Client 字面量的 Transport 缺失或显式为 nil 都会回退到 DefaultTransport，同样视为违规。
+//
+// 豁免：internal/netguard 与 internal/egress 本身（它们是受控入口的实现，必须直接使用 net.Dialer 与 http.Transport），
+// 豁免按这两个目录的精确路径跳过整棵目录树；名字相近的目录（如 internal/egressx）与别处同名的目录
+// （如 kernel/internal/egress）都照常扫描。
 //
 // 不覆盖（需要时人工审查）：声明为零值的 var c http.Client；其他第三方客户端库（websocket 等）；
 // 经反射或接口间接取得的拨号器；net.Listen 等监听行为。
 
-const netguardImport = "github.com/xiaoapple0/duohelm/internal/netguard"
+const (
+	netguardImport = "github.com/xiaoapple0/duohelm/internal/netguard"
+	egressImport   = "github.com/xiaoapple0/duohelm/internal/egress"
+)
+
+// exemptDirs 是实现受控入口本身、不受扫描约束的目录（相对模块根，精确匹配路径，整棵目录树都跳过）。
+var exemptDirs = map[string]bool{"internal/netguard": true, "internal/egress": true}
 
 // forbidden 按 import 路径列出被禁止的包级标识符。
 var forbidden = map[string]map[string]bool{
@@ -48,7 +59,7 @@ var forbidden = map[string]map[string]bool{
 var grpcDialFuncs = map[string]bool{"Dial": true, "DialContext": true, "NewClient": true}
 
 // scanDirectDials 扫描 root 下（含子目录）所有非测试 Go 文件，返回违规位置。
-// 自带 go.mod 的子目录是独立模块（如 probes/），不属于根模块，跳过；internal/netguard 自身也跳过。
+// 自带 go.mod 的子目录是独立模块（如 probes/），不属于根模块，跳过；internal/netguard 与 internal/egress 自身也跳过。
 func scanDirectDials(root string) ([]string, error) {
 	var found []string
 	fset := token.NewFileSet()
@@ -62,7 +73,7 @@ func scanDirectDials(root string) ([]string, error) {
 			switch {
 			case d.Name() == ".git" || d.Name() == "node_modules":
 				return filepath.SkipDir
-			case rel == "internal/netguard":
+			case exemptDirs[rel]:
 				return filepath.SkipDir
 			case rel != "." && fileExists(filepath.Join(p, "go.mod")):
 				return filepath.SkipDir
@@ -145,14 +156,14 @@ func scanFile(fset *token.FileSet, file *ast.File, rel string) []string {
 				usesGuard := false
 				for _, arg := range n.Args {
 					ast.Inspect(arg, func(m ast.Node) bool {
-						if s, ok := m.(*ast.SelectorExpr); ok && pkgOf(s.X) == netguardImport {
+						if s, ok := m.(*ast.SelectorExpr); ok && (pkgOf(s.X) == netguardImport || pkgOf(s.X) == egressImport) {
 							usesGuard = true
 						}
 						return !usesGuard
 					})
 				}
 				if !usesGuard {
-					report(n.Pos(), "grpc.%s 的参数里没有引用 netguard（应使用 grpc.WithContextDialer(netguard.GRPCDialer(\"tcp\"))）", sel.Sel.Name)
+					report(n.Pos(), "grpc.%s 的参数里没有引用 netguard 或 egress（应使用 grpc.WithContextDialer(netguard.GRPCDialer(\"tcp\"))）", sel.Sel.Name)
 				}
 			}
 		}
@@ -161,7 +172,7 @@ func scanFile(fset *token.FileSet, file *ast.File, rel string) []string {
 	return out
 }
 
-// 真实仓库：除 internal/netguard 外，项目代码不得绕过受控入口直接拨号。
+// 真实仓库：除 internal/netguard 与 internal/egress（两个受控入口本身）外，项目代码不得绕过受控入口直接拨号。
 func TestNoDirectDialOutsideNetguard(t *testing.T) {
 	root := moduleRoot(t)
 	found, err := scanDirectDials(root)
@@ -247,6 +258,7 @@ func TestScanDirectDialsFixtures(t *testing.T) {
 		"带 Transport 的 Client":      `package x; import ("net/http"; "github.com/xiaoapple0/duohelm/internal/netguard"); var c = &http.Client{Transport: netguard.NewTransport(), Timeout: 1}`,
 		"Client 作为类型使用":             `package x; import "net/http"; func f(c *http.Client) *http.Client { return c }`,
 		"经 netguard 的 gRPC":         `package x; import ("google.golang.org/grpc"; "github.com/xiaoapple0/duohelm/internal/netguard"); func f() { grpc.NewClient("a:1", grpc.WithContextDialer(nil), grpc.WithAuthority("x"), grpc.WithContextDialer(netguard.GRPCDialer("tcp"))) }`,
+		"经 egress 的 gRPC":           `package x; import ("google.golang.org/grpc"; "github.com/xiaoapple0/duohelm/internal/egress"); func f() { grpc.NewClient("a:1", grpc.WithContextDialer(egress.GRPCDialer(egress.Policy{}))) }`,
 		"同名局部变量不是 net 包":            `package x; type d struct{}; func (d) Dial() {}; func f() { var net d; net.Dial() }`,
 	}
 	for name, src := range allowed {
@@ -264,11 +276,12 @@ func TestScanDirectDialsFixtures(t *testing.T) {
 		})
 	}
 
-	t.Run("豁免/netguard 自身、测试文件与独立模块", func(t *testing.T) {
+	t.Run("豁免/netguard 与 egress 自身、测试文件与独立模块", func(t *testing.T) {
 		root := t.TempDir()
 		bad := `package x; import "net"; func f() { net.Dial("tcp", "a:1") }`
 		write(t, root, "go.mod", "module fixture\n")
 		write(t, root, "internal/netguard/n.go", bad)
+		write(t, root, "internal/egress/e.go", bad)
 		write(t, root, "pkg/x_test.go", bad)
 		write(t, root, "probes/p1/go.mod", "module probe\n")
 		write(t, root, "probes/p1/main.go", bad)
@@ -280,6 +293,32 @@ func TestScanDirectDialsFixtures(t *testing.T) {
 			t.Errorf("应被豁免的位置被扫出: %v", found)
 		}
 	})
+}
+
+// 豁免只认 internal/netguard 与 internal/egress 这两个精确路径：名字相近或别处同名的目录里的违规必须被扫出。
+func TestExemptionIsExactPathOnly(t *testing.T) {
+	bad := `package x; import "net"; func f() { net.Dial("tcp", "a:1") }`
+	for _, rel := range []string{"internal/egressx/e.go", "internal/netguardx/n.go", "kernel/internal/egress/e.go", "gateway/internal/netguard/n.go", "internal/egress2/e.go"} {
+		t.Run(rel, func(t *testing.T) {
+			root := t.TempDir()
+			for name, content := range map[string]string{"go.mod": "module fixture\n", rel: bad} {
+				p := filepath.Join(root, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			found, err := scanDirectDials(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(found) == 0 {
+				t.Errorf("%s 不在豁免范围内，违规必须被扫出", rel)
+			}
+		})
+	}
 }
 
 // 本机插件通信包 kernel/internal/pluginipc 必须被守卫覆盖：真实的 dial.go 合规，

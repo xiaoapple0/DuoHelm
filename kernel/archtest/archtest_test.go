@@ -65,12 +65,29 @@ func TestRepoFollowsDependencyRules(t *testing.T) {
 	}
 }
 
+// R24 的禁止目标 internal/egress 必须真实存在：目录被改名或搬走后，规则表里的 Forbidden 模式匹配不到任何包，
+// 规则会静默失效（来源范围是整个模块，不会触发“来源没有匹配到包”）。这属于“未知”，必须失败。
+func TestEgressRuleTargetExists(t *testing.T) {
+	root := repoRoot(t)
+	g, err := loadGraph(root, realModule)
+	if err != nil {
+		t.Fatalf("扫描仓库失败（未知状态）: %v", err)
+	}
+	if _, ok := g.Pkgs[realModule+"/internal/egress"]; !ok {
+		t.Fatal("R24 的禁止目标 internal/egress 不存在，规则已形同虚设；包被改名或搬走时必须同步更新规则")
+	}
+}
+
 // cleanFiles 是一个满足全部规则的最小模块，每条规则的来源范围都至少有一个包。
 func cleanFiles() map[string]string {
 	return map[string]string{
 		"go.mod":                   "module " + realModule + "\n\ngo 1.26\n",
 		"gen/go/duohelm/v1/gen.go": "package v1\n",
 		"internal/lib/lib.go":      "package lib\n",
+		// Issue #85 G0a（R24）：egress 只能被 gatewayclient 与 update 直接导入，干净模块里两条合法边同时是 R24 的正向对照。
+		"internal/egress/e.go":               "package egress\n",
+		"internal/update/u.go":               impAs("update", "internal/egress"),
+		"kernel/internal/gatewayclient/g.go": impAs("gatewayclient", "internal/egress"),
 		// M3 的客户端：cli 导入 cobra、tui 导入 charmbracelet 是 R19、R20 允许的方向（干净模块同时是这两条规则的正向对照）。
 		"kernel/cli/cli.go":         "package cli\n\nimport (\n\t_ \"" + realModule + "/gen/go/duohelm/v1\"\n\t_ \"github.com/spf13/cobra\"\n)\n",
 		"kernel/tui/tui.go":         "package tui\n\nimport (\n\t_ \"" + realModule + "/gen/go/duohelm/v1\"\n\t_ \"github.com/charmbracelet/bubbletea\"\n\t_ \"github.com/charmbracelet/lipgloss\"\n)\n",
@@ -523,6 +540,32 @@ var violationCases = []struct {
 		"desktop/go.mod": "module " + realModule + "/desktop\n\ngo 1.26\n\nreplace " + realModule + " => example.com/fork v1.0.0\n",
 	}, "必须把根模块 replace 到 \"..\""},
 
+	// R24：只有 gatewayclient 与 update（含各自测试文件）可以直接导入 internal/egress。
+	{"R24 其他 kernel 内部包导入 egress", "R24", map[string]string{"kernel/internal/core/x.go": impAs("core", "internal/egress")}, "kernel/internal/core → internal/egress"},
+	{"R24 supervisor 导入 egress", "R24", map[string]string{"kernel/internal/supervisor/x.go": impAs("supervisor", "internal/egress")}, "kernel/internal/supervisor → internal/egress"},
+	{"R24 gateway 导入 egress", "R24", map[string]string{"gateway/bad/bad.go": imp("internal/egress")}, "gateway/bad → internal/egress"},
+	{"R24 gateway 命令导入 egress", "R24", map[string]string{"gateway/cmd/gw/egress.go": impExt("main", realModule+"/internal/egress")}, "gateway/cmd/gw → internal/egress"},
+	{"R24 kernel/cmd/duohelm 直接导入 egress", "R24", map[string]string{"kernel/cmd/duohelm/egress.go": impExt("main", realModule+"/internal/egress")}, "kernel/cmd/duohelm → internal/egress"},
+	{"R24 客户端 cli 导入 egress", "R24", map[string]string{"kernel/cli/egress.go": impAs("cli", "internal/egress")}, "kernel/cli → internal/egress"},
+	{"R24 根 internal 的其他包导入 egress", "R24", map[string]string{"internal/bad/bad.go": imp("internal/egress")}, "internal/bad → internal/egress"},
+	{"R24 netguard 导入 egress", "R24", map[string]string{"internal/netguard/n.go": impAs("netguard", "internal/egress")}, "internal/netguard → internal/egress"},
+	{"R24 其他包的测试文件导入 egress", "R24", map[string]string{"kernel/internal/audit/x_test.go": impAs("audit", "internal/egress")}, "kernel/internal/audit → internal/egress"},
+	{"R24 外部测试包导入 egress", "R24", map[string]string{"kernel/internal/core/x_x_test.go": "package core_test\n\nimport _ \"" + realModule + "/internal/egress\"\n"}, "kernel/internal/core → internal/egress"},
+	{"R24 gatewayclient 的子包不在豁免范围", "R24", map[string]string{"kernel/internal/gatewayclient/sub/s.go": imp("internal/egress")}, "kernel/internal/gatewayclient/sub → internal/egress"},
+	{"R24 update 的子包不在豁免范围", "R24", map[string]string{"internal/update/sub/s.go": imp("internal/egress")}, "internal/update/sub → internal/egress"},
+	{"R24 名字相近的 gatewayclientx 不在豁免范围", "R24", map[string]string{"kernel/internal/gatewayclientx/g.go": impAs("gatewayclientx", "internal/egress")}, "kernel/internal/gatewayclientx → internal/egress"},
+	{"R24 名字相近的 updater 不在豁免范围", "R24", map[string]string{"internal/updater/u.go": impAs("updater", "internal/egress")}, "internal/updater → internal/egress"},
+	{"R24 名字相近的 egressx 不在豁免范围", "R24", map[string]string{"internal/egressx/x.go": impAs("egressx", "internal/egress")}, "internal/egressx → internal/egress"},
+	{"R24 导入 egress 的子包", "R24", map[string]string{"kernel/internal/core/x.go": impAs("core", "internal/egress/sub"), "internal/egress/sub/s.go": "package sub\n"}, "kernel/internal/core → internal/egress/sub"},
+	// R24 对独立模块 desktop/ 同样生效（根模块扫描跳过 desktop/，由 desktopRules 单独施加）。
+	{"R24 desktop 导入 egress", "R24", map[string]string{"desktop/cmd/bad/main.go": "package main\n\nimport _ \"" + realModule + "/internal/egress\"\n\nfunc main() {}\n"}, "cmd/bad → " + realModule + "/internal/egress"},
+	{"R24 desktop 的内部包导入 egress", "R24", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/egress")}, "internal/x → " + realModule + "/internal/egress"},
+	{"R24 desktop 的测试文件导入 egress", "R24", map[string]string{"desktop/cmd/app/main_test.go": impAs("main", "internal/egress")}, "cmd/app → " + realModule + "/internal/egress"},
+	{"R24 desktop 的外部测试包导入 egress", "R24", map[string]string{"desktop/cmd/app/main_x_test.go": "package main_test\n\nimport _ \"" + realModule + "/internal/egress\"\n"}, "cmd/app → " + realModule + "/internal/egress"},
+	{"R24 desktop 仅 gtk3 tag 才编译的文件导入 egress", "R24", map[string]string{"desktop/internal/x/x_gtk3.go": "//go:build gtk3\n\n" + impAs("x", "internal/egress")}, "internal/x → " + realModule + "/internal/egress"},
+	{"R24 desktop 仅 windows 才编译的文件导入 egress", "R24", map[string]string{"desktop/internal/x/x_windows.go": impAs("x", "internal/egress")}, "internal/x → " + realModule + "/internal/egress"},
+	{"R24 desktop 导入 egress 的子包", "R24", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/egress/sub"), "internal/egress/sub/s.go": "package sub\n"}, "internal/x → " + realModule + "/internal/egress/sub"},
+
 	// R23：Wails 只能出现在 desktop/ 独立模块里，根模块保持纯 Go 无 CGO。
 	{"R23 根模块的内部包导入 Wails", "R23", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/wailsapp/wails/v3/pkg/application")}, "kernel/internal/core → github.com/wailsapp/wails/v3/pkg/application"},
 	{"R23 gateway 导入 Wails", "R23", map[string]string{"gateway/bad/bad.go": impExt("bad", "github.com/wailsapp/wails/v3")}, "gateway/bad → github.com/wailsapp/wails/v3"},
@@ -623,6 +666,13 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 			"probesx/p.go":            "package probesx\n",
 		}},
 		{"名字相近的 wailsappx 不是 Wails", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/wailsappx/wails/v3")}},
+		// R24 的正向对照：gatewayclient 与 update 的测试文件、egress 自己的子包，以及只经 gatewayclient 间接依赖 egress 的包不能被误报。
+		{"gatewayclient 与 update 的测试文件导入 egress", map[string]string{
+			"kernel/internal/gatewayclient/g_test.go": impAs("gatewayclient", "internal/egress"),
+			"internal/update/u_test.go":               impAs("update", "internal/egress"),
+		}},
+		{"egress 的子包导入 egress 本身", map[string]string{"internal/egress/sub/s.go": impAs("sub", "internal/egress")}},
+		{"daemon 只经 gatewayclient 间接依赖 egress", map[string]string{"kernel/cmd/duohelm/gw.go": impExt("main", realModule+"/kernel/internal/gatewayclient")}},
 		{"halt 的测试文件依赖 store、audit、eventbus、scheduler、manifest", map[string]string{"kernel/internal/halt/x_test.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/manifest")}},
 	}
 	for _, tc := range cases {
@@ -757,8 +807,10 @@ func TestUnknownStateFailsClosed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := ruleIDs(vs); len(got) != 1 || got[0] != "R22" || !strings.Contains(vs[0].Msg, "没有匹配到任何包") {
-			t.Fatalf("desktop 没有任何包应由 R22 报告“没有匹配到任何包”，实际 %v", vs)
+		// desktop 的两条规则（R22、R24）来源范围都是整个 desktop 模块，各自报告一次“没有匹配到任何包”。
+		if got := ruleIDs(vs); len(vs) != 2 || len(got) != 2 || got[0] != "R22" || got[1] != "R24" ||
+			!strings.Contains(vs[0].Msg, "没有匹配到任何包") || !strings.Contains(vs[1].Msg, "没有匹配到任何包") {
+			t.Fatalf("desktop 没有任何包应由 R22、R24 各报告一次“没有匹配到任何包”，实际 %v", vs)
 		}
 	})
 	t.Run("desktop 源码无法解析", func(t *testing.T) {
