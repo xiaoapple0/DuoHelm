@@ -65,7 +65,7 @@ func UnaryServerInterceptor(allowed func() []string) grpc.UnaryServerInterceptor
 }
 
 // StreamServerInterceptor 返回流式调用的认证拦截器，语义同 [UnaryServerInterceptor]。
-// 白名单只在流建立时判定一次；长流在 unpair 后的失效由网关的失联保护与连接关闭负责（G2b）。
+// 白名单只在流建立时判定一次；长流在 unpair 后的失效由网关的失联保护（见 gateway/internal/server 的 Safety.Isolate）与连接关闭负责，接线属 G2b-2。
 func StreamServerInterceptor(allowed func() []string) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		pa := authenticate(ss.Context(), allowed)
