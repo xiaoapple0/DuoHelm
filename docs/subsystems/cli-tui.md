@@ -15,7 +15,7 @@
   - 服务端、鉴权与状态文件的写入（[控制 API](control-api.md)）；
   - 自动重连：`kernel/client` 不重连，只在断线时返回可判别的错误；重连由 TUI 负责（M3.5b，见“断线重连”），CLI 的 `events` 不重连；
   - 版本协商：`GetStatus` 的 `api_version` 由调用方判断；
-  - 桌面外壳与网页客户端（它们是同一套 API 的另外两个客户端，不在本文档）。
+  - 桌面外壳与网页客户端（它们是同一套 API 的另外两个客户端，不在本文档；桌面外壳与主壳前端见 [桌面外壳与主壳前端](desktop-shell.md)，网页远程管理属后续阶段）。
 - **依赖方向**：`kernel/client` 只依赖 `kernel/apistate`、`gen/go`、`connectrpc.com/connect`、`internal/netguard` 与标准库；`kernel/cli` 依赖 `kernel/client` 与 cobra，**不导入 `kernel/tui`**，也不导入 daemon 的实现（由 `kernel/cmd/duohelm` 注入）；`kernel/tui` 只依赖 `kernel/client`、`gen/go/...`、Bubble Tea、Lip Gloss 与标准库（不导入 `kernel/cli`，避免把 cobra 带进来）。三者都不得依赖 `kernel/internal/...`（`archtest` R1 机械约束 `kernel/cli`、`kernel/tui`、`kernel/client` 与 `kernel/apistate`，M3.7 把后两者加入来源）。第三方库的范围同样由规则锁定：只有 `kernel/cli`（含子包）与 `kernel/cmd/duohelm` 可以直接导入 cobra（R19），只有 `kernel/tui`（含子包）可以直接导入 `github.com/charmbracelet/...`（R20）；`kernel/cmd/duohelm` 是唯一可以导入 `kernel/internal/api` 与 `kernel/internal/halt` 的包（R17）。
 
 ## 单一真相源（Source of Truth）

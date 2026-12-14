@@ -31,7 +31,7 @@ import (
 const ruleProbeReadme = "R5"
 
 // extraRuleIDs 是不在 importRules 表里、由本文件直接检查的规则；它们同样必须有反例。
-var extraRuleIDs = []string{ruleProbeReadme}
+var extraRuleIDs = []string{ruleProbeReadme, ruleDesktopScope}
 
 // probeReadmeSections 是探针 README 必须有的二级标题。
 var probeReadmeSections = []string{"运行方法", "通过标准", "实测结论"}

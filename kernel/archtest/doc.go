@@ -50,6 +50,16 @@
 //   - R20：只有 kernel/tui/...（含子包）可以直接导入 github.com/charmbracelet/ 下的库。
 //     R19、R20 与 R15 同型：来源是整个根模块，目标是外部模块（"ext:" 前缀），只检查直接 import（含测试文件）。
 //
+// 桌面外壳与零构建前端追加 3 条规则（Issue #84 D3，编号接在 R20 之后；设计见 docs/subsystems/desktop-shell.md）：
+//   - R21：web/... 只能依赖标准库：不得依赖项目内任何包、第三方库或 import "C"。目标模式 nonStdlibPattern 匹配全部非标准库路径
+//     （第一个路径段含 "." 的都算，"C" 与相对路径也算），把白名单表达成规则表的一行；只检查直接 import（含测试文件）；
+//   - R22：独立模块 desktop/（它自带 go.mod，根模块的包扫描会跳过它，由 desktop_test.go 单独解析）的任何包（含测试文件）不得依赖
+//     <根模块>/kernel/internal/... 与 <根模块>/probes/...；desktop/go.mod 的模块路径必须是 <根模块>/desktop，必须 `replace <根模块> => ..`，
+//     不得 require / replace probes 模块或 replace 到 probes 目录（与根 go.mod 共用 replaceViolations）。扫描除了 12 种构建环境，
+//     还解析 Linux 的 -tags gtk3 环境；desktop/ 读不到、解析失败或没有任何包都按“未知”判失败；
+//   - R23：Wails（github.com/wailsapp/...）只能出现在 desktop/：根模块任何包不得直接导入它，根 go.mod 不得 require 它
+//     （根模块保持纯 Go、无 CGO）。与 R15、R19、R20 同型。
+//
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，
 // 这些基础设施包也会经它间接依赖运行时层，同时触发 R9。
@@ -67,7 +77,7 @@
 //   - 来源包自己的测试文件（_test.go）里的 import 也算；传递路径只沿生产代码 import 走。
 //   - 对 {linux, windows, darwin} × {amd64, arm64} × {cgo 开, 关} 共 12 种构建环境各解析一遍并取并集，
 //     系统、架构专属文件和 //go:build !cgo 文件里的违规不会漏。自定义 build tag 下才编译的文件不在其中。
-//   - 自带 go.mod 的子目录是独立模块（如 probes/ 下的探针），不属于根模块，不被扫描。
+//   - 自带 go.mod 的子目录是独立模块（如 probes/ 下的探针），不属于根模块，不被扫描；desktop/ 是例外，由 R22 单独扫描。
 //   - 读取、解析失败，或某条规则的任何一个来源模式没匹配到包，都按“未知”判失败，而不是当作“没有违规”。
 //   - go.work 与 .gitattributes 同样按“未知即失败”处理：无法解析的 go.work、无法判定的 .gitattributes 写法
 //     （含 **、引号、[!...]、POSIX 字符类的模式，会定义 export-ignore 的 [attr] 宏，

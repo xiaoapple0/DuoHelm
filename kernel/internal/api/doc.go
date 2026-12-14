@@ -1,5 +1,5 @@
 // Package api 是 DuoHelm 内核的控制 API 服务端（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）：用 Connect 协议（connectrpc.com/connect）对本机客户端
-// （CLI、TUI，将来的桌面外壳与网页管理）提供 duohelm.kernel.v1.KernelService。客户端与内核之间没有任何客户端专属的后门接口。
+// （CLI、TUI、桌面外壳 duohelm-desktop，以及将来的网页远程管理）提供 duohelm.kernel.v1.KernelService。客户端与内核之间没有任何客户端专属的后门接口。
 //
 // # 范围（M3.2a–d）
 //
