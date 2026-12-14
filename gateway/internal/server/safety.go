@@ -166,6 +166,9 @@ func (s *Safety) snapshotLocked() Snapshot {
 	return Snapshot{Isolated: s.isolated(), ExecutionDisabled: s.guard.ExecutionDisabled(), Halted: s.halted}
 }
 
+// Guard 返回状态机裁决所用的 guard（供服务端读取生效的兜底限额配置）。
+func (s *Safety) Guard() *guard.Guard { return s.guard }
+
 // Rejections 返回按原因分类的拒绝次数快照（失联保护与急停由本状态机计数，其余来自 guard）。
 func (s *Safety) Rejections() Rejections {
 	s.mu.Lock()

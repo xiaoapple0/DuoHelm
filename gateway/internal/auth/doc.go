@@ -12,6 +12,6 @@
 // 同一时刻只有一个有效会话，创建新码即作废旧码。已配对一个内核时拒绝创建配对码，须先在网关本机 unpair（平台阶段单内核）。
 // 配对码无效、过期、已使用、已锁定对客户端使用同一条错误信息，不构成判定依据；真实原因只经 [DeniedError.Reason] 供本机日志使用。
 //
-// 范围：不监听端口、不实现 Pair / Heartbeat 等 RPC 本身（G2b-2），不管理管理服务（G2c）。
+// 范围：不监听端口、不实现 Pair / Heartbeat 等 RPC 本身（由 gateway/internal/server 实现），不管理管理服务（G2c）。
 // 敏感值（配对码明文、私钥）不出现在错误、日志里；受 archtest R2 约束，本包不得导入 kernel/internal。
 package auth
