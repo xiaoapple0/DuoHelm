@@ -407,7 +407,7 @@ func validateName(name string) error {
 }
 
 // validateAddr 要求 host:port：host 非空，port 是 1–65535 的纯十进制数字（不接受 "+80"、前导空白、前导零等 Atoi 会放过的写法）。
-// 本包不判断地址是否回环或私网，那属于配对流程（G3a-1）的风险提示。
+// 本包不判断地址是否回环或私网，那由 [Manager.Pair] 给出风险提示。
 func validateAddr(addr string) error {
 	if err := validateText("addr", addr, MaxAddrBytes); err != nil {
 		return err

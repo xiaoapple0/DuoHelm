@@ -292,7 +292,7 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 
 ## 已配对网关存储（Issue #85 G1c：gateway_peers 与 PeerStore）
 
-`kernel/internal/gatewayclient` 的 `PeerStore` 在 `store`、`audit` 与 `secrets` 之上持久化“内核已配对的跨机网关”（迁移 `0050_gateway.sql`）。本阶段只有存储层；mTLS 拨号、配对流程与心跳属后续子任务，尚无调用方接入。
+`kernel/internal/gatewayclient` 的 `PeerStore` 在 `store`、`audit` 与 `secrets` 之上持久化“内核已配对的跨机网关”（迁移 `0050_gateway.sql`）。同一个包里的 `Manager`（Issue #85 G3a-1，见下文“网关客户端骨架与配对流程”一节）在它之上提供配对与 mTLS 单次建连；心跳与重连属 G3a-2，daemon 装配属 G3b-1，目前没有 daemon 调用方。
 
 - **表 `gateway_peers`**：`gateway_id`（主键，网关生成，服务端叶证书指纹前 16 字节的小写十六进制，32 字符）、`name`、`addr`（`host:port`）、`server_fingerprint`（固定的服务端叶证书 SHA-256 指纹）、`client_cert_pem`（内核客户端叶证书，公开信息）、`client_fingerprint`、`secret_key_id`（密钥库里私钥条目的 id，恒为 `gw.key.<gateway_id>`）、`enabled`（`CHECK IN (0, 1)`）、`paired_at_ns`。**私钥绝不进表、审计、日志或错误信息**：它只存入 `secrets`。
 - **`SavePeer`**：校验输入（含证书与私钥是否匹配，指纹由证书算出）→ 先写私钥 → 在同一个 `WithWriteTx` 里写表与 `gateway.pair` 审计；事务失败则回滚删除刚写入的私钥（确认表里没有该行才删；删除失败返回 `ErrKeyCleanup`）。同一 `gateway_id` 已存在返回 `ErrPeerExists`，不覆盖已有私钥。
@@ -300,4 +300,13 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 - **`ListPeers` / `GetPeer` / `LoadClientCert`**：读取按动态类型严格校验整行（指纹规范、证书与指纹一致、`secret_key_id` 恰为 `gw.key.<gateway_id>`），不合法返回 `ErrCorruptPeer`，不当作“没有”；`LoadClientCert` 用表里的证书与密钥库里的私钥组装 `tls.Certificate`，二者不匹配同样是 `ErrCorruptPeer`。
 - **Fail-Closed**：密钥库不可用（`NewPeerStore` 收到 nil，对应 `--secrets-backend none`）时，`SavePeer`、`DeletePeer`、`LoadClientCert` 返回 `ErrSecretsUnavailable`，不写表、不写审计、不读私钥；`ListPeers` / `GetPeer` 只读公开信息，不受影响。
 - **审计**：`gateway.pair` payload 含 `gateway_id`、`name`、`addr`、`server_fingerprint`、`client_fingerprint`；`gateway.unpair` 含前四项；都不含私钥与私钥条目 id。
-- 真相源：[`kernel/internal/gatewayclient/store.go`](../../kernel/internal/gatewayclient/store.go)、[`doc.go`](../../kernel/internal/gatewayclient/doc.go)、[`0050_gateway.sql`](../../kernel/internal/store/migrations/0050_gateway.sql)；测试 [`store_test.go`](../../kernel/internal/gatewayclient/store_test.go) 与 `guard_test.go`（非测试代码不得直接读取系统时间）。`archtest` 对该包的依赖方向规则随后续网关架构守卫子任务（G4b）补充。
+- 真相源：[`kernel/internal/gatewayclient/store.go`](../../kernel/internal/gatewayclient/store.go)、[`doc.go`](../../kernel/internal/gatewayclient/doc.go)、[`0050_gateway.sql`](../../kernel/internal/store/migrations/0050_gateway.sql)；测试 [`store_test.go`](../../kernel/internal/gatewayclient/store_test.go) 与 `guard_test.go`（非测试代码不得直接读取系统时间）。`archtest` 对该包的依赖方向规则随后续网关架构守卫子任务（G4b）补充（当前只有 R24 限定谁能导入 `internal/egress`）。
+
+### 网关客户端骨架与配对流程（Issue #85 G3a-1）
+
+- **状态**：`locked`（密钥库不可用，不连接）、`offline`、`reconciling`（已建连、未完成对账与急停同步，仍拒绝转发）、`online`。只有 `online` 时 `Client.Conn` 返回连接，其余返回满足 `errors.Is(err, ErrGatewayOffline)` 的错误（`locked` 另满足 `ErrSecretsUnavailable`）。本阶段单次建连成功后停在 `reconciling`；切到 `online` 的对账、心跳与重连属 G3a-2。
+- **出站**：所有拨号只经 `internal/egress`，白名单 = 已启用的 `gateway_peers.addr` ∪ 正在进行的 `Pair` 目标，每次拨号重新求值（解除配对 / 禁用立即生效，读表失败只保留 `Pair` 目标）；gRPC 用 `passthrough:///` 目标与 `grpc.WithNoProxy()`。
+- **`Manager.Pair`**：本地校验全部先于任何联网与密钥生成（密钥库可用、名称与地址合法、配对码可解析、给定的完整指纹必须匹配配对码内嵌前缀，失败不联网）；握手用 `gwcrypto.NewPairingClientTLSConfig` 强制服务端指纹前缀（冒名服务端收不到配对码）；响应里的 `server_cert_fingerprint` 必须等于握手所见证书、`gateway_id` 必须是该指纹前 16 字节；通过后经 `PeerStore.SavePeer` 持久化（审计 actor 为 `user`，配对码与私钥不进审计、日志与错误）。网关已消耗配对码但内核持久化失败时返回 `ErrPairingPersist`，须在网关本机 `unpair` 后重配。非回环且非私网（`100.64.0.0/10`、`fc00::/7` 视为虚拟内网）地址在结果里附跨公网风险提示。
+- **已配对网关建连**：服务端叶证书指纹固定为配对时记录的值；建连后用受保护的 `GetGatewayStatus` 确认网关接受了内核证书且 `gateway_id` 一致。
+- **锁定态**：`NewManager` 不带密钥库时所有网关为 `locked`；`Manager.Unlock` / `WatchUnlock` 接收解锁通知后转为 `offline` 并各尝试一次连接（#86 的解锁事件尚未合入，这是它的适配入口）。
+- 真相源：[`manager.go`](../../kernel/internal/gatewayclient/manager.go)、[`pair.go`](../../kernel/internal/gatewayclient/pair.go)、[`dial.go`](../../kernel/internal/gatewayclient/dial.go)、[`state.go`](../../kernel/internal/gatewayclient/state.go)；测试 [`manager_test.go`](../../kernel/internal/gatewayclient/manager_test.go) 与 [`fakegw_test.go`](../../kernel/internal/gatewayclient/fakegw_test.go)（内核测试不能导入 `gateway/internal/...`，用基于 `gwcrypto` 与生成契约的最小假网关）。
