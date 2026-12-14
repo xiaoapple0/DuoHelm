@@ -31,7 +31,7 @@ var methodRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9
 
 // Config 是网关本地兜底限额与“禁止执行”开关，持久化在数据目录的 guard.json。
 // 字段语义与 gateway.proto 的 GuardConfig / SafetyState.execution_disabled 一致；
-// “限额只允许调低”与转发裁决属 guard（G2b），本包只负责校验与持久化。
+// “限额只允许调低”与转发裁决属 gateway/internal/guard，本包只负责校验与持久化。
 type Config struct {
 	// AllowedMethods 是允许转发的方法白名单（每项形如 `duohelm.echo.v1.EchoService/Echo`）；空表示不允许转发任何方法。
 	AllowedMethods []string

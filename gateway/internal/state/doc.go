@@ -11,7 +11,7 @@
 //   - 白名单与配置在内存里各持有一份快照，读取（含 TLS 握手热路径上的 [Store.Fingerprints]）不做磁盘 I/O，
 //     写入先落盘成功再替换快照，落盘失败则快照不变。
 //
-// 不在本包：配对码会话与 gRPC 认证（见 gateway/internal/auth）、限额的“只允许调低”与转发裁决（G2b）、
+// 不在本包：配对码会话与 gRPC 认证（见 gateway/internal/auth）、限额的“只允许调低”与转发裁决（见 gateway/internal/guard）、
 // 多进程互斥（同一数据目录同一时刻只能有一个网关进程，由 serve 入口负责）。
 //
 // 受 archtest R2 约束，本包不得导入 kernel/internal。
