@@ -37,6 +37,12 @@ func desktopScanContexts() []build.Context {
 
 // desktopRules 是 desktop 模块的依赖规则。来源范围 "..." 是 desktop 模块的全部包（图的根模块是 desktop 模块），
 // 目标用 ext: 绝对路径写根模块下的 kernel/internal 与 probes。
+//
+// 第二条是 R24 在 desktop 模块上的同型约束：desktop 的模块路径是 <根模块>/desktop 且 replace 到根模块，
+// Go 的 internal 可见性规则允许它导入根模块的 internal/egress（与它已经在用的 internal/netguard 同理），
+// 而根模块的包扫描会整体跳过 desktop/，importRules 里的 R24 看不到它，所以这里单独禁止。
+// desktop 不在 R24 的豁免名单（gatewayclient、update）里，因此整个 desktop 模块（含测试文件与 gtk3 构建环境）都不得直接导入 egress；
+// 只检查直接 import，与 R24 同口径。
 func desktopRules(rootModule string) []importRule {
 	return []importRule{{
 		ID:   ruleDesktopScope,
@@ -44,6 +50,14 @@ func desktopRules(rootModule string) []importRule {
 		importClause: importClause{
 			From:      []string{"..."},
 			Forbidden: []string{extPrefix + rootModule + "/kernel/internal/...", extPrefix + rootModule + "/probes/..."},
+		},
+	}, {
+		ID:   ruleEgressScope,
+		Desc: "desktop 模块不得直接导入 internal/egress（只有 kernel/internal/gatewayclient 与 internal/update 可以；desktop 与其余包出站只能经只连回环的 internal/netguard）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Forbidden: []string{extPrefix + rootModule + "/internal/egress/..."},
+			Direct:    true,
 		},
 	}}
 }

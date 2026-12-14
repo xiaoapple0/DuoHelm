@@ -396,6 +396,52 @@ func TestControlRejectsSpecialAddresses(t *testing.T) {
 	}
 }
 
+// 带 zone 的地址一律按特殊地址拒绝：resolve 与 control 不得事先抹掉 zone，否则 isSpecial 的 zone 判定是死代码；
+// IPv4 映射 IPv6 地址上的 zone 也不能被 Unmap 丢掉。
+func TestZonedAddressesAreSpecial(t *testing.T) {
+	for _, a := range []string{"[2001:db8::1%eth0]:1", "[::ffff:203.0.113.7%eth0]:1", "[::1%lo]:1"} {
+		if err := control("tcp", a, nil); !errors.Is(err, ErrSpecialAddress) {
+			t.Errorf("control(%s) = %v，期望 ErrSpecialAddress", a, err)
+		}
+	}
+	for _, s := range []string{"2001:db8::1%eth0", "::ffff:203.0.113.7%eth0", "::1%lo"} {
+		if ip := netip.MustParseAddr(s); !isSpecial(ip) {
+			t.Errorf("isSpecial(%s) = false，期望 true", s)
+		}
+	}
+	// 主机名解析结果里出现带 zone 的地址：整体拒绝，不挑出别的地址继续拨。
+	r := &recorder{}
+	d := newTestDialer(t, Policy{Allow: []string{"gw.example.com:443"}}, r)
+	d.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("2001:db8::1%eth0"), netip.MustParseAddr("203.0.113.7")}, nil
+	}
+	if _, err := d.DialContext(context.Background(), "tcp", "gw.example.com:443"); !errors.Is(err, ErrSpecialAddress) {
+		t.Fatalf("err = %v，期望 ErrSpecialAddress", err)
+	}
+	if dials, _ := r.counts(); dials != 0 {
+		t.Fatalf("带 zone 的解析结果不得触发拨号，实际 %d 次", dials)
+	}
+}
+
+// Transport.Clone 必须保留 requireTLS：内嵌类型的 Clone 只返回裸 *http.Transport，会静默丢掉明文拒绝。
+func TestTransportClonePreservesRequireTLS(t *testing.T) {
+	tr := NewTransport(Policy{Allow: []string{"203.0.113.10:80"}}, true)
+	c := tr.Clone()
+	if !c.requireTLS || c.Proxy != nil || c.DialContext == nil {
+		t.Fatalf("Clone 丢失约束：requireTLS=%v Proxy=%v DialContext=%v", c.requireTLS, c.Proxy != nil, c.DialContext != nil)
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://203.0.113.10:80/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := c.RoundTrip(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("Clone 之后 requireTLS 仍应拒绝明文")
+	} else if !errors.Is(err, ErrPlaintext) {
+		t.Fatalf("err = %v，期望 ErrPlaintext", err)
+	}
+}
+
 // 默认底层拨号器走真实回环：白名单里显式写的回环目标可以连上（离线、只用回环）。
 func TestDefaultDialerConnectsToAllowlistedLoopback(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -630,7 +676,7 @@ func TestParseTargetNormalization(t *testing.T) {
 		}
 	}
 	bad := []string{"", ":", "host", "host:", ":80", "host:0", "host:00", "host:080", "host:+80", "host:-1", "host:65536", "host:99999", "host:123456",
-		"host:http", "host:8 0", "ho st:80", "host..example:80", ".example.com:80", "-:80x", "exa mple.com:80", "例子.测试:80",
+		"host:http", "host:8 0", "ho st:80", "host..example:80", ".example.com:80", "-:80x", "exa mple.com:80", "例子.测试:80", "Kexample.com:80", "gw.Kexample.com:80", "İ.example.com:80",
 		"1.2.3:80", "0x7f.1:80", "2130706433:80", "1.2.3.4.5:80", "[fe80::1%eth0]:80", "a@b:80", "a/b:80", "a:b:80",
 		strings.Repeat("a", 64) + ".com:80", strings.Repeat("a.", 130) + "com:80"}
 	for _, in := range bad {

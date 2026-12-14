@@ -117,11 +117,12 @@
 | --- | --- | --- |
 | R21 | `web/...` 只能依赖标准库：不得依赖项目内任何包（含 `gen`、`internal`、`kernel`、`gateway`）、第三方库或 `import "C"`（以“非标准库”白名单表达，将来新增的包同样被覆盖；检查测试文件与全部 12 种构建环境） | `rules_test.go` 的 `importRules` |
 | R22 | 独立模块 `desktop/` 的任何包（含测试文件）不得依赖 `kernel/internal/...` 与 `probes/...`；`desktop/go.mod` 的模块路径必须是 `<根模块>/desktop`，必须 `replace <根模块> => ..`，不得 require / replace probes 模块或 replace 到 probes 目录。外壳只经生成契约 `gen/go`、`kernel/apistate`、`kernel/client`、根 `internal/netguard`、`web` 与同源 HTTP 与内核交互。扫描在 12 种构建环境之外再解析 Linux 的 `-tags gtk3` | [`desktop_test.go`](../../kernel/archtest/desktop_test.go) |
+| R24（desktop 部分） | 根模块的 R24 只允许 `kernel/internal/gatewayclient` 与 `internal/update` 直接导入 `internal/egress`（显式非回环出站入口，Issue #85 G0a）；根模块扫描会整体跳过 `desktop/`，所以同一约束在 `desktopRules` 里对整个 desktop 模块（含测试文件与 gtk3 环境）单独施加：`desktop/` 不得直接导入 `internal/egress`，出站只能经 `internal/netguard` | [`desktop_test.go`](../../kernel/archtest/desktop_test.go)（根模块部分见 `rules_test.go`） |
 | R23 | Wails 只能出现在独立模块 `desktop/`：根模块任何包不得直接导入 `github.com/wailsapp/...`，根 `go.mod` 不得 require 它（根模块保持纯 Go、无 CGO） | `rules_test.go`（`importRules` 与 `checkGoMod`） |
 
 守卫遵循 `archtest` 的统一约定：读取、解析失败或来源范围没匹配到任何包都按“未知”判失败；每条规则都有只触发它自己的反例（`archtest_test.go` 的 `violationCases`，`TestEveryRuleHasViolationCase` 机械核对）。已知限制：反射或 `linkname` 绕过 import 的引用不在检查范围内；`desktop/` 之外的自定义 build tag 不在扫描中。
 
-> 为什么 `desktop/` 可以导入根模块的 `internal/...`：`desktop` 模块路径在 `github.com/xiaoapple0/duohelm/` 前缀下，Go 的 `internal` 规则允许；它实际只用其中的 `internal/netguard`。`kernel/internal/...` 由 Go 自身就不允许 `desktop/` 导入，R22 让违规在 `go build` 之前以完整依赖链报错，并在目录被改名、搬走时仍然有效。
+> 为什么 `desktop/` 可以导入根模块的 `internal/...`：`desktop` 模块路径在 `github.com/xiaoapple0/duohelm/` 前缀下，Go 的 `internal` 规则允许；它实际只用其中的 `internal/netguard`，不得用 `internal/egress`（R24 的 desktop 部分）。`kernel/internal/...` 由 Go 自身就不允许 `desktop/` 导入，R22 让违规在 `go build` 之前以完整依赖链报错，并在目录被改名、搬走时仍然有效。
 
 ## 构建依赖
 

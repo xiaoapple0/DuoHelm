@@ -557,6 +557,14 @@ var violationCases = []struct {
 	{"R24 名字相近的 updater 不在豁免范围", "R24", map[string]string{"internal/updater/u.go": impAs("updater", "internal/egress")}, "internal/updater → internal/egress"},
 	{"R24 名字相近的 egressx 不在豁免范围", "R24", map[string]string{"internal/egressx/x.go": impAs("egressx", "internal/egress")}, "internal/egressx → internal/egress"},
 	{"R24 导入 egress 的子包", "R24", map[string]string{"kernel/internal/core/x.go": impAs("core", "internal/egress/sub"), "internal/egress/sub/s.go": "package sub\n"}, "kernel/internal/core → internal/egress/sub"},
+	// R24 对独立模块 desktop/ 同样生效（根模块扫描跳过 desktop/，由 desktopRules 单独施加）。
+	{"R24 desktop 导入 egress", "R24", map[string]string{"desktop/cmd/bad/main.go": "package main\n\nimport _ \"" + realModule + "/internal/egress\"\n\nfunc main() {}\n"}, "cmd/bad → " + realModule + "/internal/egress"},
+	{"R24 desktop 的内部包导入 egress", "R24", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/egress")}, "internal/x → " + realModule + "/internal/egress"},
+	{"R24 desktop 的测试文件导入 egress", "R24", map[string]string{"desktop/cmd/app/main_test.go": impAs("main", "internal/egress")}, "cmd/app → " + realModule + "/internal/egress"},
+	{"R24 desktop 的外部测试包导入 egress", "R24", map[string]string{"desktop/cmd/app/main_x_test.go": "package main_test\n\nimport _ \"" + realModule + "/internal/egress\"\n"}, "cmd/app → " + realModule + "/internal/egress"},
+	{"R24 desktop 仅 gtk3 tag 才编译的文件导入 egress", "R24", map[string]string{"desktop/internal/x/x_gtk3.go": "//go:build gtk3\n\n" + impAs("x", "internal/egress")}, "internal/x → " + realModule + "/internal/egress"},
+	{"R24 desktop 仅 windows 才编译的文件导入 egress", "R24", map[string]string{"desktop/internal/x/x_windows.go": impAs("x", "internal/egress")}, "internal/x → " + realModule + "/internal/egress"},
+	{"R24 desktop 导入 egress 的子包", "R24", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/egress/sub"), "internal/egress/sub/s.go": "package sub\n"}, "internal/x → " + realModule + "/internal/egress/sub"},
 
 	// R23：Wails 只能出现在 desktop/ 独立模块里，根模块保持纯 Go 无 CGO。
 	{"R23 根模块的内部包导入 Wails", "R23", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/wailsapp/wails/v3/pkg/application")}, "kernel/internal/core → github.com/wailsapp/wails/v3/pkg/application"},
@@ -799,8 +807,10 @@ func TestUnknownStateFailsClosed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := ruleIDs(vs); len(got) != 1 || got[0] != "R22" || !strings.Contains(vs[0].Msg, "没有匹配到任何包") {
-			t.Fatalf("desktop 没有任何包应由 R22 报告“没有匹配到任何包”，实际 %v", vs)
+		// desktop 的两条规则（R22、R24）来源范围都是整个 desktop 模块，各自报告一次“没有匹配到任何包”。
+		if got := ruleIDs(vs); len(vs) != 2 || len(got) != 2 || got[0] != "R22" || got[1] != "R24" ||
+			!strings.Contains(vs[0].Msg, "没有匹配到任何包") || !strings.Contains(vs[1].Msg, "没有匹配到任何包") {
+			t.Fatalf("desktop 没有任何包应由 R22、R24 各报告一次“没有匹配到任何包”，实际 %v", vs)
 		}
 	})
 	t.Run("desktop 源码无法解析", func(t *testing.T) {

@@ -287,7 +287,8 @@ var importRules = []importRule{
 	// Issue #85 G0a：显式非回环出站入口 internal/egress（与 #87 的更新下载共用）。
 	{
 		// egress 是项目里唯一允许按白名单连接非回环地址的出站入口，谁能导入它必须收口：只有内核网关客户端与更新下载，
-		// 其他包（含 gateway、desktop 以外的全部根模块包）要出站只能经只连回环的 internal/netguard。
+		// 其他包（含 gateway 与全部根模块包）要出站只能经只连回环的 internal/netguard。
+		// 独立模块 desktop/ 不在根模块扫描范围内（但 Go 的 internal 规则允许它导入根 internal/egress），同一条约束由 desktop_test.go 的 desktopRules 单独施加。
 		// 只检查直接 import（含测试文件）：gatewayclient 与 update 的上游调用方（如 daemon）经它们间接使用 egress 是合法的，
 		// 展开传递依赖会把这类合法依赖误报成违规；经任何其他中间包依赖 egress，那个中间包自己会被直接检查抓到。
 		// Except 里 gatewayclient 与 update 是精确匹配（不含子包：子包要用 egress 得先改这条规则）；egress 自身及子包不受约束。

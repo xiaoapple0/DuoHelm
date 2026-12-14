@@ -7,8 +7,11 @@
 //
 // 用法：
 //   - HTTP 客户端使用 [NewTransport]（不读取代理环境变量；requireTLS 为 true 时拒绝明文 http，含重定向降级）；
-//   - gRPC 客户端使用 grpc.WithContextDialer([GRPCDialer](policy))，签名与 grpc 要求的 (ctx, addr) 一致；
-//     自定义拨号器本身就不走 gRPC 的代理环境变量，需要显式声明时可再加 grpc.WithNoProxy()；
+//   - gRPC 客户端使用 grpc.WithContextDialer([GRPCDialer](policy))，签名与 grpc 要求的 (ctx, addr) 一致，且必须同时：
+//     加 grpc.WithNoProxy()——grpc-go 在设置了 HTTP_PROXY / HTTPS_PROXY 时即使有自定义拨号器也会把代理地址交给它，
+//     白名单内的网关连接会因此被本包以 [ErrNotAllowed] 拒绝（kernel/internal/pluginipc/dial.go 同理）；
+//     并让 target 带 `passthrough:///` 前缀（如 grpc.NewClient("passthrough:///gw.example.com:443", ...)）——默认的 dns resolver 会在
+//     进入拨号器之前先解析主机名，拨号器收到的是 IP，既绕过“先白名单后解析”，也使主机名白名单项无法命中；
 //   - 其他直接拨号用 [NewDialer] 得到的 [Dialer.DialContext]。
 //
 // 判定规则（全部在拨号前完成，失败即拒绝，不存在放行的兜底）：
@@ -84,6 +87,7 @@ func NewDialer(p Policy) *Dialer {
 }
 
 // GRPCDialer 返回 grpc.WithContextDialer 要求的 (ctx, addr) 签名的拨号函数，网络固定为 tcp。
+// 使用时必须配套 grpc.WithNoProxy() 与 `passthrough:///` 前缀的 target，原因见包注释。
 func GRPCDialer(p Policy) func(ctx context.Context, address string) (net.Conn, error) {
 	return NewDialer(p).GRPCDialer()
 }
@@ -173,7 +177,7 @@ func (d *Dialer) resolve(ctx context.Context, network, host string) ([]netip.Add
 	}
 	ips := make([]netip.Addr, 0, len(raw))
 	for _, ip := range raw {
-		ip = ip.Unmap().WithZone("")
+		ip = ip.Unmap()
 		if isSpecial(ip) {
 			return nil, fmt.Errorf("%w: %q 解析到 %s", ErrSpecialAddress, host, ip)
 		}
@@ -213,7 +217,7 @@ func filterFamily(ips []netip.Addr, network string) []netip.Addr {
 // control 是第二道检查：address 在这里已经是解析后的 ip:port，特殊地址在 connect 之前被拒绝。
 func control(_, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
-	if err != nil || isSpecial(ap.Addr().Unmap().WithZone("")) {
+	if err != nil || isSpecial(ap.Addr()) {
 		return fmt.Errorf("%w: %s", ErrSpecialAddress, address)
 	}
 	return nil
@@ -222,10 +226,12 @@ func control(_, address string, _ syscall.RawConn) error {
 // isSpecial 判断 ip 是否是特殊地址：无效、未指定、0.0.0.0/8、组播、链路本地（单播与组播）、IPv4 受限广播。
 // 回环、私网与公网单播都不是特殊地址：回环是否可拨完全由白名单决定。
 func isSpecial(ip netip.Addr) bool {
-	ip = ip.Unmap()
+	// 无效与带 zone 的地址在 Unmap 之前判定：Unmap 会丢掉 IPv4 映射 IPv6 地址上的 zone。
+	// 调用方不得事先抹掉 zone（resolve、control 都原样传入），否则这里的 fail-closed 判定就成了死代码。
 	if !ip.IsValid() || ip.Zone() != "" {
 		return true
 	}
+	ip = ip.Unmap()
 	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return true
 	}
@@ -294,6 +300,12 @@ func parsePort(s string) (uint16, error) {
 // 标签不得为空、超过 63 字节，整体不超过 253 字节；最后一个标签不能全是数字（拒绝 "2130706433"、"0x7f.1" 这类
 // 会被某些解析器当成 IP 的写法，真正的顶级域名从不全是数字）。
 func normalizeHostname(host string) (string, error) {
+	// 先逐字节确认是 ASCII 再转小写：strings.ToLower 按 Unicode 折叠，会把开尔文符号 U+212A 变成 ASCII 的 'k' 而通过后面的字符检查。
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return "", fmt.Errorf("非法主机名 %q：只接受 ASCII", host)
+		}
+	}
 	h := strings.ToLower(strings.TrimSuffix(host, "."))
 	if h == "" || len(h) > 253 {
 		return "", errors.New("主机名为空或过长")
@@ -350,6 +362,12 @@ func newTransport(d *Dialer, requireTLS bool) *Transport {
 		},
 		requireTLS: requireTLS,
 	}
+}
+
+// Clone 返回带同样 requireTLS 约束的副本。必须覆写：内嵌的 (*http.Transport).Clone 只会返回裸 *http.Transport，
+// 调用方把它当 RoundTripper 用就悄悄丢掉了 [ErrPlaintext] 检查。
+func (t *Transport) Clone() *Transport {
+	return &Transport{Transport: t.Transport.Clone(), requireTLS: t.requireTLS}
 }
 
 // RoundTrip 实现 http.RoundTripper；requireTLS 时先拒绝非 https 请求（按约定关闭请求体）。

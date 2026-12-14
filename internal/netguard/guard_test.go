@@ -172,7 +172,7 @@ func scanFile(fset *token.FileSet, file *ast.File, rel string) []string {
 	return out
 }
 
-// 真实仓库：除 internal/netguard 外，项目代码不得绕过受控入口直接拨号。
+// 真实仓库：除 internal/netguard 与 internal/egress（两个受控入口本身）外，项目代码不得绕过受控入口直接拨号。
 func TestNoDirectDialOutsideNetguard(t *testing.T) {
 	root := moduleRoot(t)
 	found, err := scanDirectDials(root)
