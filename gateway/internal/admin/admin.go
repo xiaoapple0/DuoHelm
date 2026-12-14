@@ -215,9 +215,11 @@ func validateOptions(o *Options) error {
 	case o.GatewayID == "":
 		return errors.New("admin: GatewayID 不能为空")
 	}
-	if _, err := gwcrypto.ParseFingerprint(o.ServerFingerprint); err != nil {
+	fp, err := gwcrypto.ParseFingerprint(o.ServerFingerprint)
+	if err != nil {
 		return fmt.Errorf("admin: ServerFingerprint 无效: %w", err)
 	}
+	o.ServerFingerprint = fp // 写回规范化结果（64 位小写十六进制），响应字段才与 gateway.proto 约定一致
 	if o.Version == "" {
 		o.Version = "dev"
 	}

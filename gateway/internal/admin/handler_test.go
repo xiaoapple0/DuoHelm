@@ -20,6 +20,34 @@ import (
 
 func ctx() context.Context { return context.Background() }
 
+// 调用方传入大写或冒号分隔的指纹时，响应里的指纹字段仍须是 gateway.proto 约定的 64 位小写十六进制。
+func TestFingerprintFieldsAreCanonical(t *testing.T) {
+	r := newRig(t, func(o *Options) {
+		var spaced strings.Builder
+		for i, ch := range strings.ToUpper(o.ServerFingerprint) {
+			if i > 0 && i%2 == 0 {
+				spaced.WriteByte(':')
+			}
+			spaced.WriteRune(ch)
+		}
+		o.ServerFingerprint = spaced.String()
+	})
+	c := r.client()
+	pc, err := c.CreatePairingCode(ctx(), connect.NewRequest(&gatewayv1.CreatePairingCodeRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := c.GetLocalStatus(ctx(), connect.NewRequest(&gatewayv1.GetLocalStatusRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]string{"CreatePairingCode": pc.Msg.GetServerCertFingerprint(), "GetLocalStatus": st.Msg.GetServerCertFingerprint()} {
+		if got != r.id.Fingerprint {
+			t.Errorf("%s 的指纹 = %q，期望规范化后的 %q", name, got, r.id.Fingerprint)
+		}
+	}
+}
+
 func TestCreatePairingCode(t *testing.T) {
 	r := newRig(t)
 	c := r.client()

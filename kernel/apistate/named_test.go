@@ -18,6 +18,10 @@ func TestValidateFileName(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"", ".", "..", "x", "x.txt", "x.JSON.bak", "../x.json", "a/b.json", `a\b.json`, "/abs.json", "x\x00.json", `C:x.json`, `C:\x.json`, "dir/",
+		// 冒号在三平台一律拒绝：Windows 盘符前缀 C:x.json 在 Unix 上 filepath.VolumeName 看不出来，NTFS 备用数据流 x.json:s.json 在 Windows 上也不会被 VolumeName 拦下。
+		"x:y.json", "x.json:stream.json", "gateway-api.json:Zone.Identifier.json",
+		// 没有文件名主体：Unix 上是隐藏文件，与 ".json" 后缀约束的本意不符。
+		".json",
 	} {
 		if err := ValidateFileName(bad); err == nil {
 			t.Errorf("ValidateFileName(%q) 期望失败", bad)

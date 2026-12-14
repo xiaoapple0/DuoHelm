@@ -7,7 +7,7 @@
 ## 职责与边界
 
 - **负责**：
-  - 状态文件 `<数据目录>/api.json` 的格式、原子写、Fail-Closed 读取与按 Token 校验的删除（`kernel/apistate`）；同一套实现经 `WriteFile` / `ReadFile` / `RemoveFile` 接受调用方指定的文件名（须以 `.json` 结尾、不含路径分隔符与 NUL，不合法则不写、不读、不删，读取返回 `ErrInvalid`），语义与默认的 `api.json` 完全一致，供网关本机管理服务的 `gateway-api.json` 复用（Issue #85 G2c）；
+  - 状态文件 `<数据目录>/api.json` 的格式、原子写、Fail-Closed 读取与按 Token 校验的删除（`kernel/apistate`）；同一套实现经 `WriteFile` / `ReadFile` / `RemoveFile` 接受调用方指定的文件名（须以 `.json` 结尾且有文件名主体、不含路径分隔符、冒号与 NUL；冒号在三平台一律拒绝，以免 Unix 上放过 `C:x.json`、Windows 上放过 NTFS 备用数据流；不合法则不写、不读、不删，读取返回 `ErrInvalid`；权限过宽的报错带实际文件名），语义与默认的 `api.json` 完全一致，供网关本机管理服务的 `gateway-api.json` 复用（Issue #85 G2c）；
   - 在回环地址上提供 HTTP/1.1 + h2c 的 Connect / gRPC / gRPC-Web 服务；
   - 会话 Token 的生成与鉴权、`Host` / `Origin` 校验、`DuoHelm-Client` 客户端类型解析（`kernel/internal/api`）；
   - 流级 context 与有序停机；

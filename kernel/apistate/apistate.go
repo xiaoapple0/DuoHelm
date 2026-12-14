@@ -119,16 +119,19 @@ func (s State) Validate() error {
 // Path 返回数据目录下状态文件的路径。
 func Path(dataDir string) string { return filepath.Join(dataDir, FileName) }
 
-// ValidateFileName 检查自定义状态文件名：必须是非空的纯文件名（不含路径分隔符、NUL，不是 "." 或 ".."），
-// 且以 ".json" 结尾。网关（gateway-api.json）等同机服务经 [WriteFile] / [ReadFile] / [RemoveFile] 复用本包的格式与权限口径时用它约束文件名。
+// ValidateFileName 检查自定义状态文件名：必须是非空的纯文件名（不含路径分隔符、冒号、NUL，不是 "." 或 ".."），
+// 且以 ".json" 结尾并有文件名主体（不接受单独的 ".json"）。网关（gateway-api.json）等同机服务经 [WriteFile] / [ReadFile] / [RemoveFile] 复用本包的格式与权限口径时用它约束文件名。
+//
+// 冒号在三个平台上一律拒绝，不依赖 [filepath.VolumeName]：它只在 Windows 上识别盘符，Unix 上恒返回空串，
+// 会放过 "C:x.json"；NTFS 备用数据流（"x.json:stream"）在 Windows 上也不属于卷名。
 func ValidateFileName(name string) error {
 	switch {
 	case name == "" || name == "." || name == "..":
 		return fmt.Errorf("apistate: 状态文件名 %q 不合法", name)
-	case strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) || filepath.Base(name) != name || filepath.VolumeName(name) != "":
+	case strings.ContainsAny(name, `/\:`) || strings.ContainsRune(name, 0) || filepath.Base(name) != name || filepath.VolumeName(name) != "":
 		return fmt.Errorf("apistate: 状态文件名 %q 不是纯文件名", name)
-	case !strings.HasSuffix(name, ".json"):
-		return fmt.Errorf("apistate: 状态文件名 %q 必须以 .json 结尾", name)
+	case !strings.HasSuffix(name, ".json") || name == ".json":
+		return fmt.Errorf("apistate: 状态文件名 %q 必须是带文件名主体、以 .json 结尾的名称", name)
 	}
 	return nil
 }

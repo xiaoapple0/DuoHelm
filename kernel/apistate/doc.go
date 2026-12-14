@@ -12,8 +12,8 @@
 // # 自定义文件名
 //
 // 同机服务（网关的 gateway-api.json，G2c）复用同一套格式、权限口径与 Fail-Closed 读取：[WriteFile] / [ReadFile] / [RemoveFile]
-// 与 [Write] / [Read] / [Remove] 行为完全一致，只是文件名由调用方指定；[ValidateFileName] 要求它是以 .json 结尾的纯文件名
-// （不含路径分隔符与 NUL、不是 . 或 ..），不合法的文件名既不会被写入也不会被读取（读取返回 [ErrInvalid]）。
+// 与 [Write] / [Read] / [Remove] 行为完全一致，只是文件名由调用方指定；[ValidateFileName] 要求它是以 .json 结尾且有文件名主体的纯文件名
+// （不含路径分隔符、冒号与 NUL，不是 . 或 ..；冒号在三平台一律拒绝，以免 Unix 上放过 C:x.json、Windows 上放过 NTFS 备用数据流），不合法的文件名既不会被写入也不会被读取（读取返回 [ErrInvalid]）。
 // 文件内容里的 pid 与 addr 口径不变，调用方负责保证目录里同一时刻只有一个写入者。
 //
 // # 写入与读取
