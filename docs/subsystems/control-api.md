@@ -79,7 +79,7 @@
    5. `apistate.Write` 写状态文件（任何一步失败都关闭监听、不留下状态文件），然后开始服务。
 2. **每个请求**依次经过最外层 HTTP 中间件（对所有路径与方法生效，含流与未知路径）：
    1. **Host**：`Host`（HTTP/2 下为 `:authority`，不区分大小写）只能是 `127.0.0.1:<端口>`、`localhost:<端口>`、`[::1]:<端口>`（`<端口>` 为实际监听端口），否则 **HTTP 403**（防 DNS 重绑定）；
-   2. **Origin**：请求带 `Origin` 头（即使值为空）一律 **HTTP 403**。CLI / TUI 不发送 `Origin`，浏览器跨源请求一定带它；将来的桌面外壳由其 Go 侧同源代理转发并去掉它；
+   2. **Origin**：请求带 `Origin` 头（即使值为空）一律 **HTTP 403**。CLI / TUI 不发送 `Origin`，浏览器跨源请求一定带它；桌面外壳由其 Go 侧同源代理（`desktop/internal/proxy`）转发并去掉它（同时去掉 `Referer`、`Cookie`、客户端自带的 `Authorization` 与 `Sec-Fetch-*`，改写 `Host`，注入 Token 与 `DuoHelm-Client: desktop`）；
    3. **鉴权**：必须恰好一个 `Authorization: Bearer <token>`（方案不区分大小写，Token 经 `crypto/subtle.ConstantTimeCompare` 比较）；缺失或错误返回 `CodeUnauthenticated`，经 `connect.ErrorWriter` 按请求的线协议（Connect、gRPC、gRPC-Web）编码，错误信息固定、不回显收到的值。鉴权发生在读取请求体与协议解析**之前**，所以未知方法与未实现的方法在鉴权前同样表现为 `Unauthenticated`；
    4. **客户端类型**：`DuoHelm-Client` 头只接受 `cli`、`tui`、`desktop`、`web`（精确匹配），缺失或其他值记为 `unknown`，**不拒绝请求**，通过 context 传给处理器（`api.ClientFrom(ctx)`），之后的写操作审计用它填 `client`。它是客户端自报的，不是安全边界。
 3. **`GetStatus`**：返回 `kernel_version`、`api_version`（整数常量 `1`）、`started_at_ns`、`halt`、`plugins` 计数与 `task_count`。数据经 `HaltReader`（内存读取、不做 I/O）、`PluginReader`、`TaskReader` 取得；`TaskCount` 返回错误时映射为 `CodeInternal`（细节只写日志，不回显给客户端，更不会报成 0 个任务）。启动时刻来自 `Options.StartedAt`，为零时取 `Serve` 被调用时注入时钟 `Clock` 的当前时间。
