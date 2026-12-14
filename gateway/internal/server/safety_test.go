@@ -55,32 +55,35 @@ func TestReleaseRequiresStreamAndSync(t *testing.T) {
 			r.wantIsolated(t, true)
 		}
 	})
-	t.Run("没有心跳流的同步被拒绝且状态不变", func(t *testing.T) {
+	t.Run("没有心跳流的同步成功但不解除保护", func(t *testing.T) {
 		r := newRig(t)
-		snap, err := r.s.Sync(false)
-		if !errors.Is(err, ErrNoHeartbeat) || !snap.Isolated {
-			t.Fatalf("Sync = %+v, %v", snap, err)
+		if snap := r.s.Sync(false); snap != (Snapshot{Isolated: true}) {
+			t.Fatalf("Sync = %+v", snap)
 		}
 		r.wantIsolated(t, true)
-		// 被拒绝的同步不能留下“已同步”：之后只建流仍是保护态。
+		// 无存活流的同步不能留下“已同步”：之后只建流仍是保护态。
 		r.s.OpenHeartbeat()
 		r.wantIsolated(t, true)
 	})
-	t.Run("被拒绝的同步不记录急停状态", func(t *testing.T) {
+	t.Run("没有心跳流的同步仍记录急停状态", func(t *testing.T) {
 		r := newRig(t)
-		if _, err := r.s.Sync(true); !errors.Is(err, ErrNoHeartbeat) {
-			t.Fatal(err)
+		if snap := r.s.Sync(true); snap != (Snapshot{Isolated: true, Halted: true}) {
+			t.Fatalf("Sync = %+v", snap)
 		}
-		if r.s.Snapshot().Halted {
-			t.Fatal("没有存活流时不应接受急停同步")
+		// 建流本身不清除急停；之后在流上同步 halted=false 才清除并解除保护。
+		r.s.OpenHeartbeat()
+		if got := r.s.Snapshot(); got != (Snapshot{Isolated: true, Halted: true}) {
+			t.Fatalf("建流后快照 = %+v", got)
+		}
+		if snap := r.s.Sync(false); snap != (Snapshot{}) {
+			t.Fatalf("Sync = %+v", snap)
 		}
 	})
 	t.Run("建流后同步解除", func(t *testing.T) {
 		r := newRig(t)
 		r.s.OpenHeartbeat()
-		snap, err := r.s.Sync(false)
-		if err != nil || snap != (Snapshot{}) {
-			t.Fatalf("Sync = %+v, %v", snap, err)
+		if snap := r.s.Sync(false); snap != (Snapshot{}) {
+			t.Fatalf("Sync = %+v", snap)
 		}
 		r.wantIsolated(t, false)
 	})
@@ -130,9 +133,9 @@ func TestTimeoutIsLatched(t *testing.T) {
 		t.Fatalf("迟到心跳 err = %v", err)
 	}
 	r.wantIsolated(t, true)
-	// 在已超时的流上同步也不行，必须重建流。
-	if _, err := r.s.Sync(false); !errors.Is(err, ErrNoHeartbeat) {
-		t.Fatalf("超时后 Sync err = %v", err)
+	// 在已超时的流上同步也不能解除保护，必须重建流。
+	if snap := r.s.Sync(false); !snap.Isolated {
+		t.Fatalf("超时后 Sync = %+v", snap)
 	}
 	r.wantIsolated(t, true)
 	// 时钟再走也不会因为“间隔重新变小”而恢复。
@@ -177,9 +180,7 @@ func TestReconnectStaysIsolatedUntilSync(t *testing.T) {
 		}
 		r.wantIsolated(t, true)
 	}
-	if _, err := r.s.Sync(false); err != nil {
-		t.Fatal(err)
-	}
+	_ = r.s.Sync(false)
 	r.wantIsolated(t, false)
 }
 
@@ -190,9 +191,7 @@ func TestReconnectAfterTimeoutNeedsNewSync(t *testing.T) {
 	r.wantIsolated(t, true)
 	r.s.OpenHeartbeat()
 	r.wantIsolated(t, true) // 超时前的同步不再有效
-	if _, err := r.s.Sync(false); err != nil {
-		t.Fatal(err)
-	}
+	_ = r.s.Sync(false)
 	r.wantIsolated(t, false)
 }
 
@@ -204,9 +203,7 @@ func TestNewStreamSupersedesOld(t *testing.T) {
 	if err := r.s.Beat(a); !errors.Is(err, ErrStreamClosed) {
 		t.Fatalf("旧流心跳 err = %v", err)
 	}
-	if _, err := r.s.Sync(false); err != nil {
-		t.Fatal(err)
-	}
+	_ = r.s.Sync(false)
 	r.wantIsolated(t, false)
 	r.s.Close(a) // 旧流迟到的关闭不能误伤新流
 	r.wantIsolated(t, false)
@@ -238,8 +235,8 @@ func TestIsolateDropsStream(t *testing.T) {
 	if err := r.s.Beat(st); !errors.Is(err, ErrStreamClosed) {
 		t.Fatalf("err = %v", err)
 	}
-	if _, err := r.s.Sync(false); !errors.Is(err, ErrNoHeartbeat) {
-		t.Fatalf("err = %v", err)
+	if snap := r.s.Sync(false); !snap.Isolated {
+		t.Fatalf("Isolate 之后 Sync = %+v", snap)
 	}
 	r.wantIsolated(t, true)
 }
@@ -247,10 +244,7 @@ func TestIsolateDropsStream(t *testing.T) {
 func TestHaltedBlocksForwardingAfterRelease(t *testing.T) {
 	r := newRig(t)
 	r.s.OpenHeartbeat()
-	snap, err := r.s.Sync(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	snap := r.s.Sync(true)
 	if want := (Snapshot{Halted: true}); snap != want {
 		t.Fatalf("Sync 快照 = %+v，期望 %+v", snap, want)
 	}
@@ -259,24 +253,19 @@ func TestHaltedBlocksForwardingAfterRelease(t *testing.T) {
 		wantCode(t, r.s.Admit(m), codes.FailedPrecondition, msgHalted)
 	}
 	// 急停状态变化时内核推送新的同步：解除急停后恢复转发。
-	snap, err = r.s.Sync(false)
-	if err != nil || snap != (Snapshot{}) {
-		t.Fatalf("Sync = %+v, %v", snap, err)
+	if snap = r.s.Sync(false); snap != (Snapshot{}) {
+		t.Fatalf("Sync = %+v", snap)
 	}
 	r.wantIsolated(t, false)
 	// 再次急停：已在线时同样立即生效，且不需要重新建流。
-	if _, err := r.s.Sync(true); err != nil {
-		t.Fatal(err)
-	}
+	_ = r.s.Sync(true)
 	wantCode(t, r.s.Admit(mEcho), codes.FailedPrecondition, msgHalted)
 }
 
 func TestHaltedSurvivesDisconnectUntilNextSync(t *testing.T) {
 	r := newRig(t)
 	st := r.s.OpenHeartbeat()
-	if _, err := r.s.Sync(true); err != nil {
-		t.Fatal(err)
-	}
+	_ = r.s.Sync(true)
 	r.s.Close(st)
 	if got := r.s.Snapshot(); got != (Snapshot{Isolated: true, Halted: true}) {
 		t.Fatalf("断线后快照 = %+v，已同步的急停状态应保留", got)
@@ -285,9 +274,7 @@ func TestHaltedSurvivesDisconnectUntilNextSync(t *testing.T) {
 	if got := r.s.Snapshot(); !got.Isolated || !got.Halted {
 		t.Fatalf("重连未同步前快照 = %+v", got)
 	}
-	if _, err := r.s.Sync(false); err != nil { // 重连后内核报告已解除急停
-		t.Fatal(err)
-	}
+	_ = r.s.Sync(false)
 	r.wantIsolated(t, false)
 }
 
@@ -330,15 +317,11 @@ func TestAdmitPrecedence(t *testing.T) {
 			r := newRig(t)
 			if !tc.isolated {
 				r.s.OpenHeartbeat()
-				if _, err := r.s.Sync(tc.halted); err != nil {
-					t.Fatal(err)
-				}
+				_ = r.s.Sync(tc.halted)
 			}
 			if tc.isolated && tc.halted { // 先同步出急停再断线，保护态与急停同时成立
 				st := r.s.OpenHeartbeat()
-				if _, err := r.s.Sync(true); err != nil {
-					t.Fatal(err)
-				}
+				_ = r.s.Sync(true)
 				r.s.Close(st)
 			}
 			if err := r.guard.SetExecutionDisabled(tc.disabled); err != nil {
@@ -378,13 +361,9 @@ func TestRejectionCounters(t *testing.T) {
 	_ = r.s.Admit(mEcho) // 保护态 ×2
 	_ = r.s.Admit(mEcho)
 	r.s.OpenHeartbeat()
-	if _, err := r.s.Sync(true); err != nil {
-		t.Fatal(err)
-	}
+	_ = r.s.Sync(true)
 	_ = r.s.Admit(mEcho) // 急停 ×1
-	if _, err := r.s.Sync(false); err != nil {
-		t.Fatal(err)
-	}
+	_ = r.s.Sync(false)
 	_ = r.s.Admit("/x.y.Z/Do") // 白名单 ×1
 	if err := r.guard.SetExecutionDisabled(true); err != nil {
 		t.Fatal(err)
@@ -423,9 +402,7 @@ func TestExecutionDisabledPersistsIntoNewSafety(t *testing.T) {
 		t.Fatalf("重启后快照 = %+v", got)
 	}
 	s2.OpenHeartbeat()
-	if _, err := s2.Sync(false); err != nil {
-		t.Fatal(err)
-	}
+	_ = s2.Sync(false)
 	wantCode(t, s2.Admit(mEcho), codes.FailedPrecondition, msgDisabled)
 }
 
@@ -477,7 +454,7 @@ func TestConcurrentLifecycleIsRaceFree(t *testing.T) {
 			for i := range 100 {
 				st := r.s.OpenHeartbeat()
 				_ = r.s.Beat(st)
-				_, _ = r.s.Sync(i%2 == 0)
+				_ = r.s.Sync(i%2 == 0)
 				_ = r.s.Admit(mEcho)
 				_ = r.s.Snapshot()
 				_ = r.s.Rejections()

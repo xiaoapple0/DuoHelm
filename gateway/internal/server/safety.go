@@ -15,13 +15,9 @@ import (
 // DefaultHeartbeatTimeout 是心跳超时的默认值：超过它没有收到心跳，网关即进入失联保护。
 const DefaultHeartbeatTimeout = 15 * time.Second
 
-var (
-	// ErrStreamClosed 表示这条心跳流已经失效：已关闭、已被新流取代、已超时，或被 [Safety.Isolate] 断开。
-	// 处理器收到它应结束这条流，由内核重建。
-	ErrStreamClosed = errors.New("server: 心跳流已失效")
-	// ErrNoHeartbeat 表示当前没有存活的心跳流，状态同步被拒绝（状态不变，仍处于失联保护）。
-	ErrNoHeartbeat = errors.New("server: 没有存活的心跳流，不能同步安全状态")
-)
+// ErrStreamClosed 表示这条心跳流已经失效：已关闭、已被新流取代、已超时，或被 [Safety.Isolate] 断开。
+// 处理器收到它应结束这条流，由内核重建。
+var ErrStreamClosed = errors.New("server: 心跳流已失效")
 
 // Config 是 [New] 的参数。
 type Config struct {
@@ -143,18 +139,19 @@ func (s *Safety) Isolate() {
 	s.live, s.synced = false, false
 }
 
-// Sync 处理内核的 SyncSafetyState：记录内核急停状态，并解除当前流的失联保护。
-// 要求存在一条存活（未超时）的心跳流，否则返回 [ErrNoHeartbeat] 且状态完全不变。
+// Sync 处理内核的 SyncSafetyState，总是成功：先按时钟锁存超时，再无条件记录内核下发的急停状态，
+// 仅当存在一条存活（未超时）的心跳流时才解除失联保护；没有存活流时调用同样成功，只是返回的快照里
+// Isolated 仍为 true，且不留下“已同步”（之后只建流仍是保护态），与 gateway.proto 对 SyncSafetyState 的约定一致。
 // 解除失联保护不等于放行：halted 为 true 时调用仍被拒绝。返回处理后的安全快照。
-func (s *Safety) Sync(halted bool) (Snapshot, error) {
+func (s *Safety) Sync(halted bool) Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh(s.clock.Now())
-	if !s.live {
-		return s.snapshotLocked(), ErrNoHeartbeat
+	s.halted = halted
+	if s.live {
+		s.synced = true
 	}
-	s.synced, s.halted = true, halted
-	return s.snapshotLocked(), nil
+	return s.snapshotLocked()
 }
 
 // Snapshot 返回当前安全状态（先按时钟锁存超时）。
