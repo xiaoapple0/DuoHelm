@@ -451,7 +451,7 @@ var violationCases = []struct {
 	{"R18 halt 的测试文件依赖 config", "R18", map[string]string{"kernel/internal/halt/x_test.go": impAs("halt", "kernel/internal/config")}, "kernel/internal/halt → kernel/internal/config"},
 	{"R18 halt 的子包依赖 secrets", "R18", map[string]string{"kernel/internal/halt/sub/s.go": imp("kernel/internal/secrets")}, "kernel/internal/halt/sub → kernel/internal/secrets"},
 
-	// R19：只有 kernel/cli/... 与 kernel/cmd/duohelm 可以直接导入 cobra。
+	// R19：只有 kernel/cli/...、kernel/cmd/duohelm 与 gateway/cmd/duohelm-gateway 可以直接导入 cobra。
 	{"R19 内部包导入 cobra", "R19", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/spf13/cobra")}, "kernel/internal/core → github.com/spf13/cobra"},
 	{"R19 tui 导入 cobra", "R19", map[string]string{"kernel/tui/x.go": impExt("tui", "github.com/spf13/cobra")}, "kernel/tui → github.com/spf13/cobra"},
 	{"R19 client 导入 cobra", "R19", map[string]string{"kernel/client/x.go": impExt("client", "github.com/spf13/cobra")}, "kernel/client → github.com/spf13/cobra"},

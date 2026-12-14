@@ -168,7 +168,9 @@ func (g *gateway) status() map[string]any {
 // assertNoSecrets 检查记录下来的全部输出与日志里没有给定的敏感文本。
 func (g *gateway) assertNoSecrets(secrets ...string) {
 	g.t.Helper()
+	g.mu.Lock()
 	all := append([]string{g.logs.String()}, g.outputs...)
+	g.mu.Unlock()
 	for _, s := range secrets {
 		if s == "" {
 			g.t.Fatal("敏感值为空，检查没有意义")
