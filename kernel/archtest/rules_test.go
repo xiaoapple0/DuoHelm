@@ -247,12 +247,12 @@ var importRules = []importRule{
 		},
 	},
 	{
-		// 与 R15 同型：来源是整个根模块，目标是外部模块，只检查直接 import；kernel/cmd/duohelm 精确匹配，不含子包。
+		// 与 R15 同型：来源是整个根模块，目标是外部模块，只检查直接 import；kernel/cmd/duohelm 与 gateway/cmd/duohelm-gateway 精确匹配，不含子包。
 		ID:   ruleCobraScope,
-		Desc: "只有 kernel/cli（含子包）与 kernel/cmd/duohelm 可以直接导入 github.com/spf13/cobra（含其子路径）",
+		Desc: "只有 kernel/cli（含子包）、kernel/cmd/duohelm 与 gateway/cmd/duohelm-gateway 可以直接导入 github.com/spf13/cobra（含其子路径）",
 		importClause: importClause{
 			From:      []string{"..."},
-			Except:    []string{"kernel/cli/...", "kernel/cmd/duohelm"},
+			Except:    []string{"kernel/cli/...", "kernel/cmd/duohelm", "gateway/cmd/duohelm-gateway"},
 			Forbidden: []string{extPrefix + "github.com/spf13/cobra/..."},
 			Direct:    true,
 		},

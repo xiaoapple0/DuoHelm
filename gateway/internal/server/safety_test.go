@@ -470,3 +470,33 @@ func TestConcurrentLifecycleIsRaceFree(t *testing.T) {
 	r.s.Isolate()
 	r.wantIsolated(t, true)
 }
+
+// LastHeartbeat 是 gateway 本机管理服务（GetLocalStatus）展示“最近心跳”的来源：
+// 从未有过心跳流时不返回时刻；建流与每次心跳都刷新；流超时或关闭后仍保留最近一次的时刻（只是诊断信息）。
+func TestLastHeartbeat(t *testing.T) {
+	r := newRig(t)
+	if at, ok := r.s.LastHeartbeat(); ok || !at.IsZero() {
+		t.Fatalf("从未建流时 LastHeartbeat = (%v, %v), 期望 (零值, false)", at, ok)
+	}
+	st := r.s.OpenHeartbeat()
+	opened := r.clock.Now()
+	if at, ok := r.s.LastHeartbeat(); !ok || !at.Equal(opened) {
+		t.Fatalf("建流后 LastHeartbeat = (%v, %v), 期望 (%v, true)", at, ok, opened)
+	}
+	r.clock.Advance(5 * time.Second)
+	if err := r.s.Beat(st); err != nil {
+		t.Fatal(err)
+	}
+	beat := r.clock.Now()
+	if at, ok := r.s.LastHeartbeat(); !ok || !at.Equal(beat) {
+		t.Fatalf("心跳后 LastHeartbeat = (%v, %v), 期望 (%v, true)", at, ok, beat)
+	}
+	r.clock.Advance(time.Hour) // 超时：进入失联保护，但最近一次心跳时刻仍然保留
+	r.s.Close(st)
+	if at, ok := r.s.LastHeartbeat(); !ok || !at.Equal(beat) {
+		t.Fatalf("断开后 LastHeartbeat = (%v, %v), 期望仍为 (%v, true)", at, ok, beat)
+	}
+	if !r.s.Snapshot().Isolated {
+		t.Fatal("断开后应处于失联保护")
+	}
+}

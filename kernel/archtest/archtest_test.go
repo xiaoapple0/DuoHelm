@@ -451,13 +451,16 @@ var violationCases = []struct {
 	{"R18 halt 的测试文件依赖 config", "R18", map[string]string{"kernel/internal/halt/x_test.go": impAs("halt", "kernel/internal/config")}, "kernel/internal/halt → kernel/internal/config"},
 	{"R18 halt 的子包依赖 secrets", "R18", map[string]string{"kernel/internal/halt/sub/s.go": imp("kernel/internal/secrets")}, "kernel/internal/halt/sub → kernel/internal/secrets"},
 
-	// R19：只有 kernel/cli/... 与 kernel/cmd/duohelm 可以直接导入 cobra。
+	// R19：只有 kernel/cli/...、kernel/cmd/duohelm 与 gateway/cmd/duohelm-gateway 可以直接导入 cobra。
 	{"R19 内部包导入 cobra", "R19", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/spf13/cobra")}, "kernel/internal/core → github.com/spf13/cobra"},
 	{"R19 tui 导入 cobra", "R19", map[string]string{"kernel/tui/x.go": impExt("tui", "github.com/spf13/cobra")}, "kernel/tui → github.com/spf13/cobra"},
 	{"R19 client 导入 cobra", "R19", map[string]string{"kernel/client/x.go": impExt("client", "github.com/spf13/cobra")}, "kernel/client → github.com/spf13/cobra"},
 	{"R19 导入 cobra 的子路径", "R19", map[string]string{"kernel/internal/core/x.go": impExt("core", "github.com/spf13/cobra/doc")}, "kernel/internal/core → github.com/spf13/cobra/doc"},
 	{"R19 测试文件导入 cobra", "R19", map[string]string{"kernel/internal/audit/x_test.go": impExt("audit", "github.com/spf13/cobra")}, "kernel/internal/audit → github.com/spf13/cobra"},
 	{"R19 kernel/cmd/duohelm 的子包不在豁免范围", "R19", map[string]string{"kernel/cmd/duohelm/sub/s.go": impExt("sub", "github.com/spf13/cobra")}, "kernel/cmd/duohelm/sub → github.com/spf13/cobra"},
+	{"R19 gateway/cmd/duohelm-gateway 的子包不在豁免范围", "R19", map[string]string{"gateway/cmd/duohelm-gateway/sub/s.go": impExt("sub", "github.com/spf13/cobra")}, "gateway/cmd/duohelm-gateway/sub → github.com/spf13/cobra"},
+	{"R19 gateway/internal 导入 cobra", "R19", map[string]string{"gateway/internal/admin/x.go": impExt("admin", "github.com/spf13/cobra")}, "gateway/internal/admin → github.com/spf13/cobra"},
+	{"R19 名字相近的 gateway/cmd/duohelm-gatewayx 不在豁免范围", "R19", map[string]string{"gateway/cmd/duohelm-gatewayx/x.go": impExt("main", "github.com/spf13/cobra")}, "gateway/cmd/duohelm-gatewayx → github.com/spf13/cobra"},
 	{"R19 gateway 导入 cobra", "R19", map[string]string{"gateway/bad/bad.go": impExt("bad", "github.com/spf13/cobra")}, "gateway/bad → github.com/spf13/cobra"},
 	{"R19 根 internal 导入 cobra", "R19", map[string]string{"internal/bad/bad.go": impExt("bad", "github.com/spf13/cobra")}, "internal/bad → github.com/spf13/cobra"},
 
@@ -597,6 +600,7 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 		// R1、R17–R20 的正向对照：合法的依赖方向、测试文件、子包与名字相近的路径不能被误报。
 		{"client 依赖生成契约与 apistate", map[string]string{"kernel/client/x.go": importsOf("client", "gen/go/duohelm/v1", "kernel/apistate")}},
 		{"cli 的测试文件与子包导入 cobra", map[string]string{"kernel/cli/x_test.go": impExt("cli", "github.com/spf13/cobra"), "kernel/cli/sub/s.go": impExt("sub", "github.com/spf13/cobra/doc")}},
+		{"gateway/cmd/duohelm-gateway 导入 cobra", map[string]string{"gateway/cmd/duohelm-gateway/cobra.go": impExt("main", "github.com/spf13/cobra")}},
 		{"kernel/cmd/duohelm 导入 cobra", map[string]string{"kernel/cmd/duohelm/cobra.go": impExt("main", "github.com/spf13/cobra")}},
 		{"tui 的测试文件与子包导入 charmbracelet", map[string]string{"kernel/tui/x_test.go": impExt("tui", "github.com/charmbracelet/lipgloss"), "kernel/tui/sub/s.go": impExt("sub", "github.com/charmbracelet/bubbles/textinput")}},
 		{"名字相近的 cobrax 与 charmbraceletx 不是被限制的库", map[string]string{"kernel/internal/core/x.go": importsExt("core", "github.com/spf13/cobrax", "github.com/charmbraceletx/bubbletea")}},

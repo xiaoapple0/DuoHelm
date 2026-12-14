@@ -46,7 +46,7 @@
 //   - R18：kernel/internal/halt 只可依赖 store、audit、eventbus、scheduler（用于 Gate 类型），不得依赖 config、secrets、
 //     supervisor、proctree、pluginipc、api。只检查直接 import：白名单以黑名单形式表达，不含将来新增的包与 manifest
 //     （scheduler 本身依赖 manifest），这两类直接依赖由评审把关；
-//   - R19：只有 kernel/cli/...（含子包）与 kernel/cmd/duohelm（精确匹配）可以直接导入 github.com/spf13/cobra（含子路径）；
+//   - R19：只有 kernel/cli/...（含子包）、kernel/cmd/duohelm 与 gateway/cmd/duohelm-gateway（均为精确匹配）可以直接导入 github.com/spf13/cobra（含子路径）；
 //   - R20：只有 kernel/tui/...（含子包）可以直接导入 github.com/charmbracelet/ 下的库。
 //     R19、R20 与 R15 同型：来源是整个根模块，目标是外部模块（"ext:" 前缀），只检查直接 import（含测试文件）。
 //

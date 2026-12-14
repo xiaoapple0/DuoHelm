@@ -29,6 +29,6 @@
 //
 // # 不在本包
 //
-// 监听 mTLS 跨机端口与转发（gateway/internal/server）、CLI 子命令与 serve 装配（G2d，包括提供 LastHeartbeat 回调）、托管插件后端（G2e）。
+// 监听 mTLS 跨机端口与转发（gateway/internal/server）、CLI 子命令与 serve 装配（gateway/cmd/duohelm-gateway，G2d；LastHeartbeat 回调来自 server.Safety.LastHeartbeat）、托管插件后端（G2e）。
 // 受 archtest R2 约束，本包不得导入 kernel/internal，所以安全模型是照搬而不是导入内核控制 API 的实现。
 package admin

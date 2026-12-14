@@ -166,6 +166,14 @@ func (s *Safety) snapshotLocked() Snapshot {
 	return Snapshot{Isolated: s.isolated(), ExecutionDisabled: s.guard.ExecutionDisabled(), Halted: s.halted}
 }
 
+// LastHeartbeat 返回最近一次收到内核心跳（或内核建立心跳流）的时刻；从未有过心跳流时 ok 为 false。
+// 它只是诊断信息：流已超时或已关闭后仍返回最近一次的时刻，是否处于失联保护以 [Safety.Snapshot] 为准。
+func (s *Safety) LastHeartbeat() (at time.Time, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastBeat, s.gen > 0
+}
+
 // Guard 返回状态机裁决所用的 guard（供服务端读取生效的兜底限额配置）。
 func (s *Safety) Guard() *guard.Guard { return s.guard }
 
