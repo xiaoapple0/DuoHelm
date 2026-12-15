@@ -280,11 +280,11 @@ func (m *Manager) syncClients(ctx context.Context) error {
 			c.setPeer(p)
 			continue
 		}
-		c := newClient(m, p)
+		initial := StateOffline
 		if locked {
-			c.setState(StateLocked)
+			initial = StateLocked
 		}
-		m.clients[id] = c
+		m.clients[id] = newClient(m, p, initial)
 	}
 	m.mu.Unlock()
 	// 关闭连接不需要 m.mu，释放后同步执行：不留不受控的后台 goroutine。
@@ -422,8 +422,9 @@ type loopHandle struct {
 	done   chan struct{}
 }
 
-func newClient(m *Manager, p Peer) *Client {
-	return &Client{m: m, peer: p, state: StateOffline, haltCh: make(chan struct{}, 1)}
+// newClient 创建 Client，初始状态直接是 initial：不经 [Client.setStateLocked]，所以不会发布“offline → initial”的伪转换事件。
+func newClient(m *Manager, p Peer, initial State) *Client {
+	return &Client{m: m, peer: p, state: initial, haltCh: make(chan struct{}, 1)}
 }
 
 // setStateLocked 切换状态并在变化时发布 [TopicGatewayState] 事件。调用方必须持有 c.mu：事件在状态变化的同一临界区内发布
@@ -556,6 +557,10 @@ func (c *Client) startLoop(parent context.Context) {
 func (c *Client) connect(ctx context.Context) error {
 	m := c.m
 	c.mu.Lock()
+	if c.closed { // 已 Close 的 Client 不再拨号（挂载处也会拒绝，但那时已经白白建了一条连接）
+		c.mu.Unlock()
+		return ErrConnectSuperseded
+	}
 	if c.state == StateLocked {
 		c.mu.Unlock()
 		return ErrSecretsUnavailable

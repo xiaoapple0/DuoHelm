@@ -22,7 +22,8 @@
 //  2. 建立 Heartbeat 流并立即发出 seq=1 的 Ping。协议要求 SyncSafetyState 必须在心跳流建立之后，所以等到第一条 Pong
 //     （证明网关已登记这条流）才发起同步；同步携带发送瞬间的全局急停状态（[ManagerConfig.HaltState]）与随机 reconcile_nonce；
 //  3. 同步确认（nonce 原样回显、网关确认的 halted 与所发送的一致、isolated 为 false）后才切换到 [StateOnline] 并发布事件，
-//     任何一项不满足都不上线；
+//     任何一项不满足都不上线。确认还必须是“最新”的：同步在途期间急停状态发生过变化（或确认的 halted 已不是内核当前值）时，
+//     这次确认已过期，先补推最新状态并保持 [StateReconciling]，等最新状态被确认后才上线，期间始终拒绝转发；
 //  4. online 期间每个心跳间隔（默认 5s）发一条 Ping。超过心跳超时（默认 15s，必须大于间隔）没收到 Pong、流断开、Pong 的 seq 不是
 //     “已发出且严格递增”、Pong 缺少安全状态或报告 isolated=true、任何一次同步失败，一律 Fail-Closed；
 //  5. Fail-Closed 的顺序是先把状态置为 [StateOffline]（此后 [Client.Conn] 立即返回 [ErrGatewayOffline]）并发布事件，再关闭连接、

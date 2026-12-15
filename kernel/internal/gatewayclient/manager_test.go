@@ -428,6 +428,50 @@ func TestEgressAllowlistFailsClosedOnCorruptTable(t *testing.T) {
 	}
 }
 
+// 以 locked 启动的 Client 初始状态就是 locked：不得向总线发布“offline → locked”的伪转换事件
+// （非锁定启动同样不发初始事件，两条路径口径一致）。
+func TestLockedStartPublishesNoPhantomTransition(t *testing.T) {
+	e := newEnv(t)
+	g := newFakeGW(t, e, nil)
+	p := mustPair(t, newManager(t, e, false), g).Peer
+	sub := e.bus.Subscribe(TopicGatewayState, 64)
+	defer sub.Close()
+
+	m := newManager(t, e, true)
+	if err := m.Start(bgctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := m.Client(p.GatewayID); !ok || c.State() != StateLocked {
+		t.Fatalf("应为 locked: ok=%v", ok)
+	}
+	select { // Publish 同步入队，Start 返回时若发布过事件必已在通道里
+	case ev := <-sub.C():
+		t.Fatalf("locked 启动不应发布状态事件，收到 %+v", ev)
+	default:
+	}
+}
+
+// 已 Close 的 Client 直接 connect 必须在拨号前就拒绝：不能先建一条连接再在挂载处丢弃。
+func TestConnectOnClosedClientDoesNotDial(t *testing.T) {
+	e := newEnv(t)
+	g := newFakeGW(t, e, nil)
+	p := mustPair(t, newManager(t, e, false), g).Peer
+	m := newManager(t, e, false)
+	if err := m.Start(bgctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := m.Client(p.GatewayID)
+	waitFor(t, func() bool { return c.State() == StateOnline })
+	c.Close()
+	before := g.ln.accepted.Load()
+	if err := c.connect(bgctx(t)); !errors.Is(err, ErrConnectSuperseded) {
+		t.Fatalf("已关闭 Client 的 connect err = %v，期望 ErrConnectSuperseded", err)
+	}
+	if g.ln.accepted.Load() != before {
+		t.Fatal("已关闭的 Client 不应再拨号")
+	}
+}
+
 func TestLockedGatewaysDoNotConnectUntilUnlocked(t *testing.T) {
 	e := newEnv(t)
 	g := newFakeGW(t, e, nil)

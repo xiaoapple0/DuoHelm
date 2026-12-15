@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -41,10 +42,16 @@ func (c *Client) run(ctx context.Context) {
 			return
 		case <-t.C():
 		}
-		if backoff *= 2; backoff > m.cfg.ReconnectMax {
-			backoff = m.cfg.ReconnectMax
-		}
+		backoff = nextBackoff(backoff, m.cfg.ReconnectMax)
 	}
+}
+
+// nextBackoff 返回翻倍后的退避，封顶 limit。比较在翻倍之前做，所以极大的配置值也不会让 int64 溢出成负数（负的退避会让重连变成忙等）。
+func nextBackoff(cur, limit time.Duration) time.Duration {
+	if cur > limit/2 {
+		return limit
+	}
+	return cur * 2
 }
 
 // goOffline 是 Fail-Closed 的唯一出口：conn 仍是当前连接时，先把状态置为 offline（此后 [Client.Conn] 立即拒绝）并发布事件，
@@ -252,16 +259,20 @@ func (c *Client) session(ctx context.Context) (reachedOnline bool, err error) {
 			if r.err != nil {
 				return fail("状态同步失败", r.err)
 			}
+			// 这次同步确认的 halted 已不是内核当前的急停状态（或同步期间收到过急停通知）：它是过期的确认，
+			// 不能据此上线。先补推最新状态，等最新状态被网关确认后才允许 reconciling → online；已 online 时同样补推。
+			// syncOnce 已核对网关确认的 halted 与所发送的一致，所以它就是本次发送的值。
+			if dirty || r.resp.GetState().GetHalted() != m.halted() {
+				dirty = false
+				requestSync()
+				continue
+			}
 			if !online {
 				if !c.promoteOnline(conn) {
 					c.goOffline(conn, "对账期间连接被替换")
 					return reachedOnline, ErrConnectSuperseded
 				}
 				online, reachedOnline = true, true
-			}
-			if dirty {
-				dirty = false
-				requestSync()
 			}
 		}
 	}

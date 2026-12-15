@@ -106,6 +106,7 @@ type fakeGW struct {
 	syncFail     atomic.Bool   // 为 true 时 SyncSafetyState 返回错误
 	syncBadNonce atomic.Bool   // 为 true 时响应的 nonce 与请求不一致
 	syncIsolated atomic.Bool   // 为 true 时同步响应仍报 isolated=true
+	syncFlipHalt atomic.Bool   // 为 true 时同步响应确认的 halted 与请求相反（模拟网关没有采纳所发的急停状态）
 	syncHold     chan struct{} // 非 nil 时 SyncSafetyState 阻塞到它被关闭
 	pongSeqSkew  atomic.Uint64 // 加到 Pong 的 seq 上（模拟协议违规）
 }
@@ -209,6 +210,9 @@ func (g *fakeGW) SyncSafetyState(ctx context.Context, req *gatewayv1.SyncSafetyS
 	st := g.safetyLocked()
 	if g.syncIsolated.Load() {
 		st.Isolated = true
+	}
+	if g.syncFlipHalt.Load() {
+		st.Halted = !st.Halted
 	}
 	nonce := req.GetReconcileNonce()
 	if g.syncBadNonce.Load() {

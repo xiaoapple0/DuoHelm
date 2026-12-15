@@ -325,11 +325,119 @@ func TestHaltChangedSkipsOfflineGatewayButReconnectCarriesIt(t *testing.T) {
 	}
 }
 
+// holdNextSync 让网关扣住此后开始的 SyncSafetyState（已在途的不受影响），返回放行函数。
+func holdNextSync(g *fakeGW) (release func()) {
+	hold := make(chan struct{})
+	g.mu.Lock()
+	g.syncHold = hold
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		if g.syncHold == hold {
+			g.syncHold = nil
+		}
+		g.mu.Unlock()
+		close(hold)
+	}
+}
+
+// 初次对账的同步在途期间内核急停：网关确认的 halted=false 已是过期确认，绝不能据此上线，
+// 必须等携带最新 halted=true 的同步被确认后才放行转发（审核阻塞项：先 promoteOnline 后补推会留下放行窗口）。
+func TestHaltDuringInitialReconcileStaysReconcilingUntilLatestConfirmed(t *testing.T) {
+	e := newEnv(t)
+	g := newFakeGW(t, e, nil)
+	p := mustPair(t, newManager(t, e, false), g).Peer
+	releaseFirst := holdNextSync(g)
+	sub := e.bus.Subscribe(TopicGatewayState, 64)
+	defer sub.Close()
+	m := newManager(t, e, false)
+	if err := m.Start(bgctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := m.Client(p.GatewayID)
+	waitFor(t, func() bool { return g.syncCount() == 1 })
+
+	e.halted.Store(true) // 首次 halted=false 的同步还没返回，内核就急停了
+	m.HaltChanged()
+	releaseSecond := holdNextSync(g) // 之后开始的（即补推的）同步同样扣住
+	releaseFirst()                   // 放行首次同步：网关确认的是过期的 halted=false
+
+	waitFor(t, func() bool { return g.syncCount() == 2 })
+	if got := g.syncHaltedValues(); !slices.Equal(got, []bool{false, true}) {
+		t.Fatalf("网关收到的 halted 序列 = %v，期望首次后立即补推 [false true]", got)
+	}
+	if st := c.State(); st != StateReconciling {
+		t.Fatalf("最新急停状态未被网关确认前应保持 reconciling，实际 %s", st)
+	}
+	requireRejected(t, c)
+
+	releaseSecond()
+	waitFor(t, func() bool { return c.State() == StateOnline })
+	g.mu.Lock()
+	gwHalted := g.halted
+	g.mu.Unlock()
+	if !gwHalted {
+		t.Error("上线时网关应已确认急停")
+	}
+	_, seen := waitEvent(t, sub, StateOnline)
+	var got []State
+	for _, s := range seen {
+		got = append(got, s.State)
+	}
+	if !slices.Equal(got, []State{StateReconciling, StateOnline}) {
+		t.Errorf("事件序列 = %v，期望 [reconciling online]", got)
+	}
+}
+
+// online 期间连续两次急停变化：第一次推送在途时的第二次变化必须合并为一次补推，最终网关确认的是最新状态，期间一直 online。
+func TestHaltChangeDuringOnlinePushCoalescesIntoLatest(t *testing.T) {
+	e := newEnv(t)
+	g, m, c := onlineSetup(t, e, nil)
+	release := holdNextSync(g)
+
+	e.halted.Store(true)
+	m.HaltChanged()
+	waitFor(t, func() bool { return g.syncCount() == 2 }) // 推送 halted=true 在途
+	e.halted.Store(false)
+	m.HaltChanged() // 在途期间再次变化
+	release()
+
+	waitFor(t, func() bool { return slices.Equal(g.syncHaltedValues(), []bool{false, true, false}) })
+	waitFor(t, func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return !g.halted
+	})
+	if c.State() != StateOnline {
+		t.Fatalf("推送均成功后应保持 online，实际 %s", c.State())
+	}
+}
+
+func TestNextBackoffDoublesCapsAndNeverOverflows(t *testing.T) {
+	const maxD = time.Duration(1<<63 - 1)
+	cases := []struct{ cur, limit, want time.Duration }{
+		{time.Second, 30 * time.Second, 2 * time.Second},
+		{16 * time.Second, 30 * time.Second, 30 * time.Second},
+		{30 * time.Second, 30 * time.Second, 30 * time.Second},
+		{2, 5, 4},
+		{3, 5, 5},
+		{maxD/2 + 1, maxD, maxD},   // 翻倍会溢出成负数
+		{maxD - 1, maxD, maxD},     // 同上
+		{maxD / 2, maxD, maxD - 1}, // 恰好不溢出
+	}
+	for _, tc := range cases {
+		if got := nextBackoff(tc.cur, tc.limit); got != tc.want || got < 0 {
+			t.Errorf("nextBackoff(%d, %d) = %d，期望 %d", tc.cur, tc.limit, got, tc.want)
+		}
+	}
+}
+
 func TestSyncFailuresNeverGoOnline(t *testing.T) {
 	cases := map[string]func(g *fakeGW){
-		"网关返回错误":      func(g *fakeGW) { g.syncFail.Store(true) },
-		"nonce 未原样回显": func(g *fakeGW) { g.syncBadNonce.Store(true) },
-		"同步后仍处于失联保护":  func(g *fakeGW) { g.syncIsolated.Store(true) },
+		"网关返回错误":            func(g *fakeGW) { g.syncFail.Store(true) },
+		"nonce 未原样回显":       func(g *fakeGW) { g.syncBadNonce.Store(true) },
+		"同步后仍处于失联保护":        func(g *fakeGW) { g.syncIsolated.Store(true) },
+		"确认的 halted 与所发不一致": func(g *fakeGW) { g.syncFlipHalt.Store(true) },
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
