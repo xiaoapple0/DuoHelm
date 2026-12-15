@@ -2,14 +2,14 @@
 
 本参考文档描述 `duohelm` 二进制里的客户端侧：客户端基础包 `kernel/client`、命令行 `kernel/cli`（cobra）与二进制入口 `kernel/cmd/duohelm` 的接线。终端界面 `kernel/tui`（`duohelm tui`，Bubble Tea + Lip Gloss）由 M3.5a 起提供骨架、状态栏与插件卡片墙，M3.5b 起提供急停 / 解除、任务面板、事件流驱动的刷新与断线重连。
 
-> **目前实现到 M3.5b**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`；M3.5a 起 `duohelm tui` 可用（状态栏、插件卡片墙、插件启停暂停）；M3.5b 起 TUI 另有急停（`H`）与解除（`R` 加二次确认）、任务面板（`t`）、“初始快照 + `WatchEvents` 事件流”驱动的刷新（不再轮询）以及断线后按 1s–30s 指数退避的自动重连（含重新读取状态文件）。控制 API 的服务端契约见 [控制 API](control-api.md)。
+> **目前实现到 M3.5b，另有 G3b-2 的 `gateway` 子命令**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`；Issue #85 G3b-2 的跨机网关命令：`gateway list|pair|unpair`；M3.5a 起 `duohelm tui` 可用（状态栏、插件卡片墙、插件启停暂停）；M3.5b 起 TUI 另有急停（`H`）与解除（`R` 加二次确认）、任务面板（`t`）、“初始快照 + `WatchEvents` 事件流”驱动的刷新（不再轮询）以及断线后按 1s–30s 指数退避的自动重连（含重新读取状态文件）。控制 API 的服务端契约见 [控制 API](control-api.md)。
 
 ## 职责与边界
 
 - **负责**：
-  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；生成的客户端嵌入在 `Client` 里，新增的 RPC 随契约自动可用，包括 G3b-1 的 `ListGateways` / `PairGateway` / `UnpairGateway`（经同一拦截器带 Token 与客户端类型，错误码原样保留，见 `kernel/client/gateway_test.go`；CLI / TUI 的网关子命令不在 G3b-1 范围内）；
+  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；生成的客户端嵌入在 `Client` 里，新增的 RPC 随契约自动可用，包括 G3b-1 的 `ListGateways` / `PairGateway` / `UnpairGateway`（经同一拦截器带 Token 与客户端类型，错误码原样保留，见 `kernel/client/gateway_test.go`；CLI 的 `duohelm gateway` 子命令见“网关命令（Issue #85 G3b-2）”一节，TUI 没有网关界面）；
   - `kernel/tui`：M3.5a–b 的终端界面（见“终端界面（M3.5a / M3.5b）”一节）；`Run` 是 `duohelm tui` 的入口，由 `kernel/cmd/duohelm` 注入 `Env.RunTUI`；
-  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
+  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，M3.4b 之外的 `gateway list|pair|unpair`（G3b-2，含配对码脱敏），以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
   - `kernel/apistate.DefaultDataDir()`：默认数据目录 `<os.UserConfigDir()>/duohelm` 的唯一实现，daemon 与客户端共用，避免两份实现漂移。
 - **不负责**：
   - 服务端、鉴权与状态文件的写入（[控制 API](control-api.md)）；
@@ -29,6 +29,7 @@
 | `status` 与 `--json` 输出 | [`kernel/cli/status.go`](../../kernel/cli/status.go)、[`dial.go`](../../kernel/cli/dial.go)（`writeJSON`） |
 | `plugin` / `task` / `audit` 子命令 | [`kernel/cli/plugin.go`](../../kernel/cli/plugin.go)、[`task.go`](../../kernel/cli/task.go)、[`audit.go`](../../kernel/cli/audit.go)；表格输出与转义在 [`render.go`](../../kernel/cli/render.go)（`cell`、`writeTable`）；统一的“拨号 + 超时 + 关闭”在 [`dial.go`](../../kernel/cli/dial.go)（`withClient`） |
 | TUI 的状态机、渲染、I/O 接口与入口 | [`kernel/tui/model.go`](../../kernel/tui/model.go)（`Model`、`Update`、连接代数与重连状态机、急停 / 解除确认）、[`view.go`](../../kernel/tui/view.go)（`View`、状态栏、卡片墙、提示行）、[`panel.go`](../../kernel/tui/panel.go)（任务面板）、[`watch.go`](../../kernel/tui/watch.go)（事件流泵 `pump` 与 goroutine 跟踪器）、[`io.go`](../../kernel/tui/io.go)（`API`、`NewAPI`、`Redial`）、[`run.go`](../../kernel/tui/run.go)（`Run`）、[`clean.go`](../../kernel/tui/clean.go)（服务端文本转义） |
+| `gateway` 子命令与配对码脱敏 | [`kernel/cli/gateway.go`](../../kernel/cli/gateway.go)（`newGatewayCmd`、`redactCode`、`redactError`）；真实 daemon + 真实 `duohelm-gateway` 的端到端测试在 [`kernel/cmd/duohelm/e2e_gateway_test.go`](../../kernel/cmd/duohelm/e2e_gateway_test.go) |
 | 二进制入口与 daemon 接线 | [`kernel/cmd/duohelm/main.go`](../../kernel/cmd/duohelm/main.go) |
 | 默认数据目录 | [`kernel/apistate/datadir.go`](../../kernel/apistate/datadir.go) |
 
@@ -49,6 +50,9 @@
 | `duohelm halt [--reason <文本>]` | 全局急停，立即执行不需要确认；输出已急停状态 | M3.4c |
 | `duohelm resume [--reason <文本>] [--yes]` | 解除急停；没有 `--yes` 时终端内要输入 `resume` 确认，非终端以用法错误拒绝 | M3.4c |
 | `duohelm events [--topic <前缀>]...` | 持续打印内核事件直到 Ctrl+C；`--json` 为 JSON Lines | M3.4c |
+| `duohelm gateway list` | 已配对网关的表格，列 `ID`、`NAME`、`ADDR`、`STATE`、`ENABLED`、`PAIRED AT`（按网关 ID 升序，即内核返回的顺序）；没有网关时输出“没有已配对的网关” | G3b-2 |
+| `duohelm gateway pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>]` | 用网关本机 `duohelm-gateway pair` 给出的一次性配对码配对；成功后输出新网关的一行表；非私网地址的风险提示（建议改用 WireGuard / Tailscale）写到 stderr | G3b-2 |
+| `duohelm gateway unpair <网关ID>` | 解除内核侧的配对（断开连接、删记录与私钥）；提示网关主机上另需 `duohelm-gateway unpair` | G3b-2 |
 
 全局参数（写在子命令前后均可，对客户端命令生效）：
 
@@ -106,6 +110,15 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
   - **没有整体超时**：`events` 经 `globals.dial` 直接拨号（不经 `withClient` 的一元超时），流的生命周期由 ctx 与看门狗决定；退出前先 `Close` 流再关闭连接。输出写入失败（例如 stdout 管道已关闭）立即以运行期错误退出。
 - **审计**：`halt` / `resume` 在内核审计为 `kernel.halt` / `kernel.resume`（`actor = user`，payload 的 `client` 为 `cli`、`reason` 为 `--reason`）；`events` 是只读订阅，不产生审计。
 - **同类点**：`status` 的急停块与 `halt` 共用 `haltDetailLines`，急停原因与发起方是其他客户端写入的文本，因此 `status` 也经 `cell` 转义（M3.4a 起原先直接输出原文，M3.4c 一并修正）。
+
+## 网关命令（Issue #85 G3b-2）
+
+- **`gateway list`**：只读，`--json` 输出 `ListGatewaysResponse`。`STATE` 取 `locked` / `offline` / `reconciling` / `online`，未设置或不认识的取值一律显示 `unknown`，绝不当作 `online`；服务端文本（名称、地址）经 `cell` 转义。
+- **`gateway pair`**：`--name`、`--addr`、`--code` 必填（缺失或纯空白是用法错误，退出码 2，不发请求）；`--fingerprint` 可选，给出时也不得为空白，完整校验由内核与握手完成。位置参数一律是用法错误，且用法错误文本不回显取值（cobra 默认的 `unknown command "<值>"` 会把误写成位置参数的配对码原样打印，因此不用 `cobra.NoArgs`）。超时 60 秒（内核要拨号、握手、写库与写密钥库）。成功后 `--json` 输出 `PairGatewayResponse`（含 `warnings`）；人类模式输出新网关一行表，`warnings` 以 `警告: …` 写到 **stderr**（跨公网地址会得到“建议先用 WireGuard 或 Tailscale 等虚拟内网”的提示，提示文本由内核的 `gatewayclient` 生成，CLI 不另做地址判定）。配对码一经网关接受即作废，重复使用同一个码退出码 1。
+- **配对码脱敏（第二道防线）**：内核已保证配对码不进审计、日志与错误信息；CLI 仍在输出前把它从错误文本、`warnings` 与 `--json` 的 `warnings` 里抹成 `[已隐藏]`（原文以及去掉 `-` 与空格后的规范写法，大小写不敏感）。错误经 `redactedError` 包装，文本是脱敏后的，`Unwrap` 保留原错误链，因此 `ExitCode` 仍把“无法连接内核”判为 3。配对码只来自命令行参数：它可能被同机其他用户的进程列表看到，请只在可信的单用户主机上使用并避免记入 shell 历史（本期没有从文件或标准输入读取配对码的选项）。
+- **`gateway unpair <网关ID>`**：退出码 1 表示内核拒绝（例如 `NotFound`、密钥库不可用）；成功后 `--json` 输出空的 `UnpairGatewayResponse`。只删内核侧的记录，网关主机仍保留内核的客户端证书，须另在网关主机执行 `duohelm-gateway unpair`。
+- **审计**：配对与解除配对在内核审计为 `gateway.pair` / `gateway.unpair`（`actor = user`），`list` 是只读。
+- **端到端测试**：[`kernel/cmd/duohelm/e2e_gateway_test.go`](../../kernel/cmd/duohelm/e2e_gateway_test.go) 按当前源码构建真实的 `duohelm` 与 `duohelm-gateway`（网关用进程内模拟回声后端），各起一个进程、各用独立临时数据目录，只通过两个二进制的命令行驱动：CLI 配对 → `gateway list` 报 `online`、网关本机 `status` 报已配对且已解除失联保护 → `duohelm halt` 后网关 `state.halted` 为真（连接保持在线）→ 强杀网关后内核报 `offline`（Fail-Closed）→ 重启网关后内核自动重连回 `online`，并把急停状态重新同步给新实例 → `resume` 后网关 `halted` 回到假 → `gateway unpair`；最后断言两个进程的日志与审计都不含配对码。测试不带 `-short` 时才运行（构建与进程启动较慢，约 20 秒）。
 
 ## 终端界面（M3.5a / M3.5b）
 

@@ -287,7 +287,7 @@
 
 **急停同步**：急停 / 解除后，转发器通知 `Manager`，它重读当前急停状态并向每个在线网关推送 `SyncSafetyState`（上线 / 重连对账时同样带上当时的状态）。事件总线至多一次且缓冲满会丢弃：`Manager` 每次推送都重读急停状态，通知被合并也不会推旧值；即使通知被丢，会话在下一次心跳的 Pong 里发现网关回报的 `halted` 与内核不一致时同样重新同步，最长延迟一个心跳间隔（5 秒）。
 
-**远程角色表**：#86 R1c（远程访问的角色表）尚未合入，因此本期没有可登记的远程角色表；它合入后，`PairGateway` / `UnpairGateway` 应登记为管理员且需二次验证，`ListGateways` 为只读。**客户端**：`kernel/client` 嵌入生成的 `KernelServiceClient`，三个方法随契约自动可用并同样带 Token 与客户端类型；CLI / TUI 子命令不在 G3b-1 范围内。
+**远程角色表**：#86 R1c（远程访问的角色表）尚未合入，因此本期没有可登记的远程角色表；它合入后，`PairGateway` / `UnpairGateway` 应登记为管理员且需二次验证，`ListGateways` 为只读。**客户端**：`kernel/client` 嵌入生成的 `KernelServiceClient`，三个方法随契约自动可用并同样带 Token 与客户端类型；CLI 子命令 `duohelm gateway list|pair|unpair` 由 G3b-2 落地（见 [CLI 与 TUI](cli-tui.md) 的“网关命令”一节）；TUI 没有网关界面。
 
 测试：`kernel/internal/api/gateway_test.go`（假 `GatewayController`：排序与映射、错误映射、配对码在错误 / 日志 / 警告 / 格式化中被抹掉、与客户端取消脱钩与随 `Shutdown` 取消、事件映射与不认识的状态）与 `kernel/cmd/duohelm/gateway_test.go`（真实 daemon + 真实 mTLS gRPC 假网关：配对到上线、急停 / 解除下发、停机时网关连接已断开、解除配对、无密钥库 Fail-Closed 且不联系网关、重启带急停状态对账、行不合法拒绝启动、适配器错误映射与 actor 口径）。
 
