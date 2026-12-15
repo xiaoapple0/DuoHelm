@@ -10,25 +10,82 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xiaoapple0/duohelm/internal/gwcrypto"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/internal/audit"
+	"github.com/xiaoapple0/duohelm/kernel/internal/eventbus"
 	"github.com/xiaoapple0/duohelm/kernel/internal/secrets"
 	"github.com/xiaoapple0/duohelm/kernel/internal/store"
 )
 
 const startNs = 1_700_000_000_000_000_000
 
-// fakeClock 是可手动推进的假时钟（并发安全）。
+// fakeClock 是可手动推进的假时钟（并发安全），同时是与它联动的假 [Timers]：Advance 触发到期的定时器。
 type fakeClock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu      sync.Mutex
+	t       time.Time
+	timers  []*fakeTimer
+	created int // 累计创建的定时器数，测试据此等待“被测代码已重新装填定时器”
 }
 
 func newFakeClock(ns int64) *fakeClock { return &fakeClock{t: time.Unix(0, ns).UTC()} }
+
+type fakeTimer struct {
+	clk     *fakeClock
+	c       chan time.Time
+	at      time.Time
+	d       time.Duration
+	stopped bool
+	fired   bool
+}
+
+func (t *fakeTimer) C() <-chan time.Time { return t.c }
+
+func (t *fakeTimer) Stop() bool {
+	t.clk.mu.Lock()
+	defer t.clk.mu.Unlock()
+	was := !t.stopped && !t.fired
+	t.stopped = true
+	return was
+}
+
+func (c *fakeClock) NewTimer(d time.Duration) Timer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{clk: c, c: make(chan time.Time, 1), at: c.t.Add(d), d: d}
+	c.created++
+	if d <= 0 {
+		t.fired = true
+		t.c <- c.t
+	} else {
+		c.timers = append(c.timers, t)
+	}
+	return t
+}
+
+// Created 返回累计创建的定时器数。
+func (c *fakeClock) Created() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.created
+}
+
+// PendingDurations 返回尚未到期也未被停止的定时器的原始时长（按创建顺序）。
+func (c *fakeClock) PendingDurations() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []time.Duration
+	for _, t := range c.timers {
+		if !t.stopped && !t.fired {
+			out = append(out, t.d)
+		}
+	}
+	return out
+}
 
 func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
@@ -40,6 +97,18 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
+	live := c.timers[:0]
+	for _, t := range c.timers {
+		switch {
+		case t.stopped || t.fired:
+		case !t.at.After(c.t):
+			t.fired = true
+			t.c <- c.t // 容量 1 且只写一次，不会阻塞
+		default:
+			live = append(live, t)
+		}
+	}
+	c.timers = live
 }
 
 // badClock 返回超出纳秒时间戳范围的时间，使 audit.AppendTx 必然失败（真实的审计写入失败，用来触发事务回滚）。
@@ -121,6 +190,9 @@ type env struct {
 	sec *fakeSecrets
 	clk *fakeClock
 	ps  *PeerStore
+
+	halted atomic.Bool // 假的“内核全局急停状态”，newManager 把它接给 ManagerConfig.HaltState
+	bus    *eventbus.Bus
 }
 
 // newEnv 在零污染沙箱里用真实迁移集（含 0010_audit.sql 与 0050_gateway.sql）打开 Store 与 PeerStore。
@@ -136,6 +208,8 @@ func newEnv(t *testing.T) *env {
 	e.st = st
 	e.log = audit.New(st, e.clk)
 	e.ps = e.newStore(t, e.log, e.sec)
+	e.bus = eventbus.New(eventbus.Options{})
+	t.Cleanup(e.bus.Close)
 	return e
 }
 

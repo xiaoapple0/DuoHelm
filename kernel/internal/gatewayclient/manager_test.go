@@ -15,9 +15,18 @@ import (
 // newManager 用 e 的真实 Store / Audit 构造 Manager；locked 为 true 时不给密钥库（--secrets-backend none）。
 func newManager(t *testing.T, e *env, locked bool) *Manager {
 	t.Helper()
-	cfg := ManagerConfig{Store: e.st, Audit: e.log, Clock: e.clk}
+	return newManagerCfg(t, e, locked, nil)
+}
+
+// newManagerCfg 同 newManager，并允许在构造前调整配置。急停状态、定时器与事件总线默认接到 e 上。
+func newManagerCfg(t *testing.T, e *env, locked bool, mut func(*ManagerConfig)) *Manager {
+	t.Helper()
+	cfg := ManagerConfig{Store: e.st, Audit: e.log, Clock: e.clk, Timers: e.clk, Bus: e.bus, HaltState: e.halted.Load}
 	if !locked {
 		cfg.Secrets = e.sec
+	}
+	if mut != nil {
+		mut(&cfg)
 	}
 	m, err := NewManager(cfg)
 	if err != nil {
@@ -289,7 +298,7 @@ func flipFP(fp string) string {
 	return string(b)
 }
 
-func TestStartConnectsPairedGatewayAndStopsAtReconciling(t *testing.T) {
+func TestStartConnectsPairedGatewayAndGoesOnline(t *testing.T) {
 	e := newEnv(t)
 	g := newFakeGW(t, e, nil)
 	p := mustPair(t, newManager(t, e, false), g).Peer
@@ -302,14 +311,7 @@ func TestStartConnectsPairedGatewayAndStopsAtReconciling(t *testing.T) {
 	if !ok {
 		t.Fatal("Start 应为已配对网关创建 Client")
 	}
-	if c.State() != StateReconciling {
-		t.Fatalf("单次建连成功后应停在 reconciling（未完成对账不得转发），实际 %s", c.State())
-	}
-	if _, err := c.Conn(); !errors.Is(err, ErrGatewayOffline) {
-		t.Fatalf("reconciling 时 Conn err = %v，期望 ErrGatewayOffline", err)
-	}
-	// 仅在 online 时放行（G3a-2 负责真正的对账切换，这里直接设置以覆盖出口分支）。
-	c.setState(StateOnline)
+	waitFor(t, func() bool { return c.State() == StateOnline })
 	if conn, err := c.Conn(); err != nil || conn == nil {
 		t.Fatalf("online 时应返回连接: %v", err)
 	}
@@ -454,13 +456,11 @@ func TestLockedGatewaysDoNotConnectUntilUnlocked(t *testing.T) {
 		t.Fatal("locked 时直接连接也不得拨号")
 	}
 
-	// 解锁事件到来后自动连接。
+	// 解锁事件到来后自动连接并完成对账。
 	if err := m.Unlock(bgctx(t), e.sec); err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
-	if st := c.State(); st != StateReconciling {
-		t.Fatalf("解锁后应自动连接并停在 reconciling，实际 %s", st)
-	}
+	waitFor(t, func() bool { return c.State() == StateOnline })
 	if m.Locked() || g.ln.accepted.Load() <= before {
 		t.Fatal("解锁后应已连接网关")
 	}
@@ -483,7 +483,7 @@ func TestWatchUnlockConnectsOnNotification(t *testing.T) {
 	ch <- nil // nil 通知被忽略，不能把 Manager 解锁
 	ch <- e.sec
 	c, _ := m.Client(p.GatewayID)
-	waitFor(t, func() bool { return c.State() == StateReconciling })
+	waitFor(t, func() bool { return c.State() == StateOnline })
 }
 
 func TestUnlockRejectsNilAndStartRejectsCorruptTable(t *testing.T) {
@@ -512,6 +512,27 @@ func TestNewManagerValidatesConfig(t *testing.T) {
 	}
 	if _, err := NewManager(ManagerConfig{Store: e.st}); err == nil {
 		t.Error("缺 Audit 应报错")
+	}
+	// 没有急停状态来源就无法对账：拒绝（绝不默认“未急停”）。
+	if _, err := NewManager(ManagerConfig{Store: e.st, Audit: e.log}); err == nil {
+		t.Error("缺 HaltState 应报错")
+	}
+	base := ManagerConfig{Store: e.st, Audit: e.log, HaltState: func() bool { return false }}
+	for name, mut := range map[string]func(*ManagerConfig){
+		"负的心跳间隔":       func(c *ManagerConfig) { c.HeartbeatInterval = -1 },
+		"负的心跳超时":       func(c *ManagerConfig) { c.HeartbeatTimeout = -1 },
+		"负的同步时限":       func(c *ManagerConfig) { c.SyncTimeout = -1 },
+		"负的退避初值":       func(c *ManagerConfig) { c.ReconnectInitial = -1 },
+		"负的退避上限":       func(c *ManagerConfig) { c.ReconnectMax = -1 },
+		"超时不大于间隔":      func(c *ManagerConfig) { c.HeartbeatInterval, c.HeartbeatTimeout = 5*time.Second, 5*time.Second },
+		"退避上限小于初值":     func(c *ManagerConfig) { c.ReconnectInitial, c.ReconnectMax = 10*time.Second, time.Second },
+		"默认间隔不小于自定义超时": func(c *ManagerConfig) { c.HeartbeatTimeout = time.Second },
+	} {
+		cfg := base
+		mut(&cfg)
+		if _, err := NewManager(cfg); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: err = %v，期望 ErrInvalid", name, err)
+		}
 	}
 	m := newManager(t, e, false)
 	m.Close()

@@ -15,6 +15,7 @@ import (
 	gatewayv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/gateway/v1"
 	"github.com/xiaoapple0/duohelm/internal/egress"
 	"github.com/xiaoapple0/duohelm/kernel/internal/audit"
+	"github.com/xiaoapple0/duohelm/kernel/internal/eventbus"
 	"github.com/xiaoapple0/duohelm/kernel/internal/secrets"
 	"github.com/xiaoapple0/duohelm/kernel/internal/store"
 )
@@ -29,6 +30,13 @@ const (
 	allowlistReadTimeout = 5 * time.Second
 	// statusTimeout 是建连后确认网关身份的 GetGatewayStatus 调用的时限。
 	statusTimeout = 10 * time.Second
+
+	// 心跳、同步与重连退避的默认值（均可经 [ManagerConfig] 覆盖）。
+	DefaultHeartbeatInterval = 5 * time.Second
+	DefaultHeartbeatTimeout  = 15 * time.Second
+	DefaultSyncTimeout       = 10 * time.Second
+	DefaultReconnectInitial  = time.Second
+	DefaultReconnectMax      = 30 * time.Second
 )
 
 // ManagerConfig 是 [NewManager] 的参数。
@@ -45,15 +53,64 @@ type ManagerConfig struct {
 	KernelID string
 	// Logger 为 nil 时丢弃日志。日志绝不含配对码、私钥或证书内容。
 	Logger *slog.Logger
+
+	// HaltState 返回内核当前的全局急停状态（true 为已急停），必填：每次 SyncSafetyState 都在发送瞬间读取它，
+	// 没有可信的急停状态来源就无法保证对账的正确性，所以不接受 nil（Fail-Closed，绝不默认“未急停”）。
+	// 它必须快速返回、不得阻塞，也不得回调本包。daemon 装配时通常是 halt.Controller.State().Halted。
+	HaltState func() bool
+	// Bus 为 nil 时不发布事件；否则网关状态每次变化都在 [TopicGatewayState] 上发布一条 [StateEvent]。
+	Bus *eventbus.Bus
+	// Timers 是心跳节拍、心跳超时与重连退避的定时器来源，为 nil 时使用 [SystemTimers]。与 Clock 应来自同一个时间源。
+	Timers Timers
+
+	// HeartbeatInterval 是内核发送心跳的间隔，0 取 [DefaultHeartbeatInterval]；HeartbeatTimeout 是没有收到任何 Pong
+	// 即判定失联的时限，0 取 [DefaultHeartbeatTimeout]，且必须大于 HeartbeatInterval。负数非法。
+	HeartbeatInterval time.Duration
+	HeartbeatTimeout  time.Duration
+	// SyncTimeout 是单次 SyncSafetyState 调用的时限（经 context，随真实时间），0 取 [DefaultSyncTimeout]。
+	SyncTimeout time.Duration
+	// ReconnectInitial 与 ReconnectMax 是指数退避重连的首次等待与上限（每次失败翻倍，成功上线后重置），
+	// 0 分别取 [DefaultReconnectInitial] 与 [DefaultReconnectMax]，且 ReconnectMax 不得小于 ReconnectInitial。
+	ReconnectInitial time.Duration
+	ReconnectMax     time.Duration
+}
+
+func (c *ManagerConfig) applyDefaults() error {
+	for name, d := range map[string]time.Duration{
+		"HeartbeatInterval": c.HeartbeatInterval, "HeartbeatTimeout": c.HeartbeatTimeout, "SyncTimeout": c.SyncTimeout,
+		"ReconnectInitial": c.ReconnectInitial, "ReconnectMax": c.ReconnectMax,
+	} {
+		if d < 0 {
+			return fmt.Errorf("%w: %s 不能为负", ErrInvalid, name)
+		}
+	}
+	def := func(p *time.Duration, v time.Duration) {
+		if *p == 0 {
+			*p = v
+		}
+	}
+	def(&c.HeartbeatInterval, DefaultHeartbeatInterval)
+	def(&c.HeartbeatTimeout, DefaultHeartbeatTimeout)
+	def(&c.SyncTimeout, DefaultSyncTimeout)
+	def(&c.ReconnectInitial, DefaultReconnectInitial)
+	def(&c.ReconnectMax, DefaultReconnectMax)
+	if c.HeartbeatTimeout <= c.HeartbeatInterval {
+		return fmt.Errorf("%w: HeartbeatTimeout（%s）必须大于 HeartbeatInterval（%s）", ErrInvalid, c.HeartbeatTimeout, c.HeartbeatInterval)
+	}
+	if c.ReconnectMax < c.ReconnectInitial {
+		return fmt.Errorf("%w: ReconnectMax（%s）不能小于 ReconnectInitial（%s）", ErrInvalid, c.ReconnectMax, c.ReconnectInitial)
+	}
+	return nil
 }
 
 // Manager 管理内核到全部已配对网关的连接：持有 [PeerStore]、出站白名单与每个网关一个 [Client]。可被多个 goroutine 并发使用。
 //
-// 本阶段（G3a-1）只提供单次建连与配对：[Manager.Start] 与 [Manager.Unlock] 对每个已启用网关各尝试一次连接，
-// 常驻心跳、断线重连与对账属 G3a-2。
+// [Manager.Start] 与 [Manager.Unlock] 为每个已启用且未 locked 的网关启动一个常驻 goroutine：建连 → 心跳 → 对账 → online，
+// 失联即 Fail-Closed 并按指数退避重连（见 session.go），[Manager.Close] 有序停止它们并等待退出。
 type Manager struct {
 	cfg    ManagerConfig
 	clock  Clock
+	timers Timers
 	log    *slog.Logger
 	policy egress.Policy // 唯一的出站入口 internal/egress 的策略；白名单由 [Manager.allowedTargets] 每次拨号重新求值
 
@@ -62,6 +119,9 @@ type Manager struct {
 	clients map[string]*Client
 	pairing map[string]int // 正在进行的 Pair 目标 addr → 并发数；Pair 结束即移除
 	closed  bool
+
+	loopCtx    context.Context // 全部常驻 goroutine 的生命周期；Close 时取消
+	loopCancel context.CancelFunc
 
 	// 仅供测试：在并发窗口里确定性地插入其他操作，生产路径恒为 nil。调用时不持有任何锁。
 	hooks struct {
@@ -76,8 +136,17 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if cfg.Store == nil || cfg.Audit == nil {
 		return nil, errors.New("gatewayclient: NewManager 的 Store 与 Audit 不能为空")
 	}
+	if cfg.HaltState == nil {
+		return nil, errors.New("gatewayclient: NewManager 的 HaltState 不能为空（没有急停状态来源就无法对账，拒绝默认“未急停”）")
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = SystemClock
+	}
+	if cfg.Timers == nil {
+		cfg.Timers = SystemTimers
+	}
+	if err := cfg.applyDefaults(); err != nil {
+		return nil, err
 	}
 	if cfg.KernelID == "" {
 		cfg.KernelID = DefaultKernelID
@@ -90,7 +159,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{cfg: cfg, clock: cfg.Clock, log: log, peers: ps, clients: map[string]*Client{}, pairing: map[string]int{}}
+	m := &Manager{cfg: cfg, clock: cfg.Clock, timers: cfg.Timers, log: log, peers: ps, clients: map[string]*Client{}, pairing: map[string]int{}}
+	m.loopCtx, m.loopCancel = context.WithCancel(context.Background())
 	m.policy = egress.Policy{AllowFunc: m.allowedTargets}
 	return m, nil
 }
@@ -135,14 +205,36 @@ func (m *Manager) Locked() bool {
 	return m.cfg.Secrets == nil
 }
 
-// Start 为每个已启用的已配对网关创建 [Client] 并各尝试一次连接。密钥库不可用时所有网关为 [StateLocked]，不连接。
-// 读不到网关列表（含行不合法）返回错误，不创建任何 Client（状态未知不等于没有网关）。单个网关连接失败只记日志并保持 [StateOffline]。
+// Start 为每个已启用的已配对网关创建 [Client] 并启动其常驻连接 goroutine（立即返回，不等待连接完成）。
+// 密钥库不可用时所有网关为 [StateLocked]，不连接。读不到网关列表（含行不合法）返回错误，不创建任何 Client
+// （状态未知不等于没有网关）。ctx 只约束读网关列表；常驻 goroutine 的生命周期由 [Manager.Close] 控制。
+// 可重复调用：对账 Client 与 gateway_peers，新增的网关启动连接，已在运行的不受影响（G3b-1 在配对 / 解除配对后调用它）。
 func (m *Manager) Start(ctx context.Context) error {
 	if err := m.syncClients(ctx); err != nil {
 		return err
 	}
-	m.connectAll(ctx)
+	m.startLoops()
 	return nil
+}
+
+// HaltChanged 通知 Manager 全局急停状态发生了变化（急停或解除）：对每个已建连的网关立即重新读取 [ManagerConfig.HaltState]
+// 并推送 SyncSafetyState。推送失败或网关未确认当作失联处理（Fail-Closed，断开并重新对账）。
+// 通知可被合并：多次连续变化只保证最终推送的是最新状态。未在线的网关不需要推送：它们重连对账时会带上当时的急停状态。
+// 不会阻塞。急停状态变化后必须调用它（daemon 装配属 G3b-1）。
+func (m *Manager) HaltChanged() {
+	for _, c := range m.Clients() {
+		c.signalHalt()
+	}
+}
+
+// halted 读取当前的全局急停状态。
+func (m *Manager) halted() bool { return m.cfg.HaltState() }
+
+// startLoops 为每个未 locked、尚未运行的 Client 启动常驻 goroutine。
+func (m *Manager) startLoops() {
+	for _, c := range m.Clients() {
+		c.startLoop(m.loopCtx)
+	}
 }
 
 // syncClients 让 clients 与 gateway_peers 里已启用的网关一致：新增缺少的，移除已不存在或已禁用的（并关闭其连接）。
@@ -202,19 +294,7 @@ func (m *Manager) syncClients(ctx context.Context) error {
 	return nil
 }
 
-// connectAll 对每个处于 offline 的 Client 各尝试一次连接；locked 的不连接。
-func (m *Manager) connectAll(ctx context.Context) {
-	for _, c := range m.Clients() {
-		if c.State() != StateOffline {
-			continue
-		}
-		if err := c.connect(ctx); err != nil {
-			m.log.Warn("连接网关失败", "gateway_id", c.GatewayID(), "error", err)
-		}
-	}
-}
-
-// Unlock 在密钥库可用后调用（例如 #86 的解锁事件）：换上 sec，把 [StateLocked] 的网关转为 [StateOffline] 并各自动尝试一次连接。
+// Unlock 在密钥库可用后调用（例如 #86 的解锁事件）：换上 sec，把 [StateLocked] 的网关转为 [StateOffline] 并自动启动连接。
 // sec 为 nil 返回 [ErrInvalid]（要锁定请重启 daemon）。已经解锁时再次调用会换用新的 sec 并重新同步网关列表。
 func (m *Manager) Unlock(ctx context.Context, sec secrets.Store) error {
 	if sec == nil {
@@ -242,7 +322,7 @@ func (m *Manager) Unlock(ctx context.Context, sec secrets.Store) error {
 	if err := m.syncClients(ctx); err != nil {
 		return err
 	}
-	m.connectAll(ctx)
+	m.startLoops()
 	return nil
 }
 
@@ -296,10 +376,11 @@ func (m *Manager) States() map[string]State {
 	return out
 }
 
-// Close 关闭全部连接并拒绝之后的 Start / Unlock / Pair。幂等。
+// Close 停止全部常驻 goroutine（等待它们退出）、关闭全部连接并拒绝之后的 Start / Unlock / Pair。幂等。
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.closed = true
+	m.loopCancel()
 	clients := make([]*Client, 0, len(m.clients))
 	for _, c := range m.clients {
 		clients = append(clients, c)
@@ -325,14 +406,45 @@ var (
 type Client struct {
 	m *Manager
 
-	mu    sync.Mutex
-	peer  Peer
-	state State
-	conn  *grpc.ClientConn
+	mu     sync.Mutex
+	peer   Peer
+	state  State
+	conn   *grpc.ClientConn
+	closed bool        // Close 之后为 true：不再启动常驻 goroutine，也不再挂载新连接
+	loop   *loopHandle // 正在运行的常驻 goroutine；nil 表示没有
+
+	haltCh chan struct{} // 容量 1 的急停变化通知，见 [Manager.HaltChanged]
+}
+
+// loopHandle 是一个 Client 的常驻 goroutine：cancel 让它退出，done 在它完全退出后关闭。
+type loopHandle struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func newClient(m *Manager, p Peer) *Client {
-	return &Client{m: m, peer: p, state: StateOffline}
+	return &Client{m: m, peer: p, state: StateOffline, haltCh: make(chan struct{}, 1)}
+}
+
+// setStateLocked 切换状态并在变化时发布 [TopicGatewayState] 事件。调用方必须持有 c.mu：事件在状态变化的同一临界区内发布
+// （总线 Publish 永不阻塞），所以订阅者看到的事件顺序与状态变化顺序一致。
+func (c *Client) setStateLocked(s State, reason string) {
+	if c.state == s {
+		return
+	}
+	prev := c.state
+	c.state = s
+	if bus := c.m.cfg.Bus; bus != nil {
+		bus.Publish(eventbus.Event{Topic: TopicGatewayState, Payload: StateEvent{GatewayID: c.peer.GatewayID, State: s, Previous: prev, Reason: reason}})
+	}
+}
+
+// signalHalt 非阻塞地通知常驻 goroutine 重新读取急停状态并同步。
+func (c *Client) signalHalt() {
+	select {
+	case c.haltCh <- struct{}{}:
+	default:
+	}
 }
 
 // GatewayID 返回网关标识。
@@ -364,7 +476,7 @@ func (c *Client) State() State {
 
 func (c *Client) setState(s State) {
 	c.mu.Lock()
-	c.state = s
+	c.setStateLocked(s, "")
 	c.mu.Unlock()
 }
 
@@ -372,7 +484,7 @@ func (c *Client) setState(s State) {
 func (c *Client) unlocked() {
 	c.mu.Lock()
 	if c.state == StateLocked {
-		c.state = StateOffline
+		c.setStateLocked(StateOffline, "密钥库已解锁")
 	}
 	c.mu.Unlock()
 }
@@ -393,22 +505,53 @@ func (c *Client) Conn() (grpc.ClientConnInterface, error) {
 	return nil, fmt.Errorf("%w: 状态 %s", ErrGatewayOffline, c.state)
 }
 
-// Close 关闭连接并回到 offline（locked 保持）。幂等。
+// Close 停止常驻 goroutine（等待其退出）、关闭连接并回到 offline（locked 保持）。之后不再重连。幂等。
 func (c *Client) Close() {
 	c.mu.Lock()
+	c.closed = true
 	conn := c.conn
 	c.conn = nil
 	if c.state != StateLocked {
-		c.state = StateOffline
+		c.setStateLocked(StateOffline, "已关闭")
 	}
+	h := c.loop
 	c.mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
 	}
+	if h != nil {
+		h.cancel()
+		<-h.done
+	}
+}
+
+// startLoop 启动常驻 goroutine（见 [Client.run]）。已在运行、已 Close 或处于 locked 时什么也不做。
+func (c *Client) startLoop(parent context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.loop != nil || c.closed || c.state == StateLocked {
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	h := &loopHandle{cancel: cancel, done: make(chan struct{})}
+	c.loop = h
+	go func() {
+		defer close(h.done)
+		defer func() {
+			c.mu.Lock()
+			if c.loop == h {
+				c.loop = nil
+			}
+			c.mu.Unlock()
+			cancel()
+		}()
+		c.run(ctx)
+	}()
 }
 
 // connect 单次建连：读客户端证书 → 经 egress 拨号并固定服务端指纹 → 用 GetGatewayStatus 确认已被网关接受且身份正确。
-// 成功后停在 [StateReconciling]（连接已建立、尚未完成状态核对与急停同步，仍拒绝转发）；失败回到 [StateOffline]。
+// 成功后停在 [StateReconciling]（连接已建立、尚未完成状态核对与急停同步，仍拒绝转发；转为 online 由常驻 goroutine 在心跳建立并
+// 同步成功后完成，见 [Client.run]）；失败回到 [StateOffline]。
 // 密钥库不可用返回 [ErrSecretsUnavailable] 且不拨号；网关被禁用时不连接。
 func (c *Client) connect(ctx context.Context) error {
 	m := c.m
@@ -420,7 +563,7 @@ func (c *Client) connect(ctx context.Context) error {
 	p := c.peer
 	old := c.conn
 	c.conn = nil
-	c.state = StateOffline
+	c.setStateLocked(StateOffline, "重新建连")
 	c.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -454,10 +597,11 @@ func (c *Client) connect(ctx context.Context) error {
 		attachErr = ErrManagerClosed
 	case m.clients[p.GatewayID] != c:
 		attachErr = fmt.Errorf("%w（%s）", ErrClientRemoved, p.GatewayID)
-	case c.state != StateOffline:
+	case c.closed || c.state != StateOffline:
 		attachErr = fmt.Errorf("%w（%s，当前 %s）", ErrConnectSuperseded, p.GatewayID, c.state)
 	default:
-		c.conn, c.state = conn, StateReconciling
+		c.conn = conn
+		c.setStateLocked(StateReconciling, "已建连，待状态核对")
 	}
 	c.mu.Unlock()
 	m.mu.Unlock()

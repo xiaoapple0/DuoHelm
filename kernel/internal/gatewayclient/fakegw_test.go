@@ -26,14 +26,38 @@ import (
 type countingListener struct {
 	net.Listener
 	accepted atomic.Int32
+	refuse   atomic.Bool // 为 true 时接受后立即关闭新连接（模拟网络不可达 / 网关重启中）
+
+	mu    sync.Mutex
+	conns []net.Conn
 }
 
 func (l *countingListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err == nil {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
 		l.accepted.Add(1)
+		if l.refuse.Load() {
+			_ = c.Close()
+			continue
+		}
+		l.mu.Lock()
+		l.conns = append(l.conns, c)
+		l.mu.Unlock()
+		return c, nil
 	}
-	return c, err
+}
+
+// dropAll 关闭全部已接受的连接（模拟断网 / 连接被重置）。
+func (l *countingListener) dropAll() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.conns {
+		_ = c.Close()
+	}
+	l.conns = nil
 }
 
 func countingListen(t *testing.T) *countingListener {
@@ -67,6 +91,130 @@ type fakeGW struct {
 	pairCalls   atomic.Int32
 	statusCalls atomic.Int32
 	pairedFPs   []string
+
+	// 心跳与同步（G3a-2）。gen 是当前心跳流的代号，0 表示没有存活的心跳流；synced 表示该流上已完成同步。
+	hbGen      int
+	hbOpened   int
+	synced     bool
+	halted     bool   // 最近一次同步过来的 halted
+	syncHalted []bool // 每次 SyncSafetyState 收到的 halted，按序
+	syncCalls  int
+	pings      []uint64
+
+	muteHB       atomic.Bool   // 为 true 时收到 Ping 不回 Pong（模拟网络静默丢包）
+	pongIsolated atomic.Bool   // 为 true 时 Pong 谎报 isolated=true
+	syncFail     atomic.Bool   // 为 true 时 SyncSafetyState 返回错误
+	syncBadNonce atomic.Bool   // 为 true 时响应的 nonce 与请求不一致
+	syncIsolated atomic.Bool   // 为 true 时同步响应仍报 isolated=true
+	syncHold     chan struct{} // 非 nil 时 SyncSafetyState 阻塞到它被关闭
+	pongSeqSkew  atomic.Uint64 // 加到 Pong 的 seq 上（模拟协议违规）
+}
+
+func (g *fakeGW) pingSeqs() []uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]uint64(nil), g.pings...)
+}
+
+func (g *fakeGW) syncCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.syncCalls
+}
+
+func (g *fakeGW) liveStream() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hbGen != 0
+}
+
+func (g *fakeGW) hbOpenedCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hbOpened
+}
+
+func (g *fakeGW) syncHaltedValues() []bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]bool(nil), g.syncHalted...)
+}
+
+func (g *fakeGW) safetyLocked() *gatewayv1.SafetyState {
+	return &gatewayv1.SafetyState{Isolated: g.hbGen == 0 || !g.synced || g.pongIsolated.Load(), Halted: g.halted}
+}
+
+func (g *fakeGW) Heartbeat(stream grpc.BidiStreamingServer[gatewayv1.HeartbeatPing, gatewayv1.HeartbeatPong]) error {
+	if pa := peerAuth(stream.Context(), g.allowedFPs); !pa.Paired {
+		return status.Error(codes.Unauthenticated, "not paired")
+	}
+	g.mu.Lock()
+	g.hbOpened++
+	g.hbGen = g.hbOpened
+	g.synced = false
+	me := g.hbGen
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		if g.hbGen == me {
+			g.hbGen, g.synced = 0, false
+		}
+		g.mu.Unlock()
+	}()
+	for {
+		p, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		g.mu.Lock()
+		g.pings = append(g.pings, p.GetSeq())
+		g.mu.Unlock()
+		if g.muteHB.Load() {
+			continue
+		}
+		g.mu.Lock()
+		st := g.safetyLocked()
+		g.mu.Unlock()
+		if err := stream.Send(&gatewayv1.HeartbeatPong{Seq: p.GetSeq() + g.pongSeqSkew.Load(), PingSentAtNs: p.GetSentAtNs(), State: st}); err != nil {
+			return err
+		}
+	}
+}
+
+func (g *fakeGW) SyncSafetyState(ctx context.Context, req *gatewayv1.SyncSafetyStateRequest) (*gatewayv1.SyncSafetyStateResponse, error) {
+	if pa := peerAuth(ctx, g.allowedFPs); !pa.Paired {
+		return nil, status.Error(codes.Unauthenticated, "not paired")
+	}
+	g.mu.Lock()
+	g.syncCalls++
+	g.syncHalted = append(g.syncHalted, req.GetHalted())
+	hold := g.syncHold
+	g.mu.Unlock()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+	}
+	if g.syncFail.Load() {
+		return nil, status.Error(codes.Internal, "sync failed")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.halted = req.GetHalted()
+	if g.hbGen != 0 {
+		g.synced = true
+	}
+	st := g.safetyLocked()
+	if g.syncIsolated.Load() {
+		st.Isolated = true
+	}
+	nonce := req.GetReconcileNonce()
+	if g.syncBadNonce.Load() {
+		nonce = "wrong"
+	}
+	return &gatewayv1.SyncSafetyStateResponse{ReconcileNonce: nonce, State: st}, nil
 }
 
 // newFakeGW 启动假网关。codeFor 决定配对码内嵌哪个服务端指纹：nil 表示内嵌网关自己的指纹；

@@ -56,6 +56,7 @@
 | `scheduler.run.started` / `scheduler.run.finished` / `scheduler.run.skipped` / `scheduler.run.missed` | `scheduler.Engine`（M2.7c） | `scheduler.RunEvent`（按值） | 运行记录每次状态变化、在 `sched_run` 提交之后发布；字段与时机见 [scheduler.md](scheduler.md) 的“事件”一节 |
 | `plugin.state` | `duohelm daemon`（M2.8b，`kernel/cmd/duohelm/pluginstate.go`） | `main.PluginStateEvent`（按值：`PluginID`、`PluginDir`、`From`、`To`、`Reason`） | 某个插件的 Supervisor 发生一次状态变化，在对应的 `plugin.state` 审计提交之后发布；`PluginID` 在清单读不出时为空串，`PluginDir` 是插件目录名。事件不保证送达（见上文丢弃语义），需要可靠记录请读审计 |
 | `kernel.halt` | `halt.Controller`（M3.1，`kernel/internal/halt`） | `halt.State`（按值：`Halted`、`SinceNs`、`Reason`、`ByClient`） | 全局急停或解除成功后、在对应审计与 `halt_state` 的事务提交之后发布（急停与解除共用，由 `Halted` 区分）；已处于目标状态的幂等调用不发布。已由 `duohelm daemon` 装配（M3.3），并经控制 API 的 `WatchEvents` 转发给客户端。契约见 [halt.md](halt.md) |
+| `gateway.state` | `gatewayclient.Manager`（Issue #85 G3a-2，`kernel/internal/gatewayclient`） | `gatewayclient.StateEvent`（按值：`GatewayID`、`State`、`Previous`、`Reason`） | 某个已配对网关的连接状态（`locked` / `offline` / `reconciling` / `online`）每次变化后在同一临界区内发布，顺序与状态变化一致；状态未变不发布。目前没有 daemon 装配（属 G3b-1），不经控制 API 转发。契约见 [本地存储](storage.md) “常驻心跳、Fail-Closed 与重连对账” |
 
 ## 失败与兼容行为
 
