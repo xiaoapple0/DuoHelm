@@ -34,19 +34,22 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	KernelService_GetStatus_FullMethodName    = "/duohelm.kernel.v1.KernelService/GetStatus"
-	KernelService_ListPlugins_FullMethodName  = "/duohelm.kernel.v1.KernelService/ListPlugins"
-	KernelService_StartPlugin_FullMethodName  = "/duohelm.kernel.v1.KernelService/StartPlugin"
-	KernelService_StopPlugin_FullMethodName   = "/duohelm.kernel.v1.KernelService/StopPlugin"
-	KernelService_PausePlugin_FullMethodName  = "/duohelm.kernel.v1.KernelService/PausePlugin"
-	KernelService_ListTasks_FullMethodName    = "/duohelm.kernel.v1.KernelService/ListTasks"
-	KernelService_ListTaskRuns_FullMethodName = "/duohelm.kernel.v1.KernelService/ListTaskRuns"
-	KernelService_ListAudit_FullMethodName    = "/duohelm.kernel.v1.KernelService/ListAudit"
-	KernelService_VerifyAudit_FullMethodName  = "/duohelm.kernel.v1.KernelService/VerifyAudit"
-	KernelService_GetHalt_FullMethodName      = "/duohelm.kernel.v1.KernelService/GetHalt"
-	KernelService_Halt_FullMethodName         = "/duohelm.kernel.v1.KernelService/Halt"
-	KernelService_Resume_FullMethodName       = "/duohelm.kernel.v1.KernelService/Resume"
-	KernelService_WatchEvents_FullMethodName  = "/duohelm.kernel.v1.KernelService/WatchEvents"
+	KernelService_GetStatus_FullMethodName     = "/duohelm.kernel.v1.KernelService/GetStatus"
+	KernelService_ListPlugins_FullMethodName   = "/duohelm.kernel.v1.KernelService/ListPlugins"
+	KernelService_StartPlugin_FullMethodName   = "/duohelm.kernel.v1.KernelService/StartPlugin"
+	KernelService_StopPlugin_FullMethodName    = "/duohelm.kernel.v1.KernelService/StopPlugin"
+	KernelService_PausePlugin_FullMethodName   = "/duohelm.kernel.v1.KernelService/PausePlugin"
+	KernelService_ListTasks_FullMethodName     = "/duohelm.kernel.v1.KernelService/ListTasks"
+	KernelService_ListTaskRuns_FullMethodName  = "/duohelm.kernel.v1.KernelService/ListTaskRuns"
+	KernelService_ListAudit_FullMethodName     = "/duohelm.kernel.v1.KernelService/ListAudit"
+	KernelService_VerifyAudit_FullMethodName   = "/duohelm.kernel.v1.KernelService/VerifyAudit"
+	KernelService_GetHalt_FullMethodName       = "/duohelm.kernel.v1.KernelService/GetHalt"
+	KernelService_Halt_FullMethodName          = "/duohelm.kernel.v1.KernelService/Halt"
+	KernelService_Resume_FullMethodName        = "/duohelm.kernel.v1.KernelService/Resume"
+	KernelService_WatchEvents_FullMethodName   = "/duohelm.kernel.v1.KernelService/WatchEvents"
+	KernelService_ListGateways_FullMethodName  = "/duohelm.kernel.v1.KernelService/ListGateways"
+	KernelService_PairGateway_FullMethodName   = "/duohelm.kernel.v1.KernelService/PairGateway"
+	KernelService_UnpairGateway_FullMethodName = "/duohelm.kernel.v1.KernelService/UnpairGateway"
 )
 
 // KernelServiceClient is the client API for KernelService service.
@@ -104,6 +107,22 @@ type KernelServiceClient interface {
 	// 不支持断线续传：事件不持久化，流断开后客户端应先调用 GetStatus / ListPlugins 等取得最新快照，再重新订阅。
 	// 订阅方消费过慢时，服务端先发送一条 EventsDropped 告知丢弃条数，客户端据此重新拉取快照。
 	WatchEvents(ctx context.Context, in *WatchEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchEventsResponse], error)
+	// ListGateways 列出已配对的跨机网关及其当前连接状态，按 gateway_id 升序排列。只读、幂等。
+	// 密钥库不可用（daemon 以 --secrets-backend none 启动）时仍可调用：已启用的网关状态为 GATEWAY_STATE_LOCKED。
+	// 读不到网关列表（含存储的行不合法）返回 Internal，绝不返回空列表冒充“没有网关”。
+	ListGateways(ctx context.Context, in *ListGatewaysRequest, opts ...grpc.CallOption) (*ListGatewaysResponse, error)
+	// PairGateway 用“网关地址 + 一次性配对码”与网关配对：内核主动连接网关，校验服务端证书指纹，提交内核的客户端证书，
+	// 持久化后自动开始连接。非幂等：配对码一经网关接受即作废，同一网关重复配对返回 FailedPrecondition。
+	// 配对码是凭证：服务端不把它写进审计、日志或错误信息。
+	// 参数不合法（name、addr、配对码、指纹）返回 InvalidArgument；密钥库不可用返回 FailedPrecondition（需先以 keyring 或 file 后端启动 daemon）；
+	// 网关拒绝配对、无法连接、握手指纹不符、该网关已配对返回 FailedPrecondition，错误信息写明原因；
+	// 网关已接受配对但内核持久化失败返回 Internal，错误信息提示须在网关本机 unpair 后重新配对。
+	PairGateway(ctx context.Context, in *PairGatewayRequest, opts ...grpc.CallOption) (*PairGatewayResponse, error)
+	// UnpairGateway 解除与网关的配对：立即断开连接、删除内核保存的配对记录与客户端私钥。
+	// 非幂等：没有该网关返回 NotFound；gateway_id 为空或格式不合法返回 InvalidArgument；密钥库不可用返回 FailedPrecondition。
+	// 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
+	// 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
+	UnpairGateway(ctx context.Context, in *UnpairGatewayRequest, opts ...grpc.CallOption) (*UnpairGatewayResponse, error)
 }
 
 type kernelServiceClient struct {
@@ -253,6 +272,36 @@ func (c *kernelServiceClient) WatchEvents(ctx context.Context, in *WatchEventsRe
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type KernelService_WatchEventsClient = grpc.ServerStreamingClient[WatchEventsResponse]
 
+func (c *kernelServiceClient) ListGateways(ctx context.Context, in *ListGatewaysRequest, opts ...grpc.CallOption) (*ListGatewaysResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListGatewaysResponse)
+	err := c.cc.Invoke(ctx, KernelService_ListGateways_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *kernelServiceClient) PairGateway(ctx context.Context, in *PairGatewayRequest, opts ...grpc.CallOption) (*PairGatewayResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairGatewayResponse)
+	err := c.cc.Invoke(ctx, KernelService_PairGateway_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *kernelServiceClient) UnpairGateway(ctx context.Context, in *UnpairGatewayRequest, opts ...grpc.CallOption) (*UnpairGatewayResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UnpairGatewayResponse)
+	err := c.cc.Invoke(ctx, KernelService_UnpairGateway_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // KernelServiceServer is the server API for KernelService service.
 // All implementations must embed UnimplementedKernelServiceServer
 // for forward compatibility.
@@ -308,6 +357,22 @@ type KernelServiceServer interface {
 	// 不支持断线续传：事件不持久化，流断开后客户端应先调用 GetStatus / ListPlugins 等取得最新快照，再重新订阅。
 	// 订阅方消费过慢时，服务端先发送一条 EventsDropped 告知丢弃条数，客户端据此重新拉取快照。
 	WatchEvents(*WatchEventsRequest, grpc.ServerStreamingServer[WatchEventsResponse]) error
+	// ListGateways 列出已配对的跨机网关及其当前连接状态，按 gateway_id 升序排列。只读、幂等。
+	// 密钥库不可用（daemon 以 --secrets-backend none 启动）时仍可调用：已启用的网关状态为 GATEWAY_STATE_LOCKED。
+	// 读不到网关列表（含存储的行不合法）返回 Internal，绝不返回空列表冒充“没有网关”。
+	ListGateways(context.Context, *ListGatewaysRequest) (*ListGatewaysResponse, error)
+	// PairGateway 用“网关地址 + 一次性配对码”与网关配对：内核主动连接网关，校验服务端证书指纹，提交内核的客户端证书，
+	// 持久化后自动开始连接。非幂等：配对码一经网关接受即作废，同一网关重复配对返回 FailedPrecondition。
+	// 配对码是凭证：服务端不把它写进审计、日志或错误信息。
+	// 参数不合法（name、addr、配对码、指纹）返回 InvalidArgument；密钥库不可用返回 FailedPrecondition（需先以 keyring 或 file 后端启动 daemon）；
+	// 网关拒绝配对、无法连接、握手指纹不符、该网关已配对返回 FailedPrecondition，错误信息写明原因；
+	// 网关已接受配对但内核持久化失败返回 Internal，错误信息提示须在网关本机 unpair 后重新配对。
+	PairGateway(context.Context, *PairGatewayRequest) (*PairGatewayResponse, error)
+	// UnpairGateway 解除与网关的配对：立即断开连接、删除内核保存的配对记录与客户端私钥。
+	// 非幂等：没有该网关返回 NotFound；gateway_id 为空或格式不合法返回 InvalidArgument；密钥库不可用返回 FailedPrecondition。
+	// 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
+	// 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
+	UnpairGateway(context.Context, *UnpairGatewayRequest) (*UnpairGatewayResponse, error)
 	mustEmbedUnimplementedKernelServiceServer()
 }
 
@@ -356,6 +421,15 @@ func (UnimplementedKernelServiceServer) Resume(context.Context, *ResumeRequest) 
 }
 func (UnimplementedKernelServiceServer) WatchEvents(*WatchEventsRequest, grpc.ServerStreamingServer[WatchEventsResponse]) error {
 	return status.Error(codes.Unimplemented, "method WatchEvents not implemented")
+}
+func (UnimplementedKernelServiceServer) ListGateways(context.Context, *ListGatewaysRequest) (*ListGatewaysResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListGateways not implemented")
+}
+func (UnimplementedKernelServiceServer) PairGateway(context.Context, *PairGatewayRequest) (*PairGatewayResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PairGateway not implemented")
+}
+func (UnimplementedKernelServiceServer) UnpairGateway(context.Context, *UnpairGatewayRequest) (*UnpairGatewayResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UnpairGateway not implemented")
 }
 func (UnimplementedKernelServiceServer) mustEmbedUnimplementedKernelServiceServer() {}
 func (UnimplementedKernelServiceServer) testEmbeddedByValue()                       {}
@@ -605,6 +679,60 @@ func _KernelService_WatchEvents_Handler(srv interface{}, stream grpc.ServerStrea
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type KernelService_WatchEventsServer = grpc.ServerStreamingServer[WatchEventsResponse]
 
+func _KernelService_ListGateways_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListGatewaysRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(KernelServiceServer).ListGateways(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: KernelService_ListGateways_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(KernelServiceServer).ListGateways(ctx, req.(*ListGatewaysRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _KernelService_PairGateway_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairGatewayRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(KernelServiceServer).PairGateway(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: KernelService_PairGateway_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(KernelServiceServer).PairGateway(ctx, req.(*PairGatewayRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _KernelService_UnpairGateway_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnpairGatewayRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(KernelServiceServer).UnpairGateway(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: KernelService_UnpairGateway_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(KernelServiceServer).UnpairGateway(ctx, req.(*UnpairGatewayRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // KernelService_ServiceDesc is the grpc.ServiceDesc for KernelService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -659,6 +787,18 @@ var KernelService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Resume",
 			Handler:    _KernelService_Resume_Handler,
+		},
+		{
+			MethodName: "ListGateways",
+			Handler:    _KernelService_ListGateways_Handler,
+		},
+		{
+			MethodName: "PairGateway",
+			Handler:    _KernelService_PairGateway_Handler,
+		},
+		{
+			MethodName: "UnpairGateway",
+			Handler:    _KernelService_UnpairGateway_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

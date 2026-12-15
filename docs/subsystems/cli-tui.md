@@ -7,7 +7,7 @@
 ## 职责与边界
 
 - **负责**：
-  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；
+  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；生成的客户端嵌入在 `Client` 里，新增的 RPC 随契约自动可用，包括 G3b-1 的 `ListGateways` / `PairGateway` / `UnpairGateway`（经同一拦截器带 Token 与客户端类型，错误码原样保留，见 `kernel/client/gateway_test.go`；CLI / TUI 的网关子命令不在 G3b-1 范围内）；
   - `kernel/tui`：M3.5a–b 的终端界面（见“终端界面（M3.5a / M3.5b）”一节）；`Run` 是 `duohelm tui` 的入口，由 `kernel/cmd/duohelm` 注入 `Env.RunTUI`；
   - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
   - `kernel/apistate.DefaultDataDir()`：默认数据目录 `<os.UserConfigDir()>/duohelm` 的唯一实现，daemon 与客户端共用，避免两份实现漂移。

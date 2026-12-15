@@ -1,6 +1,6 @@
 // Package gatewayclient 是内核侧的跨机网关客户端。目前落地：已配对网关的持久化存储 [PeerStore]（Issue #85 G1c），
 // 以及 [Manager] / [Client] 骨架、状态枚举 [State]、经 internal/egress 的 mTLS 指纹固定建连与配对流程 [Manager.Pair]（G3a-1），
-// 常驻长连接、5 秒双向心跳、断线 Fail-Closed、指数退避重连与对账、急停推送和 gateway.state 事件（G3a-2）。daemon 装配属 G3b-1。
+// 常驻长连接、5 秒双向心跳、断线 Fail-Closed、指数退避重连与对账、急停推送和 gateway.state 事件（G3a-2）。daemon 已在 G3b-1 装配它（`kernel/cmd/duohelm/gateway.go`）。
 //
 // # 连接管理（G3a-1）
 //

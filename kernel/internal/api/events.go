@@ -26,6 +26,8 @@ const (
 	TopicHalt = "kernel.halt"
 	// TopicRunPrefix 是调度器运行事件的 Topic 前缀（scheduler.run.started / finished / skipped / missed 等），Payload 必须是 [TaskRunEvent]。
 	TopicRunPrefix = "scheduler.run"
+	// TopicGatewayState 的 Payload 必须是 [GatewayStateEvent]（Issue #85 G3b-1）。
+	TopicGatewayState = "gateway.state"
 )
 
 // EventSource 为每条 WatchEvents 流提供一个事件订阅。daemon（M3.3，`kernel/cmd/duohelm/controlapi.go` 的 `eventAdapter`）的适配器在这里调用事件总线的 Subscribe("", [EventBufferSize])：
@@ -59,6 +61,13 @@ type PluginStateEvent struct {
 	PluginID string
 	From, To PluginState
 	Reason   string
+}
+
+// GatewayStateEvent 是 [TopicGatewayState] 事件的 Payload，字段与契约中的 GatewayStateChanged 对应。
+type GatewayStateEvent struct {
+	GatewayID string
+	From, To  GatewayState
+	Reason    string
 }
 
 // TaskRunEvent 是 [TopicRunPrefix] 下事件的 Payload，字段与契约中的 TaskRunEvent 对应。
@@ -132,7 +141,7 @@ const (
 	mapMismatch                  // Topic 认识但 Payload 类型不符，丢弃并记日志
 )
 
-// mapSourceEvent 把总线事件映射为契约事件（不含 seq）。unknownState 为 true 表示插件状态里有服务端不认识的取值（已映射为 UNSPECIFIED）。
+// mapSourceEvent 把总线事件映射为契约事件（不含 seq）。unknownState 为 true 表示插件或网关状态里有服务端不认识的取值（已映射为 UNSPECIFIED）。
 func mapSourceEvent(se SourceEvent) (ev *kernelv1.Event, res mapResult, unknownState bool) {
 	ev = &kernelv1.Event{TsNs: se.TsNs, Topic: se.Topic}
 	switch {
@@ -145,6 +154,17 @@ func mapSourceEvent(se SourceEvent) (ev *kernelv1.Event, res mapResult, unknownS
 		to, okTo := pluginStateToProto(p.To)
 		ev.Payload = &kernelv1.Event_PluginStateChanged{PluginStateChanged: &kernelv1.PluginStateChanged{
 			Name: p.Name, PluginId: p.PluginID, From: from, To: to, Reason: p.Reason,
+		}}
+		return ev, mapOK, !okFrom || !okTo
+	case se.Topic == TopicGatewayState:
+		p, ok := se.Payload.(GatewayStateEvent)
+		if !ok {
+			return nil, mapMismatch, false
+		}
+		from, okFrom := gatewayStateToProto(p.From)
+		to, okTo := gatewayStateToProto(p.To)
+		ev.Payload = &kernelv1.Event_GatewayStateChanged{GatewayStateChanged: &kernelv1.GatewayStateChanged{
+			GatewayId: p.GatewayID, From: from, To: to, Reason: p.Reason,
 		}}
 		return ev, mapOK, !okFrom || !okTo
 	case se.Topic == TopicHalt:
@@ -243,7 +263,7 @@ func (h *kernelHandler) WatchEvents(ctx context.Context, req *connect.Request[ke
 				continue
 			}
 			if unknownState {
-				h.s.log.Error("事件里的插件状态不认识，已映射为 UNSPECIFIED", "topic", se.Topic)
+				h.s.log.Error("事件里的插件或网关状态不认识，已映射为 UNSPECIFIED", "topic", se.Topic)
 			}
 			if err := send(ev); err != nil {
 				return streamSendError(sctx, err)

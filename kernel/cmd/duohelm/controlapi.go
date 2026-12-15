@@ -15,6 +15,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/audit"
 	"github.com/xiaoapple0/duohelm/kernel/internal/config"
 	"github.com/xiaoapple0/duohelm/kernel/internal/eventbus"
+	"github.com/xiaoapple0/duohelm/kernel/internal/gatewayclient"
 	"github.com/xiaoapple0/duohelm/kernel/internal/halt"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
 	"github.com/xiaoapple0/duohelm/kernel/internal/supervisor"
@@ -446,6 +447,8 @@ func toSourceEvent(ev eventbus.Event) api.SourceEvent {
 		}
 	case halt.State:
 		out.Payload = toHaltState(p)
+	case gatewayclient.StateEvent:
+		out.Payload = api.GatewayStateEvent{GatewayID: p.GatewayID, From: api.GatewayState(p.Previous), To: api.GatewayState(p.State), Reason: p.Reason}
 	}
 	return out
 }

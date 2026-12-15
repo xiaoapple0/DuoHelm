@@ -292,7 +292,7 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 
 ## 已配对网关存储（Issue #85 G1c：gateway_peers 与 PeerStore）
 
-`kernel/internal/gatewayclient` 的 `PeerStore` 在 `store`、`audit` 与 `secrets` 之上持久化“内核已配对的跨机网关”（迁移 `0050_gateway.sql`）。同一个包里的 `Manager`（Issue #85 G3a-1，见下文“网关客户端骨架与配对流程”一节）在它之上提供配对、mTLS 建连、常驻心跳与 Fail-Closed 重连对账（G3a-2）；daemon 装配属 G3b-1，目前没有 daemon 调用方。
+`kernel/internal/gatewayclient` 的 `PeerStore` 在 `store`、`audit` 与 `secrets` 之上持久化“内核已配对的跨机网关”（迁移 `0050_gateway.sql`）。同一个包里的 `Manager`（Issue #85 G3a-1，见下文“网关客户端骨架与配对流程”一节）在它之上提供配对、mTLS 建连、常驻心跳与 Fail-Closed 重连对账（G3a-2）；daemon 已在 G3b-1 装配它（`kernel/cmd/duohelm/gateway.go`；控制 API 的网关 RPC 见 [控制 API](control-api.md) 的“跨机网关（Issue #85 G3b-1）”）。
 
 - **表 `gateway_peers`**：`gateway_id`（主键，网关生成，服务端叶证书指纹前 16 字节的小写十六进制，32 字符）、`name`、`addr`（`host:port`）、`server_fingerprint`（固定的服务端叶证书 SHA-256 指纹）、`client_cert_pem`（内核客户端叶证书，公开信息）、`client_fingerprint`、`secret_key_id`（密钥库里私钥条目的 id，恒为 `gw.key.<gateway_id>`）、`enabled`（`CHECK IN (0, 1)`）、`paired_at_ns`。**私钥绝不进表、审计、日志或错误信息**：它只存入 `secrets`。
 - **`SavePeer`**：校验输入（含证书与私钥是否匹配，指纹由证书算出）→ 先写私钥 → 在同一个 `WithWriteTx` 里写表与 `gateway.pair` 审计；事务失败则回滚删除刚写入的私钥（确认表里没有该行才删；删除失败返回 `ErrKeyCleanup`）。同一 `gateway_id` 已存在返回 `ErrPeerExists`，不覆盖已有私钥。
@@ -321,4 +321,4 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 - **事件**：状态每次变化（`Previous` ≠ `State`）在事件总线发布 `gateway.state`，Payload 为按值的 `StateEvent{GatewayID, State, Previous, Reason}`；在状态变化的同一临界区内发布，顺序与状态一致；`Reason` 不含配对码、私钥与证书内容。登记在 [eventbus.md](eventbus.md) 的 Topic 清单。
 - **时间可注入**：心跳节拍、超时与退避只经 `Timers` / `Clock`（`clock.go` 是唯一允许直接用 `time` 定时器的文件，由 `guard_test.go` 机械检查）；测试用与假时钟联动的假定时器推进，不靠 sleep。
 - 真相源：[`session.go`](../../kernel/internal/gatewayclient/session.go)、[`event.go`](../../kernel/internal/gatewayclient/event.go)、[`clock.go`](../../kernel/internal/gatewayclient/clock.go)、[`manager.go`](../../kernel/internal/gatewayclient/manager.go)、[`doc.go`](../../kernel/internal/gatewayclient/doc.go)；测试 [`session_test.go`](../../kernel/internal/gatewayclient/session_test.go)（真实 mTLS + gRPC 的假网关，覆盖断流 / 静默断网 Fail-Closed、未核对前拒收、对账恢复、急停全量推送、可注入时钟下的退避序列与协议违规）。
-- 尚未覆盖：daemon 装配与 `HaltChanged` 的调用接线（G3b-1）、控制 API 事件映射（G3b-1）、真实 `gateway/internal/server` 端到端（G3b-2 / G4a）。
+- 尚未覆盖：真实 `gateway/internal/server` 端到端（G3b-2 / G4a）；daemon 装配、`HaltChanged` 的调用接线与控制 API 事件映射已由 G3b-1 落地并经 `kernel/cmd/duohelm/gateway_test.go`（真实 daemon 对假 mTLS 网关）覆盖。

@@ -16,6 +16,14 @@ class PluginState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PLUGIN_STATE_PAUSED: _ClassVar[PluginState]
     PLUGIN_STATE_FAILED: _ClassVar[PluginState]
     PLUGIN_STATE_INCOMPATIBLE: _ClassVar[PluginState]
+
+class GatewayState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    GATEWAY_STATE_UNSPECIFIED: _ClassVar[GatewayState]
+    GATEWAY_STATE_LOCKED: _ClassVar[GatewayState]
+    GATEWAY_STATE_OFFLINE: _ClassVar[GatewayState]
+    GATEWAY_STATE_RECONCILING: _ClassVar[GatewayState]
+    GATEWAY_STATE_ONLINE: _ClassVar[GatewayState]
 PLUGIN_STATE_UNSPECIFIED: PluginState
 PLUGIN_STATE_OFF: PluginState
 PLUGIN_STATE_STARTING: PluginState
@@ -23,6 +31,11 @@ PLUGIN_STATE_ACTIVE: PluginState
 PLUGIN_STATE_PAUSED: PluginState
 PLUGIN_STATE_FAILED: PluginState
 PLUGIN_STATE_INCOMPATIBLE: PluginState
+GATEWAY_STATE_UNSPECIFIED: GatewayState
+GATEWAY_STATE_LOCKED: GatewayState
+GATEWAY_STATE_OFFLINE: GatewayState
+GATEWAY_STATE_RECONCILING: GatewayState
+GATEWAY_STATE_ONLINE: GatewayState
 
 class HaltState(_message.Message):
     __slots__ = ("halted", "since_ns", "reason", "by_client")
@@ -280,6 +293,64 @@ class ResumeResponse(_message.Message):
     halt: HaltState
     def __init__(self, halt: _Optional[_Union[HaltState, _Mapping]] = ...) -> None: ...
 
+class GatewayInfo(_message.Message):
+    __slots__ = ("gateway_id", "name", "addr", "server_fingerprint", "state", "enabled", "paired_at_ns")
+    GATEWAY_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    ADDR_FIELD_NUMBER: _ClassVar[int]
+    SERVER_FINGERPRINT_FIELD_NUMBER: _ClassVar[int]
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    ENABLED_FIELD_NUMBER: _ClassVar[int]
+    PAIRED_AT_NS_FIELD_NUMBER: _ClassVar[int]
+    gateway_id: str
+    name: str
+    addr: str
+    server_fingerprint: str
+    state: GatewayState
+    enabled: bool
+    paired_at_ns: int
+    def __init__(self, gateway_id: _Optional[str] = ..., name: _Optional[str] = ..., addr: _Optional[str] = ..., server_fingerprint: _Optional[str] = ..., state: _Optional[_Union[GatewayState, str]] = ..., enabled: _Optional[bool] = ..., paired_at_ns: _Optional[int] = ...) -> None: ...
+
+class ListGatewaysRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ListGatewaysResponse(_message.Message):
+    __slots__ = ("gateways",)
+    GATEWAYS_FIELD_NUMBER: _ClassVar[int]
+    gateways: _containers.RepeatedCompositeFieldContainer[GatewayInfo]
+    def __init__(self, gateways: _Optional[_Iterable[_Union[GatewayInfo, _Mapping]]] = ...) -> None: ...
+
+class PairGatewayRequest(_message.Message):
+    __slots__ = ("name", "addr", "pairing_code", "server_fingerprint")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    ADDR_FIELD_NUMBER: _ClassVar[int]
+    PAIRING_CODE_FIELD_NUMBER: _ClassVar[int]
+    SERVER_FINGERPRINT_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    addr: str
+    pairing_code: str
+    server_fingerprint: str
+    def __init__(self, name: _Optional[str] = ..., addr: _Optional[str] = ..., pairing_code: _Optional[str] = ..., server_fingerprint: _Optional[str] = ...) -> None: ...
+
+class PairGatewayResponse(_message.Message):
+    __slots__ = ("gateway", "warnings")
+    GATEWAY_FIELD_NUMBER: _ClassVar[int]
+    WARNINGS_FIELD_NUMBER: _ClassVar[int]
+    gateway: GatewayInfo
+    warnings: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, gateway: _Optional[_Union[GatewayInfo, _Mapping]] = ..., warnings: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class UnpairGatewayRequest(_message.Message):
+    __slots__ = ("gateway_id",)
+    GATEWAY_ID_FIELD_NUMBER: _ClassVar[int]
+    gateway_id: str
+    def __init__(self, gateway_id: _Optional[str] = ...) -> None: ...
+
+class UnpairGatewayResponse(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
 class PluginStateChanged(_message.Message):
     __slots__ = ("name", "plugin_id", "to", "reason")
     NAME_FIELD_NUMBER: _ClassVar[int]
@@ -313,6 +384,17 @@ class HaltChanged(_message.Message):
     halt: HaltState
     def __init__(self, halt: _Optional[_Union[HaltState, _Mapping]] = ...) -> None: ...
 
+class GatewayStateChanged(_message.Message):
+    __slots__ = ("gateway_id", "to", "reason")
+    GATEWAY_ID_FIELD_NUMBER: _ClassVar[int]
+    FROM_FIELD_NUMBER: _ClassVar[int]
+    TO_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    gateway_id: str
+    to: GatewayState
+    reason: str
+    def __init__(self, gateway_id: _Optional[str] = ..., to: _Optional[_Union[GatewayState, str]] = ..., reason: _Optional[str] = ..., **kwargs) -> None: ...
+
 class EventsDropped(_message.Message):
     __slots__ = ("dropped",)
     DROPPED_FIELD_NUMBER: _ClassVar[int]
@@ -324,7 +406,7 @@ class Heartbeat(_message.Message):
     def __init__(self) -> None: ...
 
 class Event(_message.Message):
-    __slots__ = ("seq", "ts_ns", "topic", "plugin_state_changed", "task_run", "halt_changed", "events_dropped", "heartbeat")
+    __slots__ = ("seq", "ts_ns", "topic", "plugin_state_changed", "task_run", "halt_changed", "events_dropped", "heartbeat", "gateway_state_changed")
     SEQ_FIELD_NUMBER: _ClassVar[int]
     TS_NS_FIELD_NUMBER: _ClassVar[int]
     TOPIC_FIELD_NUMBER: _ClassVar[int]
@@ -333,6 +415,7 @@ class Event(_message.Message):
     HALT_CHANGED_FIELD_NUMBER: _ClassVar[int]
     EVENTS_DROPPED_FIELD_NUMBER: _ClassVar[int]
     HEARTBEAT_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_STATE_CHANGED_FIELD_NUMBER: _ClassVar[int]
     seq: int
     ts_ns: int
     topic: str
@@ -341,7 +424,8 @@ class Event(_message.Message):
     halt_changed: HaltChanged
     events_dropped: EventsDropped
     heartbeat: Heartbeat
-    def __init__(self, seq: _Optional[int] = ..., ts_ns: _Optional[int] = ..., topic: _Optional[str] = ..., plugin_state_changed: _Optional[_Union[PluginStateChanged, _Mapping]] = ..., task_run: _Optional[_Union[TaskRunEvent, _Mapping]] = ..., halt_changed: _Optional[_Union[HaltChanged, _Mapping]] = ..., events_dropped: _Optional[_Union[EventsDropped, _Mapping]] = ..., heartbeat: _Optional[_Union[Heartbeat, _Mapping]] = ...) -> None: ...
+    gateway_state_changed: GatewayStateChanged
+    def __init__(self, seq: _Optional[int] = ..., ts_ns: _Optional[int] = ..., topic: _Optional[str] = ..., plugin_state_changed: _Optional[_Union[PluginStateChanged, _Mapping]] = ..., task_run: _Optional[_Union[TaskRunEvent, _Mapping]] = ..., halt_changed: _Optional[_Union[HaltChanged, _Mapping]] = ..., events_dropped: _Optional[_Union[EventsDropped, _Mapping]] = ..., heartbeat: _Optional[_Union[Heartbeat, _Mapping]] = ..., gateway_state_changed: _Optional[_Union[GatewayStateChanged, _Mapping]] = ...) -> None: ...
 
 class WatchEventsRequest(_message.Message):
     __slots__ = ("topic_prefixes",)

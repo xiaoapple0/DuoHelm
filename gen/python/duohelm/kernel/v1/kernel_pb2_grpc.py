@@ -101,6 +101,21 @@ class KernelServiceStub:
                 request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.WatchEventsRequest.SerializeToString,
                 response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.WatchEventsResponse.FromString,
                 _registered_method=True)
+        self.ListGateways = channel.unary_unary(
+                '/duohelm.kernel.v1.KernelService/ListGateways',
+                request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListGatewaysRequest.SerializeToString,
+                response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListGatewaysResponse.FromString,
+                _registered_method=True)
+        self.PairGateway = channel.unary_unary(
+                '/duohelm.kernel.v1.KernelService/PairGateway',
+                request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.PairGatewayRequest.SerializeToString,
+                response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.PairGatewayResponse.FromString,
+                _registered_method=True)
+        self.UnpairGateway = channel.unary_unary(
+                '/duohelm.kernel.v1.KernelService/UnpairGateway',
+                request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayRequest.SerializeToString,
+                response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayResponse.FromString,
+                _registered_method=True)
 
 
 class KernelServiceServicer:
@@ -221,6 +236,37 @@ class KernelServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListGateways(self, request, context):
+        """ListGateways 列出已配对的跨机网关及其当前连接状态，按 gateway_id 升序排列。只读、幂等。
+        密钥库不可用（daemon 以 --secrets-backend none 启动）时仍可调用：已启用的网关状态为 GATEWAY_STATE_LOCKED。
+        读不到网关列表（含存储的行不合法）返回 Internal，绝不返回空列表冒充“没有网关”。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def PairGateway(self, request, context):
+        """PairGateway 用“网关地址 + 一次性配对码”与网关配对：内核主动连接网关，校验服务端证书指纹，提交内核的客户端证书，
+        持久化后自动开始连接。非幂等：配对码一经网关接受即作废，同一网关重复配对返回 FailedPrecondition。
+        配对码是凭证：服务端不把它写进审计、日志或错误信息。
+        参数不合法（name、addr、配对码、指纹）返回 InvalidArgument；密钥库不可用返回 FailedPrecondition（需先以 keyring 或 file 后端启动 daemon）；
+        网关拒绝配对、无法连接、握手指纹不符、该网关已配对返回 FailedPrecondition，错误信息写明原因；
+        网关已接受配对但内核持久化失败返回 Internal，错误信息提示须在网关本机 unpair 后重新配对。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UnpairGateway(self, request, context):
+        """UnpairGateway 解除与网关的配对：立即断开连接、删除内核保存的配对记录与客户端私钥。
+        非幂等：没有该网关返回 NotFound；gateway_id 为空或格式不合法返回 InvalidArgument；密钥库不可用返回 FailedPrecondition。
+        配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
+        本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_KernelServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -288,6 +334,21 @@ def add_KernelServiceServicer_to_server(servicer, server):
                     servicer.WatchEvents,
                     request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.WatchEventsRequest.FromString,
                     response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.WatchEventsResponse.SerializeToString,
+            ),
+            'ListGateways': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListGateways,
+                    request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListGatewaysRequest.FromString,
+                    response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListGatewaysResponse.SerializeToString,
+            ),
+            'PairGateway': grpc.unary_unary_rpc_method_handler(
+                    servicer.PairGateway,
+                    request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.PairGatewayRequest.FromString,
+                    response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.PairGatewayResponse.SerializeToString,
+            ),
+            'UnpairGateway': grpc.unary_unary_rpc_method_handler(
+                    servicer.UnpairGateway,
+                    request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayRequest.FromString,
+                    response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -643,6 +704,87 @@ class KernelService:
             '/duohelm.kernel.v1.KernelService/WatchEvents',
             duohelm_dot_kernel_dot_v1_dot_kernel__pb2.WatchEventsRequest.SerializeToString,
             duohelm_dot_kernel_dot_v1_dot_kernel__pb2.WatchEventsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListGateways(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/duohelm.kernel.v1.KernelService/ListGateways',
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListGatewaysRequest.SerializeToString,
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListGatewaysResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PairGateway(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/duohelm.kernel.v1.KernelService/PairGateway',
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.PairGatewayRequest.SerializeToString,
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.PairGatewayResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UnpairGateway(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/duohelm.kernel.v1.KernelService/UnpairGateway',
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayRequest.SerializeToString,
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayResponse.FromString,
             options,
             channel_credentials,
             insecure,

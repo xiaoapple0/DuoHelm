@@ -345,7 +345,7 @@ func newEnv(t *testing.T, wrap func(base kernelv1connect.KernelServiceHandler, s
 		DataDir: e.dir, KernelVersion: "v-test", Clock: e.clock,
 		Logger: slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Halt:   e.src, Plugins: e.src, Tasks: e.src, Audit: e.src,
-		PluginCtl: e.w, Disabled: e.w, Recorder: e.w, HaltCtl: e.w, Events: e.ev,
+		PluginCtl: e.w, Disabled: e.w, Recorder: e.w, HaltCtl: e.w, Events: e.ev, Gateways: e.w,
 	}
 	srv, err := serve(opts, wrap)
 	if err != nil {

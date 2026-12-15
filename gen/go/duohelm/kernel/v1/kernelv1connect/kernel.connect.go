@@ -80,6 +80,15 @@ const (
 	// KernelServiceWatchEventsProcedure is the fully-qualified name of the KernelService's WatchEvents
 	// RPC.
 	KernelServiceWatchEventsProcedure = "/duohelm.kernel.v1.KernelService/WatchEvents"
+	// KernelServiceListGatewaysProcedure is the fully-qualified name of the KernelService's
+	// ListGateways RPC.
+	KernelServiceListGatewaysProcedure = "/duohelm.kernel.v1.KernelService/ListGateways"
+	// KernelServicePairGatewayProcedure is the fully-qualified name of the KernelService's PairGateway
+	// RPC.
+	KernelServicePairGatewayProcedure = "/duohelm.kernel.v1.KernelService/PairGateway"
+	// KernelServiceUnpairGatewayProcedure is the fully-qualified name of the KernelService's
+	// UnpairGateway RPC.
+	KernelServiceUnpairGatewayProcedure = "/duohelm.kernel.v1.KernelService/UnpairGateway"
 )
 
 // KernelServiceClient is a client for the duohelm.kernel.v1.KernelService service.
@@ -132,6 +141,22 @@ type KernelServiceClient interface {
 	// 不支持断线续传：事件不持久化，流断开后客户端应先调用 GetStatus / ListPlugins 等取得最新快照，再重新订阅。
 	// 订阅方消费过慢时，服务端先发送一条 EventsDropped 告知丢弃条数，客户端据此重新拉取快照。
 	WatchEvents(context.Context, *connect.Request[v1.WatchEventsRequest]) (*connect.ServerStreamForClient[v1.WatchEventsResponse], error)
+	// ListGateways 列出已配对的跨机网关及其当前连接状态，按 gateway_id 升序排列。只读、幂等。
+	// 密钥库不可用（daemon 以 --secrets-backend none 启动）时仍可调用：已启用的网关状态为 GATEWAY_STATE_LOCKED。
+	// 读不到网关列表（含存储的行不合法）返回 Internal，绝不返回空列表冒充“没有网关”。
+	ListGateways(context.Context, *connect.Request[v1.ListGatewaysRequest]) (*connect.Response[v1.ListGatewaysResponse], error)
+	// PairGateway 用“网关地址 + 一次性配对码”与网关配对：内核主动连接网关，校验服务端证书指纹，提交内核的客户端证书，
+	// 持久化后自动开始连接。非幂等：配对码一经网关接受即作废，同一网关重复配对返回 FailedPrecondition。
+	// 配对码是凭证：服务端不把它写进审计、日志或错误信息。
+	// 参数不合法（name、addr、配对码、指纹）返回 InvalidArgument；密钥库不可用返回 FailedPrecondition（需先以 keyring 或 file 后端启动 daemon）；
+	// 网关拒绝配对、无法连接、握手指纹不符、该网关已配对返回 FailedPrecondition，错误信息写明原因；
+	// 网关已接受配对但内核持久化失败返回 Internal，错误信息提示须在网关本机 unpair 后重新配对。
+	PairGateway(context.Context, *connect.Request[v1.PairGatewayRequest]) (*connect.Response[v1.PairGatewayResponse], error)
+	// UnpairGateway 解除与网关的配对：立即断开连接、删除内核保存的配对记录与客户端私钥。
+	// 非幂等：没有该网关返回 NotFound；gateway_id 为空或格式不合法返回 InvalidArgument；密钥库不可用返回 FailedPrecondition。
+	// 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
+	// 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
+	UnpairGateway(context.Context, *connect.Request[v1.UnpairGatewayRequest]) (*connect.Response[v1.UnpairGatewayResponse], error)
 }
 
 // NewKernelServiceClient constructs a client for the duohelm.kernel.v1.KernelService service. By
@@ -223,24 +248,45 @@ func NewKernelServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(kernelServiceMethods.ByName("WatchEvents")),
 			connect.WithClientOptions(opts...),
 		),
+		listGateways: connect.NewClient[v1.ListGatewaysRequest, v1.ListGatewaysResponse](
+			httpClient,
+			baseURL+KernelServiceListGatewaysProcedure,
+			connect.WithSchema(kernelServiceMethods.ByName("ListGateways")),
+			connect.WithClientOptions(opts...),
+		),
+		pairGateway: connect.NewClient[v1.PairGatewayRequest, v1.PairGatewayResponse](
+			httpClient,
+			baseURL+KernelServicePairGatewayProcedure,
+			connect.WithSchema(kernelServiceMethods.ByName("PairGateway")),
+			connect.WithClientOptions(opts...),
+		),
+		unpairGateway: connect.NewClient[v1.UnpairGatewayRequest, v1.UnpairGatewayResponse](
+			httpClient,
+			baseURL+KernelServiceUnpairGatewayProcedure,
+			connect.WithSchema(kernelServiceMethods.ByName("UnpairGateway")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // kernelServiceClient implements KernelServiceClient.
 type kernelServiceClient struct {
-	getStatus    *connect.Client[v1.GetStatusRequest, v1.GetStatusResponse]
-	listPlugins  *connect.Client[v1.ListPluginsRequest, v1.ListPluginsResponse]
-	startPlugin  *connect.Client[v1.StartPluginRequest, v1.StartPluginResponse]
-	stopPlugin   *connect.Client[v1.StopPluginRequest, v1.StopPluginResponse]
-	pausePlugin  *connect.Client[v1.PausePluginRequest, v1.PausePluginResponse]
-	listTasks    *connect.Client[v1.ListTasksRequest, v1.ListTasksResponse]
-	listTaskRuns *connect.Client[v1.ListTaskRunsRequest, v1.ListTaskRunsResponse]
-	listAudit    *connect.Client[v1.ListAuditRequest, v1.ListAuditResponse]
-	verifyAudit  *connect.Client[v1.VerifyAuditRequest, v1.VerifyAuditResponse]
-	getHalt      *connect.Client[v1.GetHaltRequest, v1.GetHaltResponse]
-	halt         *connect.Client[v1.HaltRequest, v1.HaltResponse]
-	resume       *connect.Client[v1.ResumeRequest, v1.ResumeResponse]
-	watchEvents  *connect.Client[v1.WatchEventsRequest, v1.WatchEventsResponse]
+	getStatus     *connect.Client[v1.GetStatusRequest, v1.GetStatusResponse]
+	listPlugins   *connect.Client[v1.ListPluginsRequest, v1.ListPluginsResponse]
+	startPlugin   *connect.Client[v1.StartPluginRequest, v1.StartPluginResponse]
+	stopPlugin    *connect.Client[v1.StopPluginRequest, v1.StopPluginResponse]
+	pausePlugin   *connect.Client[v1.PausePluginRequest, v1.PausePluginResponse]
+	listTasks     *connect.Client[v1.ListTasksRequest, v1.ListTasksResponse]
+	listTaskRuns  *connect.Client[v1.ListTaskRunsRequest, v1.ListTaskRunsResponse]
+	listAudit     *connect.Client[v1.ListAuditRequest, v1.ListAuditResponse]
+	verifyAudit   *connect.Client[v1.VerifyAuditRequest, v1.VerifyAuditResponse]
+	getHalt       *connect.Client[v1.GetHaltRequest, v1.GetHaltResponse]
+	halt          *connect.Client[v1.HaltRequest, v1.HaltResponse]
+	resume        *connect.Client[v1.ResumeRequest, v1.ResumeResponse]
+	watchEvents   *connect.Client[v1.WatchEventsRequest, v1.WatchEventsResponse]
+	listGateways  *connect.Client[v1.ListGatewaysRequest, v1.ListGatewaysResponse]
+	pairGateway   *connect.Client[v1.PairGatewayRequest, v1.PairGatewayResponse]
+	unpairGateway *connect.Client[v1.UnpairGatewayRequest, v1.UnpairGatewayResponse]
 }
 
 // GetStatus calls duohelm.kernel.v1.KernelService.GetStatus.
@@ -308,6 +354,21 @@ func (c *kernelServiceClient) WatchEvents(ctx context.Context, req *connect.Requ
 	return c.watchEvents.CallServerStream(ctx, req)
 }
 
+// ListGateways calls duohelm.kernel.v1.KernelService.ListGateways.
+func (c *kernelServiceClient) ListGateways(ctx context.Context, req *connect.Request[v1.ListGatewaysRequest]) (*connect.Response[v1.ListGatewaysResponse], error) {
+	return c.listGateways.CallUnary(ctx, req)
+}
+
+// PairGateway calls duohelm.kernel.v1.KernelService.PairGateway.
+func (c *kernelServiceClient) PairGateway(ctx context.Context, req *connect.Request[v1.PairGatewayRequest]) (*connect.Response[v1.PairGatewayResponse], error) {
+	return c.pairGateway.CallUnary(ctx, req)
+}
+
+// UnpairGateway calls duohelm.kernel.v1.KernelService.UnpairGateway.
+func (c *kernelServiceClient) UnpairGateway(ctx context.Context, req *connect.Request[v1.UnpairGatewayRequest]) (*connect.Response[v1.UnpairGatewayResponse], error) {
+	return c.unpairGateway.CallUnary(ctx, req)
+}
+
 // KernelServiceHandler is an implementation of the duohelm.kernel.v1.KernelService service.
 type KernelServiceHandler interface {
 	// GetStatus 返回内核整体状态摘要：版本、API 契约版本、启动时刻、急停状态、插件按状态的计数与调度任务数量。
@@ -358,6 +419,22 @@ type KernelServiceHandler interface {
 	// 不支持断线续传：事件不持久化，流断开后客户端应先调用 GetStatus / ListPlugins 等取得最新快照，再重新订阅。
 	// 订阅方消费过慢时，服务端先发送一条 EventsDropped 告知丢弃条数，客户端据此重新拉取快照。
 	WatchEvents(context.Context, *connect.Request[v1.WatchEventsRequest], *connect.ServerStream[v1.WatchEventsResponse]) error
+	// ListGateways 列出已配对的跨机网关及其当前连接状态，按 gateway_id 升序排列。只读、幂等。
+	// 密钥库不可用（daemon 以 --secrets-backend none 启动）时仍可调用：已启用的网关状态为 GATEWAY_STATE_LOCKED。
+	// 读不到网关列表（含存储的行不合法）返回 Internal，绝不返回空列表冒充“没有网关”。
+	ListGateways(context.Context, *connect.Request[v1.ListGatewaysRequest]) (*connect.Response[v1.ListGatewaysResponse], error)
+	// PairGateway 用“网关地址 + 一次性配对码”与网关配对：内核主动连接网关，校验服务端证书指纹，提交内核的客户端证书，
+	// 持久化后自动开始连接。非幂等：配对码一经网关接受即作废，同一网关重复配对返回 FailedPrecondition。
+	// 配对码是凭证：服务端不把它写进审计、日志或错误信息。
+	// 参数不合法（name、addr、配对码、指纹）返回 InvalidArgument；密钥库不可用返回 FailedPrecondition（需先以 keyring 或 file 后端启动 daemon）；
+	// 网关拒绝配对、无法连接、握手指纹不符、该网关已配对返回 FailedPrecondition，错误信息写明原因；
+	// 网关已接受配对但内核持久化失败返回 Internal，错误信息提示须在网关本机 unpair 后重新配对。
+	PairGateway(context.Context, *connect.Request[v1.PairGatewayRequest]) (*connect.Response[v1.PairGatewayResponse], error)
+	// UnpairGateway 解除与网关的配对：立即断开连接、删除内核保存的配对记录与客户端私钥。
+	// 非幂等：没有该网关返回 NotFound；gateway_id 为空或格式不合法返回 InvalidArgument；密钥库不可用返回 FailedPrecondition。
+	// 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
+	// 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
+	UnpairGateway(context.Context, *connect.Request[v1.UnpairGatewayRequest]) (*connect.Response[v1.UnpairGatewayResponse], error)
 }
 
 // NewKernelServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -445,6 +522,24 @@ func NewKernelServiceHandler(svc KernelServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(kernelServiceMethods.ByName("WatchEvents")),
 		connect.WithHandlerOptions(opts...),
 	)
+	kernelServiceListGatewaysHandler := connect.NewUnaryHandler(
+		KernelServiceListGatewaysProcedure,
+		svc.ListGateways,
+		connect.WithSchema(kernelServiceMethods.ByName("ListGateways")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kernelServicePairGatewayHandler := connect.NewUnaryHandler(
+		KernelServicePairGatewayProcedure,
+		svc.PairGateway,
+		connect.WithSchema(kernelServiceMethods.ByName("PairGateway")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kernelServiceUnpairGatewayHandler := connect.NewUnaryHandler(
+		KernelServiceUnpairGatewayProcedure,
+		svc.UnpairGateway,
+		connect.WithSchema(kernelServiceMethods.ByName("UnpairGateway")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/duohelm.kernel.v1.KernelService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case KernelServiceGetStatusProcedure:
@@ -473,6 +568,12 @@ func NewKernelServiceHandler(svc KernelServiceHandler, opts ...connect.HandlerOp
 			kernelServiceResumeHandler.ServeHTTP(w, r)
 		case KernelServiceWatchEventsProcedure:
 			kernelServiceWatchEventsHandler.ServeHTTP(w, r)
+		case KernelServiceListGatewaysProcedure:
+			kernelServiceListGatewaysHandler.ServeHTTP(w, r)
+		case KernelServicePairGatewayProcedure:
+			kernelServicePairGatewayHandler.ServeHTTP(w, r)
+		case KernelServiceUnpairGatewayProcedure:
+			kernelServiceUnpairGatewayHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -532,4 +633,16 @@ func (UnimplementedKernelServiceHandler) Resume(context.Context, *connect.Reques
 
 func (UnimplementedKernelServiceHandler) WatchEvents(context.Context, *connect.Request[v1.WatchEventsRequest], *connect.ServerStream[v1.WatchEventsResponse]) error {
 	return connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.WatchEvents is not implemented"))
+}
+
+func (UnimplementedKernelServiceHandler) ListGateways(context.Context, *connect.Request[v1.ListGatewaysRequest]) (*connect.Response[v1.ListGatewaysResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.ListGateways is not implemented"))
+}
+
+func (UnimplementedKernelServiceHandler) PairGateway(context.Context, *connect.Request[v1.PairGatewayRequest]) (*connect.Response[v1.PairGatewayResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.PairGateway is not implemented"))
+}
+
+func (UnimplementedKernelServiceHandler) UnpairGateway(context.Context, *connect.Request[v1.UnpairGatewayRequest]) (*connect.Response[v1.UnpairGatewayResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.UnpairGateway is not implemented"))
 }

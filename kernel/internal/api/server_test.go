@@ -55,7 +55,7 @@ func TestGetStatusStartedAtOption(t *testing.T) {
 	src := &fakeSources{}
 	w := newFakeWriter()
 	explicit := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	srv, err := Serve(Options{DataDir: t.TempDir(), StartedAt: explicit, Clock: newFakeClock(testStart), Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents()})
+	srv, err := Serve(Options{DataDir: t.TempDir(), StartedAt: explicit, Clock: newFakeClock(testStart), Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents(), Gateways: w})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +393,7 @@ func TestIPv6Loopback(t *testing.T) {
 	src := &fakeSources{}
 	w := newFakeWriter()
 	dir := t.TempDir()
-	srv, err := Serve(Options{DataDir: dir, ListenAddr: "[::1]:0", Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents()})
+	srv, err := Serve(Options{DataDir: dir, ListenAddr: "[::1]:0", Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents(), Gateways: w})
 	if err != nil {
 		t.Skipf("本机没有可用的 IPv6 回环，跳过: %v", err)
 	}
@@ -420,7 +420,7 @@ func TestListenAddrMustBeLoopbackLiteral(t *testing.T) {
 		t.Run(addr, func(t *testing.T) {
 			testsandbox.New(t)
 			dir := t.TempDir()
-			srv, err := Serve(Options{DataDir: dir, ListenAddr: addr, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents()})
+			srv, err := Serve(Options{DataDir: dir, ListenAddr: addr, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents(), Gateways: w})
 			if err == nil {
 				_ = srv.Shutdown(context.Background())
 				t.Fatalf("监听地址 %q 必须被拒绝", addr)
@@ -437,7 +437,7 @@ func TestOptionsValidation(t *testing.T) {
 	src := &fakeSources{}
 	w := newFakeWriter()
 	dir := t.TempDir()
-	full := Options{DataDir: dir, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents()}
+	full := Options{DataDir: dir, Halt: src, Plugins: src, Tasks: src, Audit: src, PluginCtl: w, Disabled: w, Recorder: w, HaltCtl: w, Events: newFakeEvents(), Gateways: w}
 	without := func(mut func(*Options)) Options {
 		o := full
 		mut(&o)
@@ -454,6 +454,7 @@ func TestOptionsValidation(t *testing.T) {
 		"没有 Recorder":  without(func(o *Options) { o.Recorder = nil }),
 		"没有 HaltCtl":   without(func(o *Options) { o.HaltCtl = nil }),
 		"没有 Events":    without(func(o *Options) { o.Events = nil }),
+		"没有 Gateways":  without(func(o *Options) { o.Gateways = nil }),
 		"数据目录不存在":      without(func(o *Options) { o.DataDir = dir + "/missing" }),
 		"Token 随机源失败":  without(func(o *Options) { o.tokenSource = strings.NewReader("short") }),
 	}
