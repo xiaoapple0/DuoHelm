@@ -422,6 +422,10 @@ func TestRedactTextBoundsAndSanitizes(t *testing.T) {
 	if got := redactText("keep "+testPairingCode, PairingCode(testPairingCode)); strings.Contains(got, "ABCD") || !strings.HasPrefix(got, "keep ") {
 		t.Errorf("redactText = %q", got)
 	}
+	// 保留分隔符但大小写变了的配对码同样要抹掉（原文形式也大小写不敏感）。
+	if got := redactText("x "+strings.ToLower(testPairingCode)+" y "+strings.ToUpper(testPairingCode), PairingCode(testPairingCode)); strings.Contains(strings.ToLower(got), strings.ToLower(testPairingCode)) {
+		t.Errorf("大小写变化的原文配对码未被抹掉: %q", got)
+	}
 	// 空配对码不能把整段文本替换掉。
 	if got := redactText("abc", ""); got != "abc" {
 		t.Errorf("空配对码不应改动文本: %q", got)

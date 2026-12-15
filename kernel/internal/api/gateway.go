@@ -227,7 +227,7 @@ func (h *kernelHandler) gatewayError(op string, err error, code PairingCode) err
 // [maxGatewayErrorBytes] 字节内（按 rune 边界截断）。code 为空时只做后两项。
 func redactText(s string, code PairingCode) string {
 	if raw := code.Reveal(); raw != "" {
-		s = strings.ReplaceAll(s, raw, redactedCode)
+		s = replaceFold(s, raw, redactedCode)
 		if canon := canonicalCode(raw); canon != "" {
 			s = replaceFold(s, canon, redactedCode)
 		}

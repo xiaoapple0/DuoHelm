@@ -305,6 +305,44 @@ func pairVia(t *testing.T, c kernelv1connect.KernelServiceClient, g *testGateway
 	return resp.Msg
 }
 
+// awaitSubscribed 确认 WatchEvents 的订阅已经建立：服务端在第一条消息前不发响应头，客户端无从得知订阅何时完成，
+// 所以反复切换急停，直到从 events 读到第一条 kernel.halt 事件，最后保证内核处于未急停状态。
+// 只能在还没有网关配对时调用（急停切换会向网关下发同步，污染对同步序列的断言）。
+func awaitSubscribed(t *testing.T, c kernelv1connect.KernelServiceClient, events <-chan *kernelv1.Event) {
+	t.Helper()
+	ctx := context.Background()
+	halted := false
+	deadline := time.Now().Add(30 * time.Second)
+	for seen := false; !seen; {
+		if time.Now().After(deadline) {
+			t.Fatal("30 秒内没有收到 kernel.halt 事件：事件订阅未建立")
+		}
+		var err error
+		if halted {
+			_, err = c.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{Reason: "await-subscribed"}))
+		} else {
+			_, err = c.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{Reason: "await-subscribed"}))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		halted = !halted
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatal("事件流提前结束")
+			}
+			seen = ev.GetHaltChanged() != nil
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if halted {
+		if _, err := c.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{Reason: "await-subscribed"})); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func waitGatewayState(t *testing.T, c kernelv1connect.KernelServiceClient, want kernelv1.GatewayState) *kernelv1.GatewayInfo {
 	t.Helper()
 	var last []*kernelv1.GatewayInfo
@@ -337,6 +375,8 @@ func TestDaemonGatewayPairHaltResumeAndOrderlyShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	events, _ := watch(t, c, ctx)
+	// 先确认事件订阅已建立（此时还没有网关，急停切换不会产生网关同步），再配对，否则 gateway.state 事件可能先于订阅发布而被漏掉。
+	awaitSubscribed(t, c, events)
 
 	if got := gwIDs(t, c); len(got) != 0 {
 		t.Fatalf("初始不应有网关: %v", got)
@@ -391,8 +431,14 @@ func TestDaemonGatewayPairHaltResumeAndOrderlyShutdown(t *testing.T) {
 	if err := h.stop(t); err != nil {
 		t.Fatalf("停机失败: %v", err)
 	}
-	if g.live() {
-		t.Error("daemon 停机返回后网关的心跳流仍然存活：停机必须先有序断开网关")
+	// 内核侧连接已随 Manager.Close 关闭；假网关的服务端协程是异步感知对端关闭的，所以轮询而不是即时断言。
+	if n := len(h.ready.Gateways.States()); n != 0 {
+		t.Errorf("daemon 停机返回后内核侧不应再持有网关连接: %d", n)
+	}
+	eventually(t, 5*time.Second, "daemon 停机后网关的心跳流应已断开：停机必须先有序断开网关", func() bool { return !g.live() })
+	// 事件流随服务端关闭而结束：排空通道，确保 watch 协程在沙箱清理前确定性退出。
+	cancel()
+	for range events {
 	}
 	sec.mu.Lock()
 	closed := sec.closed
@@ -537,9 +583,7 @@ func TestDaemonGatewayRestartReconnectsWithHaltState(t *testing.T) {
 	if err := h.stop(t); err != nil {
 		t.Fatal(err)
 	}
-	if g.live() {
-		t.Fatal("停机后网关的心跳流应已断开")
-	}
+	eventually(t, 5*time.Second, "daemon 停机后网关的心跳流应已断开", func() bool { return !g.live() })
 
 	// 无密钥库重启：已配对网关处于 locked，绝不连接。
 	before := g.accepted.Load()
