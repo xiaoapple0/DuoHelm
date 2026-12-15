@@ -292,7 +292,7 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 
 ## 已配对网关存储（Issue #85 G1c：gateway_peers 与 PeerStore）
 
-`kernel/internal/gatewayclient` 的 `PeerStore` 在 `store`、`audit` 与 `secrets` 之上持久化“内核已配对的跨机网关”（迁移 `0050_gateway.sql`）。同一个包里的 `Manager`（Issue #85 G3a-1，见下文“网关客户端骨架与配对流程”一节）在它之上提供配对与 mTLS 单次建连；心跳与重连属 G3a-2，daemon 装配属 G3b-1，目前没有 daemon 调用方。
+`kernel/internal/gatewayclient` 的 `PeerStore` 在 `store`、`audit` 与 `secrets` 之上持久化“内核已配对的跨机网关”（迁移 `0050_gateway.sql`）。同一个包里的 `Manager`（Issue #85 G3a-1，见下文“网关客户端骨架与配对流程”一节）在它之上提供配对、mTLS 建连、常驻心跳与 Fail-Closed 重连对账（G3a-2）；daemon 装配属 G3b-1，目前没有 daemon 调用方。
 
 - **表 `gateway_peers`**：`gateway_id`（主键，网关生成，服务端叶证书指纹前 16 字节的小写十六进制，32 字符）、`name`、`addr`（`host:port`）、`server_fingerprint`（固定的服务端叶证书 SHA-256 指纹）、`client_cert_pem`（内核客户端叶证书，公开信息）、`client_fingerprint`、`secret_key_id`（密钥库里私钥条目的 id，恒为 `gw.key.<gateway_id>`）、`enabled`（`CHECK IN (0, 1)`）、`paired_at_ns`。**私钥绝不进表、审计、日志或错误信息**：它只存入 `secrets`。
 - **`SavePeer`**：校验输入（含证书与私钥是否匹配，指纹由证书算出）→ 先写私钥 → 在同一个 `WithWriteTx` 里写表与 `gateway.pair` 审计；事务失败则回滚删除刚写入的私钥（确认表里没有该行才删；删除失败返回 `ErrKeyCleanup`）。同一 `gateway_id` 已存在返回 `ErrPeerExists`，不覆盖已有私钥。
@@ -304,9 +304,21 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 
 ### 网关客户端骨架与配对流程（Issue #85 G3a-1）
 
-- **状态**：`locked`（密钥库不可用，不连接）、`offline`、`reconciling`（已建连、未完成对账与急停同步，仍拒绝转发）、`online`。只有 `online` 时 `Client.Conn` 返回连接，其余返回满足 `errors.Is(err, ErrGatewayOffline)` 的错误（`locked` 另满足 `ErrSecretsUnavailable`）。本阶段单次建连成功后停在 `reconciling`；切到 `online` 的对账、心跳与重连属 G3a-2。
+- **状态**：`locked`（密钥库不可用，不连接）、`offline`、`reconciling`（已建连、未完成对账与急停同步，仍拒绝转发）、`online`。只有 `online` 时 `Client.Conn` 返回连接，其余返回满足 `errors.Is(err, ErrGatewayOffline)` 的错误（`locked` 另满足 `ErrSecretsUnavailable`）。建连成功后先处于 `reconciling`，由常驻会话完成心跳与对账后才切到 `online`（见下文“常驻心跳、Fail-Closed 与重连对账”）。
 - **出站**：所有拨号只经 `internal/egress`，白名单 = 已启用的 `gateway_peers.addr` ∪ 正在进行的 `Pair` 目标，每次拨号重新求值（解除配对 / 禁用立即生效，读表失败只保留 `Pair` 目标）；gRPC 用 `passthrough:///` 目标与 `grpc.WithNoProxy()`。
 - **`Manager.Pair`**：本地校验全部先于任何联网与密钥生成（密钥库可用、名称与地址合法、配对码可解析、给定的完整指纹必须匹配配对码内嵌前缀，失败不联网）；握手用 `gwcrypto.NewPairingClientTLSConfig` 强制服务端指纹前缀（冒名服务端收不到配对码）；响应里的 `server_cert_fingerprint` 必须等于握手所见证书、`gateway_id` 必须是该指纹前 16 字节；通过后经 `PeerStore.SavePeer` 持久化（审计 actor 为 `user`，配对码与私钥不进审计、日志与错误）。网关已消耗配对码但内核持久化失败时返回 `ErrPairingPersist`，须在网关本机 `unpair` 后重配。非回环且非私网（`100.64.0.0/10`、`fc00::/7` 视为虚拟内网）地址在结果里附跨公网风险提示。
 - **已配对网关建连**：服务端叶证书指纹固定为配对时记录的值；建连后用受保护的 `GetGatewayStatus` 确认网关接受了内核证书且 `gateway_id` 一致。
-- **锁定态**：`NewManager` 不带密钥库时所有网关为 `locked`；`Manager.Unlock` / `WatchUnlock` 接收解锁通知后转为 `offline` 并各尝试一次连接（#86 的解锁事件尚未合入，这是它的适配入口）。
+- **锁定态**：`NewManager` 不带密钥库时所有网关为 `locked`；`Manager.Unlock` / `WatchUnlock` 接收解锁通知后转为 `offline` 并自动启动连接（#86 的解锁事件尚未合入，这是它的适配入口）。
 - 真相源：[`manager.go`](../../kernel/internal/gatewayclient/manager.go)、[`pair.go`](../../kernel/internal/gatewayclient/pair.go)、[`dial.go`](../../kernel/internal/gatewayclient/dial.go)、[`state.go`](../../kernel/internal/gatewayclient/state.go)；测试 [`manager_test.go`](../../kernel/internal/gatewayclient/manager_test.go) 与 [`fakegw_test.go`](../../kernel/internal/gatewayclient/fakegw_test.go)（内核测试不能导入 `gateway/internal/...`，用基于 `gwcrypto` 与生成契约的最小假网关）。
+
+### 常驻心跳、Fail-Closed 与重连对账（Issue #85 G3a-2）
+
+- **常驻会话**：`Manager.Start` / `Unlock` 为每个已启用且未 `locked` 的网关启动一个 goroutine（`session.go`，Start 立即返回，可重复调用以纳入新配对的网关）；`Manager.Close` / `Client.Close` 取消并等待它们退出，已 Close 的 Client 不再被拉起，拨号期间被 Close 的连接不会挂载。
+- **上线条件**：建连 → 建立 `Heartbeat` 流并立即发 `seq=1` 的 Ping → 收到第一条 Pong（协议要求同步必须在心跳流建立之后）→ 发 `SyncSafetyState`（`halted` 为发送瞬间的 `ManagerConfig.HaltState()`，`reconcile_nonce` 为 16 字节随机数的十六进制）→ 响应的 nonce 原样回显、安全快照存在、网关确认的 `halted` 与所发一致、`isolated=false` 才转 `online`；任一项不满足都不上线并退避重连。确认必须是“最新”的：同步在途期间急停状态变化（收到 `HaltChanged` 通知，或网关确认的 `halted` 已不等于内核当前 `HaltState()`）时这次确认已过期，先补推最新状态并保持 `reconciling`，最新状态被确认后才转 `online`（online 之后的同类变化同样补推）。对账期间 `reconciling` 仍拒绝转发，心跳超时在对账期间同样生效。
+- **Fail-Closed**：心跳间隔默认 5 秒、超时默认 15 秒（`HeartbeatTimeout` 必须大于 `HeartbeatInterval`，均可配置）。超过超时没有任何合法 Pong、流断开、Pong 的 `seq` 为 0 / 未严格递增 / 大于已发出的最大 seq、Pong 缺少安全状态或 `isolated=true`、任何一次同步失败或未被确认，一律置 `offline`（先改状态并发布事件，再关闭连接取消在途调用），`Client.Conn` 立即返回 `ErrGatewayOffline`。`Ping` 与 `Send` 在独立 goroutine 里，Send 卡住不影响超时判定。
+- **指数退避**：`ReconnectInitial`（默认 1s）起每次失败翻倍，上限 `ReconnectMax`（默认 30s，不得小于初值），一次会话到达 `online` 后重置；等待用注入的 `Timers`。没有抖动（单内核对单网关，不存在惊群）。
+- **急停同步**：daemon 在急停 / 解除后调用 `Manager.HaltChanged`（`HaltState` 必填，不接受 nil，绝不默认“未急停”），每个已建连网关的会话重读急停状态并推送 `SyncSafetyState`（通知被合并；推送进行中再次变化会在其后补推）；推送失败按失联处理。Pong 回报的 `halted` 与内核当前不一致时同样重新同步。离线网关不推送，重连对账时带当时的急停状态。`execution_disabled`（网关本地开关）只是网关的信息，不影响内核侧状态。
+- **事件**：状态每次变化（`Previous` ≠ `State`）在事件总线发布 `gateway.state`，Payload 为按值的 `StateEvent{GatewayID, State, Previous, Reason}`；在状态变化的同一临界区内发布，顺序与状态一致；`Reason` 不含配对码、私钥与证书内容。登记在 [eventbus.md](eventbus.md) 的 Topic 清单。
+- **时间可注入**：心跳节拍、超时与退避只经 `Timers` / `Clock`（`clock.go` 是唯一允许直接用 `time` 定时器的文件，由 `guard_test.go` 机械检查）；测试用与假时钟联动的假定时器推进，不靠 sleep。
+- 真相源：[`session.go`](../../kernel/internal/gatewayclient/session.go)、[`event.go`](../../kernel/internal/gatewayclient/event.go)、[`clock.go`](../../kernel/internal/gatewayclient/clock.go)、[`manager.go`](../../kernel/internal/gatewayclient/manager.go)、[`doc.go`](../../kernel/internal/gatewayclient/doc.go)；测试 [`session_test.go`](../../kernel/internal/gatewayclient/session_test.go)（真实 mTLS + gRPC 的假网关，覆盖断流 / 静默断网 Fail-Closed、未核对前拒收、对账恢复、急停全量推送、可注入时钟下的退避序列与协议违规）。
+- 尚未覆盖：daemon 装配与 `HaltChanged` 的调用接线（G3b-1）、控制 API 事件映射（G3b-1）、真实 `gateway/internal/server` 端到端（G3b-2 / G4a）。

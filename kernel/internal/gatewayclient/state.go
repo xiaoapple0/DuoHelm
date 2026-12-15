@@ -12,7 +12,7 @@ const (
 	// StateOffline：没有可用连接（尚未连接、连接失败、被取消或已关闭）。拒绝转发。
 	StateOffline State = "offline"
 	// StateReconciling：mTLS 连接已建立、网关身份已核对，但尚未完成状态核对与急停同步（SyncSafetyState）。仍拒绝转发。
-	// 本阶段（G3a-1）连接成功后停在这一状态；完成同步并切回 [StateOnline] 属 G3a-2。
+	// 建连成功后停在这一状态，由常驻会话在心跳流建立并完成同步（SyncSafetyState 被确认）后切到 [StateOnline]（见 session.go）。
 	StateReconciling State = "reconciling"
 	// StateOnline：已连接且完成状态核对与急停同步，允许转发。
 	StateOnline State = "online"
