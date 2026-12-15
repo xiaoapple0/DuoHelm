@@ -15,11 +15,14 @@
 //     根 go.mod 也不得 require / replace 任何 probes/ 模块。
 //
 // M1 内核运行时层追加 3 条规则（Issue #20 M1.9，设计见 docs/subsystems/plugin-supervisor.md）：
+// （Issue #85 G0b：两个底层原语 proctree、pluginipc 已从 kernel/internal 下沉到根 internal/，供网关托管真实插件进程复用，
+// 下面 R6–R9、R11 的“proctree、pluginipc”都指 internal/proctree、internal/pluginipc；supervisor 仍在 kernel/internal。
+// 下沉后根 internal 受 R3 约束，R7 与 R11 里对两者的约束与 R3 有重叠，保留是为了让规则表继续逐项写明运行时层的边界。）
 //   - R6：kernel/internal/manifest/... 不得（直接或间接）依赖 supervisor、proctree、pluginipc（清单解析层不得依赖运行时层）；
 //   - R7：proctree 与 pluginipc 互不（直接或间接）依赖，且都不得依赖 supervisor（两个底层原语只在 supervisor 汇合）；
-//   - R8：除 supervisor 与 proctree 自己外，kernel/internal/... 下的包不得直接依赖 proctree。R8 只检查直接 import
+//   - R8：除 supervisor 与 proctree 自己外，kernel/internal/... 与根 internal/... 下的包不得直接依赖 proctree。R8 只检查直接 import
 //     （含来源包自己的测试文件，不展开传递依赖）：经 supervisor 间接依赖 proctree 是合法的，经其他中间包依赖则由那个
-//     中间包自己的直接 import 被抓到。R8 只覆盖 kernel/internal，不覆盖 kernel/cmd（cmd 经 supervisor 使用进程树，
+//     中间包自己的直接 import 被抓到。R8 只覆盖 kernel/internal 与根 internal，不覆盖 kernel/cmd 与 gateway（cmd 经 supervisor 使用进程树，
 //     其不直接依赖 proctree 由 kernel/cmd/duohelm 的实现与评审保证，本规则不检查它）。
 //
 // M2 本地基础设施层追加 7 条规则（Issue #36 M2.8c，编号从 R9 顺延，R5 是下面的探针 README 守卫；设计见

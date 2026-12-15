@@ -13,9 +13,9 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/xiaoapple0/duohelm/internal/pluginipc"
+	"github.com/xiaoapple0/duohelm/internal/proctree"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
-	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
-	"github.com/xiaoapple0/duohelm/kernel/internal/proctree"
 )
 
 // 默认值：与 Issue #20 M1.7 规格一致。Options 里对应字段为 0 表示取这些默认值。

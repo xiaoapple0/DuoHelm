@@ -105,7 +105,7 @@ Windows 上的观察：
 
 ### 暂定推荐（三平台统一采用回环 TCP，待 Maintainer 确认）
 
-> 后续（补注，探针实测记录本身不变）：本推荐已由 Maintainer 合入的 M1.6（PR #31，`kernel/internal/pluginipc`，TCP 为默认传输）落地，决策记录见 [平台技术选型决策](../../docs/decisions/platform-tech-stack.md)。
+> 后续（补注，探针实测记录本身不变）：本推荐已由 Maintainer 合入的 M1.6（PR #31，`internal/pluginipc`，TCP 为默认传输）落地，决策记录见 [平台技术选型决策](../../docs/decisions/platform-tech-stack.md)。
 
 - **三平台统一使用候选 B**（`127.0.0.1:0` 回环 TCP + 会话 Token + 就绪文件）。理由：三平台均已通过全部检查；只需维护一套传输与端点交换实现；不依赖 Windows 最低版本（UDS 需要 Windows 10 1803+）。
 - 统一采用 TCP 的代价，须在 M1.6 中落实为约束：

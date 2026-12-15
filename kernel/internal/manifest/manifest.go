@@ -7,7 +7,7 @@
 // 范围：M1 已落地的 [plugin]、[platform]、[permissions]、[timeouts]。后续里程碑的
 // [gateway.guard]、[requires]、[ui] 目前被当作未知键拒绝，待引入时再同步扩展 Schema 与单测。
 //
-// 本包是纯 Go（无 CGO），清单解析层不依赖 supervisor、proctree、pluginipc 等运行时层。
+// 本包是纯 Go（无 CGO），清单解析层不依赖 supervisor、internal/proctree、internal/pluginipc 等运行时层。
 package manifest
 
 import (

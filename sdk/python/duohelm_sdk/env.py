@@ -1,6 +1,6 @@
 """内核注入给插件进程的四个 DUOHELM_* 环境变量的读取与严格校验。
 
-校验口径与内核侧 kernel/internal/pluginipc 逐条对齐（fail closed）：未知传输、非 127.0.0.1 的 TCP 端点、
+校验口径与内核侧 internal/pluginipc 逐条对齐（fail closed）：未知传输、非 127.0.0.1 的 TCP 端点、
 非绝对或过长的 UDS 路径、格式不符的会话 Token 一律拒绝启动，而不是退化成某个默认值。
 错误信息从不包含会话 Token。
 """

@@ -20,8 +20,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
+	"github.com/xiaoapple0/duohelm/internal/pluginipc"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
-	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
 )
 
 // 模拟插件（TestHelperProcess 模式）：测试二进制自己按环境变量重入并扮演插件，不依赖 Python、uv 或外部可执行文件。

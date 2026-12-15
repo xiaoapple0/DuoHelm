@@ -145,7 +145,7 @@ CI 数据来自 [运行 47741069678](https://github.com/xiaoapple0/DuoHelm/actio
 
 ### 选型结论（暂定，待 Maintainer 确认）
 
-> 后续（补注，探针实测记录本身不变）：本选型已由 Maintainer 合入的 M1.5（PR #30，`kernel/internal/proctree`）落地并经 M1.7 的 supervisor 使用，契约见 [插件进程托管引擎](../../docs/subsystems/plugin-supervisor.md)。
+> 后续（补注，探针实测记录本身不变）：本选型已由 Maintainer 合入的 M1.5（PR #30，`internal/proctree`）落地并经 M1.7 的 supervisor 使用，契约见 [插件进程托管引擎](../../docs/subsystems/plugin-supervisor.md)。
 
 | 平台 | 选型 | 理由 |
 | --- | --- | --- |

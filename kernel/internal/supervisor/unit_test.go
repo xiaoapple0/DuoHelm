@@ -12,8 +12,8 @@ import (
 	"unicode/utf8"
 
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
+	"github.com/xiaoapple0/duohelm/internal/pluginipc"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
-	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
 )
 
 func TestNewConfigDefaultsAndValidation(t *testing.T) {

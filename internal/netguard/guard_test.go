@@ -321,10 +321,10 @@ func TestExemptionIsExactPathOnly(t *testing.T) {
 	}
 }
 
-// 本机插件通信包 kernel/internal/pluginipc 必须被守卫覆盖：真实的 dial.go 合规，
+// 本机插件通信包 internal/pluginipc 必须被守卫覆盖：真实的 dial.go 合规，
 // 而把其中的 netguard 拨号器去掉（或改成直接 net.Dial）必须被扫出。
 func TestScanCoversPluginIPCDial(t *testing.T) {
-	realSrc, err := os.ReadFile(filepath.Join(moduleRoot(t), "kernel", "internal", "pluginipc", "dial.go"))
+	realSrc, err := os.ReadFile(filepath.Join(moduleRoot(t), "internal", "pluginipc", "dial.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,8 +337,8 @@ func TestScanCoversPluginIPCDial(t *testing.T) {
 		t.Helper()
 		root := t.TempDir()
 		for rel, c := range map[string]string{
-			"go.mod":                            "module fixture\n",
-			"kernel/internal/pluginipc/dial.go": content,
+			"go.mod":                     "module fixture\n",
+			"internal/pluginipc/dial.go": content,
 		} {
 			p := filepath.Join(root, filepath.FromSlash(rel))
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

@@ -34,8 +34,8 @@
 | stdout / stderr 转发与脱敏 | [`kernel/internal/supervisor/logpipe.go`](../../kernel/internal/supervisor/logpipe.go) |
 | 多插件管理 | [`kernel/internal/supervisor/manager.go`](../../kernel/internal/supervisor/manager.go) |
 | 清单 Schema、校验与兼容判定（依赖） | [`kernel/internal/manifest`](../../kernel/internal/manifest)：Schema 与默认值见 [`manifest.go`](../../kernel/internal/manifest/manifest.go)，校验规则见 [`validate.go`](../../kernel/internal/manifest/validate.go)，网络端点见 [`network.go`](../../kernel/internal/manifest/network.go) |
-| 进程树管理与已知边界（依赖） | [`kernel/internal/proctree`](../../kernel/internal/proctree)：包注释 [`proctree.go`](../../kernel/internal/proctree/proctree.go) 是各平台机制与已知边界的权威描述 |
-| 本机传输、环境变量注入契约与会话 Token（依赖） | [`kernel/internal/pluginipc`](../../kernel/internal/pluginipc)：包注释 [`pluginipc.go`](../../kernel/internal/pluginipc/pluginipc.go) 是传输与安全边界的权威描述 |
+| 进程树管理与已知边界（依赖） | [`internal/proctree`](../../internal/proctree)（Issue #85 G0b 起位于根 `internal/`，供网关托管真实插件进程复用）：包注释 [`proctree.go`](../../internal/proctree/proctree.go) 是各平台机制与已知边界的权威描述 |
+| 本机传输、环境变量注入契约与会话 Token（依赖） | [`internal/pluginipc`](../../internal/pluginipc)（Issue #85 G0b 起位于根 `internal/`，供网关托管真实插件进程复用）：包注释 [`pluginipc.go`](../../internal/pluginipc/pluginipc.go) 是传输与安全边界的权威描述 |
 | `duohelm daemon`：插件发现、装配与信号停机 | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`main.go`](../../kernel/cmd/duohelm/main.go) |
 | 包依赖方向（R6–R8，R11） | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules`，规则说明见 [`kernel/archtest/doc.go`](../../kernel/archtest/doc.go) |
 
@@ -164,10 +164,10 @@
 
 | 规则 | 约束 |
 | --- | --- |
-| R6 | `manifest` 不得（直接或间接）依赖 `supervisor`、`proctree`、`pluginipc`：清单解析层不得依赖运行时层 |
-| R7 | `proctree` 与 `pluginipc` 互不依赖，且都不得依赖 `supervisor`：两个底层原语只在 `supervisor` 汇合 |
-| R8 | 除 `supervisor`（及 `proctree` 自己）外，`kernel/internal` 下的包不得**直接**依赖 `proctree`：进程树管理统一收口在 `supervisor`。只检查直接 import，经 `supervisor` 间接依赖是合法的；`kernel/cmd` 不在 R8 范围内 |
-| R11 | `supervisor`、`proctree`、`pluginipc`、`manifest` 不得依赖任何 M2 基础设施包（`store`、`audit`、`config`、`secrets`、`eventbus`、`scheduler`）：`supervisor` 与事件总线、审计的连接只在 daemon（`kernel/cmd/duohelm`）里经 `OnStateChange` 回调完成。基础设施层自身的方向（R9、R10、R12–R15）见 [本地存储](storage.md) 的“包依赖方向”一节 |
+| R6 | `manifest` 不得（直接或间接）依赖 `supervisor`、`internal/proctree`、`internal/pluginipc`：清单解析层不得依赖运行时层 |
+| R7 | `internal/proctree` 与 `internal/pluginipc` 互不依赖，且都不得依赖 `supervisor`：两个底层原语只在 `supervisor` 汇合。下沉到根 `internal/` 后它们同时受 R3（根 `internal` 不得依赖 `kernel`、`gateway`）约束，R7 对 `supervisor` 方向的约束与 R3 重叠，保留以便规则表仍逐项写明运行时层边界 |
+| R8 | 除 `supervisor`（及 `internal/proctree` 自己）外，`kernel/internal` 与根 `internal` 下的包不得**直接**依赖 `proctree`：进程树管理统一收口在 `supervisor`（`proctree` 下沉到根 `internal` 后，来源范围随之纳入根 `internal`，保持“除 `supervisor` 外无人可直接依赖”的不变量；`gateway` 托管真实插件需要直接使用它，其约束由后续的网关架构守卫给出）。只检查直接 import，经 `supervisor` 间接依赖是合法的；`kernel/cmd` 不在 R8 范围内 |
+| R11 | `supervisor`、`internal/proctree`、`internal/pluginipc`、`manifest` 不得依赖任何 M2 基础设施包（`store`、`audit`、`config`、`secrets`、`eventbus`、`scheduler`）：`supervisor` 与事件总线、审计的连接只在 daemon（`kernel/cmd/duohelm`）里经 `OnStateChange` 回调完成。基础设施层自身的方向（R9、R10、R12–R15）见 [本地存储](storage.md) 的“包依赖方向”一节 |
 
 ## 重要约束
 
@@ -192,9 +192,9 @@
 ## 验证命令
 
 ```sh
-go test ./kernel/internal/supervisor/ -count=1
+go test ./kernel/internal/supervisor/ ./internal/pluginipc/ ./internal/proctree/ -count=1
 go test ./kernel/cmd/... ./kernel/archtest/... -count=1
-CGO_ENABLED=1 go test -race ./kernel/internal/supervisor/   # Linux / macOS
+CGO_ENABLED=1 go test -race ./kernel/internal/supervisor/ ./internal/pluginipc/ ./internal/proctree/   # Linux / macOS
 task lint
 task test
 ```
