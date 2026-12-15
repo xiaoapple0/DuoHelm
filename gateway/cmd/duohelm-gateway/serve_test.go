@@ -346,20 +346,11 @@ func TestBackendWiringAndClose(t *testing.T) {
 	}
 }
 
-// 默认后端是进程内模拟回声后端；指定 --plugin-dir 在真实托管落地前是明确的运行期错误，且不留下监听或状态文件。
+// 默认后端是进程内模拟回声后端。指定 --plugin-dir 的真实托管见 serve_host_test.go。
 func TestDefaultBackend(t *testing.T) {
 	g := startGateway(t, Env{}, "")
 	if r := g.run("status"); r.code != 0 || !strings.Contains(r.stdout, "sim-echo") {
 		t.Errorf("默认应托管进程内模拟回声插件 (code=%d):\n%s", r.code, r.stdout)
-	}
-
-	dir := filepath.Join(filepath.Dir(g.dir), "gw2")
-	r := call(t, Env{}, "serve", "--data-dir", dir, "--listen", "127.0.0.1:0", "--plugin-dir", "plugins/sim-echo")
-	if r.code != exitRuntime || !strings.Contains(r.errText(), "--plugin-dir") {
-		t.Fatalf("--plugin-dir: 退出码 %d, 错误 %v", r.code, r.err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "gateway-api.json")); !os.IsNotExist(err) {
-		t.Errorf("启动失败不应留下状态文件, Stat 错误 = %v", err)
 	}
 }
 

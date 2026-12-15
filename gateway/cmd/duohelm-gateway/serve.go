@@ -16,6 +16,7 @@ import (
 	"github.com/xiaoapple0/duohelm/gateway/internal/admin"
 	"github.com/xiaoapple0/duohelm/gateway/internal/auth"
 	"github.com/xiaoapple0/duohelm/gateway/internal/guard"
+	"github.com/xiaoapple0/duohelm/gateway/internal/host"
 	"github.com/xiaoapple0/duohelm/gateway/internal/server"
 	"github.com/xiaoapple0/duohelm/gateway/internal/state"
 	"github.com/xiaoapple0/duohelm/internal/gwcrypto"
@@ -56,7 +57,7 @@ func newServeCmd(g *globals, env *Env) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&f.listen, "listen", "", "跨机 mTLS 监听地址 host:port（必填；网关不提供默认的监听地址，也没有明文模式）")
-	cmd.Flags().StringVar(&f.pluginDir, "plugin-dir", "", "托管的插件目录（如 sim-echo）；省略时使用进程内模拟回声后端")
+	cmd.Flags().StringVar(&f.pluginDir, "plugin-dir", "", "托管的插件目录（如 plugins/sim-echo，须已 uv sync --frozen 准备好 .venv）；省略时使用进程内模拟回声后端")
 	cmd.Flags().DurationVar(&f.heartbeatTimeout, "heartbeat-timeout", server.DefaultHeartbeatTimeout, "内核心跳超时：超过它没有心跳即进入失联保护")
 	return cmd
 }
@@ -81,13 +82,18 @@ func (f serveFlags) validate() error {
 	return nil
 }
 
-// defaultBackend 在没有指定 --plugin-dir 时给出进程内模拟回声后端；真实托管 sim-echo 子进程属 G2e，
-// 指定 --plugin-dir 在那之前是明确的运行期错误，而不是悄悄退回回声后端让人误以为插件已被托管。
-func defaultBackend(pluginDir string) (Backend, error) {
-	if pluginDir != "" {
-		return nil, errors.New("当前构建尚不支持托管真实插件，不能使用 --plugin-dir；省略它即使用进程内模拟回声后端")
+// defaultBackend 按 --plugin-dir 选择转发后端：省略时是进程内模拟回声后端（不启动任何子进程）；指定时由
+// gateway/internal/host 真实托管该目录下的插件子进程（要求预先 uv sync --frozen 准备好 .venv，缺失是明确的启动错误，
+// 不会悄悄退回回声后端让人误以为插件已被托管）。ctx 约束启动阶段（含等待握手），停机时 Close 回收整棵进程树。
+func defaultBackend(ctx context.Context, pluginDir string, log *slog.Logger, version string) (Backend, error) {
+	if pluginDir == "" {
+		return server.NewEchoBackend(), nil
 	}
-	return server.NewEchoBackend(), nil
+	h, err := host.Start(ctx, host.Config{PluginDir: pluginDir, GatewayVersion: version, Logger: log})
+	if err != nil {
+		return nil, fmt.Errorf("托管插件 %s: %w", pluginDir, err)
+	}
+	return h, nil
 }
 
 // runServe 装配并运行网关，直到 ctx 取消或任一服务异常退出；返回前一定关闭所有监听器与状态文件。
@@ -129,7 +135,7 @@ func runServe(ctx context.Context, env *Env, dir string, f serveFlags) error {
 	}
 	newBackend := env.NewBackend
 	if newBackend == nil {
-		newBackend = defaultBackend
+		newBackend = func(pluginDir string) (Backend, error) { return defaultBackend(ctx, pluginDir, log, env.Version) }
 	}
 	backend, err := newBackend(f.pluginDir)
 	if err != nil {
