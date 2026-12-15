@@ -208,7 +208,7 @@ func (m *Manager) Locked() bool {
 // Start 为每个已启用的已配对网关创建 [Client] 并启动其常驻连接 goroutine（立即返回，不等待连接完成）。
 // 密钥库不可用时所有网关为 [StateLocked]，不连接。读不到网关列表（含行不合法）返回错误，不创建任何 Client
 // （状态未知不等于没有网关）。ctx 只约束读网关列表；常驻 goroutine 的生命周期由 [Manager.Close] 控制。
-// 可重复调用：对账 Client 与 gateway_peers，新增的网关启动连接，已在运行的不受影响（G3b-1 在配对 / 解除配对后调用它）。
+// 可重复调用：对账 Client 与 gateway_peers，新增的网关启动连接，已在运行的不受影响（daemon 在配对 / 解除配对后调用它，G3b-1）。
 func (m *Manager) Start(ctx context.Context) error {
 	if err := m.syncClients(ctx); err != nil {
 		return err
@@ -220,7 +220,7 @@ func (m *Manager) Start(ctx context.Context) error {
 // HaltChanged 通知 Manager 全局急停状态发生了变化（急停或解除）：对每个已建连的网关立即重新读取 [ManagerConfig.HaltState]
 // 并推送 SyncSafetyState。推送失败或网关未确认当作失联处理（Fail-Closed，断开并重新对账）。
 // 通知可被合并：多次连续变化只保证最终推送的是最新状态。未在线的网关不需要推送：它们重连对账时会带上当时的急停状态。
-// 不会阻塞。急停状态变化后必须调用它（daemon 装配属 G3b-1）。
+// 不会阻塞。急停状态变化后必须调用它（daemon 的 haltForwarder 订阅 kernel.halt 后调用，G3b-1）。
 func (m *Manager) HaltChanged() {
 	for _, c := range m.Clients() {
 		c.signalHalt()

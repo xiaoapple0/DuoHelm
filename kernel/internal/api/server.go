@@ -110,6 +110,9 @@ type Options struct {
 	// Events 是事件流 WatchEvents（M3.2d）的订阅来源，必填。
 	Events EventSource
 
+	// Gateways 提供跨机网关的列表、配对与解除配对（Issue #85 G3b-1），必填。
+	Gateways GatewayController
+
 	// tokenSource 是 Token 随机源，nil 为 crypto/rand.Reader；仅供测试注入失败。
 	tokenSource io.Reader
 }
@@ -240,6 +243,8 @@ func validateOptions(o *Options) error {
 		return errors.New("api: HaltCtl 不能为空")
 	case o.Events == nil:
 		return errors.New("api: Events 不能为空")
+	case o.Gateways == nil:
+		return errors.New("api: Gateways 不能为空")
 	}
 	if o.ListenAddr == "" {
 		o.ListenAddr = DefaultListenAddr

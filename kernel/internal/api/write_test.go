@@ -50,6 +50,8 @@ type fakeWriter struct {
 	saved      chan struct{}
 
 	haltState HaltState
+
+	gw gatewayFake // 网关控制器的假实现，见 gateway_test.go
 }
 
 func newFakeWriter(names ...string) *fakeWriter {
@@ -844,6 +846,18 @@ func TestWriteRPCsRequireAuth(t *testing.T) {
 			_, err := c.PausePlugin(ctx, connect.NewRequest(&kernelv1.PausePluginRequest{Name: "a"}))
 			return err
 		},
+		"ListGateways": func() error {
+			_, err := c.ListGateways(ctx, connect.NewRequest(&kernelv1.ListGatewaysRequest{}))
+			return err
+		},
+		"PairGateway": func() error {
+			_, err := c.PairGateway(ctx, connect.NewRequest(&kernelv1.PairGatewayRequest{Name: "g", Addr: "127.0.0.1:1", PairingCode: "x"}))
+			return err
+		},
+		"UnpairGateway": func() error {
+			_, err := c.UnpairGateway(ctx, connect.NewRequest(&kernelv1.UnpairGatewayRequest{GatewayId: "x"}))
+			return err
+		},
 		"Halt":   func() error { _, err := c.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{})); return err },
 		"Resume": func() error { _, err := c.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{})); return err },
 	}
@@ -854,7 +868,7 @@ func TestWriteRPCsRequireAuth(t *testing.T) {
 	e.w.mu.Lock()
 	halts := len(e.w.halts)
 	e.w.mu.Unlock()
-	if e.w.state("a") != PluginOff || len(disabled) != 0 || len(saves) != 0 || len(audits) != 0 || halts != 0 {
+	if e.w.state("a") != PluginOff || len(disabled) != 0 || len(saves) != 0 || len(audits) != 0 || halts != 0 || e.w.gw.callCount() != 0 {
 		t.Error("未鉴权的写操作不得产生任何副作用")
 	}
 }

@@ -1,4 +1,4 @@
-// Package api 是 DuoHelm 内核的控制 API 服务端（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）：用 Connect 协议（connectrpc.com/connect）对本机客户端
+// Package api 是 DuoHelm 内核的控制 API 服务端（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流、G3b-1 跨机网关）：用 Connect 协议（connectrpc.com/connect）对本机客户端
 // （CLI、TUI、桌面外壳 duohelm-desktop，以及将来的网页远程管理）提供 duohelm.kernel.v1.KernelService。客户端与内核之间没有任何客户端专属的后门接口。
 //
 // # 范围（M3.2a–d）
@@ -14,12 +14,15 @@
 // 映射为契约事件（不认识的 Topic 与 Payload 类型不符的事件丢弃），维护流内从 1 递增的 seq，订阅的 Dropped() 增长时先发 EventsDropped，
 // 经 [Clock] 每 [HeartbeatInterval] 发一条 Heartbeat；流在客户端断开、Shutdown 或订阅关闭时结束，结束前一定关闭订阅并停止定时器。
 // 不支持断线续传：断线后客户端先取快照再重新订阅。
+// 跨机网关（Issue #85 G3b-1，gateway.go）：ListGateways、PairGateway、UnpairGateway 经 [GatewayController] 执行；配对码是 [PairingCode]，不进审计、日志与错误信息（会离开本包的文本先经 redactText 抹掉）；
+// 配对与解除配对的 gateway.pair / gateway.unpair 审计由网关客户端在持久化的同一事务里写（actor = user），本包不重复写；写操作的 context 脱离客户端取消、随 Shutdown 取消并有 60 秒总时限；
+// gateway.state 事件映射为 gateway_state_changed（[GatewayStateEvent]）。
 // 只读查询只做参数校验、排序、枚举映射与错误映射：读取失败一律是 CodeInternal（取消与超时是 CodeCanceled），细节只写日志，不报成空结果。
 //
 // # 依赖方向
 //
 // 本包不导入任何其他 kernel/internal 包（archtest R16，且本包必须保持单包，不建子包）：它在本包里定义自己需要的小接口
-// （[HaltReader]、[PluginReader]、[TaskReader]、[AuditReader]，以及写操作的 [PluginController]、[DisabledStore]、[AuditWriter]、[HaltController]，以及事件流的 [EventSource]），由 daemon（kernel/cmd/duohelm）写适配器
+// （[HaltReader]、[PluginReader]、[TaskReader]、[AuditReader]，以及写操作的 [PluginController]、[DisabledStore]、[AuditWriter]、[HaltController]，以及事件流的 [EventSource]、跨机网关的 [GatewayController]），由 daemon（kernel/cmd/duohelm）写适配器
 // 把 supervisor、scheduler、halt 等接上。因此本包可以完全用假实现做单元测试。本包可以依赖 kernel/apistate 与生成的契约 gen/go。
 //
 // # 安全模型

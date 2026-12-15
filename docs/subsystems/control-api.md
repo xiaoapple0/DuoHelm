@@ -2,7 +2,7 @@
 
 本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）、Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）与 `duohelm daemon` 里的装配（`kernel/cmd/duohelm`，M3.3）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端，M3.4b 起 `plugin` / `task` / `audit` 子命令覆盖全部只读查询与插件写操作，M3.4c 起 `halt` / `resume` / `events` 覆盖急停、解除与事件流；M3.5a 起 `duohelm tui`（`kernel/tui`）提供状态栏与插件卡片墙，M3.5b 起 TUI 另有急停 / 解除、任务面板、`WatchEvents` 事件驱动刷新与断线重连。
+> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）、三个跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`，Issue #85 G3b-1）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。跨机网关（G3b-1）另装配 `gatewayclient.Manager`，详见下文“跨机网关（Issue #85 G3b-1）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端，M3.4b 起 `plugin` / `task` / `audit` 子命令覆盖全部只读查询与插件写操作，M3.4c 起 `halt` / `resume` / `events` 覆盖急停、解除与事件流；M3.5a 起 `duohelm tui`（`kernel/tui`）提供状态栏与插件卡片墙，M3.5b 起 TUI 另有急停 / 解除、任务面板、`WatchEvents` 事件驱动刷新与断线重连。
 
 ## 职责与边界
 
@@ -13,7 +13,8 @@
   - 流级 context 与有序停机；
   - `GetStatus` 与六个只读查询 RPC 的参数校验、排序、枚举映射与错误映射（M3.2b）；
   - 五个写 RPC（M3.2c）：插件启停暂停的错误映射、停用列表 `plugins.disabled` 的串行化读改写与持久化失败提示、`StopPlugin` 幂等、插件操作审计；`Halt` / `Resume` 的参数校验与转发；
-  - 事件流 `WatchEvents`（M3.2d）：订阅前缀的严格校验与流内过滤、总线事件到契约事件的映射、流内 `seq`、丢弃通知与心跳。
+  - 事件流 `WatchEvents`（M3.2d）：订阅前缀的严格校验与流内过滤、总线事件到契约事件的映射、流内 `seq`、丢弃通知与心跳；
+  - 跨机网关三个 RPC 与 `gateway.state` 事件映射（Issue #85 G3b-1）：错误映射、配对码脱敏、与客户端取消脱钩的操作 context。
 - **不负责**：
   - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）的适配器把 `supervisor`、`scheduler`、`audit`、`config`、`halt`、`eventbus` 接上；
   - 事件的持久化与断线续传（事件总线本身不持久化，见下文“事件流”）；
@@ -42,6 +43,9 @@
 | 守卫（非测试代码不得直接读系统时间、不得导入其他 `kernel/internal` 包） | [`kernel/internal/api/guard_test.go`](../../kernel/internal/api/guard_test.go) |
 | daemon 装配（启动 / 停机顺序、`--api`、`ready` 测试钩子）与适配器（`pluginAdapter`、`disabledList`、`taskAdapter`、`auditAdapter`、`haltAdapter`、`eventAdapter`） | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`kernel/cmd/duohelm/controlapi.go`](../../kernel/cmd/duohelm/controlapi.go) |
 | daemon 端到端测试（状态文件与鉴权、停用持久化与重启、急停拦截、事件流、审计与 Token 脱敏、非法 `plugins.disabled`、停机） | [`kernel/cmd/duohelm/daemon_api_test.go`](../../kernel/cmd/duohelm/daemon_api_test.go)、[`controlapi_test.go`](../../kernel/cmd/duohelm/controlapi_test.go) |
+| 跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`）、`GatewayController` 接口、`GatewayInfo` / `GatewayState` / `PairingCode` 与网关错误哨兵、`gateway.state` 的值类型 `GatewayStateEvent`（`events.go`） | [`kernel/internal/api/gateway.go`](../../kernel/internal/api/gateway.go)、[`events.go`](../../kernel/internal/api/events.go) |
+| 网关适配器 `gatewayAdapter`、急停转发 `haltForwarder`、daemon 装配 | [`kernel/cmd/duohelm/gateway.go`](../../kernel/cmd/duohelm/gateway.go)、[`daemon.go`](../../kernel/cmd/duohelm/daemon.go) |
+| 网关 RPC 与装配的测试 | [`kernel/internal/api/gateway_test.go`](../../kernel/internal/api/gateway_test.go)、[`kernel/cmd/duohelm/gateway_test.go`](../../kernel/cmd/duohelm/gateway_test.go)、[`kernel/client/gateway_test.go`](../../kernel/client/gateway_test.go) |
 | 依赖方向规则 R1（含 `kernel/apistate`、`kernel/client`）、R16、R17、R18（`halt`）、R19（cobra）、R20（`charmbracelet`） | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
 
 ## 状态文件 `api.json`
@@ -173,7 +177,7 @@
 | --- | --- |
 | `EventSource.SubscribeEvents() EventSubscription` | 每条流调用一次。适配器的实现固定是事件总线的 `Subscribe("", EventBufferSize)`（**只订阅空前缀**，缓冲 256），再把总线事件转成 `SourceEvent` |
 | `EventSubscription` | `C() <-chan SourceEvent`、`Dropped() uint64`（订阅因缓冲区满丢弃的累计数）、`Close()`，语义与总线订阅一致 |
-| `SourceEvent{Topic, TsNs, Payload}` | `Payload` 必须是本包的值类型：`plugin.state` → `PluginStateEvent`，`scheduler.run.*` → `TaskRunEvent`，`kernel.halt` → `HaltState`（均按值）。适配器无法转换时把原 Payload 原样放进去，由服务端丢弃并记日志 |
+| `SourceEvent{Topic, TsNs, Payload}` | `Payload` 必须是本包的值类型：`plugin.state` → `PluginStateEvent`，`scheduler.run.*` → `TaskRunEvent`，`kernel.halt` → `HaltState`、`gateway.state` → `GatewayStateEvent`（均按值）。适配器无法转换时把原 Payload 原样放进去，由服务端丢弃并记日志 |
 
 ### 订阅与过滤
 
@@ -240,7 +244,7 @@
 | `taskAdapter` | `TaskReader` | `scheduler.Store`、日历 | `trigger_summary`：`<交易所> 交易日 HH:MM[:SS] (Asia/Shanghai)`、`一次性 YYYY-MM-DD HH:MM`（按 Asia/Shanghai 显示）；`next_run_ns` 经 `scheduler.Next`，未启用、`Next` 出错、`Occurrence.CalendarErr != nil` 一律留空；`ListTaskRuns` 先 `Get` 确认任务存在，`scheduler.ErrNotFound` / `ErrInvalid` 映射为 `api.ErrNotFound` / `ErrInvalidArgument` |
 | `auditAdapter` | `AuditReader`、`AuditWriter` | `audit.Log` | `VerifyAudit` 把 `*audit.VerifyError`（`errors.Is(err, audit.ErrChainInvalid)`）转成 `Valid = false` + `FailedSeq` + `Reason` 的正常结果，其他错误原样返回 |
 | `haltAdapter` | `HaltReader`、`HaltController` | `halt.Controller` | `halt.ErrInvalid` 映射为 `api.ErrInvalidArgument`；同一个控制器也是调度器的 `Gate` |
-| `eventAdapter` | `EventSource` | `eventbus.Bus` | 每条流订阅一次空前缀（缓冲 `api.EventBufferSize`）；转发协程把 `PluginStateEvent`（`PluginDir` → `Name`）、`scheduler.RunEvent`、`halt.State` 转成 `api` 的值类型，不认识的 Payload 原样放进去由 `api` 丢弃并记日志；`Close` 取消总线订阅、通知转发协程退出并等它结束（订阅者不读事件时也不会卡住） |
+| `eventAdapter` | `EventSource` | `eventbus.Bus` | 每条流订阅一次空前缀（缓冲 `api.EventBufferSize`）；转发协程把 `PluginStateEvent`（`PluginDir` → `Name`）、`scheduler.RunEvent`、`halt.State`、`gatewayclient.StateEvent`（`State` / `Previous` → `To` / `From`）转成 `api` 的值类型，不认识的 Payload 原样放进去由 `api` 丢弃并记日志；`Close` 取消总线订阅、通知转发协程退出并等它结束（订阅者不读事件时也不会卡住） |
 
 ### 测试钩子
 
@@ -249,6 +253,43 @@
 ### 端到端测试
 
 `daemon_api_test.go` 在 `testsandbox` 下运行，客户端经 `netguard` 只连回环，覆盖：状态文件出现且权限正确（POSIX `0600`）、带 Token 的 `GetStatus` 成功、无 Token / 错 Token 为 `Unauthenticated`、停机后文件删除；`--api=false`；sim-echo 的 `StopPlugin` → `off` 且持久化 → 重启保持 `off`（从未拉起进程）→ `StartPlugin` 后 `active` 且移出列表，对已运行插件 `StartPlugin` 为 `FailedPrecondition`；急停期间到点的任务记为 `skipped`（原因含 `halted`）、handler 不被调用，重启后急停保持，`Resume` 后下一次触发 `succeeded`（用真实时钟与 1.5 秒后触发的一次性任务，不靠固定 `sleep`，只轮询运行记录）；`WatchEvents` 收到 `kernel.halt` 与插件状态变化且 `seq` 从 1 严格递增（服务端到第一条消息才写响应头，客户端无法知道订阅何时完成，所以测试反复切换急停直到收到第一条事件）；审计链里 `actor = user` 的 `plugin.stop` / `plugin.start`（`client = cli`）、`config.change`（`key = plugins.disabled`）、`kernel.halt` / `kernel.resume`（`client`、`reason`）齐全，整条链 `Verify` 通过，日志与审计里搜不到 Token；`plugins.disabled` 写入八种非法值与 `halt_state` 行不合法时拒绝启动（错误指明配置键 / 急停状态，仍写 `kernel.stop`，不留状态文件）；列表里有不存在的插件名只记日志；有活跃 `WatchEvents` 流时停机迅速完成、流被结束；状态文件残留时新实例覆盖写入；适配器的错误映射（`FailedPrecondition` / `NotFound` / `InvalidArgument`，失败不写审计）。`controlapi_test.go` 对适配器做单元测试（触发摘要与 `next_run_ns` 留空规则、事件转换、订阅 `Close` 不泄漏、链校验失败的转换、停用列表的解析与空列表写成 `[]`）。
+
+## 跨机网关（Issue #85 G3b-1）
+
+三个跨机网关 RPC 与一个事件把内核的 `gatewayclient.Manager`（G3a，配对、mTLS 常驻连接、5 秒心跳、断线 Fail-Closed、重连对账）接进控制 API 与 daemon。`api` 仍不导入 `gatewayclient`（R16）：它只依赖本包的小接口 `GatewayController`，daemon 的 `gatewayAdapter`（[`kernel/cmd/duohelm/gateway.go`](../../kernel/cmd/duohelm/gateway.go)）把它接到 `Manager`。
+
+| RPC | 行为 |
+| --- | --- |
+| `ListGateways` | 只读：返回全部已配对网关（`gateway_id`、名称、地址、服务端指纹、连接状态 `locked` / `offline` / `reconciling` / `online`、是否启用、配对时间），按 `gateway_id` 升序；不含私钥与证书。读不到列表（含 `gateway_peers` 行不合法）返回 `Internal`，不返回空列表；状态不认识时按 `UNSPECIFIED` 返回并记日志，绝不当作 `ONLINE` |
+| `PairGateway` | 写：携带名称、地址、一次性配对码（可选完整服务端指纹）。参数校验、mTLS 握手指纹固定、持久化与 `gateway.pair` 审计（actor `user`，与配对记录同一事务）都在 `gatewayclient` 内完成，成功后 daemon 启动该网关的常驻连接。响应带跨公网风险提示等 `warnings` |
+| `UnpairGateway` | 写：删除配对记录（同一事务写 `gateway.unpair` 审计，actor `user`）、提交后清理私钥条目，随后 daemon 重新对账，该网关的连接被关闭。网关不存在是 `NotFound`，`gateway_id` 不合法是 `InvalidArgument` |
+
+事件 `gateway.state` 映射为 `Event.gateway_state_changed`（`gateway_id`、`from`、`to`、`reason`）：`gatewayclient.Manager` 在每个网关的状态变化时发布，`eventAdapter` 转成 `api.GatewayStateEvent`；Payload 类型不符丢弃并记日志，不认识的状态映射为 `UNSPECIFIED` 并记日志，与 `plugin.state` 同口径。
+
+**错误映射**（适配器用 `%w` 包装哨兵，说明文本会返回给客户端，其中的配对码已被抹掉）：
+
+| 条件 | Connect 码 |
+| --- | --- |
+| `ErrNotFound` | `NotFound` |
+| `ErrInvalidArgument` | `InvalidArgument` |
+| `ErrGatewaySecretsUnavailable`（`--secrets-backend none` 或密钥库不可用，**不联系网关**） | `FailedPrecondition`，提示以 `--secrets-backend keyring` 或 `file` 启动 |
+| `ErrGatewayPairFailed`（网关拒绝、无法连接、指纹不符、响应与握手身份不一致、Manager 已关闭等，**没有任何持久化**） | `FailedPrecondition`，说明带原因 |
+| `ErrGatewayPairPersist`（网关已接受配对、配对码已作废，但内核没能保存；含“该网关已配对”） | `Internal`，提示在网关本机 unpair 后重新配对 |
+| `ErrGatewayKeyCleanup`（配对记录已删除，私钥条目清理失败） | `Internal`，写明“已解除配对” |
+| `context.Canceled` / `DeadlineExceeded` | `Canceled` |
+| 其他（含行不合法） | `Internal`，只返回“<操作>失败”，细节进日志 |
+
+**配对码不进审计与日志**：`PairingCode` 是独立类型，`String` / `GoString` / `Format` / `LogValue` / `MarshalText` 都只输出 `[已隐藏]`，只有适配器交给 `gatewayclient` 时才 `Reveal`；会离开本包的错误与日志文本先经 `redactText` 抹掉配对码（原文与去掉 `-`、空格后的规范写法，大小写不敏感）、把控制字符换成空格并截断到 512 字节。`api` 自己不写网关审计（`gatewayclient` 已在持久化的同一事务里写，重复写会产生两条记录），actor 恒传 `ActorUser`；适配器拒绝非 `user` 的 actor，因为 `gatewayclient` 固定把配对审计记为 `user`，不能如实记账就不执行。
+
+**操作与客户端连接脱钩**：`PairGateway` / `UnpairGateway` 的 context 脱离客户端请求的取消（客户端 Ctrl+C 或断线不会把操作中断在“网关已消耗配对码、内核尚未持久化”的半途），但在服务端 `Shutdown` 时取消，并有 60 秒总时限。
+
+**daemon 装配顺序**：`halt.Open` 之后创建 `gatewayclient.Manager`（`HaltState` 取急停控制器的当前状态）→ 启动 `haltForwarder`（订阅 `kernel.halt`，每条事件调用 `Manager.HaltChanged`）→ `Manager.Start`（读出 `gateway_peers`，为每个已启用网关启动连接；读不到或行不合法**拒绝启动 daemon**，状态未知不等于没有网关；密钥库不可用时全部为 `locked`，不连接）→ 控制 API（`Options.Gateways` 必填）。`--api=false` 时已配对的网关仍保持连接与急停同步，只是没有配对入口。**停机顺序**：控制 API 先关闭 → `haltForwarder` 停止 → `Manager.Close`（有序断开全部网关连接并等常驻协程退出）→ 停用插件 → …… → 关闭密钥库 → 关闭 `store`；`Manager` 在密钥库与存储关闭之前停止，之后没有任何东西再使用它们。网关侧检测到心跳中断后自行进入失联保护，这是停机时期望的结果。
+
+**急停同步**：急停 / 解除后，转发器通知 `Manager`，它重读当前急停状态并向每个在线网关推送 `SyncSafetyState`（上线 / 重连对账时同样带上当时的状态）。事件总线至多一次且缓冲满会丢弃：`Manager` 每次推送都重读急停状态，通知被合并也不会推旧值；即使通知被丢，会话在下一次心跳的 Pong 里发现网关回报的 `halted` 与内核不一致时同样重新同步，最长延迟一个心跳间隔（5 秒）。
+
+**远程角色表**：#86 R1c（远程访问的角色表）尚未合入，因此本期没有可登记的远程角色表；它合入后，`PairGateway` / `UnpairGateway` 应登记为管理员且需二次验证，`ListGateways` 为只读。**客户端**：`kernel/client` 嵌入生成的 `KernelServiceClient`，三个方法随契约自动可用并同样带 Token 与客户端类型；CLI / TUI 子命令不在 G3b-1 范围内。
+
+测试：`kernel/internal/api/gateway_test.go`（假 `GatewayController`：排序与映射、错误映射、配对码在错误 / 日志 / 警告 / 格式化中被抹掉、与客户端取消脱钩与随 `Shutdown` 取消、事件映射与不认识的状态）与 `kernel/cmd/duohelm/gateway_test.go`（真实 daemon + 真实 mTLS gRPC 假网关：配对到上线、急停 / 解除下发、停机时网关连接已断开、解除配对、无密钥库 Fail-Closed 且不联系网关、重启带急停状态对账、行不合法拒绝启动、适配器错误映射与 actor 口径）。
 
 ## 停机
 
@@ -300,6 +341,8 @@
 - `ListTasks` 与 `GetStatus` 的任务数量每次都 `scheduler.Store.List` 读库并解码全部任务规格，任务很多时开销与任务数成正比；任何一个任务规格损坏都会让这两个 RPC 报 `CodeInternal`（读取失败是未知，不当作少一个任务）。平台阶段任务数量级很小，不做缓存。
 - `ListAudit` 的升序翻页依赖调用方带回上一页最后一条的 `seq`；两次请求之间链只追加不删除，所以不会重复或漏记录，但降序的“最新 N 条”在两次请求之间可能已不是最新。
 - `VerifyAudit` 与 `audit.Verify` 一样发现不了链尾被整体截断（需外部锚点，见 [本地存储](storage.md)），并且校验整条链的耗时与链长成正比；本接口不限速。
+- 网关写操作的事件顺序不保证：`PairGateway` 返回时网关通常还在 `reconciling`，上线（`online`）经 `gateway.state` 事件或再次 `ListGateways` 获知；`UnpairGateway` 返回时连接已关闭，但 `gateway.state` 事件至多一次，可能丢。急停同步经事件总线转发，事件被丢时最长延迟一个心跳间隔（5 秒）自愈。
+- `PairGateway` 在网关接受配对后、内核持久化前崩溃（或持久化失败）时，网关侧的配对码已作废而内核没有记录，需在网关本机 unpair 后重新配对（`ErrGatewayPairPersist` 的说明已这样提示）。
 
 ## 验证命令
 

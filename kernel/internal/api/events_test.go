@@ -279,7 +279,7 @@ func TestWatchEventsUnknownPluginState(t *testing.T) {
 	if pc.GetFrom() != kernelv1.PluginState_PLUGIN_STATE_UNSPECIFIED || pc.GetTo() != kernelv1.PluginState_PLUGIN_STATE_ACTIVE {
 		t.Errorf("状态映射不符: %v", pc)
 	}
-	if !strings.Contains(e.logs.String(), "插件状态不认识") {
+	if !strings.Contains(e.logs.String(), "插件或网关状态不认识") {
 		t.Errorf("应记错误日志: %s", e.logs.String())
 	}
 }

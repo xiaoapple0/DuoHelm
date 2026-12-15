@@ -21,6 +21,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/audit"
 	"github.com/xiaoapple0/duohelm/kernel/internal/config"
 	"github.com/xiaoapple0/duohelm/kernel/internal/eventbus"
+	"github.com/xiaoapple0/duohelm/kernel/internal/gatewayclient"
 	"github.com/xiaoapple0/duohelm/kernel/internal/halt"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
@@ -71,6 +72,8 @@ type daemonConfig struct {
 	openSecrets func(context.Context, secrets.Options) (secrets.Store, error)
 	// shutdownTimeout 覆盖 shutdownTimeout 常量（测试用，把 30 秒缩短）；0 表示用常量。
 	shutdownTimeout time.Duration
+	// gatewayTune 在创建网关客户端 Manager 之前调整它的配置（测试用它拉长心跳间隔，让“急停同步来自转发器而不是心跳自愈”可被区分）；nil 表示不调整。
+	gatewayTune func(*gatewayclient.ManagerConfig)
 	// beforeStopPlugins 在停机时、停用插件之前调用（测试用它模拟“停用插件很慢”）；nil 表示不调用。
 	beforeStopPlugins func()
 }
@@ -85,6 +88,8 @@ type daemonReady struct {
 	// Tasks 与 Engine 让测试登记任务并让引擎重新装载（Reload）。
 	Tasks  *scheduler.Store
 	Engine *scheduler.Engine
+	// Gateways 是跨机网关客户端管理器（Issue #85 G3b-1）；测试用它观察网关状态。
+	Gateways *gatewayclient.Manager
 }
 
 // validateSecretsFlags 校验密钥库后端与口令文件的组合：未知后端、file 缺口令文件、其他后端多给口令文件都是用法错误，
@@ -283,7 +288,12 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string) (secr
 //     plugins.disabled 里的插件仍登记进 Manager（状态 off），只是不启动；
 //  7. 启动控制 API（kernel/internal/api）并写状态文件 <数据目录>/api.json（--api=false 时跳过）。
 //
-// 停机：关闭控制 API（最先：不再接受客户端操作，并删除状态文件）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
+// 跨机网关（Issue #85 G3b-1）在第 5 步的急停状态就绪之后装配：gatewayclient.Manager 读出已配对网关并为每个已启用的网关启动常驻连接
+// （密钥库不可用时全部为 locked，不连接；读不到网关列表或行不合法即拒绝启动），急停控制器的 kernel.halt 事件经 haltForwarder
+// 转给它，急停与解除时向在线网关推送 SyncSafetyState；控制 API 的 ListGateways / PairGateway / UnpairGateway 经 gatewayAdapter 接到它。
+// --api=false 时仍保持已配对网关的连接与急停同步，只是没有配对入口。
+//
+// 停机：关闭控制 API（最先：不再接受客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
 // → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（释放锁）。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
 //
@@ -366,6 +376,9 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		eng  *scheduler.Engine
 		mgr  = supervisor.NewManager()
 		srv  *api.Server
+
+		gwMgr *gatewayclient.Manager
+		fwd   *haltForwarder
 	)
 	// 收尾预算：停机阶段脱离已取消的 ctx 做的动作（控制 API 关闭、scheduler.Stop、kernel.stop）各自的上限。
 	shutdownBudget := shutdownTimeout
@@ -381,6 +394,14 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 				errs = append(errs, fmt.Errorf("关闭控制 API: %w", e))
 			}
 			acancel()
+		}
+		// 其次停止急停转发并有序断开网关：此后没有任何东西会再向网关推送状态或使用密钥库与数据库；
+		// 网关侧检测到心跳中断后自行进入失联保护，这正是内核停机时期望的结果。
+		if fwd != nil {
+			fwd.close()
+		}
+		if gwMgr != nil {
+			gwMgr.Close()
 		}
 		if cfg.beforeStopPlugins != nil {
 			cfg.beforeStopPlugins()
@@ -424,6 +445,21 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	}
 	if hs := haltCtl.State(); hs.Halted {
 		logger.Warn("全局急停处于生效状态：调度器触发将被拦截，直到解除", "since_ns", hs.SinceNs, "reason", hs.Reason, "by_client", hs.ByClient)
+	}
+	gwCfg := gatewayclient.ManagerConfig{
+		Store: st, Audit: alog, Secrets: sec, Bus: bus, Logger: logger,
+		HaltState: func() bool { return haltCtl.State().Halted },
+	}
+	if cfg.gatewayTune != nil {
+		cfg.gatewayTune(&gwCfg)
+	}
+	gwMgr, err = gatewayclient.NewManager(gwCfg)
+	if err != nil {
+		return fail(fmt.Errorf("创建网关客户端: %w", err))
+	}
+	fwd = startHaltForwarder(bus, gwMgr)
+	if err := gwMgr.Start(ctx); err != nil {
+		return fail(fmt.Errorf("读取已配对网关，拒绝启动: %w", err))
 	}
 	cfgStore := config.New(st, alog, nil)
 	disabledNames, err := loadDisabled(ctx, cfgStore)
@@ -514,6 +550,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 			DataDir: dataDir, KernelVersion: version, Logger: logger,
 			Halt: halts, Plugins: plugins, Tasks: &taskAdapter{store: taskStore, cal: cal, now: time.Now}, Audit: auditor,
 			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: &eventAdapter{bus: bus},
+			Gateways: &gatewayAdapter{mgr: gwMgr, log: logger},
 		})
 		if err != nil {
 			return fail(fmt.Errorf("启动控制 API: %w", err))
@@ -522,7 +559,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	}
 	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs), "api_addr", apiState.Addr)
 	if cfg.ready != nil {
-		cfg.ready(daemonReady{Manager: mgr, APIState: apiState, DataDir: dataDir, Tasks: taskStore, Engine: eng})
+		cfg.ready(daemonReady{Manager: mgr, APIState: apiState, DataDir: dataDir, Tasks: taskStore, Engine: eng, Gateways: gwMgr})
 	}
 
 	<-ctx.Done()

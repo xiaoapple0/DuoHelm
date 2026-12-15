@@ -79,6 +79,25 @@ service KernelService {
   // 不支持断线续传：事件不持久化，流断开后客户端应先调用 GetStatus / ListPlugins 等取得最新快照，再重新订阅。
   // 订阅方消费过慢时，服务端先发送一条 EventsDropped 告知丢弃条数，客户端据此重新拉取快照。
   rpc WatchEvents(WatchEventsRequest) returns (stream WatchEventsResponse);
+
+  // ListGateways 列出已配对的跨机网关及其当前连接状态，按 gateway_id 升序排列。只读、幂等。
+  // 密钥库不可用（daemon 以 --secrets-backend none 启动）时仍可调用：已启用的网关状态为 GATEWAY_STATE_LOCKED。
+  // 读不到网关列表（含存储的行不合法）返回 Internal，绝不返回空列表冒充“没有网关”。
+  rpc ListGateways(ListGatewaysRequest) returns (ListGatewaysResponse);
+
+  // PairGateway 用“网关地址 + 一次性配对码”与网关配对：内核主动连接网关，校验服务端证书指纹，提交内核的客户端证书，
+  // 持久化后自动开始连接。非幂等：配对码一经网关接受即作废，同一网关重复配对返回 FailedPrecondition。
+  // 配对码是凭证：服务端不把它写进审计、日志或错误信息。
+  // 参数不合法（name、addr、配对码、指纹）返回 InvalidArgument；密钥库不可用返回 FailedPrecondition（需先以 keyring 或 file 后端启动 daemon）；
+  // 网关拒绝配对、无法连接、握手指纹不符、该网关已配对返回 FailedPrecondition，错误信息写明原因；
+  // 网关已接受配对但内核持久化失败返回 Internal，错误信息提示须在网关本机 unpair 后重新配对。
+  rpc PairGateway(PairGatewayRequest) returns (PairGatewayResponse);
+
+  // UnpairGateway 解除与网关的配对：立即断开连接、删除内核保存的配对记录与客户端私钥。
+  // 非幂等：没有该网关返回 NotFound；gateway_id 为空或格式不合法返回 InvalidArgument；密钥库不可用返回 FailedPrecondition。
+  // 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
+  // 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
+  rpc UnpairGateway(UnpairGatewayRequest) returns (UnpairGatewayResponse);
 }
 
 // PluginState 是插件的统一状态，与插件托管的六种状态一一对应。
@@ -332,6 +351,73 @@ message ResumeResponse {
   HaltState halt = 1;
 }
 
+// ---- 网关 ----
+
+// GatewayState 是内核侧看到的一个已配对网关的连接状态，与内核网关客户端的四个状态一一对应。
+// 只有 GATEWAY_STATE_ONLINE 表示可以经该网关转发调用，其余状态一律拒绝转发（断线即 Fail-Closed）。
+enum GatewayState {
+  // 零值：未设置或服务端未识别的状态。服务端不会主动返回它；客户端遇到它应按“未知”处理，不得当作 ONLINE。
+  GATEWAY_STATE_UNSPECIFIED = 0;
+  // 密钥库不可用，读不到客户端私钥，不连接。
+  GATEWAY_STATE_LOCKED = 1;
+  // 没有可用连接（尚未连接、连接失败、心跳超时、已断开或网关已被禁用）。内核按指数退避自动重连。
+  GATEWAY_STATE_OFFLINE = 2;
+  // 连接已建立，但尚未完成状态核对与急停同步。仍拒绝转发。
+  GATEWAY_STATE_RECONCILING = 3;
+  // 已连接并完成状态核对与急停同步。
+  GATEWAY_STATE_ONLINE = 4;
+}
+
+// GatewayInfo 是一个已配对网关的快照。不含任何私钥或证书内容。
+message GatewayInfo {
+  // 网关标识：服务端证书 SHA-256 指纹前 16 字节的小写十六进制（32 位）。UnpairGateway 用它定位网关。
+  string gateway_id = 1;
+  // 用户给的显示名。
+  string name = 2;
+  // 网关地址 host:port。
+  string addr = 3;
+  // 配对时固定的服务端叶证书指纹（64 位小写十六进制）。
+  string server_fingerprint = 4;
+  // 当前连接状态。
+  GatewayState state = 5;
+  // 是否启用；未启用的网关不连接，state 为 GATEWAY_STATE_OFFLINE。
+  bool enabled = 6;
+  // 配对完成的时刻（Unix 纳秒）。
+  int64 paired_at_ns = 7;
+}
+
+message ListGatewaysRequest {}
+
+message ListGatewaysResponse {
+  // 全部已配对网关，按 gateway_id 升序。
+  repeated GatewayInfo gateways = 1;
+}
+
+message PairGatewayRequest {
+  // 显示名，必填，最长 64 字节，不含控制字符。
+  string name = 1;
+  // 网关地址 host:port，必填，最长 255 字节。
+  string addr = 2;
+  // 网关本机 `duohelm-gateway pair` 给出的一次性配对码，必填。它是凭证：不写入审计、日志与错误信息。
+  string pairing_code = 3;
+  // 可选的完整服务端证书指纹（64 位小写十六进制，或带冒号的写法）；给出时必须与配对码内嵌的指纹前缀一致，握手时必须完全匹配。
+  string server_fingerprint = 4;
+}
+
+message PairGatewayResponse {
+  // 新配对的网关快照。
+  GatewayInfo gateway = 1;
+  // 需要展示给用户的风险提示：例如地址既非回环也非私网（跨公网）时建议改用 WireGuard / Tailscale 这类虚拟内网。可为空。
+  repeated string warnings = 2;
+}
+
+message UnpairGatewayRequest {
+  // 网关标识（GatewayInfo.gateway_id）。
+  string gateway_id = 1;
+}
+
+message UnpairGatewayResponse {}
+
 // ---- 事件流 ----
 
 // PluginStateChanged：插件状态发生变化。
@@ -368,6 +454,18 @@ message HaltChanged {
   HaltState halt = 1;
 }
 
+// GatewayStateChanged：一个已配对网关的连接状态发生变化。事件至多一次、不保证送达，需要可靠状态请调用 ListGateways。
+message GatewayStateChanged {
+  // 网关标识（GatewayInfo.gateway_id）。
+  string gateway_id = 1;
+  // 变化前的状态。
+  GatewayState from = 2;
+  // 变化后的状态。
+  GatewayState to = 3;
+  // 变化原因的简短说明（心跳超时、流断开、对账失败、已关闭等），可为空，仅用于展示与诊断；不含配对码或私钥。
+  string reason = 4;
+}
+
 // EventsDropped：本流因消费过慢而丢弃了事件。它占用一个 seq，告知客户端丢弃的条数，客户端应据此重新拉取全量状态。
 message EventsDropped {
   // 本流自上一次 EventsDropped（或流开始）以来丢弃的事件条数，大于 0。
@@ -392,6 +490,7 @@ message Event {
     HaltChanged halt_changed = 6;
     EventsDropped events_dropped = 7;
     Heartbeat heartbeat = 8;
+    GatewayStateChanged gateway_state_changed = 9;
   }
 }
 
