@@ -9,7 +9,7 @@
 //   - HTTP 客户端使用 [NewTransport]（不读取代理环境变量；requireTLS 为 true 时拒绝明文 http，含重定向降级）；
 //   - gRPC 客户端使用 grpc.WithContextDialer([GRPCDialer](policy))，签名与 grpc 要求的 (ctx, addr) 一致，且必须同时：
 //     加 grpc.WithNoProxy()——grpc-go 在设置了 HTTP_PROXY / HTTPS_PROXY 时即使有自定义拨号器也会把代理地址交给它，
-//     白名单内的网关连接会因此被本包以 [ErrNotAllowed] 拒绝（kernel/internal/pluginipc/dial.go 同理）；
+//     白名单内的网关连接会因此被本包以 [ErrNotAllowed] 拒绝（internal/pluginipc/dial.go 同理）；
 //     并让 target 带 `passthrough:///` 前缀（如 grpc.NewClient("passthrough:///gw.example.com:443", ...)）——默认的 dns resolver 会在
 //     进入拨号器之前先解析主机名，拨号器收到的是 IP，既绕过“先白名单后解析”，也使主机名白名单项无法命中；
 //   - 其他直接拨号用 [NewDialer] 得到的 [Dialer.DialContext]。

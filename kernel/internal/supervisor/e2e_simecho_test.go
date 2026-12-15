@@ -25,9 +25,9 @@ import (
 	echov1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/echo/v1"
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
 	"github.com/xiaoapple0/duohelm/internal/netguard"
+	"github.com/xiaoapple0/duohelm/internal/pluginipc"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
-	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
 )
 
 // 这组测试把真实的 Python 模拟回声插件（plugins/sim-echo，经 SDK 实现 PluginLifecycle 与 EchoService）

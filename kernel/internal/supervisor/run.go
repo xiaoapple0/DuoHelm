@@ -15,8 +15,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
+	"github.com/xiaoapple0/duohelm/internal/pluginipc"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
-	"github.com/xiaoapple0/duohelm/kernel/internal/pluginipc"
 )
 
 // attemptResult 是一次拉起尝试的结局。

@@ -113,7 +113,7 @@ var importRules = []importRule{
 		Desc: "清单解析层 manifest 不得依赖运行时层 supervisor、proctree、pluginipc",
 		importClause: importClause{
 			From:      []string{"kernel/internal/manifest/..."},
-			Forbidden: []string{"kernel/internal/supervisor/...", "kernel/internal/proctree/...", "kernel/internal/pluginipc/..."},
+			Forbidden: []string{"kernel/internal/supervisor/...", "internal/proctree/...", "internal/pluginipc/..."},
 		},
 	},
 	{
@@ -121,21 +121,24 @@ var importRules = []importRule{
 		ID:   "R7",
 		Desc: "proctree 与 pluginipc 互不依赖，且都不得依赖 supervisor（两个底层原语只在 supervisor 汇合）",
 		importClause: importClause{
-			From:      []string{"kernel/internal/proctree/..."},
-			Forbidden: []string{"kernel/internal/pluginipc/...", "kernel/internal/supervisor/..."},
+			From:      []string{"internal/proctree/..."},
+			Forbidden: []string{"internal/pluginipc/...", "kernel/internal/supervisor/..."},
 		},
 		Also: []importClause{{
-			From:      []string{"kernel/internal/pluginipc/..."},
-			Forbidden: []string{"kernel/internal/proctree/...", "kernel/internal/supervisor/..."},
+			From:      []string{"internal/pluginipc/..."},
+			Forbidden: []string{"internal/proctree/...", "kernel/internal/supervisor/..."},
 		}},
 	},
 	{
 		ID:   "R8",
-		Desc: "除 supervisor 外，kernel/internal 下的包不得直接依赖 proctree（进程树管理统一收口在 supervisor）",
+		Desc: "除 supervisor 外，kernel/internal 与根 internal 下的包不得直接依赖 proctree（进程树管理统一收口在 supervisor）",
 		importClause: importClause{
-			From:      []string{"kernel/internal/..."},
-			Except:    []string{"kernel/internal/supervisor/...", "kernel/internal/proctree/..."},
-			Forbidden: []string{"kernel/internal/proctree/..."},
+			// proctree 下沉到根 internal 后（Issue #85 G0b），根 internal 的其他包也要纳入来源，否则它们能直接依赖 proctree
+			// 而不被抓到（下沉前根 internal 因 R3 不可能依赖 kernel/internal/proctree）。gateway 不在来源里：网关托管真实插件
+			// 进程（G2e）需要直接使用它，网关侧的约束由 G4b 的网关架构守卫另行给出。
+			From:      []string{"kernel/internal/...", "internal/..."},
+			Except:    []string{"kernel/internal/supervisor/...", "internal/proctree/..."},
+			Forbidden: []string{"internal/proctree/..."},
 			Direct:    true,
 		},
 	},
@@ -149,7 +152,7 @@ var importRules = []importRule{
 		Desc: "基础设施层 store、audit、config、secrets、eventbus、scheduler 不得依赖插件运行时层 supervisor、proctree、pluginipc",
 		importClause: importClause{
 			From:      infraPackages,
-			Forbidden: []string{"kernel/internal/supervisor/...", "kernel/internal/proctree/...", "kernel/internal/pluginipc/..."},
+			Forbidden: []string{"kernel/internal/supervisor/...", "internal/proctree/...", "internal/pluginipc/..."},
 		},
 	},
 	{
@@ -165,7 +168,7 @@ var importRules = []importRule{
 		ID:   ruleRuntimeNoInfra,
 		Desc: "插件运行时层与清单层 supervisor、proctree、pluginipc、manifest 不得依赖任何 M2 基础设施包（它们只在 daemon 里经 OnStateChange 汇合）",
 		importClause: importClause{
-			From:      []string{"kernel/internal/supervisor/...", "kernel/internal/proctree/...", "kernel/internal/pluginipc/...", "kernel/internal/manifest/..."},
+			From:      []string{"kernel/internal/supervisor/...", "internal/proctree/...", "internal/pluginipc/...", "kernel/internal/manifest/..."},
 			Forbidden: infraPackages,
 		},
 	},
@@ -244,7 +247,7 @@ var importRules = []importRule{
 			From: []string{"kernel/internal/halt/..."},
 			Forbidden: []string{
 				"kernel/internal/config/...", "kernel/internal/secrets/...", "kernel/internal/supervisor/...",
-				"kernel/internal/proctree/...", "kernel/internal/pluginipc/...", "kernel/internal/api/...",
+				"internal/proctree/...", "internal/pluginipc/...", "kernel/internal/api/...",
 			},
 			Direct: true,
 		},
