@@ -22,6 +22,10 @@
 //	duohelm resume [--reason 文本] [--yes]
 //	                                解除急停；没有 --yes 时标准输入是终端才提示并要求输入 resume，不是终端以用法错误（退出码 2）拒绝
 //	duohelm events [--topic 前缀]...  持续打印内核事件直到 Ctrl+C（退出码 0）；断连或 90 秒无任何消息退出码 1；--json 为 JSON Lines
+//	duohelm gateway list            列出已配对的跨机网关（ID、NAME、ADDR、STATE、ENABLED、PAIRED AT）
+//	duohelm gateway pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>]
+//	                                用一次性配对码与网关配对；非私网地址在 stderr 提示改用 WireGuard / Tailscale；配对码不进任何输出与错误
+//	duohelm gateway unpair <网关ID>  解除内核侧的配对（网关主机另需 duohelm-gateway unpair）
 //	duohelm tui                     交给 [Env.RunTUI]
 //
 // 全局参数 --data-dir（客户端命令定位状态文件，默认与 daemon 相同）与 --json（结构化输出）适用于客户端命令。
@@ -158,7 +162,7 @@ func newRootCmd(g *globals, env *Env, rawArgs []string) *cobra.Command {
 	root.PersistentFlags().StringVar(&g.dataDir, "data-dir", "", "数据目录，客户端命令据此找到内核状态文件（默认 <用户配置目录>/duohelm，与 daemon 相同）")
 	root.PersistentFlags().BoolVar(&g.json, "json", false, "输出 JSON（protojson，一条命令一个文档）")
 	root.AddCommand(newDaemonCmd(env, rawArgs), newStatusCmd(g, env), newPluginCmd(g, env), newTaskCmd(g, env), newAuditCmd(g, env),
-		newHaltCmd(g, env), newResumeCmd(g, env), newEventsCmd(g, env), newTUICmd(g, env))
+		newHaltCmd(g, env), newResumeCmd(g, env), newEventsCmd(g, env), newGatewayCmd(g, env), newTUICmd(g, env))
 	return root
 }
 

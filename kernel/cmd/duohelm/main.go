@@ -8,6 +8,7 @@
 //	duohelm status [--data-dir <目录>] [--json]
 //	duohelm plugin list|start|stop|pause <插件名> | task list|runs <任务ID> | audit tail|verify   （M3.4b，见 kernel/cli）
 //	duohelm halt [--reason 文本] | resume [--reason 文本] [--yes] | events [--topic 前缀]...         （M3.4c，见 kernel/cli）
+//	duohelm gateway list | pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>] | unpair <网关ID>   （G3b-2，见 kernel/cli）
 //	duohelm tui [--data-dir <目录>]                                                              （M3.5a / M3.5b，见 kernel/tui）
 //
 // daemon 的参数仍由 [parseDaemonArgs] 解析（cobra 子命令设置了 DisableFlagParsing，原始参数原样交给它），
