@@ -42,7 +42,7 @@ type Env struct {
 	Clock gwcrypto.Clock
 	// DefaultDataDir 返回省略 --data-dir 时的数据目录；nil 为 <用户配置目录>/duohelm-gateway。
 	DefaultDataDir func() (string, error)
-	// NewBackend 按 --plugin-dir 创建转发后端；nil 为 [defaultBackend]。
+	// NewBackend 按 --plugin-dir 创建转发后端；nil 为 [defaultBackend]（省略 --plugin-dir 用进程内回声后端，指定时真实托管插件子进程）。
 	NewBackend func(pluginDir string) (Backend, error)
 }
 

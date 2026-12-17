@@ -135,7 +135,7 @@ var importRules = []importRule{
 		importClause: importClause{
 			// proctree 下沉到根 internal 后（Issue #85 G0b），根 internal 的其他包也要纳入来源，否则它们能直接依赖 proctree
 			// 而不被抓到（下沉前根 internal 因 R3 不可能依赖 kernel/internal/proctree）。gateway 不在来源里：网关托管真实插件
-			// 进程（G2e）需要直接使用它，网关侧的约束由 G4b 的网关架构守卫另行给出。
+			// 进程（gateway/internal/host，G2e）需要直接使用它，网关侧的约束由 G4b 的网关架构守卫另行给出。
 			From:      []string{"kernel/internal/...", "internal/..."},
 			Except:    []string{"kernel/internal/supervisor/...", "internal/proctree/..."},
 			Forbidden: []string{"internal/proctree/..."},

@@ -138,6 +138,17 @@
 
 本回调属于 M2.8a：supervisor 内没有事件总线与审计的调用，那两者只在 `kernel/cmd/duohelm` 里通过它接入（M2.8b，见下一节）。
 
+## 网关侧的最小插件宿主（gateway/internal/host，Issue #85 G2e）
+
+独立网关（`duohelm-gateway serve --plugin-dir <插件目录>`）需要在没有内核的主机上托管真实插件进程。`kernel/internal/supervisor` 与 `kernel/internal/manifest` 受 archtest R2 约束网关不得导入，所以网关复用的只是已下沉到根 `internal/` 的两个原语（`pluginipc`、`proctree`），宿主本身是 [`gateway/internal/host`](../../gateway/internal/host) 里一份**最小实现**，不是 supervisor 的复制：
+
+- **复用的契约不变**：会话私有目录、一次性会话 Token、环境变量注入、就绪文件、回环 TCP 与 Token 鉴权拦截器（见上文“本机 IPC 与鉴权”）；`proctree` 的进程树清理与已知边界（见“进程树清理”）。宿主以 `cmd.Dir = 插件目录` 拉起 `<插件目录>/.venv` 内的解释器 `python -m <entrypoint>`，`.venv` 必须由人预先 `uv sync --frozen` 准备好，缺失返回 `host.ErrVenvMissing`（提示准备命令），不创建环境、不联网。
+- **清单只解析所需字段**：`plugin.id` / `version` / `runtime`（只允许 `python`）/ `entrypoint`（与 `manifest` 同一受限模块名格式，不得是命令行参数）/ `contracts`（只支持 `^M.m` 范围）；缺失或非法一律拒绝，清单必须是不超过 1 MiB 的普通文件（符号链接被拒绝）。宿主不读取的键（`permissions`、`timeouts` 等）被忽略，其完整校验仍属内核清单层，网关侧不对其作任何承诺；宿主也不做平台兼容判定。
+- **握手校验同口径**：`plugin_id`、`plugin_version` 必须与清单逐字相等，`contract_version` 必须是主生命周期契约，清单声明的每份契约都必须被网关登记（目前 `duohelm.plugin.v1` 与 `duohelm.echo.v1`，均 1.0）且插件报告的版本大版本相符、次版本不低于需求；握手后还要一次就绪的 Health 才算启动成功。启动失败（任一环节）返回的错误已脱敏 Token，且没有进程、会话目录或连接残留。
+- **与 supervisor 的差异**：没有六状态机、退避重启与自动暂停——`Host` 只有 Starting / Active / Failed / Stopped；运行期进程退出或连续 3 次 Health 失败转 Failed 并回收进程树，之后 `Conn` 返回错误（转发层对内核只报告固定的 `Unavailable`），**不自动重启**，恢复需重启网关。停机顺序同 supervisor：Shutdown RPC → `proctree.Terminate` 强杀整棵树 → 关闭连接 → 收尽日志 → 删除会话目录。
+- **强杀网关**：网关进程被强杀时没有收尾代码可跑，插件进程树靠 `proctree` 的 OS 机制回收（Windows Job Object 随句柄关闭、POSIX watchdog 在管道 EOF 后杀整个进程组），保证范围与已知边界同上文，宿主不夸大；会话私有目录因此会残留在运行时目录里（里面的 Token 随插件进程一同失效，下次启动不复用）。
+- **验证**：`gateway/internal/host` 的单测用 Go 测试二进制重入的替身插件覆盖握手错配、崩溃、探活失败、Shutdown 被忽略、孙进程回收与 Token 脱敏；真实 `plugins/sim-echo` 的 Echo / EchoStream 与“强杀网关后无残留插件进程”在 `e2e_simecho_test.go`，经 mTLS 的整条链路在 `gateway/cmd/duohelm-gateway/serve_host_test.go`（需要先 `task py:sync-plugins`，缺 `.venv` 时测试失败而不是跳过）。
+
 ## daemon 装配与信号停机
 
 `duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>] [--api=false]` 把上面的构件与 M2 的本地基础设施（`store`、`audit`、`secrets`、`eventbus`、`scheduler`）装配起来，M3.3 起还装配全局急停与控制 API（装配顺序、`plugins.disabled`、`--api=false` 与停机顺序见 [控制 API](control-api.md) 的“daemon 中的装配（M3.3）”，下面的启动顺序是 M2 的基线，M3.3 在其中插入 `halt.Open`、停用列表读取与最后的控制 API）；M3.4a 起命令行入口由 `kernel/cli`（cobra）解析，`daemon` 的参数解析与行为保持不变（见 [CLI 与 TUI](cli-tui.md)），`duohelm --version` 的行为不变；`duohelm tui` 自 M3.5a 起由 `kernel/cmd/duohelm` 注入 `kernel/tui.Run`。装配与停机逻辑的真相源是 [`daemon.go`](../../kernel/cmd/duohelm/daemon.go) 的 `runDaemon`，`plugin.state` 的落地在 [`pluginstate.go`](../../kernel/cmd/duohelm/pluginstate.go)。
@@ -166,7 +177,7 @@
 | --- | --- |
 | R6 | `manifest` 不得（直接或间接）依赖 `supervisor`、`internal/proctree`、`internal/pluginipc`：清单解析层不得依赖运行时层 |
 | R7 | `internal/proctree` 与 `internal/pluginipc` 互不依赖，且都不得依赖 `supervisor`：两个底层原语只在 `supervisor` 汇合。下沉到根 `internal/` 后它们同时受 R3（根 `internal` 不得依赖 `kernel`、`gateway`）约束，R7 对 `supervisor` 方向的约束与 R3 重叠，保留以便规则表仍逐项写明运行时层边界 |
-| R8 | 除 `supervisor`（及 `internal/proctree` 自己）外，`kernel/internal` 与根 `internal` 下的包不得**直接**依赖 `proctree`：进程树管理统一收口在 `supervisor`（`proctree` 下沉到根 `internal` 后，来源范围随之纳入根 `internal`，保持“除 `supervisor` 外无人可直接依赖”的不变量；`gateway` 托管真实插件需要直接使用它，其约束由后续的网关架构守卫给出）。只检查直接 import，经 `supervisor` 间接依赖是合法的；`kernel/cmd` 不在 R8 范围内 |
+| R8 | 除 `supervisor`（及 `internal/proctree` 自己）外，`kernel/internal` 与根 `internal` 下的包不得**直接**依赖 `proctree`：进程树管理统一收口在 `supervisor`（`proctree` 下沉到根 `internal` 后，来源范围随之纳入根 `internal`，保持“除 `supervisor` 外无人可直接依赖”的不变量；`gateway` 托管真实插件需要直接使用它——目前唯一的调用方是 `gateway/internal/host`（Issue #85 G2e，网关侧最小插件宿主：只解析清单所需字段，不复制 supervisor 的六状态机与退避重启），其约束由后续的网关架构守卫给出）。只检查直接 import，经 `supervisor` 间接依赖是合法的；`kernel/cmd` 不在 R8 范围内 |
 | R11 | `supervisor`、`internal/proctree`、`internal/pluginipc`、`manifest` 不得依赖任何 M2 基础设施包（`store`、`audit`、`config`、`secrets`、`eventbus`、`scheduler`）：`supervisor` 与事件总线、审计的连接只在 daemon（`kernel/cmd/duohelm`）里经 `OnStateChange` 回调完成。基础设施层自身的方向（R9、R10、R12–R15）见 [本地存储](storage.md) 的“包依赖方向”一节 |
 
 ## 重要约束
