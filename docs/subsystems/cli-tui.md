@@ -2,14 +2,14 @@
 
 本参考文档描述 `duohelm` 二进制里的客户端侧：客户端基础包 `kernel/client`、命令行 `kernel/cli`（cobra）与二进制入口 `kernel/cmd/duohelm` 的接线。终端界面 `kernel/tui`（`duohelm tui`，Bubble Tea + Lip Gloss）由 M3.5a 起提供骨架、状态栏与插件卡片墙，M3.5b 起提供急停 / 解除、任务面板、事件流驱动的刷新与断线重连。
 
-> **目前实现到 M3.5b，另有 G3b-2 的 `gateway` 子命令**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`；Issue #85 G3b-2 的跨机网关命令：`gateway list|pair|unpair`；M3.5a 起 `duohelm tui` 可用（状态栏、插件卡片墙、插件启停暂停）；M3.5b 起 TUI 另有急停（`H`）与解除（`R` 加二次确认）、任务面板（`t`）、“初始快照 + `WatchEvents` 事件流”驱动的刷新（不再轮询）以及断线后按 1s–30s 指数退避的自动重连（含重新读取状态文件）。控制 API 的服务端契约见 [控制 API](control-api.md)。
+> **目前实现到 M3.5b，另有 G3b-2 的 `gateway` 子命令**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`；Issue #85 G3b-2 的跨机网关命令：`gateway list|pair|unpair`；Issue #86 R3b 的远程管理命令：`remote enable|disable|status|pair|devices list|devices revoke|confirm-code`；M3.5a 起 `duohelm tui` 可用（状态栏、插件卡片墙、插件启停暂停）；M3.5b 起 TUI 另有急停（`H`）与解除（`R` 加二次确认）、任务面板（`t`）、“初始快照 + `WatchEvents` 事件流”驱动的刷新（不再轮询）以及断线后按 1s–30s 指数退避的自动重连（含重新读取状态文件）。控制 API 的服务端契约见 [控制 API](control-api.md)。
 
 ## 职责与边界
 
 - **负责**：
-  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；生成的客户端嵌入在 `Client` 里，新增的 RPC 随契约自动可用，包括 G3b-1 的 `ListGateways` / `PairGateway` / `UnpairGateway`（经同一拦截器带 Token 与客户端类型，错误码原样保留，见 `kernel/client/gateway_test.go`；CLI 的 `duohelm gateway` 子命令见“网关命令（Issue #85 G3b-2）”一节，TUI 没有网关界面）；
+  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；生成的客户端嵌入在 `Client` 里，新增的 RPC 随契约自动可用，包括 Issue #86 R3b 的 `Client.RemoteAdmin`（独立的 `RemoteAdminServiceClient`，与 `KernelServiceClient` 共用同一个 HTTP 客户端与拦截器，同样带 Token 与客户端类型，见 `kernel/client/remoteadmin_test.go`），以及 G3b-1 的 `ListGateways` / `PairGateway` / `UnpairGateway`（经同一拦截器带 Token 与客户端类型，错误码原样保留，见 `kernel/client/gateway_test.go`；CLI 的 `duohelm gateway` 子命令见“网关命令（Issue #85 G3b-2）”一节，TUI 没有网关界面）；
   - `kernel/tui`：M3.5a–b 的终端界面（见“终端界面（M3.5a / M3.5b）”一节）；`Run` 是 `duohelm tui` 的入口，由 `kernel/cmd/duohelm` 注入 `Env.RunTUI`；
-  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，M3.4b 之外的 `gateway list|pair|unpair`（G3b-2，含配对码脱敏），以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
+  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，M3.4b 之外的 `gateway list|pair|unpair`（G3b-2，含配对码脱敏）与 `remote ...`（Issue #86 R3b，见“远程管理命令”一节），以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
   - `kernel/apistate.DefaultDataDir()`：默认数据目录 `<os.UserConfigDir()>/duohelm` 的唯一实现，daemon 与客户端共用，避免两份实现漂移。
 - **不负责**：
   - 服务端、鉴权与状态文件的写入（[控制 API](control-api.md)）；
@@ -29,6 +29,7 @@
 | `status` 与 `--json` 输出 | [`kernel/cli/status.go`](../../kernel/cli/status.go)、[`dial.go`](../../kernel/cli/dial.go)（`writeJSON`） |
 | `plugin` / `task` / `audit` 子命令 | [`kernel/cli/plugin.go`](../../kernel/cli/plugin.go)、[`task.go`](../../kernel/cli/task.go)、[`audit.go`](../../kernel/cli/audit.go)；表格输出与转义在 [`render.go`](../../kernel/cli/render.go)（`cell`、`writeTable`）；统一的“拨号 + 超时 + 关闭”在 [`dial.go`](../../kernel/cli/dial.go)（`withClient`） |
 | TUI 的状态机、渲染、I/O 接口与入口 | [`kernel/tui/model.go`](../../kernel/tui/model.go)（`Model`、`Update`、连接代数与重连状态机、急停 / 解除确认）、[`view.go`](../../kernel/tui/view.go)（`View`、状态栏、卡片墙、提示行）、[`panel.go`](../../kernel/tui/panel.go)（任务面板）、[`watch.go`](../../kernel/tui/watch.go)（事件流泵 `pump` 与 goroutine 跟踪器）、[`io.go`](../../kernel/tui/io.go)（`API`、`NewAPI`、`Redial`）、[`run.go`](../../kernel/tui/run.go)（`Run`）、[`clean.go`](../../kernel/tui/clean.go)（服务端文本转义） |
+| `remote` 子命令（Issue #86 R3b） | [`kernel/cli/remote.go`](../../kernel/cli/remote.go)（`newRemoteCmd`）；真实 daemon 的端到端测试在 [`kernel/cmd/duohelm/remoteadmin_test.go`](../../kernel/cmd/duohelm/remoteadmin_test.go) |
 | `gateway` 子命令与配对码脱敏 | [`kernel/cli/gateway.go`](../../kernel/cli/gateway.go)（`newGatewayCmd`、`redactCode`、`redactError`）；真实 daemon + 真实 `duohelm-gateway` 的端到端测试在 [`kernel/cmd/duohelm/e2e_gateway_test.go`](../../kernel/cmd/duohelm/e2e_gateway_test.go) |
 | 二进制入口与 daemon 接线 | [`kernel/cmd/duohelm/main.go`](../../kernel/cmd/duohelm/main.go) |
 | 默认数据目录 | [`kernel/apistate/datadir.go`](../../kernel/apistate/datadir.go) |
@@ -119,6 +120,25 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - **`gateway unpair <网关ID>`**：退出码 1 表示内核拒绝（例如 `NotFound`、密钥库不可用）；成功后 `--json` 输出空的 `UnpairGatewayResponse`。只删内核侧的记录，网关主机仍保留内核的客户端证书，须另在网关主机执行 `duohelm-gateway unpair`。
 - **审计**：配对与解除配对在内核审计为 `gateway.pair` / `gateway.unpair`（`actor = user`），`list` 是只读。
 - **端到端测试**：[`kernel/cmd/duohelm/e2e_gateway_test.go`](../../kernel/cmd/duohelm/e2e_gateway_test.go) 按当前源码构建真实的 `duohelm` 与 `duohelm-gateway`（网关用进程内模拟回声后端），各起一个进程、各用独立临时数据目录，只通过两个二进制的命令行驱动：CLI 配对 → `gateway list` 报 `online`、网关本机 `status` 报已配对且已解除失联保护 → `duohelm halt` 后网关 `state.halted` 为真（连接保持在线）→ 强杀网关后内核报 `offline`（Fail-Closed）→ 重启网关后内核自动重连回 `online`，并把急停状态重新同步给新实例 → `resume` 后网关 `halted` 回到假 → `gateway unpair`；最后断言两个进程的日志与审计都不含配对码。测试不带 `-short` 时才运行（构建与进程启动较慢，约 20 秒）。
+
+## 远程管理命令（Issue #86 R3b）
+
+`duohelm remote` 是本机 `RemoteAdminService` 的客户端（契约见 [控制 API](control-api.md)），全部支持 `--data-dir` 与 `--json`；只有持有数据目录里状态文件 Token 的本机进程能用它们，远程 HTTPS 端口不提供这些接口。实现在 [`kernel/cli/remote.go`](../../kernel/cli/remote.go)，测试在 `kernel/cli/remote_test.go`（假 `RemoteAdminService`）与 `kernel/cmd/duohelm/remoteadmin_test.go`（真实 daemon + 真实 HTTPS）。
+
+| 命令 | 行为 |
+| --- | --- |
+| `duohelm remote enable [--addr host:port] [--tls-cert 文件 --tls-key 文件] [--allowed-host 主机]...` | 启用并让监听器**立即生效**（无需重启 daemon）；已启用时再次执行即修改监听地址 / 证书。默认监听 `127.0.0.1:8443`；不给证书由内核生成自签 CA；给用户自有证书时两个参数必须同时给（按 flag 是否出现判断：显式传入空串 `--tls-cert ""` 是用法错误、退出码 2，不会回退为自签证书），**路径在 CLI 里转成绝对路径**（内核进程的工作目录不同）。非回环地址打印安全风险提示（stderr）。没有“允许明文 HTTP”的选项 |
+| `duohelm remote disable` | 关闭并立即停止监听、断开全部活跃连接；设备记录保留 |
+| `duohelm remote status [--ca]` | 配置与运行状态（启用 / 运行中 / 监听地址 / TLS 模式 / 设备数 / `last_error`）；`--ca` **只**把自签 CA 公钥证书 PEM 写到 stdout（没有时退出码 1 且 stdout 为空），便于重定向成文件在设备上信任；`--ca` 与 `--json` 互斥（用法错误，退出码 2） |
+| `duohelm remote pair --role readonly\|ops\|admin --name <设备名> [--ttl 5m]` | 生成**一次性**配对链接（stdout：设备名、角色、到期时间与链接；风险提示在 stderr）；`--ttl` 须为整秒、1s–1h，默认 5 分钟 |
+| `duohelm remote devices list [--all]` | 设备表格（`ID` / `NAME` / `ROLE` / `CREATED AT` / `LAST SEEN` / `REVOKED AT`），`--all` 含已吊销的；未知角色显示 `unknown` |
+| `duohelm remote devices revoke <device-id>` | 立即吊销（Cookie 下一次请求即 401，Passkey 同事务失效）；重复吊销幂等，输出“此前已吊销” |
+| `duohelm remote confirm-code [--ttl 2m]` | 生成本机一次性确认码，供没有 Passkey 的远程设备在高危操作的二次验证里填入；`--ttl` 整秒、1s–10m |
+
+- **退出码**：0 成功；1 服务端拒绝或运行期错误（如远程未运行时 `pair`、端口被占用、设备不存在）；2 用法错误（缺 / 非法 `--role`、`--name` 空白、证书与私钥没成对、`--ttl` 非整秒 / 越界、缺少子命令、多余位置参数、`devices revoke` 缺 ID——全部在**发请求之前**拒绝）；3 无法连接内核或 Token 被拒。
+- **凭证不泄露**：配对链接与确认码**只**出现在成功输出的 stdout（那正是命令要给出的东西）；错误信息只含服务端的固定说明，不含链接、确认码、会话 Token；`--json` 时不写 stderr、stdout 是单个 JSON 文档；服务端文本（设备名、`last_error`）输出前转义控制字符。
+- **风险提示**：非回环监听、`admin` 角色、链接是一次性凭证等提示由内核给出，CLI 写 stderr（前缀“警告: ”），不混进 stdout；当前是**打印提示、不交互确认**（避免阻塞自动化脚本；用 `status` / `--json` 可读到 `non_loopback` 与 `warnings`）。
+- **已知边界**：桌面外壳与 TUI 没有远程管理界面；没有 `remote passkey` 管理命令（Passkey 在远程网页端注册，属 R3c）。
 
 ## 终端界面（M3.5a / M3.5b）
 

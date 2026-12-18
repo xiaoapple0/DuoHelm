@@ -321,8 +321,9 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），启动调度器（WeekdayCalendar 覆盖当年与次年、Gate 为急停控制器、不注册任何任务）；
 //  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
 //     plugins.disabled 里的插件仍登记进 Manager（状态 off），只是不启动；
-//  7. 启动控制 API（kernel/internal/api）并写状态文件 <数据目录>/api.json（--api=false 时跳过）；
-//  8. 创建远程网页管理的热生效控制器（remoteController，Issue #86 R3a-2）：仅当 remote_settings.enabled = 1 才监听 HTTPS，默认不监听；
+//  7. 创建远程网页管理的热生效控制器（remoteController，Issue #86 R3a-2；此时只构造，不读库、不监听），随后启动控制 API（kernel/internal/api）并写状态文件
+//     <数据目录>/api.json（--api=false 时跳过）。控制 API 同时挂载本机专用的 RemoteAdminService（Issue #86 R3b，remoteAdminAdapter），它经控制器启停远程服务；
+//  8. 按 remote_settings 启动远程服务：仅当 remote_settings.enabled = 1 才监听 HTTPS，默认不监听；
 //     启动失败只记日志、远程保持关闭，不让 daemon 退出（--api=false 时远程仍可按配置启动，它与本机控制 API 独立，只共享同一份 handler 选项与 PluginLock）。
 //
 // 跨机网关（Issue #85 G3b-1）在第 5 步的急停状态就绪之后装配：gatewayclient.Manager 读出已配对网关并为每个已启用的网关启动常驻连接
@@ -626,23 +627,8 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: &eventAdapter{bus: bus},
 		Gateways: &gatewayAdapter{mgr: gwMgr, log: logger}, PluginLock: pluginLock,
 	}
-	var apiState apistate.State
-	if cfg.DisableAPI {
-		logger.Info("控制 API 已关闭（--api=false）：不监听端口，不写状态文件")
-	} else {
-		srv, err = api.Serve(api.Options{
-			DataDir: dataDir, KernelVersion: version, StartedAt: startedAt, Logger: logger,
-			Halt: halts, Plugins: plugins, Tasks: handlerOpts.Tasks, Audit: auditor,
-			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: handlerOpts.Events,
-			Gateways: handlerOpts.Gateways, PluginLock: pluginLock,
-		})
-		if err != nil {
-			return fail(fmt.Errorf("启动控制 API: %w", err))
-		}
-		apiState = srv.State()
-	}
-
-	// 8. 远程网页管理（Issue #86）：remote_settings.enabled == 1 才监听，默认关闭、不占任何端口。
+	// 8a. 远程网页管理（Issue #86）的存储与热生效控制器（先于本机控制 API 创建：RemoteAdminService 经它启停；此时只构造，不读库、不监听）。
+	// remote_settings.enabled == 1 才监听（8b），默认关闭、不占任何端口。
 	// 它启动失败（端口被占用、证书无效、配置行不合法）只记错误日志并保持关闭：远程只是附加的访问面，不应让内核起不来，
 	// 而“状态未知时绝不监听”由控制器保证；本机 CLI 仍可经控制 API 管理（运行中改配置经 remoteController.Reconfigure 热生效）。
 	remoteStore, err := remote.New(st, alog, nil)
@@ -669,7 +655,27 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	if err != nil {
 		return fail(fmt.Errorf("创建远程管理控制器: %w", err))
 	}
-	if err := rctl.Start(ctx); err != nil {
+	var apiState apistate.State
+	if cfg.DisableAPI {
+		logger.Info("控制 API 已关闭（--api=false）：不监听端口，不写状态文件")
+	} else {
+		srv, err = api.Serve(api.Options{
+			DataDir: dataDir, KernelVersion: version, StartedAt: startedAt, Logger: logger,
+			Halt: halts, Plugins: plugins, Tasks: handlerOpts.Tasks, Audit: auditor,
+			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: handlerOpts.Events,
+			Gateways: handlerOpts.Gateways, PluginLock: pluginLock,
+			// 本机专用的 RemoteAdminService 只挂在这个回环 API 上；远程端口复用的 NewServiceHandler 不含它。
+			RemoteAdmin: newRemoteAdminAdapter(remoteStore, rctl, alog, logger),
+		})
+		if err != nil {
+			return fail(fmt.Errorf("启动控制 API: %w", err))
+		}
+		apiState = srv.State()
+	}
+
+	// 8b. 按 remote_settings 启动远程服务（默认关闭）。
+	// 本机 RemoteAdminService 在 Serve 之后即可调用：它抢先 Enable 时控制器已在运行，Start 返回 errRemoteRunning，属正常。
+	if err := rctl.Start(ctx); err != nil && !errors.Is(err, errRemoteRunning) {
 		logger.Error("远程管理服务未启动（配置读取或启动失败），保持关闭", "error", err)
 	}
 

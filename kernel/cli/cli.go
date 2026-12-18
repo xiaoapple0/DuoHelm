@@ -26,6 +26,13 @@
 //	duohelm gateway pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>]
 //	                                用一次性配对码与网关配对；非私网地址在 stderr 提示改用 WireGuard / Tailscale；配对码不进任何输出与错误
 //	duohelm gateway unpair <网关ID>  解除内核侧的配对（网关主机另需 duohelm-gateway unpair）
+//	duohelm remote enable [--addr host:port] [--tls-cert 文件 --tls-key 文件] [--allowed-host 主机]...
+//	                                启用远程网页管理并热生效（默认监听 127.0.0.1:8443）；非回环地址在 stderr 打印安全风险提示
+//	duohelm remote disable | status [--ca]   关闭 / 查看远程网页管理（--ca 只输出自签 CA 公钥证书 PEM）
+//	duohelm remote pair --role readonly|ops|admin --name <设备名> [--ttl 5m]
+//	                                生成一次性配对链接（凭证，只写 stdout）
+//	duohelm remote devices list [--all] | revoke <device-id>
+//	duohelm remote confirm-code [--ttl 2m]  生成高危操作的本机一次性确认码（凭证，只写 stdout）
 //	duohelm tui                     交给 [Env.RunTUI]
 //
 // 全局参数 --data-dir（客户端命令定位状态文件，默认与 daemon 相同）与 --json（结构化输出）适用于客户端命令。
@@ -162,7 +169,7 @@ func newRootCmd(g *globals, env *Env, rawArgs []string) *cobra.Command {
 	root.PersistentFlags().StringVar(&g.dataDir, "data-dir", "", "数据目录，客户端命令据此找到内核状态文件（默认 <用户配置目录>/duohelm，与 daemon 相同）")
 	root.PersistentFlags().BoolVar(&g.json, "json", false, "输出 JSON（protojson，一条命令一个文档）")
 	root.AddCommand(newDaemonCmd(env, rawArgs), newStatusCmd(g, env), newPluginCmd(g, env), newTaskCmd(g, env), newAuditCmd(g, env),
-		newHaltCmd(g, env), newResumeCmd(g, env), newEventsCmd(g, env), newGatewayCmd(g, env), newTUICmd(g, env))
+		newHaltCmd(g, env), newResumeCmd(g, env), newEventsCmd(g, env), newGatewayCmd(g, env), newRemoteCmd(g, env), newTUICmd(g, env))
 	return root
 }
 

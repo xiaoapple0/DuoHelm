@@ -30,6 +30,10 @@ const (
 	ActionPair            = "remote.pair"
 	ActionRevoke          = "remote.revoke"
 	ActionPasskeyRegister = "remote.passkey_register"
+	// ActionPairLink 与 ActionConfirmCode 是本机生成一次性配对链接 / 二次验证确认码时写的审计 action（R3b，由本机 RemoteAdminService 的适配器写入）。
+	// payload 只含设备名、角色、有效期等，绝不含链接与确认码本身。
+	ActionPairLink    = "remote.pair_link"
+	ActionConfirmCode = "remote.confirm_code"
 	// ActionAuthLockout 是防暴力限速器触发临时锁定时写的审计 action（R1c），由 [Store.RecordLockout] 写入。
 	ActionAuthLockout = "remote.auth_lockout"
 
