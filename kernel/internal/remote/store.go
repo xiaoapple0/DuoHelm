@@ -201,7 +201,7 @@ func (s *Store) GetSettings(ctx context.Context) (Settings, error) {
 
 // Enable 启用远程管理并写入 in 描述的配置（in.Enabled 被忽略），返回写入后的配置。已启用时再次调用即修改配置，同样写审计。
 // 校验见 [ErrInvalid]：ListenAddr 必须是 host:port；TLSFiles 要求两个绝对路径，TLSAutoCA 要求两者为空；
-// AllowedHosts 至多 [MaxAllowedHosts] 项，统一转小写并拒绝重复。回环与 TLS 约束属 R1b，本方法不判断。
+// AllowedHosts 至多 [MaxAllowedHosts] 项，统一转小写并拒绝重复。回环与 TLS 约束由 [CheckListen] 判断（R1b），本方法不判断；但 TLSMode 必须是 auto_ca 或 files，所以存下来的配置总是带 TLS。
 // 在同一个写事务里写 remote_settings 与 remote.enable 审计。
 func (s *Store) Enable(ctx context.Context, o Origin, in Settings) (Settings, error) {
 	if err := validateOrigin(o); err != nil {
