@@ -1,5 +1,5 @@
 // Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前含 R1a：远程管理配置与已配对设备、设备 Passkey 的
-// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]；中间件、二次验证与 HTTPS 服务由后续子任务在本包内增加）。
+// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]；二次验证与 HTTPS 服务由后续子任务在本包内增加）。
 //
 // # 表与单一写入口
 //
@@ -52,8 +52,22 @@
 //   - [Limiter]：按来源（IPv6 取 /64）与全局桶计失败，达到阈值临时锁定，触发时写 remote.auth_lockout 审计；时间全部经注入的 [Clock]。
 //   - [Authorize]：按完整方法名的白名单、默认拒绝；急停 Halt 对所有角色开放，高危操作返回 requireReauth。
 //
+// # 请求安全中间件与审计上下文（R2a）
+//
+// [Security] 的校验顺序固定，前三步（[Security.Guard]）任一失败直接 HTTP 403、不带任何 CORS 头、不进入下游：
+//
+//  1. Host 必须是回环（127.0.0.0/8、::1、localhost）或 [SecurityOptions.AllowedHosts] 里的主机，防 DNS 重绑定；
+//  2. noFramedAPI：/api/ 请求带 Origin: null、Sec-Fetch-Dest 为 iframe / frame（另含 embed / object）或 Sec-Fetch-Site 为 cross-site 一律拒绝；
+//  3. /api/ 只收 POST，其他路径上除 GET / HEAD 外的方法同为修改类；修改类请求的 Origin 必须与 <scheme>://<Host> 严格相同，
+//     没有 Origin 时只有 Sec-Fetch-Site 恰为 same-origin 才放行；
+//  4. [Security.Authenticate]：设备 Cookie 认证（库里的哈希再做一次常量时间比对、核对未吊销），成功后经 [Store.TouchDevice]
+//     节流更新 last_seen_ns（不写审计），并把 [AuditInfo] 放进 context。
+//
+// 本包不能导入 api（archtest R17），所以审计上下文经 [SecurityOptions.InjectAudit]（[AuditInjector]）由 daemon 的适配器注入控制 API：
+// client = web、device_id、role、remote_addr，高危操作经 [Security.WithReauthCredID] 追加 reauth_cred_id。
+//
 // # 边界
 //
-// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。Origin / Host / noFramedAPI 中间件、二次验证与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
+// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。角色裁决 [Authorize] 接到 /api、二次验证与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
 // 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。
 package remote

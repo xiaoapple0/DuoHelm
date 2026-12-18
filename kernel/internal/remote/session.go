@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -53,7 +54,7 @@ type AuthOptions struct {
 }
 
 // Auth 把一次性配对令牌、会话 Cookie 与防暴力限速串起来：兑换配对令牌签发设备会话，按 Cookie 认证请求。
-// 它不判断 Origin / Host 与角色权限（属 R2a 的中间件与 [Authorize]）。可被多个 goroutine 并发使用。
+// 它不判断 Origin / Host（由 [Security] 的前三步负责）与角色权限（[Authorize]）。可被多个 goroutine 并发使用。
 type Auth struct {
 	store    *Store
 	clock    Clock
@@ -62,6 +63,8 @@ type Auth struct {
 	ttl      time.Duration
 	log      *slog.Logger
 	rand     io.Reader // 会话令牌随机源；测试可替换
+	// lookup 按会话令牌哈希查设备并返回库里存的哈希；生产为 store.lookupByTokenHash，测试可替换以构造“查到的哈希与请求不符”。
+	lookup func(ctx context.Context, tokenHash string) (Device, string, error)
 }
 
 // NewAuth 构造 Auth。store 不能为空；clock 为 nil 时使用 [SystemClock]。
@@ -81,7 +84,7 @@ func NewAuth(store *Store, clock Clock, opts AuthOptions) (*Auth, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	a := &Auth{store: store, clock: clock, pairings: NewPairings(clock), ttl: opts.SessionTTL, log: opts.Logger, rand: rand.Reader}
+	a := &Auth{store: store, clock: clock, pairings: NewPairings(clock), ttl: opts.SessionTTL, log: opts.Logger, rand: rand.Reader, lookup: store.lookupByTokenHash}
 	cfg := opts.Limiter
 	cfg.OnLockout = a.onLockout
 	a.limiter = NewLimiter(clock, cfg)
@@ -179,12 +182,16 @@ func (a *Auth) Authenticate(r *http.Request) (Device, error) {
 	if err != nil || len(raw) != SessionTokenBytes {
 		return Device{}, ErrUnauthenticated
 	}
-	dev, err := a.store.DeviceByTokenHash(r.Context(), SessionTokenHash(raw))
+	want := SessionTokenHash(raw)
+	dev, stored, err := a.lookup(r.Context(), want)
 	switch {
 	case errors.Is(err, ErrDeviceNotFound):
 		return Device{}, ErrUnauthenticated
 	case err != nil:
 		return Device{}, err
+	case subtle.ConstantTimeCompare([]byte(stored), []byte(want)) != 1:
+		// 纵深防御：库按哈希等值查出的行，其哈希必然相同；这里再用常量时间比较核对一次，不让“查到的不是这个哈希”的行通过认证。
+		return Device{}, ErrUnauthenticated
 	case dev.Revoked():
 		return Device{}, ErrUnauthenticated
 	}

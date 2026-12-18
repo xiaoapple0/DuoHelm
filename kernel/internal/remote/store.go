@@ -107,7 +107,7 @@ type Settings struct {
 	UpdatedAtNs  int64    // 最近一次变更的 UTC 纳秒时间戳；从未变更时为 0
 }
 
-// Device 是一台已配对的设备。不含会话令牌哈希：认证按哈希查设备由后续子任务另行提供。
+// Device 是一台已配对的设备。不含会话令牌哈希：认证经 [Store.DeviceByTokenHash] 按哈希查设备。
 type Device struct {
 	DeviceID    string
 	Name        string
@@ -345,21 +345,62 @@ func (s *Store) GetDevice(ctx context.Context, deviceID string) (Device, error) 
 // DeviceByTokenHash 按会话令牌哈希（[SessionTokenHash] 的结果）查设备，供 Cookie 认证使用；含已吊销的设备，由调用方检查 [Device.Revoked]。
 // 哈希格式不合规返回 [ErrInvalid]，没有该哈希的设备返回 [ErrDeviceNotFound]，行不合法返回 [ErrCorrupt]（绝不当作“没有”）。
 func (s *Store) DeviceByTokenHash(ctx context.Context, tokenHash string) (Device, error) {
+	d, _, err := s.lookupByTokenHash(ctx, tokenHash)
+	return d, err
+}
+
+// lookupByTokenHash 与 [Store.DeviceByTokenHash] 相同，另返回库里存的哈希，供 [Auth.Authenticate] 再做一次常量时间比对。
+func (s *Store) lookupByTokenHash(ctx context.Context, tokenHash string) (Device, string, error) {
 	if !validHex(tokenHash, TokenHashLen) {
-		return Device{}, fmt.Errorf("%w: 会话令牌哈希必须是 %d 位小写十六进制", ErrInvalid, TokenHashLen)
+		return Device{}, "", fmt.Errorf("%w: 会话令牌哈希必须是 %d 位小写十六进制", ErrInvalid, TokenHashLen)
 	}
 	rows, err := s.st.DB().QueryContext(ctx, deviceSelect+` WHERE session_token_hash = ?`, tokenHash)
 	if err != nil {
-		return Device{}, fmt.Errorf("remote: 读取 remote_devices: %w", err)
+		return Device{}, "", fmt.Errorf("remote: 读取 remote_devices: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
-			return Device{}, fmt.Errorf("remote: 读取 remote_devices: %w", err)
+			return Device{}, "", fmt.Errorf("remote: 读取 remote_devices: %w", err)
 		}
-		return Device{}, ErrDeviceNotFound
+		return Device{}, "", ErrDeviceNotFound
 	}
-	return scanDevice(rows)
+	return scanDeviceHash(rows)
+}
+
+// TouchDevice 把设备的 last_seen_ns 更新为当前时间，但至少相隔 minInterval 才写一次（节流）：距上次已不足 minInterval、设备已吊销或不存在时
+// 是空操作，返回 false。它是认证中间件在每个已认证请求上调用的，所以不写审计（高频、不是状态变更；last_seen_ns 只是给管理员看的“最近活动”），
+// 节流判定在 UPDATE 的 WHERE 里完成，并发的多个请求至多一个真的写入。minInterval 不能为负。
+func (s *Store) TouchDevice(ctx context.Context, deviceID string, minInterval time.Duration) (bool, error) {
+	if !validHex(deviceID, DeviceIDLen) {
+		return false, fmt.Errorf("%w: device_id 必须是 %d 位小写十六进制", ErrInvalid, DeviceIDLen)
+	}
+	if minInterval < 0 {
+		return false, fmt.Errorf("%w: 节流间隔不能为负", ErrInvalid)
+	}
+	ns, err := s.nowNs()
+	if err != nil {
+		return false, err
+	}
+	var touched bool
+	err = s.st.WithWriteTx(ctx, func(tx *store.WriteTx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE remote_devices SET last_seen_ns = ? WHERE device_id = ? AND revoked_at_ns IS NULL AND last_seen_ns <= ? AND last_seen_ns < ?`,
+			ns, deviceID, ns-int64(minInterval), ns)
+		if err != nil {
+			return fmt.Errorf("remote: 更新 last_seen_ns: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("remote: 更新 last_seen_ns: %w", err)
+		}
+		touched = n > 0
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return touched, nil
 }
 
 // RecordLockout 写一条 remote.auth_lockout 审计（actor 为 system，client 为 web）。payload 只含限速范围、来源桶、失败次数与锁定时长，
@@ -813,9 +854,15 @@ func loadDevice(ctx context.Context, q queryer, deviceID string) (Device, bool, 
 }
 
 func scanDevice(r scanner) (Device, error) {
+	d, _, err := scanDeviceHash(r)
+	return d, err
+}
+
+// scanDeviceHash 同 scanDevice，另返回 session_token_hash 列（已校验为 64 位小写十六进制）。
+func scanDeviceHash(r scanner) (Device, string, error) {
 	var id, name, role, hash, created, seen, revoked any
 	if err := r.Scan(&id, &name, &role, &hash, &created, &seen, &revoked); err != nil {
-		return Device{}, fmt.Errorf("remote: 读取 remote_devices: %w", err)
+		return Device{}, "", fmt.Errorf("remote: 读取 remote_devices: %w", err)
 	}
 	did, ok1 := id.(string)
 	nm, ok2 := name.(string)
@@ -824,30 +871,30 @@ func scanDevice(r scanner) (Device, error) {
 	c, ok5 := created.(int64)
 	l, ok6 := seen.(int64)
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
-		return Device{}, corrupt("remote_devices 的列类型不符")
+		return Device{}, "", corrupt("remote_devices 的列类型不符")
 	}
 	d := Device{DeviceID: did, Name: nm, Role: Role(rl), CreatedAtNs: c, LastSeenNs: l}
 	if !validHex(did, DeviceIDLen) {
-		return Device{}, corrupt("remote_devices 的 device_id %q 不合法", did)
+		return Device{}, "", corrupt("remote_devices 的 device_id %q 不合法", did)
 	}
 	if !d.Role.Valid() {
-		return Device{}, corrupt("remote_devices %s 的 role %q 未知", did, rl)
+		return Device{}, "", corrupt("remote_devices %s 的 role %q 未知", did, rl)
 	}
 	if !validHex(h, TokenHashLen) {
-		return Device{}, corrupt("remote_devices %s 的 session_token_hash 不是 %d 位小写十六进制", did, TokenHashLen)
+		return Device{}, "", corrupt("remote_devices %s 的 session_token_hash 不是 %d 位小写十六进制", did, TokenHashLen)
 	}
 	if err := validateText("name", nm, MaxNameBytes, false); err != nil {
-		return Device{}, fmt.Errorf("%w: remote_devices %s: %w", ErrCorrupt, did, err)
+		return Device{}, "", fmt.Errorf("%w: remote_devices %s: %w", ErrCorrupt, did, err)
 	}
 	if c <= 0 || l <= 0 {
-		return Device{}, corrupt("remote_devices %s 的时间戳必须为正", did)
+		return Device{}, "", corrupt("remote_devices %s 的时间戳必须为正", did)
 	}
 	rv, err := decodeRevoked(revoked)
 	if err != nil {
-		return Device{}, fmt.Errorf("%w: remote_devices %s: %w", ErrCorrupt, did, err)
+		return Device{}, "", fmt.Errorf("%w: remote_devices %s: %w", ErrCorrupt, did, err)
 	}
 	d.RevokedAtNs = rv
-	return d, nil
+	return d, h, nil
 }
 
 const passkeySelect = `SELECT cred_id, device_id, public_key_cose, sign_count, rp_id, created_at_ns, revoked_at_ns FROM remote_passkeys`
