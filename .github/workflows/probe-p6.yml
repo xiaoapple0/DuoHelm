@@ -1,0 +1,121 @@
+name: Probe P6 (manual)
+
+# 探针 P6（模拟版）：跨机网关协议层的三平台手动实测。只允许手动触发（workflow_dispatch）：
+# 探针不是产品代码，绝不挂 push / pull_request，不进入默认 CI（约定见 probes/README.md）。
+# 结果打印在日志与 Job Summary 里，由人工回写 probes/p6-gateway-sim/README.md 的“实测结论”，
+# 经 Maintainer 确认后再由后续 PR（G4b）回写决策记录。
+#
+# 被测对象全部是真实编译的二进制：duohelm（内核 daemon + CLI）、duohelm-gateway，以及由网关真实托管的
+# plugins/sim-echo（Python，.venv 由 uv sync --frozen 按锁文件准备）。探针驱动自己在回环上起一个进程内 TCP 代理，
+# 模拟 50ms 往返延迟与网络彻底断开 / 恢复；探针不访问外网（uv sync 只在准备阶段联网下载锁定的依赖），
+# 不读写真实用户目录（子进程的 HOME、临时目录都重定向到探针的工作目录），不使用任何凭证。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  p6:
+    name: P6 gateway sim (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 版本取自探针自己的 go.mod，与根模块同为 Go 1.26.0。
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: probes/p6-gateway-sim/go.mod
+
+      # uv 版本只在 Taskfile.yml 里写一处（与 go.yml / python.yml 同源）。
+      - name: Read uv version from Taskfile.yml
+        run: |
+          v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 UV_VERSION" >&2; exit 1; }
+          echo "UV_VERSION=$v" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      # 网关真实托管的 sim-echo：.venv 缺失时探针直接报错退出（退出码 2），不会悄悄退回进程内模拟后端。
+      - name: Prepare plugins/sim-echo environment
+        run: uv sync --frozen --directory plugins/sim-echo
+
+      - name: Runner info
+        run: |
+          {
+            echo "### Runner"
+            echo "- $RUNNER_OS $RUNNER_ARCH（image ${ImageOS:-?} ${ImageVersion:-?}）"
+            echo "- $(go version)"
+            echo "- uv $(uv --version)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # 被测二进制：与发布路径一致，纯 Go（CGO_ENABLED=0）。
+      - name: 构建 duohelm 与 duohelm-gateway（CGO_ENABLED=0）
+        run: |
+          mkdir -p "$RUNNER_TEMP/p6"
+          ext=""; if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/p6/duohelm$ext" ./kernel/cmd/duohelm
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/p6/duohelm-gateway$ext" ./gateway/cmd/duohelm-gateway
+          ls -l "$RUNNER_TEMP/p6"
+
+      # 探针自己的检查：gofmt、vet、单元测试（纯离线）；竞态检测只在 Linux / macOS 运行（与根 CI 一致，Windows 暂不运行）。
+      - name: 探针检查（gofmt / vet / test / race）
+        working-directory: probes/p6-gateway-sim
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "gofmt 需要整理:"; echo "$out"; exit 1; fi
+          go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+          if [ "$RUNNER_OS" != "Windows" ]; then CGO_ENABLED=1 go test -race -count=1 ./...; fi
+
+      # 固定版本的 golangci-lint（版本读自 Taskfile.yml，与根 CI 同源）。
+      # setup-go 经 GITHUB_ENV 把 GOTOOLCHAIN 设为 local，会盖过 job 级 env；golangci-lint 要求的 Go 比 1.26.0 新，
+      # 所以在 setup-go 之后写 GITHUB_ENV 改回 auto（只影响下面的 go run 工具）。
+      - name: golangci-lint
+        working-directory: probes/p6-gateway-sim
+        run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+          export GOTOOLCHAIN=auto
+          v=$(sed -n 's/^  GOLANGCI_LINT_VERSION: *//p' ../../Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 GOLANGCI_LINT_VERSION" >&2; exit 1; }
+          go run "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$v" run --config ../../.golangci.yml ./...
+
+      # 七个场景的 PASS/FAIL 表格：任何 FAIL，或某个场景没有任何 PASS 判定，退出码都是 1。
+      - name: 运行探针 P6
+        working-directory: probes/p6-gateway-sim
+        env:
+          CGO_ENABLED: "0"
+          GOTOOLCHAIN: local
+        run: |
+          ext=""; if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          go run . -repo ../.. \
+            -duohelm "$RUNNER_TEMP/p6/duohelm$ext" -gateway "$RUNNER_TEMP/p6/duohelm-gateway$ext" \
+            -plugin-dir ../../plugins/sim-echo -latency 50ms -keep -work-dir "$RUNNER_TEMP/p6-work" \
+            -summary "$RUNNER_TEMP/p6-summary.md"
+
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/p6-summary.md" ]; then cat "$RUNNER_TEMP/p6-summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      # 失败时把各进程日志打到日志里，便于区分“被测系统的问题”与“探针自己的问题”。
+      - name: 失败时输出进程日志
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/p6-work/*.log; do
+            [ -f "$f" ] || continue
+            echo "::group::$(basename "$f")"
+            tail -n 80 "$f" || true
+            echo "::endgroup::"
+          done
