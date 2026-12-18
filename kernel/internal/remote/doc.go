@@ -1,5 +1,5 @@
-// Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前只含 R1a：远程管理配置与已配对设备、设备 Passkey 的
-// 持久化存储 [Store]（TLS、配对会话、中间件、二次验证与 HTTPS 服务由后续子任务在本包内增加）。
+// Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前含 R1a：远程管理配置与已配对设备、设备 Passkey 的
+// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]；配对会话、中间件、二次验证与 HTTPS 服务由后续子任务在本包内增加）。
 //
 // # 表与单一写入口
 //
@@ -32,9 +32,19 @@
 // errors.Is(err, [ErrCorrupt]) 的错误，绝不当作“没有”。写入前对新值使用与读取同一套校验，保证写进去的行下次一定读得出来。
 // 参数不合规返回满足 errors.Is(err, [ErrInvalid]) 的错误，没有发生任何读写。
 //
+// # 强制 TLS 层（R1b）
+//
+// [CheckListen] 是“非回环监听必须 TLS”的唯一判定点：回环只认 IP 字面量，localhost 与其他主机名、0.0.0.0、:: 都按非回环处理；
+// 没有 TLS 配置（空 mode）只有回环地址放行。[TLSOptions] 里没有任何布尔字段或“跳过 / 明文”类选项，[NewTLS] 也不接受空 mode。
+//
+//   - [TLSFiles]：用户自有证书与私钥，按 [TLSOptions.ReloadInterval]（可注入时钟，默认 30 秒）轮询文件内容的 SHA-256，
+//     变化后经 tls.Config.GetCertificate 热加载；失败（缺失、半截写入、不匹配、过期）保留旧证书并记错误日志。
+//     本层不启动 goroutine 或定时器：轮询发生在握手取证书时，[TLS.Reload] 可立即检查。
+//   - [TLSAutoCA]：数据目录下私有子目录 [AutoCADirName]（POSIX 0700 / Windows winacl）里首次生成自签 CA 与带 SAN 的服务端证书
+//     （私钥文件 POSIX 0600 / Windows 受保护 DACL），之后复用同一个 CA；不会静默重建 CA。[TLS.CACertPEM] 与 [ReadCACert] 导出 CA 公钥 PEM。
+//
 // # 边界
 //
-// 本包只做存储与校验：监听地址是否回环、非回环是否必须 TLS 属 R1b，一次性配对令牌、Cookie 签发与角色权限矩阵属 R1c，
-// 本包不判断。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
+// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断），一次性配对令牌、Cookie 签发与角色权限矩阵属 R1c，本包不判断。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
 // 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。
 package remote
