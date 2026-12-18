@@ -235,3 +235,7 @@ func checkTransport(r *http.Request) error {
 	}
 	return ErrInsecureTransport
 }
+
+// Limiter 返回 Auth 使用的限速器，供二次验证（[NewReauth]）共用：配对令牌兑换与确认码核销的失败计入同一组来源桶与全局桶，
+// 锁定同样写 remote.auth_lockout 审计。
+func (a *Auth) Limiter() *Limiter { return a.limiter }

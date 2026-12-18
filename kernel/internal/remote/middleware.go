@@ -48,7 +48,7 @@ type SecurityOptions struct {
 //     并把 [AuditInfo] 注入请求 context。
 //
 // 前三步是 [Security.Guard]，第四步是 [Security.Authenticate]，[Security.Handler] 把二者串起来。/pair/ 这类还没有 Cookie 的入口
-// 只套 Guard。本层不判断角色权限（[Authorize]）与二次验证（属 R2b），也不包装 http.ResponseWriter，流式响应不受影响。
+// 只套 Guard。本层不判断角色权限（[Authorize]）与二次验证（授权令牌见 [Reauth]），也不包装 http.ResponseWriter，流式响应不受影响。
 type Security struct {
 	auth     *Auth
 	hosts    func() []string
@@ -129,7 +129,7 @@ func (s *Security) Authenticate(next http.Handler) http.Handler {
 	})
 }
 
-// WithReauthCredID 返回把二次验证所用 Passkey 的 cred_id 记入审计上下文的 context：R2b 的二次验证层在校验授权令牌通过后调用它，
+// WithReauthCredID 返回把二次验证所用 Passkey 的 cred_id 记入审计上下文的 context：R2b 的二次验证层在经 [Reauth.Consume] 校验授权令牌通过后用返回的 [ReauthGrant.CredID] 调用它，
 // 之后写出的高危操作审计就带上 reauth_cred_id。ctx 没有经过 [Security.Authenticate]（没有 [AuditInfo]）时原样返回。
 func (s *Security) WithReauthCredID(ctx context.Context, credID string) context.Context {
 	info, ok := AuditInfoFrom(ctx)
