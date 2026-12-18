@@ -109,10 +109,10 @@
 //
 // # HTTPS 服务封装与远程自有接口（R3a-1）
 //
-// [Server] 把上面各层装配成一个 http.Handler 与 [Server.Serve]（先 [CheckListen]，TLS 模式非空时用 [NewTLS] 的配置包装监听器）。
+// [Server] 把上面各层装配成一个 http.Handler 与 [Server.Serve]（先 [CheckListen]，TLS 模式非空时用 [NewTLS] 的配置包装监听器，ALPN 协商 h2 / http/1.1，h2 由单测断言）。
 // 它不决定何时启停、不读写 remote_settings，也不创建 Store / Auth 等依赖，全部由 [ServerOptions] 注入（daemon 装配与启停控制器属 R3a-2）：
 //
-//   - 路由：/pair/ 走 [Security.Guard] 后交给 [Auth.PairHandler]（配对尚无会话）；/api/ 走 [Security.Handler]（认证）→ [Authorize] → 二次验证
+//   - 路由：[Security.Guard] 包在整个路由外层（先于 ServeMux 的路径规范化重定向，//api/x、/api 等也先过 Host / Origin 校验）；/pair/ 交给 [Auth.PairHandler]（配对尚无会话）；/api/ 走 [Security.Authenticate]（认证）→ [Authorize] → 二次验证
 //     → 去掉 /api 前缀后交给注入的 KernelService handler（R0，由调用方用 api.NewServiceHandler 构造，本包不 import api）；
 //     其余路径是只读静态前端（web.Files()，仅 GET / HEAD，不列目录，/api 的任何大小写变体都不回退到前端）。
 //   - 安全响应头：每个响应（含 403 / 404 / 405 与明文拒绝）都带严格 CSP（default-src 'self'，无内联脚本，frame-ancestors 'none'）、
@@ -127,7 +127,7 @@
 //   - GetSession：返回当前设备、角色、是否监听在非回环地址及风险提示、密钥库锁态与 Passkey 可用性；readonly / ops 只看到自己的设备，admin 看到全部未吊销设备
 //     （不含 Cookie 哈希、公钥等敏感字段）。
 //   - UnlockSecrets：admin + 二次验证（[MethodUnlockSecrets] 在 [Authorize] 里要求 reauth）。口令是请求体（application/octet-stream），
-//     经 secrets.ReadPassphrase 流式读进 []byte 后交给 [SecretsUnlocker].Unlock，全程不转 string、不经 JSON；口令错误计入 [Limiter]（与配对、二次验证共用），
+//     经 secrets.ReadPassphrase 流式读进 []byte 后交给 [SecretsUnlocker].Unlock，全程不转 string、不经 JSON；口令错误计入 Server 自有的独立 [Limiter]（不与配对、二次验证共用：二次验证成功会清零所在来源的失败计数），
 //     成败都写 remote.security 审计（[ReasonSecretsUnlocked] / [ReasonSecretsUnlockFailed]，只含设备、角色与二次验证方式，不含口令）。
 //     没有注入 SecretsUnlocker（密钥库不是延迟解锁模式）时返回 400 not_supported。
 //   - 首次初始化：secrets.enc 不存在时，admin 经二次验证提交的第一个口令即成为该密钥库的口令（与本机 --secrets-passphrase-file 首次创建一致），

@@ -20,9 +20,11 @@ import (
 
 // 远程 HTTP / HTTPS 服务封装（R3a-1）：同一个端口同源提供 web/ 静态前端、/pair/ 配对页与 /api/。
 //
-//	/pair/<token>   Security.Guard → Auth.PairHandler        配对确认页与兑换（还没有 Cookie）
-//	/api/…          Security.Handler → serveAPI              Cookie 认证 → 角色裁决 → 二次验证 → 控制 API / 远程专用接口
-//	其余（GET/HEAD）  Security.Guard → 静态文件                web.Files()，不含目录列表
+// Security.Guard（Host / noFramedAPI / Origin）包在整个路由外层，先于 ServeMux 的路径规范化重定向：
+//
+//	/pair/<token>   Auth.PairHandler                         配对确认页与兑换（还没有 Cookie）
+//	/api/…          Security.Authenticate → serveAPI         Cookie 认证 → 角色裁决 → 二次验证 → 控制 API / 远程专用接口
+//	其余（GET/HEAD）  静态文件                                  web.Files()，不含目录列表
 //
 // 所有响应都带 [ContentSecurityPolicy] 与其他安全响应头；非 TLS 且本地地址不是回环的请求一律 403。
 // 本服务**不提供**任何修改 remote_settings、开关远程、生成配对链接、改设备角色的接口：它们只在本机回环控制 API 的
@@ -94,9 +96,10 @@ type Server struct {
 	tls      *TLS
 	log      *slog.Logger
 
-	own     map[string]ownRoute
-	handler http.Handler
-	srv     *http.Server
+	own           map[string]ownRoute
+	unlockLimiter *Limiter
+	handler       http.Handler
+	srv           *http.Server
 	// listenAddr 是 Serve 实际监听的地址（会话信息据此给出风险提示）；Serve 之前为空，回退到配置里的 listen_addr。
 	listenAddr atomic.Pointer[string]
 }
@@ -133,11 +136,18 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 	s.own = s.ownRoutes()
 
+	// 口令解锁用独立的限速器（与配对、二次验证分开）：二次验证成功（兑换确认码 / Passkey 断言）会清零所在来源的失败计数，
+	// 共用同一个限速器时，每次换取令牌都会把错误口令的单来源计数重置，单来源阈值永远到不了。
+	// 时钟与锁定审计（remote.auth_lockout）沿用 Auth 的。
+	s.unlockLimiter = NewLimiter(opts.Auth.clock, LimiterConfig{OnLockout: opts.Auth.onLockout})
+
+	// Guard 包在整个 mux 外层：ServeMux 对非规范路径（//api/x、/./pair/x）与缺尾斜杠的 /api 会先自行返回 301 / 307，
+	// 放在 mux 内部的 Guard 就看不到这些请求，Host / noFramedAPI / Origin 校验会被绕过。
 	mux := http.NewServeMux()
-	mux.Handle(PairPathPrefix, s.sec.Guard(s.auth.PairHandler()))
-	mux.Handle(APIPathPrefix+"/", s.sec.Handler(http.HandlerFunc(s.serveAPI)))
-	mux.Handle("/", s.sec.Guard(newStaticHandler(opts.Files)))
-	s.handler = secureHeaders(s.transportGuard(mux))
+	mux.Handle(PairPathPrefix, s.auth.PairHandler())
+	mux.Handle(APIPathPrefix+"/", s.sec.Authenticate(http.HandlerFunc(s.serveAPI)))
+	mux.Handle("/", newStaticHandler(opts.Files))
+	s.handler = secureHeaders(s.transportGuard(s.sec.Guard(mux)))
 	s.srv = &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -165,6 +175,8 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 	s.listenAddr.Store(&addr)
 	if s.tls != nil {
+		// srv.TLSConfig 为空时 net/http 仍会为 Serve 配置 h2（兼容 tls.NewListener 用法），所以 TLSConfig() 通告的 ALPN h2 真的可用；
+		// TestServeAndShutdown 用 ForceAttemptHTTP2 客户端断言协商结果是 HTTP/2。
 		ln = tls.NewListener(ln, s.tls.TLSConfig())
 	}
 	return s.srv.Serve(ln)

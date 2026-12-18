@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -201,7 +202,11 @@ func decodeB64(s string) ([]byte, bool) {
 		return nil, false
 	}
 	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
-	return b, err == nil
+	// 标准库的 Strict() 仍会静默忽略 \r 与 \n：再编码回环比对，与 webauthn.go 同一口径。
+	if err != nil || base64.RawURLEncoding.EncodeToString(b) != s {
+		return nil, false
+	}
+	return b, true
 }
 
 // ---- 会话信息 ----
@@ -323,7 +328,7 @@ func (s *Server) handleUnlockSecrets(w http.ResponseWriter, r *http.Request, dev
 		return
 	}
 	src := SourceKey(r.RemoteAddr)
-	if wait, locked := s.auth.Limiter().Check(src); locked {
+	if wait, locked := s.unlockLimiter.Check(src); locked {
 		writeLockedErr(w, wait)
 		return
 	}
@@ -338,11 +343,11 @@ func (s *Server) handleUnlockSecrets(w http.ResponseWriter, r *http.Request, dev
 	}
 	switch err := s.secrets.Unlock(r.Context(), pass); { // Unlock 接管并清零 pass
 	case err == nil:
-		s.auth.Limiter().Succeed(src)
+		s.unlockLimiter.Succeed(src)
 		s.recordUnlock(r, dev, grant, ReasonSecretsUnlocked)
 		writeJSON(w, unlockResult{Locked: false})
 	case errors.Is(err, secrets.ErrBadPassphrase):
-		s.auth.Limiter().Fail(src)
+		s.unlockLimiter.Fail(src)
 		s.recordUnlock(r, dev, grant, ReasonSecretsUnlockFailed)
 		writeErr(w, connect.CodeInvalidArgument, "bad_passphrase", "口令错误")
 	case errors.Is(err, secrets.ErrAlreadyUnlocked):
@@ -363,7 +368,10 @@ func (s *Server) recordUnlock(r *http.Request, dev Device, grant ReauthGrant, re
 		fields[MetaReauthCredID] = grant.CredID
 	}
 	o := Origin{Actor: "user", Client: ClientWeb, RemoteAddr: remoteAddrForAudit(r.RemoteAddr)}
-	if err := s.store.RecordSecurity(r.Context(), o, reason, fields); err != nil {
+	// Unlock（Argon2）不可取消：客户端中途断连时 r.Context() 已取消，但解锁结果已经发生，审计不能因此丢失。
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	if err := s.store.RecordSecurity(ctx, o, reason, fields); err != nil {
 		s.log.Error("写 remote.security 审计失败", "reason", reason, "error", err)
 	}
 }

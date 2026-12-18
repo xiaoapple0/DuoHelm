@@ -212,6 +212,7 @@ type req struct {
 
 type resp struct {
 	status int
+	proto  int // HTTP 主版本号（ProtoMajor）
 	hdr    http.Header
 	body   string
 }
@@ -271,7 +272,7 @@ func do2(t *testing.T, c *http.Client, base string, q req) resp {
 	}
 	defer func() { _ = res.Body.Close() }()
 	b, _ := io.ReadAll(res.Body)
-	return resp{status: res.StatusCode, hdr: res.Header, body: string(b)}
+	return resp{status: res.StatusCode, proto: res.ProtoMajor, hdr: res.Header, body: string(b)}
 }
 
 func apiReq(method string, cookie *http.Cookie, token string) req {
@@ -682,6 +683,17 @@ func TestAttackVectorsThroughAssembledServer(t *testing.T) {
 		"GET 调 API":         {method: "GET", path: apiPrefix + status, cookie: admin},
 		"静态页重绑定 Host":       {method: "GET", path: "/", host: "attacker.example"},
 		"配对 POST 跨站 Origin": {path: PairPathPrefix + strings.Repeat("A", PairTokenLen), origin: "https://evil.example"},
+		// ServeMux 会对缺尾斜杠与非规范路径先返回 301 / 307：Guard 必须在 mux 外层，这些请求才先被 403。
+		"/api 无尾斜杠重绑定 Host":     {path: "/api", body: "{}", ctype: "application/json", cookie: admin, host: "attacker.example", origin: "http://attacker.example"},
+		"/api 无尾斜杠 Origin null": {path: "/api", body: "{}", ctype: "application/json", cookie: admin, origin: "null"},
+		"/api 无尾斜杠 GET":         {method: "GET", path: "/api", cookie: admin},
+		"//api Origin null":     {path: "//api" + status, body: "{}", ctype: "application/json", cookie: admin, origin: "null"},
+		"//api 重绑定 Host":        {path: "//api" + status, body: "{}", ctype: "application/json", cookie: admin, host: "attacker.example", origin: "http://attacker.example"},
+		"/./api iframe":         {path: "/./api" + status, body: "{}", ctype: "application/json", cookie: admin, hdr: map[string]string{"Sec-Fetch-Dest": "iframe"}},
+		"/./api cross-site":     {path: "/./api" + status, body: "{}", ctype: "application/json", cookie: admin, hdr: map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		"/pair 无尾斜杠重绑定 Host":    {method: "GET", path: "/pair", host: "attacker.example"},
+		"/./pair 重绑定 Host":      {method: "GET", path: "/./pair/" + strings.Repeat("A", PairTokenLen), host: "attacker.example"},
+		"//pair 跨站 POST":        {path: "//pair/" + strings.Repeat("A", PairTokenLen), origin: "https://evil.example"},
 	}
 	for name, q := range cases {
 		r := do2(t, ts.Client(), ts.URL, q)
@@ -974,14 +986,14 @@ func TestUnlockBadPassphraseRateLimited(t *testing.T) {
 	admin := ps[RoleAdmin]
 	var last resp
 	for i := 0; i < 20; i++ {
-		// 直接签发令牌：确认码兑换成功会清掉来源的失败计数，那样失败永远累计不到阈值。
-		t0, err := se.re.IssueToken(admin.dev.DeviceID, MethodUnlockSecrets, ReauthMethodConfirmCode, "", 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tok := t0.Value
+		// 令牌经真实的 HTTP 二次验证接口换取：兑换确认码成功会清零 Auth 限速器里该来源的失败计数，
+		// 口令错误若与它共用限速器，单来源阈值（5 次）永远到不了。
+		tok := se.confirmToken(t, ts, admin, MethodUnlockSecrets)
 		last = do2(t, ts.Client(), ts.URL, unlockReq(admin.cookie, tok, fmt.Sprintf("guess-%d", i)))
 		if last.status == 429 {
+			if i != DefaultIPThreshold {
+				t.Errorf("第 %d 次（从 0 计）才被锁定，期望恰在第 %d 次失败之后", i, DefaultIPThreshold)
+			}
 			break
 		}
 		if last.status != 400 {
@@ -992,15 +1004,12 @@ func TestUnlockBadPassphraseRateLimited(t *testing.T) {
 		t.Fatalf("应被临时锁定：%d %v %s", last.status, last.hdr, last.body)
 	}
 	tries := se.fsec.tries
-	if tries < 1 || tries >= 20 {
-		t.Fatalf("Unlock 调用次数 %d 不合理", tries)
+	if tries != DefaultIPThreshold {
+		t.Fatalf("Unlock 调用次数 %d，期望 %d", tries, DefaultIPThreshold)
 	}
 	// 锁定期间连正确口令也不再尝试。
-	lockedTok, err := se.re.IssueToken(admin.dev.DeviceID, MethodUnlockSecrets, ReauthMethodConfirmCode, "", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := do2(t, ts.Client(), ts.URL, unlockReq(admin.cookie, lockedTok.Value, goodPass)); r.status != 429 || se.fsec.tries != tries {
+	lockedTok := se.confirmToken(t, ts, admin, MethodUnlockSecrets)
+	if r := do2(t, ts.Client(), ts.URL, unlockReq(admin.cookie, lockedTok, goodPass)); r.status != 429 || se.fsec.tries != tries {
 		t.Fatalf("锁定期间的正确口令 = %d tries=%d（应 429 且不再调用 Unlock，原 %d）", r.status, se.fsec.tries, tries)
 	}
 	se.clk.Advance(time.Hour) // 锁定窗口过去后恢复
@@ -1043,6 +1052,53 @@ func TestRedeemConfirmCodeErrors(t *testing.T) {
 }
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+// decodeB64 必须严格规范：标准库 Strict() 会静默忽略 \r 与 \n，带换行 / 填充 / 标准字母表 / 非规范尾位的输入一律拒绝。
+func TestDecodeB64Strict(t *testing.T) {
+	if got, ok := decodeB64("QUJD"); !ok || string(got) != "ABC" {
+		t.Fatalf("规范输入 = %q %v", got, ok)
+	}
+	for name, in := range map[string]string{
+		"空": "", "尾部 LF": "QUJD\n", "尾部 CRLF": "QUJD\r\n", "中间 LF": "QU\nJD", "首部 CR": "\rQUJD",
+		"带填充": "QQ==", "标准字母表 +": "+/+/", "非规范尾位": "QR", "空格": "QU JD",
+	} {
+		if b, ok := decodeB64(in); ok {
+			t.Errorf("%s %q 应被拒绝，得到 %q", name, in, b)
+		}
+	}
+}
+
+// 带换行的 base64url 字段在 HTTP 层被 400 拒绝（同样规范的字段则通过解码、进入后续校验）。
+func TestFinishFieldsRejectNewlineInBase64(t *testing.T) {
+	se := newSrvEnv(t, nil)
+	ts, ps := se.plain(t)
+	admin := ps[RoleAdmin].cookie
+	post := func(method, body string) resp {
+		return do2(t, ts.Client(), ts.URL, req{path: apiPrefix + method, ctype: "application/json", cookie: admin, body: body})
+	}
+	isBadReq := func(r resp) bool { return r.status == 400 && r.json(t)["reason"] == "bad_request" }
+	clean := `{"attestationObject":"QUJD","clientDataJson":"QUJD"}`
+	if r := post(MethodFinishRegistration, clean); isBadReq(r) {
+		t.Fatalf("规范字段不应在解码处被拒：%d %s", r.status, r.body)
+	}
+	for _, body := range []string{
+		`{"attestationObject":"QUJD\n","clientDataJson":"QUJD"}`,
+		`{"attestationObject":"QUJD","clientDataJson":"QU\r\nJD"}`,
+	} {
+		if r := post(MethodFinishRegistration, body); !isBadReq(r) {
+			t.Errorf("FinishRegistration %s = %d %s，期望 400 bad_request", body, r.status, r.body)
+		}
+	}
+	for _, f := range []string{"authenticatorData", "clientDataJson", "signature"} {
+		fields := map[string]string{"authenticatorData": "QUJD", "clientDataJson": "QUJD", "signature": "QUJD"}
+		fields[f] = "QUJD\n"
+		body := fmt.Sprintf(`{"action":%q,"credId":"x","authenticatorData":%q,"clientDataJson":%q,"signature":%q}`,
+			kernelv1connect.KernelServiceResumeProcedure, fields["authenticatorData"], fields["clientDataJson"], fields["signature"])
+		if r := post(MethodFinishAssertion, body); !isBadReq(r) {
+			t.Errorf("FinishAssertion 的 %s 带换行 = %d %s，期望 400 bad_request", f, r.status, r.body)
+		}
+	}
+}
 
 // Passkey 路径 A 全流程（HTTPS + 域名）：注册 → 断言 → 令牌 → Resume 放行，审计上下文带 reauth_method=passkey 与 reauth_cred_id。
 func TestPasskeyFlowOverHTTPS(t *testing.T) {
@@ -1237,7 +1293,7 @@ func tcpAddr(t *testing.T, s string) net.Addr {
 
 // 真实监听：明文回环与 HTTPS（自签 CA）都能服务；Shutdown 后 Serve 返回 ErrServerClosed。
 func TestServeAndShutdown(t *testing.T) {
-	run := func(t *testing.T, se *srvEnv, client *http.Client, scheme string) {
+	run := func(t *testing.T, se *srvEnv, client *http.Client, scheme string, wantProto int) {
 		t.Helper()
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -1245,11 +1301,16 @@ func TestServeAndShutdown(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- se.srv.Serve(ln) }()
+		t.Cleanup(func() { _ = se.srv.Close() }) // 中途 t.Fatal 时也让 Serve 返回，不泄漏后台 goroutine
 		base := scheme + "://" + ln.Addr().String()
 		ps := se.pairAll(t, scheme == "https")
 		r := do2(t, client, base, apiReq(kernelv1connect.KernelServiceGetStatusProcedure, ps[RoleReadonly].cookie, ""))
 		if r.status != 200 {
 			t.Errorf("%s GetStatus = %d %s", scheme, r.status, r.body)
+		}
+		// TLS 通告了 ALPN h2：客户端协商到 h2 时服务端必须真的会讲 HTTP/2（回环明文为 HTTP/1.1）。
+		if r.proto != wantProto {
+			t.Errorf("%s 协议主版本 = %d，期望 %d", scheme, r.proto, wantProto)
 		}
 		if r := do2(t, client, base, req{method: "GET", path: "/"}); r.status != 200 {
 			t.Errorf("%s GET / = %d", scheme, r.status)
@@ -1274,7 +1335,9 @@ func TestServeAndShutdown(t *testing.T) {
 	}
 	t.Run("明文回环", func(t *testing.T) {
 		se := newSrvEnv(t, nil)
-		run(t, se, http.DefaultClient, "http")
+		client := &http.Client{Transport: &http.Transport{}}
+		defer client.CloseIdleConnections()
+		run(t, se, client, "http", 1)
 	})
 	t.Run("HTTPS 自签 CA", func(t *testing.T) {
 		e := newEnv(t)
@@ -1292,9 +1355,10 @@ func TestServeAndShutdown(t *testing.T) {
 		}
 		se := newSrvEnv(t, func(o *ServerOptions) { o.TLS = tl })
 		// 假时钟在 2023 年，证书按同一时钟签发，客户端校验需要同一时间。
-		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, Time: e.clk.Now}}}
+		// ForceAttemptHTTP2：自定义 TLSClientConfig 的 Transport 默认只走 HTTP/1.1，必须显式打开才会协商 h2。
+		client := &http.Client{Transport: &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{RootCAs: pool, Time: e.clk.Now}}}
 		defer client.CloseIdleConnections()
-		run(t, se, client, "https")
+		run(t, se, client, "https", 2)
 	})
 }
 
