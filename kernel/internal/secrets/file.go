@@ -224,32 +224,47 @@ var (
 	_ io.Closer = (*fileStore)(nil)
 )
 
-// openFile 是文件后端的内部入口（deps 可注入，见 fileDeps）。
-func openFile(ctx context.Context, opts Options, deps fileDeps) (*fileStore, error) {
-	if !filepath.IsAbs(opts.DataDir) {
-		return nil, fmt.Errorf("%w: DataDir 必须是绝对路径，实际 %q", ErrInvalidArgument, opts.DataDir)
+// checkDataDir 校验数据目录：必须是已存在的绝对路径目录。
+func checkDataDir(dataDir string) error {
+	if !filepath.IsAbs(dataDir) {
+		return fmt.Errorf("%w: DataDir 必须是绝对路径，实际 %q", ErrInvalidArgument, dataDir)
 	}
-	dirInfo, err := os.Stat(opts.DataDir)
+	dirInfo, err := os.Stat(dataDir)
 	if err != nil {
-		return nil, fmt.Errorf("secrets: 检查数据目录: %w", err)
+		return fmt.Errorf("secrets: 检查数据目录: %w", err)
 	}
 	if !dirInfo.IsDir() {
-		return nil, fmt.Errorf("%w: DataDir %q 不是目录", ErrInvalidArgument, opts.DataDir)
+		return fmt.Errorf("%w: DataDir %q 不是目录", ErrInvalidArgument, dataDir)
 	}
+	return nil
+}
 
+// openFile 是文件后端的内部入口（deps 可注入，见 fileDeps）。
+func openFile(ctx context.Context, opts Options, deps fileDeps) (*fileStore, error) {
+	if err := checkDataDir(opts.DataDir); err != nil {
+		return nil, err
+	}
 	pass, err := readPassphraseFile(opts.PassphraseFile)
 	if err != nil {
 		return nil, err
 	}
 	defer zero(pass)
+	return openFileWithPass(ctx, opts.DataDir, pass, deps)
+}
 
+// openFileWithPass 用已在内存中的口令打开（或创建）<dataDir>/secrets.enc；pass 的清零由调用方负责。
+// [openFile]（口令来自口令文件）与 [LockedStore.Unlock]（口令来自调用方内存）共用它，两条路径的创建 / 加载 / 校验口径完全一致。
+func openFileWithPass(ctx context.Context, dataDir string, pass []byte, deps fileDeps) (*fileStore, error) {
+	if err := checkDataDir(dataDir); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path := secretsFilePath(opts.DataDir)
+	path := secretsFilePath(dataDir)
 	// 只有 Lstat 明确返回“不存在”才创建；其他错误（权限不足等）表示状态未知，原样报错，
 	// 绝不当作“不存在”去覆盖可能存在的密钥文件。
-	_, err = os.Lstat(path)
+	_, err := os.Lstat(path)
 	switch {
 	case err == nil:
 		return loadFile(path, pass, deps)

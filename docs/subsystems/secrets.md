@@ -1,6 +1,6 @@
 # 密钥库（Secrets）
 
-本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，并已由 daemon 装配（Issue #85 G3b-1：配对 / 解除配对经控制 API 触发），其余没有调用方。本文只记录当前已落地的实现。
+本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，并已由 daemon 装配（Issue #85 G3b-1：配对 / 解除配对经控制 API 触发），其余没有调用方。`file` 后端另可经 `--secrets-deferred-unlock` 以**锁定态**启动并稍后在内存中解锁（Issue #86 R2c，`LockedStore`，见“锁定态启动与内存解锁”一节）；远程解锁接口与界面尚未实现（属 R3a-1 / R3c）。本文只记录当前已落地的实现。
 
 ## 职责与边界
 
@@ -13,7 +13,7 @@
 - **不负责**：
   - 数据目录的创建与私有权限（POSIX 为 `0700`，Windows 为受保护的私有 DACL）、单实例锁（属 [本地存储](storage.md)；调用方须在持有数据目录锁之后才 `Open`）；
   - 把密钥按清单注入插件进程、`permissions.secrets` 的运行期执行（Issue #36 非目标）；
-  - 交互式解锁界面（属 M4，与远程管理、无桌面 Linux 重启后的解锁方案一并处理；目前 `--secrets-backend file` 经 `--secrets-passphrase-file` 解锁）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
+  - 远程 / 交互式解锁入口与界面（属 Issue #86 的 R3a-1 / R3c；本包只提供 `LockedStore.Unlock` 原语与 `ReadPassphrase` 流式读口令辅助，目前 `--secrets-backend file` 要么经 `--secrets-passphrase-file` 启动即解锁，要么经 `--secrets-deferred-unlock` 锁定启动、尚无调用方提交口令）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
   - 配置存储：配置**不得**存放密钥，密钥走本包。
 - 依赖方向：只依赖 `kernel/internal/manifest`（复用 `ValidateIdentifier`）、`golang.org/x/crypto`（`argon2`、`chacha20poly1305`），以及系统密钥库后端的平台依赖：Windows 的 `golang.org/x/sys/windows`、Linux 的 `github.com/godbus/dbus/v5`（M2.6b 新增，纯 Go，无 CGO）；macOS 只用标准库 `os/exec`。其 `archtest` 依赖方向规则是 R9（不依赖 `supervisor`、`proctree`、`pluginipc`）、R11（运行时层与清单层不得反向依赖它）与 R14（不得依赖 `audit`、`config`、`scheduler`），见 [本地存储](storage.md) 的“包依赖方向”一节。
 
@@ -27,7 +27,9 @@
 | 系统密钥库后端的统一外壳：`KeyringService`、`DefaultKeyringTimeout`、每次调用的超时 / 取消 / 错误分类、`Close` | [`kernel/internal/secrets/keyring.go`](../../kernel/internal/secrets/keyring.go) |
 | 平台后端：Windows、Linux、macOS（`security -i` 封装在无构建标签的 `keyring_security.go`，经 `keyring_darwin.go` 启用）、其他平台 | [`keyring_windows.go`](../../kernel/internal/secrets/keyring_windows.go)、[`keyring_linux.go`](../../kernel/internal/secrets/keyring_linux.go)、[`keyring_security.go`](../../kernel/internal/secrets/keyring_security.go)、[`keyring_darwin.go`](../../kernel/internal/secrets/keyring_darwin.go)、[`keyring_other.go`](../../kernel/internal/secrets/keyring_other.go) |
 | 手动测试（`//go:build realkeyring`） | [`keyring_realkeyring_test.go`](../../kernel/internal/secrets/keyring_realkeyring_test.go)、[`keyring_darwin_realkeyring_test.go`](../../kernel/internal/secrets/keyring_darwin_realkeyring_test.go) |
-| 口令文件读取（只去末尾一个换行、大小上限、清零） | [`kernel/internal/secrets/passphrase.go`](../../kernel/internal/secrets/passphrase.go) |
+| 口令文件读取（只去末尾一个换行、大小上限、清零）、`ReadPassphrase`（流式读口令，不去换行）、`MaxPassphraseSize` | [`kernel/internal/secrets/passphrase.go`](../../kernel/internal/secrets/passphrase.go) |
+| 锁定态启动与内存解锁：`ErrLocked`、`ErrAlreadyUnlocked`、`LockedStore`（`OpenLocked` / `Status` / `Unlock` / `Lock` / `Close`）、`TopicLockState`、`LockStateEvent` | [`kernel/internal/secrets/locked.go`](../../kernel/internal/secrets/locked.go) |
+| daemon 装配：`--secrets-deferred-unlock`、`secrets.lock_state` 审计与事件、网关解锁转发 | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`kernel/cmd/duohelm/secretslock.go`](../../kernel/cmd/duohelm/secretslock.go) |
 | 权限规则（POSIX 不宽于 `0600`；Windows 实际生效的 DACL 仅本人可访问） | [`kernel/internal/secrets/perm.go`](../../kernel/internal/secrets/perm.go)；平台部分 [`perm_unix.go`](../../kernel/internal/secrets/perm_unix.go) / [`perm_windows.go`](../../kernel/internal/secrets/perm_windows.go)；Windows 的判定口径与错误信息见 [`internal/winacl`](../../internal/winacl/winacl.go) |
 | id 格式（上游） | `manifest.ValidateIdentifier`（见 [插件进程托管引擎](plugin-supervisor.md) 的清单一节），本包不复制正则 |
 
@@ -74,9 +76,29 @@
 
   **没有测**：真实桌面会话里的解锁 / 授权弹窗、Touch ID、KWallet / KeePassXC 等其他 Secret Service 实现、macOS 登录钥匙串首次访问、Linux 被锁集合的 Prompt 路径；macOS 命令行泄漏的 `ps` 采样只是佐证，保证来自 `Set` 的命令行恒为 `-i`（代码与默认测试钉住）；macOS 上 `Delete` 被锁时仍成功是实测现象，不是文档化的系统保证。
 
+## 锁定态启动与内存解锁（`LockedStore`，Issue #86 R2c）
+
+无桌面 Linux 重启后没有人在场提供口令文件时，daemon 可以带 `--secrets-backend file --secrets-deferred-unlock`（且**不给** `--secrets-passphrase-file`）以锁定态启动，管理员稍后在内存中提交口令解锁。口令从不落盘、不进日志与审计。
+
+- **创建**：`OpenLocked(LockedOptions{DataDir, OnStateChange})` 只校验数据目录（绝对路径且存在），**不读口令文件、不碰 `secrets.enc`**（它不存在也不创建）。后端固定为 `file`。
+- **锁定态**：`Get` / `Set` / `Delete` 一律返回 `ErrLocked`，**先于**参数校验（非法 id 也得到 `ErrLocked`）；`Status()` 返回 `(BackendFile, locked)`。
+- **`Unlock(ctx, passphrase []byte)`**：接管口令并在返回前**无论成败都尽力清零**它（含参数非法、ctx 已取消、已解锁、已关闭的路径），调用方不得再使用该切片。空口令或超过 `MaxPassphraseSize`（8192 字节）返回 `ErrInvalidArgument`；错口令返回 `ErrBadPassphrase` 且**保持锁定**；`secrets.enc` 损坏 / 权限过宽等同 `Open`（`ErrCorrupted` / `ErrInsecurePermissions`，文件不被覆盖）；已解锁返回 `ErrAlreadyUnlocked`；已关闭返回 `ErrClosed`。成功后内部持有一个与 `Open` 完全同一口径的文件后端（共用 `openFileWithPass`）。**`secrets.enc` 不存在时 `Unlock` 会像 `Open` 一样创建它，提交的第一个口令即成为密钥库口令**（远程首次初始化是否允许由 R3a-1 的接口决定）。
+- **`Lock()`**：清零派生密钥并回到锁定态，会等进行中的读写完成；已锁定时是无操作。之后可再次 `Unlock`，数据不丢。
+- **`Close()`**：之后一切返回 `ErrClosed`，幂等，**不触发**回调；`Status` 对已关闭的库报告锁定。
+- **并发**：`Unlock` 由独立的互斥锁串行化，Argon2（秒级）期间**不持有**保护读写的状态锁，所以 `Status` / `Get` / `Lock` 不被拖住（锁定态 `Get` 立即返回 `ErrLocked`）；并发的第二个 `Unlock` 排队，前一个成功后得到 `ErrAlreadyUnlocked`；Argon2 期间 `Close` 会让进行中的 `Unlock` 返回 `ErrClosed` 并丢弃已派生的密钥。读写在读锁内委托给内部文件后端，所以 `Lock` / `Close` 不会与进行中的读写撞上被清零的密钥。
+- **锁态变化回调**（`OnStateChange(locked bool)`）：只在锁态**真正变化**后调用（解锁成功 → `false`、从解锁态锁回 → `true`）；失败的解锁、重复 `Lock`、`Close` 都不触发。回调与状态变化**同序**且串行（同一时刻至多一个，慢回调会拖住后续的 `Unlock` / `Lock`，不影响读写）；回调里可以调 `Status`，**不得**调 `Unlock` / `Lock` / `Close`（会死锁）。`TopicLockState = "secrets.lock_state"` 与 `LockStateEvent{Locked}` 是事件契约，本包不依赖 `eventbus`。
+- **`ReadPassphrase(r io.Reader)`**：给远程接口把请求体直接流式读进一块固定大小的 `[]byte`（不经 `string`、不增长缓冲区），**不去掉**末尾换行（与口令文件不同：远程输入的每个字节都是口令），空或超过 8192 字节返回 `ErrInvalidArgument`，失败路径先清零。
+- **daemon 装配**：`--secrets-deferred-unlock` 只在 `--secrets-backend file` 且**没有** `--secrets-passphrase-file` 时允许（`none` / `keyring` 下给它、与口令文件同时给、`file` 两者都不给都是用法错误，`runDaemon` 对直接构造的配置同样校验；显式给空白口令文件也算“给了”）。密钥库在第 3 步以锁定态创建（不读口令文件），`kernel.start` 审计带 `keyring_locked: true` 与 `keyring_deferred_unlock: true`（键名刻意避开 `secret` / `passphrase` 子串：审计会按键名把值脱敏成 `[REDACTED]`），并记一条明确的锁定态启动日志。锁态变化回调在事件总线与审计就绪后才接上：每次变化写一条 `secrets.lock_state` 审计（actor `kernel`，payload 只有 `{"locked": bool}`；**谁**触发的解锁由提交口令的远程接口自己写审计）并发布 `secrets.lock_state` 事件（Payload 为按值的 `secrets.LockStateEvent`）；审计写入失败只记日志、不撤销已发生的状态变化，事件仍发布。写 `kernel.stop` 之前清除回调（等进行中的回调写完），所以 `kernel.stop` 之后不会再有 `secrets.lock_state` 审计。
+- **网关客户端**：锁定态启动时 `gatewayclient.Manager` 不拿到密钥库（`Secrets == nil`），全部网关为 `locked` 且不连接；daemon 订阅 `secrets.lock_state`，收到解锁事件后调用 `Manager.Unlock(ctx, lockedStore)`，网关转为 `offline` 并自动连接。
+- **已知限制**：
+  - 清零是尽力而为：Go 运行时、HTTP 栈与 JSON 解码可能留下无法清零的口令副本，所以远程入口须用 `ReadPassphrase` 流式读入 `[]byte`、不经 `string`；本包**不承诺**“内存中无残留”。
+  - **重新锁回不会断开已建立的网关连接**：`gatewayclient.Manager` 没有“重新锁定”入口，锁回后新的私钥读取返回 `ErrLocked`，重连 Fail-Closed，但已在线的会话保持（留待 R3a-2 的热生效控制器评估）。
+  - `Unlock` 的 Argon2 不可中途取消，`ctx` 只在开始前检查。
+  - `secrets.lock_state` 事件目前只在内核事件总线上，尚未经控制 API 转发给客户端。
+
 ## 状态转换
 
-`Store`：`open` →（`Close`）→ `closed`，不可逆。`secrets.enc`：`不存在` →（首次 `Open`）→ `仅含 check 块的空库` →（`Set` / `Delete`）→ `含条目`；文件只经“临时文件 + 原子重命名”整体替换，不存在半写状态。损坏的文件**永远不会被自动覆盖或重建**。
+`Store`：`open` →（`Close`）→ `closed`，不可逆。`LockedStore`：`locked` ⇄（`Unlock` / `Lock`）⇄ `unlocked`，任一状态经 `Close` 进入不可逆的 `closed`。`secrets.enc`：`不存在` →（首次 `Open`）→ `仅含 check 块的空库` →（`Set` / `Delete`）→ `含条目`；文件只经“临时文件 + 原子重命名”整体替换，不存在半写状态。损坏的文件**永远不会被自动覆盖或重建**。
 
 ## 重要约束
 
@@ -101,6 +123,9 @@
 | --- | --- |
 | id 不合法（含大写 / 超长 / 空串 / 非法字符）、值超过 2560 字节、写入会使 `secrets.enc` 超过 16 MiB、`Backend` 为空或未知、`DataDir` 非绝对路径 / 不是目录、缺 `PassphraseFile`、口令为空或过大 | `ErrInvalidArgument` |
 | 口令文件或（已存在的）`secrets.enc` 不是仅本人可访问（POSIX 上权限宽于 `0600`；Windows 上实际生效的 DACL 允许了当前用户、`SYSTEM`、`Administrators` 之外的主体，或无法确认） | `ErrInsecurePermissions`，不运行 Argon2，不改文件；Windows 上写入时发现数据目录过宽同样返回它，且不留下临时文件 |
+| `LockedStore` 锁定态下 `Get` / `Set` / `Delete`（先于参数校验） | `ErrLocked` |
+| `LockedStore.Unlock`：已解锁 | `ErrAlreadyUnlocked`（口令仍被清零） |
+| `LockedStore.Unlock`：口令为空 / 超过 8192 字节 | `ErrInvalidArgument`（口令仍被清零，保持锁定） |
 | 条目不存在（`Get` / `Delete`） | `ErrNotFound` |
 | `keyring` 后端：超时（默认 5 秒）、会话总线不可达（Linux）、密钥库被锁 / 需要交互授权 / 被拒绝、`security` 非零退出或写后读回校验失败（macOS）、本平台没有该后端 | `ErrUnavailable`（超时后写入 / 删除是否生效未知） |
 | `keyring` 后端读到的条目不是本包写入的格式（macOS）或值超过 2560 字节 | `ErrCorrupted` |
@@ -120,7 +145,7 @@
 ## 验证命令
 
 ```sh
-go test ./kernel/internal/secrets/...        # 默认测试：离线，覆盖文件后端与 keyring 的假后端 / 假 security / 假总线，不触碰真实系统密钥库
+go test ./kernel/internal/secrets/...        # 默认测试（含 LockedStore 的并发解锁 / 错口令 / 锁回 / 回调顺序用例）：离线，覆盖文件后端与 keyring 的假后端 / 假 security / 假总线，不触碰真实系统密钥库
 CGO_ENABLED=0 go build ./kernel/... ./gateway/...
 GOOS=linux  go vet ./kernel/internal/secrets/   # 平台后缀文件的交叉检查
 GOOS=darwin go vet ./kernel/internal/secrets/
