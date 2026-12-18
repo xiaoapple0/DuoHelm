@@ -230,6 +230,32 @@ test("锁定态：用户取消解锁表单后提示仍在", async () => {
   assert.equal(s.el("status-unlock").hasAttribute("disabled"), false);
 });
 
+test("锁定态：解锁表单因会话失效而返回 false 时立即重新探测并落到配对提示页（不等下一次轮询）", async () => {
+  const s = await started({ probes: [lockedProbe("admin"), { kind: "unauthenticated" }], unlock: async () => false });
+  s.el("status-unlock").click();
+  await settle(10);
+  assert.match(s.el("view").textContent, /尚未配对或会话已失效/);
+  assert.equal(s.probeCount(), 2);
+});
+
+test("未配对 / 会话失效后直接调用 haltNow：不发 Halt 请求；急停遇到 unauthenticated 时立即重新探测", async () => {
+  const u = await started({ probes: [{ kind: "unauthenticated" }] });
+  await u.app.haltNow();
+  assert.equal(u.count("Halt"), 0, "未配对时没有急停能力");
+
+  const s = await started({
+    probes: [remoteProbe("readonly"), { kind: "unauthenticated" }],
+    handlers: {
+      Halt: () => {
+        throw new ConnectError("unauthenticated", "未认证");
+      },
+    },
+  });
+  await s.app.haltNow();
+  await settle(8);
+  assert.match(s.el("view").textContent, /尚未配对或会话已失效/);
+});
+
 // ---------- 未配对与会话失效 ----------
 
 test("未配对：只显示配对提示页，不启动事件流、不请求内核、没有轮询，急停按钮禁用", async () => {

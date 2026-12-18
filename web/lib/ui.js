@@ -113,6 +113,8 @@ export function focusableIn(root) {
   const out = [];
   const walk = (node) => {
     for (const child of node.children ?? []) {
+      // 带 hidden 的节点整棵子树都不可聚焦（如被隐藏的 <label> 里的 <input>）
+      if (child.hasAttribute && child.hasAttribute("hidden")) continue;
       if (isFocusable(child)) out.push(child);
       walk(child);
     }

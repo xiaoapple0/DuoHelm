@@ -212,6 +212,23 @@ test("二次验证框：确认码格式不对不发请求；ESC 取消返回 nul
   assert.equal(dialogOf(doc), undefined);
 });
 
+test("二次验证框：Passkey 模式下 Tab / Shift+Tab 的焦点陷阱不会落到被隐藏的确认码输入框", async () => {
+  const { doc } = mount();
+  const p = startReauth(doc, sessionOf("admin"), deps());
+  const dlg = dialogOf(doc);
+  const code = find(dlg, "data-role", "confirm-code");
+  const cancel = btn(dlg, "cancel");
+  const ok = btn(dlg, "confirm");
+  ok.focus();
+  doc.dispatchEvent(new FakeEvent("keydown", { key: "Tab" }));
+  assert.equal(doc.activeElement, cancel, "最后一个按钮 Tab 回到第一个可见可聚焦元素（取消），而不是隐藏的确认码输入框");
+  assert.notEqual(doc.activeElement, code);
+  doc.dispatchEvent(new FakeEvent("keydown", { key: "Tab", shiftKey: true }));
+  assert.equal(doc.activeElement, ok, "第一个 Shift+Tab 回到最后一个按钮");
+  cancel.click();
+  assert.equal(await p, null);
+});
+
 // ---------- 密钥库解锁表单 ----------
 
 const lockedSession = (role = "admin") => sessionOf(role, { secrets: { supported: true, locked: true, backend: "file" }, passkey: { available: false, reason: "ip_host", registered: 0 } });
@@ -275,6 +292,45 @@ test("解锁表单：口令为空不提交；口令错误后回到表单（授�
   assert.equal(find(second, "data-role", "passphrase").value, "", "口令不在表单里残留");
   btn(second, "cancel").click();
   assert.equal(await p, false);
+});
+
+test("解锁表单：会话在重试间失效（getSession 取不到）时中止并返回 false，不抛 TypeError、不再弹窗", async () => {
+  const { doc } = mount();
+  let session = lockedSession();
+  const api = {
+    call: async (m, j) => ({ token: "T", action: j.action }),
+    unlock: async () => {
+      session = undefined; // 解锁请求期间设备被吊销，轮询已把会话切走
+      const e = new Error("口令错误");
+      e.reason = "bad_passphrase";
+      throw e;
+    },
+  };
+  const p = unlockSecretsFlow(doc, deps({ api }), () => session);
+  await settle();
+  fillAndSubmitUnlock(doc, "口令");
+  assert.equal(await p, false);
+  assert.equal(dialogOf(doc), undefined, "会话失效后不再重弹解锁框");
+});
+
+test("解锁表单：解锁请求返回 unauthenticated 时中止并返回 false，不再重弹解锁框", async () => {
+  const { doc } = mount();
+  let unlockCalls = 0;
+  const api = {
+    call: async (m, j) => ({ token: "T", action: j.action }),
+    unlock: async () => {
+      unlockCalls++;
+      const e = new Error("未认证");
+      e.code = "unauthenticated";
+      throw e;
+    },
+  };
+  const p = unlockSecretsFlow(doc, deps({ api }), () => lockedSession());
+  await settle();
+  fillAndSubmitUnlock(doc, "口令");
+  assert.equal(await p, false);
+  assert.equal(unlockCalls, 1);
+  assert.equal(dialogOf(doc), undefined);
 });
 
 // ---------- “设备与安全”页 ----------
@@ -411,6 +467,33 @@ test("设备与安全页：点击解锁调用 ctx.unlockSecrets，成功后提�
   page.ctx.state = { kind: "remote", session: sessionOf("admin", { secrets: { supported: true, locked: false, backend: "file" } }) };
   page.h.fire({ kind: "session" });
   assert.equal(btn(page.container, "unlock-secrets"), undefined, "会话变为已解锁后按钮消失");
+});
+
+test("设备与安全页：ctx.unlockSecrets 抛错时在页内提示，不产生未处理拒绝，按钮可再次点击", async () => {
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let called = 0;
+    const page = renderPage(sessionOf("admin", { secrets: { supported: true, locked: true, backend: "file" } }), {
+      unlockSecrets: async () => {
+        called++;
+        throw new Error("探测异常");
+      },
+    });
+    await page.ready;
+    btn(page.container, "unlock-secrets").click();
+    await settle(8);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(called, 1);
+    assert.match(text(find(page.container, "role", "status")), /解锁失败.*探测异常/);
+    assert.deepEqual(unhandled, []);
+    btn(page.container, "unlock-secrets").click();
+    await settle(8);
+    assert.equal(called, 2, "busy 已复位，可重试");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });
 
 test("设备与安全页：不是远程会话时只给出说明，不渲染设备信息", async () => {

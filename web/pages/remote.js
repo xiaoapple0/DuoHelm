@@ -300,21 +300,24 @@ export function requestReauth(doc, opts, deps) {
 
 /**
  * 解锁表单：口令 + 二次验证 → 一次性授权令牌 → 以原始字节提交。口令只存在于输入框与一个 Uint8Array，提交后立即清零。
- * 授权令牌单次有效：口令错误时令牌已被消耗，所以回到表单（带原因）重新验证。返回 true 表示已解锁，false 表示用户取消。
+ * 授权令牌单次有效：口令错误时令牌已被消耗，所以回到表单（带原因）重新验证。返回 true 表示已解锁，false 表示用户取消
+ * 或会话已失效（getSession() 取不到会话、或服务端返回 unauthenticated：此时不再重弹表单，由上层重新探测会话并切到配对页）。
  * @param {Document} doc
  * @param {{api: {call: Function, unlock: Function}, credentials?: CredentialsContainer, webauthn: boolean}} deps
- * @param {() => import("../lib/types").RemoteSession} getSession
+ * @param {() => import("../lib/types").RemoteSession | undefined} getSession
  */
 export async function unlockSecretsFlow(doc, deps, getSession) {
   let error = "";
   for (;;) {
+    const session = getSession();
+    if (!session) return false; // 会话在两轮之间失效（被吊销 / 过期）
     const r = await requestReauth(
       doc,
       {
         title: "解锁密钥库",
         message: "输入密钥库口令并完成二次验证。口令只经 HTTPS 发送到内核内存，不落盘，也不会写入日志与审计。",
         action: ACTION_UNLOCK,
-        session: getSession(),
+        session,
         passphrase: { label: "密钥库口令" },
         confirmLabel: "验证并解锁",
         error,
@@ -327,6 +330,7 @@ export async function unlockSecretsFlow(doc, deps, getSession) {
       return true;
     } catch (e) {
       if (e && e.reason === "already_unlocked") return true;
+      if (e && e.code === "unauthenticated") return false;
       error = e && e.reason === "bad_passphrase" ? "口令错误。验证已使用，请重新验证后再试。" : `解锁失败：${failText(e)}`;
     } finally {
       r.passphrase.fill(0);
@@ -466,6 +470,8 @@ export async function render(container, ctx) {
             busy = true;
             try {
               if (await ctx.unlockSecrets()) say("密钥库已解锁。");
+            } catch (e) {
+              say(`解锁失败：${failText(e)}`); // 不外抛，避免未处理拒绝
             } finally {
               busy = false;
               if (!ctx.signal.aborted) draw();

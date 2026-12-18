@@ -511,7 +511,8 @@ export function createApp(env) {
     renderRemoteBars();
     try {
       const ok = await unlock(doc, remoteDeps, () => remote.session);
-      if (ok) await refreshSession();
+      // 成功：刷新锁定态；失败（含会话在解锁期间失效）：重新探测，失效时立即切到配对页而不是等下一次轮询
+      await refreshSession();
       return ok;
     } finally {
       unlocking = false;
@@ -554,7 +555,7 @@ export function createApp(env) {
   }
 
   async function doHalt() {
-    if (state.busy) return;
+    if (state.busy || !capabilitiesFor(remote).halt) return;
     const { text, truncated } = truncateUtf8(cleanReason(els["halt-reason"].value), REASON_MAX_BYTES);
     dispatch({ type: "notice", notice: null });
     dispatch({ type: "busy", busy: "halting" });
@@ -567,6 +568,7 @@ export function createApp(env) {
       if (truncated) dispatch({ type: "notice", notice: { kind: "info", text: `原因超过 ${REASON_MAX_BYTES} 字节，已截断后提交` } });
     } catch (e) {
       failNotice("急停", e);
+      if (e && e.code === "unauthenticated" && remote.kind === "remote") refreshSession();
       refresh();
     } finally {
       dispatch({ type: "busy", busy: null });
@@ -606,6 +608,7 @@ export function createApp(env) {
       if (truncated) dispatch({ type: "notice", notice: { kind: "info", text: `原因超过 ${REASON_MAX_BYTES} 字节，已截断后提交` } });
     } catch (e) {
       failNotice("解除急停", e);
+      if (e && e.code === "unauthenticated" && remote.kind === "remote") refreshSession();
       refresh();
     } finally {
       dispatch({ type: "busy", busy: null });
