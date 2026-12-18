@@ -14,7 +14,8 @@
   - `GetStatus` 与六个只读查询 RPC 的参数校验、排序、枚举映射与错误映射（M3.2b）；
   - 五个写 RPC（M3.2c）：插件启停暂停的错误映射、停用列表 `plugins.disabled` 的串行化读改写与持久化失败提示、`StopPlugin` 幂等、插件操作审计；`Halt` / `Resume` 的参数校验与转发；
   - 事件流 `WatchEvents`（M3.2d）：订阅前缀的严格校验与流内过滤、总线事件到契约事件的映射、流内 `seq`、丢弃通知与心跳；
-  - 跨机网关三个 RPC 与 `gateway.state` 事件映射（Issue #85 G3b-1）：错误映射、配对码脱敏、与客户端取消脱钩的操作 context。
+  - 跨机网关三个 RPC 与 `gateway.state` 事件映射（Issue #85 G3b-1）：错误映射、配对码脱敏、与客户端取消脱钩的操作 context；
+  - 本机 `RemoteAdminService`（Issue #86 R3b）：独立于 `KernelService` 的远程管理本机管理面，只挂在回环控制 API 的 guard 之后，远程 HTTPS 端口不挂载（见下文“本机 RemoteAdminService（Issue #86 R3b）”）。
 - **不负责**：
   - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）的适配器把 `supervisor`、`scheduler`、`audit`、`config`、`halt`、`eventbus` 接上；
   - 事件的持久化与断线续传（事件总线本身不持久化，见下文“事件流”）；
@@ -48,6 +49,7 @@
 | daemon 装配（启动 / 停机顺序、`--api`、`ready` 测试钩子）与适配器（`pluginAdapter`、`disabledList`、`taskAdapter`、`auditAdapter`、`haltAdapter`、`eventAdapter`） | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`kernel/cmd/duohelm/controlapi.go`](../../kernel/cmd/duohelm/controlapi.go)；远程网页管理的装配与热生效控制器见 [`remotectl.go`](../../kernel/cmd/duohelm/remotectl.go) |
 | daemon 端到端测试（状态文件与鉴权、停用持久化与重启、急停拦截、事件流、审计与 Token 脱敏、非法 `plugins.disabled`、停机） | [`kernel/cmd/duohelm/daemon_api_test.go`](../../kernel/cmd/duohelm/daemon_api_test.go)、[`controlapi_test.go`](../../kernel/cmd/duohelm/controlapi_test.go) |
 | 跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`）、`GatewayController` 接口、`GatewayInfo` / `GatewayState` / `PairingCode` 与网关错误哨兵、`gateway.state` 的值类型 `GatewayStateEvent`（`events.go`） | [`kernel/internal/api/gateway.go`](../../kernel/internal/api/gateway.go)、[`events.go`](../../kernel/internal/api/events.go) |
+| 本机 `RemoteAdminService`（Issue #86 R3b）：`RemoteAdminController` 接口与值类型、`RemoteCredential`、参数校验与错误映射、`Options.RemoteAdmin` 挂载；契约 `remote_admin.proto` | [`kernel/internal/api/remoteadmin.go`](../../kernel/internal/api/remoteadmin.go)、[`server.go`](../../kernel/internal/api/server.go)、[`proto/duohelm/kernel/v1/remote_admin.proto`](../../proto/duohelm/kernel/v1/remote_admin.proto)；daemon 适配器 [`kernel/cmd/duohelm/remoteadmin.go`](../../kernel/cmd/duohelm/remoteadmin.go)；测试 `kernel/internal/api/remoteadmin_test.go` 与 `kernel/cmd/duohelm/remoteadmin_test.go` |
 | 网关适配器 `gatewayAdapter`、急停转发 `haltForwarder`、daemon 装配 | [`kernel/cmd/duohelm/gateway.go`](../../kernel/cmd/duohelm/gateway.go)、[`daemon.go`](../../kernel/cmd/duohelm/daemon.go) |
 | 网关 RPC 与装配的测试 | [`kernel/internal/api/gateway_test.go`](../../kernel/internal/api/gateway_test.go)、[`kernel/cmd/duohelm/gateway_test.go`](../../kernel/cmd/duohelm/gateway_test.go)、[`kernel/client/gateway_test.go`](../../kernel/client/gateway_test.go) |
 | 依赖方向规则 R1（含 `kernel/apistate`、`kernel/client`）、R16、R17、R18（`halt`）、R19（cobra）、R20（`charmbracelet`） | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
@@ -312,11 +314,25 @@
 
 ## 远程网页管理的 daemon 装配（Issue #86 R3a-2）
 
-`duohelm daemon` 在控制 API 之后（第 8 步）创建 `remoteController`（`kernel/cmd/duohelm/remotectl.go`），把 R0 的 `api.NewServiceHandler` 注入 `remote.Server`：
+`duohelm daemon` 创建 `remoteController`（第 8a 步，R3b 起先于本机控制 API 创建，因为 `RemoteAdminService` 经它启停；此时只构造、不读库、不监听；第 8b 步按 `remote_settings` 启动）（`kernel/cmd/duohelm/remotectl.go`），把 R0 的 `api.NewServiceHandler` 注入 `remote.Server`：
 - **共享与隔离**：远程 handler 与本机 `api.Serve` 使用同一份 `api.HandlerOptions`（同一批插件 / 任务 / 审计 / 急停 / 事件 / 网关适配器）与**同一把** `PluginLock`（二者并发 `StartPlugin` / `StopPlugin` 不会互相覆盖 `plugins.disabled`），但各有自己的 `StreamContext`：停止远程只取消远程的 `WatchEvents` 流，不影响本机控制 API。`remoteAuditInjector` 对每个已认证请求执行 `api.WithClient(ctx, web)` 与 `api.WithAuditMeta(ctx, AuditInfo.Meta())`，所以远程操作写入的 `plugin.*` / `kernel.halt` / `kernel.resume` 审计带 `client = web`、`device_id`、`role`、`remote_addr`。
 - **`--api=false`**：只关闭本机控制 API，不影响远程按 `remote_settings` 启动；远程默认关闭，`remote_settings.enabled = 0`（或没有该行）时不监听、不占端口。
 - **停机**：收尾最先 `remoteController.Close`（取消远程长流 → 停监听 → 等协程退出），之后才关闭本机控制 API，网关与存储随后关闭。
 - 控制器的启停 / 热生效语义、失败处理与已知边界见 [本地存储](storage.md) 的“daemon 装配与热生效控制器（R3a-2）”要点；测试见 `kernel/cmd/duohelm/remotectl_test.go` 与 `e2e_remote_test.go`。
+
+## 本机 RemoteAdminService（Issue #86 R3b）
+
+远程网页管理的**本机管理面**：独立服务 `duohelm.kernel.v1.RemoteAdminService`（[`proto/duohelm/kernel/v1/remote_admin.proto`](../../proto/duohelm/kernel/v1/remote_admin.proto)），7 个 RPC：`Enable`、`Disable`、`GetRemoteStatus`、`CreatePairing`、`ListDevices`、`RevokeDevice`、`CreateConfirmCode`。它**不扩展** `KernelService`（`KernelService` 的方法与消息不变，`buf breaking` 无破坏）。
+- **只挂在本机控制 API 上**：`Options.RemoteAdmin`（`RemoteAdminController` 接口）非 nil 时，`Serve` 把它挂在与 `KernelService` 同一个 mux 上，即**同一层 guard**（`Host` 回环白名单 → 带 `Origin` 一律 403 → Bearer Token）之后；`Options.RemoteAdmin == nil`（例如测试）时该路径 404。`HandlerOptions` **没有** `RemoteAdmin` 字段、`NewServiceHandler` 也不挂载它，所以远程 HTTPS 服务（`remote.Server`）在结构上拿不到这个服务：已认证的任何角色（含 `admin`）请求 `/api/duohelm.kernel.v1.RemoteAdminService/*` 都是 **404**（未认证是 401：认证先于路由），带本机 Bearer Token 也不会得到成功响应。测试：`TestNewServiceHandlerDoesNotServeRemoteAdmin`、`TestHandlerOptionsHasNoRemoteAdminField`（反射）、`TestRemoteAdminNotMountedWhenAbsent`、`TestRemoteAdminRequiresGuard`，以及真实 daemon + 真实 HTTPS 的 `TestRemoteAdminE2EFullFlowAndRemotePort404`。
+- **依赖方向**：`api` 不能导入 `remote`（R16），所以只定义 `RemoteAdminController` 接口与值类型（`RemoteStatus`、`RemoteEnableRequest`、`RemotePairRequest` / `RemotePairResult`、`RemoteDevice`、`RemoteConfirmCode`、枚举 `RemoteRole` / `RemoteTLSMode`），由 daemon 的 `remoteAdminAdapter`（[`kernel/cmd/duohelm/remoteadmin.go`](../../kernel/cmd/duohelm/remoteadmin.go)）用 `remote.Store` 与 `remoteController` 实现。
+- **参数校验**（在 handler 里、调用控制器之前，失败是 `InvalidArgument` 且不产生任何副作用）：`role` 必须是已知的 `readonly` / `ops` / `admin`（未设置或不认识的枚举值拒绝，不当作默认角色）；`CreatePairing` 的 `ttl_seconds` 在 `[0, 3600]`（0 = 默认 5 分钟）、`CreateConfirmCode` 在 `[0, 600]`（0 = 默认 2 分钟）；`listen_addr`、`device_id` 非空。适配器只会选 `auto_ca` 或 `files` 两种 TLS 模式（没有“明文 HTTP”选项），监听地址等字段格式由 `remote.Store` 在**落库之前**校验（不合规的配置不落库）。
+- **错误映射**：`ErrNotFound` → `NotFound`；`ErrInvalidArgument` → `InvalidArgument`；`ErrRemoteNotRunning`（远程服务未运行时生成配对链接 / 确认码）与 `ErrRemoteApplyFailed`（配置已保存但监听器没有起来，如端口被占用、证书无效）→ `FailedPrecondition`；`ErrRemoteTooMany`（未兑换的配对链接 / 确认码达上限）→ `ResourceExhausted`；context 取消 / 超时 → `Canceled`（固定文案“操作已取消或超时”）；其余 → `Internal`，细节只进服务端日志、不回显给客户端。返回给客户端的错误说明有长度上限，并经 `redactText` 抹掉疑似密钥。
+- **凭证不外泄**：配对链接与确认码是一次性凭证，用 `RemoteCredential` 类型承载——`String` / `GoString` / `Format` / `LogValue` / `MarshalText` 全部输出固定占位，只有 `Reveal` 能取出明文，且只写进**成功响应**。它们不进错误信息、不进日志、不进审计（审计只记设备名、角色、有效期与客户端类型，且 audit 本身还会脱敏含 `token` / `secret` 等子串的键）。`GetRemoteStatus` 的 `last_error` 同样经 `redactText`。
+- **与客户端取消脱钩**：写操作（`Enable` / `Disable` / `CreatePairing` / `RevokeDevice` / `CreateConfirmCode`）的 context 经 `detachedOpContext`（与网关写操作共用）派生：保留元数据与客户端类型、不随客户端断线取消、随 `Shutdown` 取消，并有 60 秒上限；这样 CLI 在监听器热切换途中 Ctrl+C 不会留下“配置已写、监听未收敛”的半成品。
+- **审计**：`remote.enable` / `remote.disable` / `remote.revoke` 由 `remote.Store` 在写事务里记（`actor = user`，`client` 为 `cli` 等本机客户端类型，不会是 `web`）；新增 `remote.pair_link`（设备名、角色、`expires_at_ns`、`non_loopback`）与 `remote.confirm_code`（`expires_at_ns`）由适配器**先写审计、再交出凭证**：写不进审计就不把凭证交给调用方（Fail-Closed）。
+- **热生效**：`Enable` = 校验 → `remote.Store.Enable` 落库 → `remoteController.Reconfigure` 让监听器收敛 → 返回状态；`Disable` 同理。第二步失败时配置已保存、监听器保持停止（Fail-Closed），返回 `FailedPrecondition`，再次 `Enable` 即可重试。
+- **风险提示**：`Enable` / `GetRemoteStatus` 的 `warnings` 以**配置的**监听地址为准（启动失败时同样提示）：非回环监听提示“向网络暴露、只在可信网络使用、不要直连公网”；已启用但未监听提示去看 `last_error`；`CreatePairing` 另提示“链接是一次性凭证”，角色为 `admin` 时提示高危权限；监听通配地址（`0.0.0.0` / `::`）时配对链接的主机取 `allowed_hosts` 的第一项（缺端口补监听端口），没有则保留实际监听地址并提示替换。CLI 把这些提示写 stderr（见 [CLI 与 TUI 客户端](cli-tui.md)）。
+- **已知边界**：桌面外壳的反向代理没有转发 `RemoteAdminService`（外壳只代理 `KernelService`），桌面前端暂无远程管理界面（属后续里程碑）；`Disable` / `RevokeDevice` 对已处于目标状态的对象幂等且不重复写审计；`GetRemoteStatus` 返回的自签 CA 是公钥证书（公开信息），不含私钥。
 
 ## 停机
 

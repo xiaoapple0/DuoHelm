@@ -146,9 +146,14 @@ func gatewayToProto(h *kernelHandler, g GatewayInfo) *kernelv1.GatewayInfo {
 // gatewayOpContext 返回 PairGateway / UnpairGateway 用的 context：脱离客户端连接（客户端取消或断开不会把操作中断在“网关已消耗配对码、
 // 内核尚未持久化”的半途），但在服务端 Shutdown 时被取消，并有 [gatewayOpTimeout] 的总时限。
 func (h *kernelHandler) gatewayOpContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return h.s.detachedOpContext(ctx, gatewayOpTimeout)
+}
+
+// detachedOpContext 返回脱离客户端连接、在 Server 的流级 context 被取消（Shutdown）时取消、并有 timeout 总时限的 context。
+func (s *Server) detachedOpContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	base := context.WithoutCancel(ctx)
-	sctx, cancel := context.WithTimeout(base, gatewayOpTimeout)
-	stop := context.AfterFunc(h.s.streamCtx, cancel)
+	sctx, cancel := context.WithTimeout(base, timeout)
+	stop := context.AfterFunc(s.streamCtx, cancel)
 	return sctx, func() {
 		stop()
 		cancel()

@@ -44,9 +44,11 @@ type Options struct {
 }
 
 // Client 是已连接到某个内核实例的客户端：嵌入的 KernelServiceClient 是生成的 Connect 客户端，每个请求都带 Token 与客户端类型。
+// RemoteAdmin 是本机专用的远程网页管理服务（Issue #86 R3b）的客户端，只在本机控制 API 上存在，同样带 Token 与客户端类型。
 // 零值不可用，经 [Dial] 构造。
 type Client struct {
 	kernelv1connect.KernelServiceClient
+	RemoteAdmin kernelv1connect.RemoteAdminServiceClient
 
 	http  *http.Client
 	state apistate.State
@@ -90,6 +92,7 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 	ic := &interceptor{auth: "Bearer " + st.Token, clientType: opts.ClientType, path: path}
 	return &Client{
 		KernelServiceClient: kernelv1connect.NewKernelServiceClient(hc, "http://"+st.Addr, connect.WithInterceptors(ic)),
+		RemoteAdmin:         kernelv1connect.NewRemoteAdminServiceClient(hc, "http://"+st.Addr, connect.WithInterceptors(ic)),
 		http:                hc,
 		state:               st,
 		path:                path,

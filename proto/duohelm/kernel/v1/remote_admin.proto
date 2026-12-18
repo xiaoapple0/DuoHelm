@@ -1,0 +1,201 @@
+syntax = "proto3";
+
+// 远程网页管理的本机管理面（Issue #86 R3b）。
+//
+// RemoteAdminService 是独立于 KernelService 的服务，只挂在本机回环控制 API 上，鉴权沿用控制 API 的 Host / Origin / Bearer Token。
+// 远程 HTTPS 端口只挂 KernelService 与远程专用接口，不挂载本服务（访问它的路径返回 404）：
+// 开启 / 关闭远程管理、修改监听地址与证书、生成配对链接、修改设备（吊销）与生成确认码因此只能在本机完成，
+// 已配对设备即使被盗也无法借此提权或扩大暴露面。
+//
+// 通用约定与 kernel.proto 相同（时刻为 Unix 纳秒 UTC、错误经 Connect / gRPC 状态码返回、只追加字段不改号）。
+// 本服务的返回值里：
+//   - 配对链接（CreatePairingResponse.pair_url）与确认码（CreateConfirmCodeResponse.code）是一次性凭证，
+//     只返回给发起本机调用的人；服务端不把它们写进审计、日志或错误信息。
+//   - 会话 Cookie、设备的会话令牌哈希、Passkey 公钥永远不会出现在任何响应里。
+package duohelm.kernel.v1;
+
+// RemoteAdminService 是远程网页管理的本机管理面。服务名 `duohelm.kernel.v1.RemoteAdminService` 与各方法名一经发布即固定。
+// 控制 API 以 --api=false 关闭时本服务同样不存在。
+service RemoteAdminService {
+  // Enable 启用远程网页管理并写入监听配置，随后让监听器热生效（无需重启 daemon）。已启用时再次调用即修改监听地址 / 证书。
+  // 非回环监听地址必须使用 TLS：没有“允许明文 HTTP”的选项，tls_cert_path 与 tls_key_path 都为空时由内核生成自签 CA 与服务端证书。
+  // 参数不合法（地址、路径、主机列表）返回 InvalidArgument；
+  // 配置已保存但监听器启动失败（端口被占用、证书无效……）返回 FailedPrecondition，错误信息写明原因与“配置已保存、当前未监听”，
+  // 此时用 GetRemoteStatus 的 last_error 查看原因，修正后再次 Enable 即可。读写存储失败返回 Internal。
+  rpc Enable(EnableRequest) returns (EnableResponse);
+
+  // Disable 关闭远程网页管理：保留其余配置，立即停止监听、断开全部活跃连接与长流。本来就未启用时是幂等空操作。
+  // 已配对设备记录不受影响（重新启用后其 Cookie 继续有效）；要让设备失效请用 RevokeDevice。
+  rpc Disable(DisableRequest) returns (DisableResponse);
+
+  // GetRemoteStatus 返回远程管理的配置与运行状态。只读、幂等。读取配置失败（含行不合法）返回 Internal，绝不当作“未启用”。
+  rpc GetRemoteStatus(GetRemoteStatusRequest) returns (GetRemoteStatusResponse);
+
+  // CreatePairing 生成一次性配对链接：有效期默认 5 分钟、单次兑换即作废、不落盘（daemon 重启或远程服务重启即失效）。
+  // 非幂等：每次调用生成一个新的链接。远程服务未运行时返回 FailedPrecondition。
+  // 参数不合法（设备名、角色、有效期）返回 InvalidArgument；同时未兑换的链接过多返回 ResourceExhausted。
+  rpc CreatePairing(CreatePairingRequest) returns (CreatePairingResponse);
+
+  // ListDevices 列出已配对的设备（可含已吊销的），按配对时间升序。只读、幂等。读取失败返回 Internal，不返回空列表冒充“没有设备”。
+  rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);
+
+  // RevokeDevice 立即吊销设备，并使其全部 Passkey 一并失效；它既有的 Cookie 下一次请求即返回 401。
+  // 幂等：已吊销的设备原样返回。设备不存在返回 NotFound；device_id 格式不合法返回 InvalidArgument。
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
+
+  // CreateConfirmCode 生成高危操作的本机一次性确认码（8 位，默认 2 分钟、单次核销）：
+  // 没有 Passkey 的远程设备在高危操作（解除急停、解锁密钥库等）弹窗里填入它完成二次验证。
+  // 非幂等：每次调用生成一个新的确认码。远程服务未运行时返回 FailedPrecondition；同时有效的确认码过多返回 ResourceExhausted。
+  rpc CreateConfirmCode(CreateConfirmCodeRequest) returns (CreateConfirmCodeResponse);
+}
+
+// RemoteRole 是远程设备角色（严格最小权限）。
+enum RemoteRole {
+  // 零值：未设置。请求里出现它一律是 InvalidArgument；响应里出现它表示服务端未识别的角色，客户端按“未知”处理。
+  REMOTE_ROLE_UNSPECIFIED = 0;
+  // 只读：查看状态、插件、任务、审计与事件流，以及一键急停。
+  REMOTE_ROLE_READONLY = 1;
+  // 运维：只读 + 插件启停与暂停。
+  REMOTE_ROLE_OPS = 2;
+  // 管理：运维 + 高危操作（须先二次验证）。
+  REMOTE_ROLE_ADMIN = 3;
+}
+
+// RemoteTlsMode 是远程服务端证书的来源。
+enum RemoteTlsMode {
+  // 零值：未设置（尚未启用过远程管理时的默认配置）。
+  REMOTE_TLS_MODE_UNSPECIFIED = 0;
+  // 内核生成自签 CA 并签发服务端证书。
+  REMOTE_TLS_MODE_AUTO_CA = 1;
+  // 使用用户自有的证书与私钥文件（文件变更后自动热加载）。
+  REMOTE_TLS_MODE_FILES = 2;
+}
+
+// RemoteStatus 是远程管理的配置与运行状态快照。
+message RemoteStatus {
+  // 配置里是否启用（remote_settings.enabled）。
+  bool enabled = 1;
+  // 监听器是否正在运行。enabled 为真而 running 为假表示启动失败（原因见 last_error）。
+  bool running = 2;
+  // 配置的监听地址 host:port；从未启用过为空。
+  string listen_addr = 3;
+  // 实际监听地址（running 时有值；端口 0 时是系统分配的端口）。
+  string actual_addr = 4;
+  RemoteTlsMode tls_mode = 5;
+  // files 模式的证书与私钥文件路径（只有路径，没有内容）；auto_ca 模式为空。
+  string tls_cert_path = 6;
+  string tls_key_path = 7;
+  // 配置的允许 Host 列表（小写）；回环地址与 localhost 恒允许，不在其中。
+  repeated string allowed_hosts = 8;
+  // 实际监听在非回环地址上（网络上的其他设备可以连接）。running 为假时不适用，恒为假。
+  bool non_loopback = 9;
+  // 最近一次启动 / 重新配置失败的原因；成功后清空。
+  string last_error = 10;
+  // 配置最近一次变更的时刻；从未变更为 0。
+  int64 updated_at_ns = 11;
+  // 未吊销的设备数。
+  int32 device_count = 12;
+  // 需要展示给用户的风险提示（例如监听非回环地址）。可为空。
+  repeated string warnings = 13;
+  // auto_ca 模式且运行中时的 CA 公钥证书 PEM（公开信息，供用户在手机 / 浏览器里信任）；其他情况为空。
+  string ca_cert_pem = 14;
+}
+
+message EnableRequest {
+  // 监听地址 host:port，必填。非回环地址（如 0.0.0.0、局域网 IP）会向网络暴露，响应与状态里带风险提示。
+  string listen_addr = 1;
+  // 用户自有证书与私钥的绝对路径：要么都给（files 模式），要么都不给（auto_ca 模式），只给一个是 InvalidArgument。
+  string tls_cert_path = 2;
+  string tls_key_path = 3;
+  // 额外允许的 Host（host 或 host:port，小写，不含空白与斜杠），至多 32 项。监听具体地址时该地址自动允许；
+  // 监听 0.0.0.0 / :: 或通过域名访问时必须在这里列出访问用的主机名 / 地址。
+  repeated string allowed_hosts = 4;
+}
+
+message EnableResponse {
+  // 生效后的状态。
+  RemoteStatus status = 1;
+  // 与 status.warnings 相同的风险提示，便于客户端直接展示。
+  repeated string warnings = 2;
+}
+
+message DisableRequest {}
+
+message DisableResponse {
+  RemoteStatus status = 1;
+}
+
+message GetRemoteStatusRequest {}
+
+message GetRemoteStatusResponse {
+  RemoteStatus status = 1;
+}
+
+message CreatePairingRequest {
+  // 设备显示名，必填，最长 64 字节，不含控制字符。
+  string name = 1;
+  // 设备角色，必填（不可为 REMOTE_ROLE_UNSPECIFIED）。
+  RemoteRole role = 2;
+  // 有效期（秒）：0 取默认 5 分钟；必须在 [1, 3600]。
+  int32 ttl_seconds = 3;
+}
+
+message CreatePairingResponse {
+  // 一次性配对链接 https://<主机>/pair/<令牌>：它是凭证，只展示给发起调用的人，不写日志与审计。
+  // 监听 0.0.0.0 / :: 时主机取 allowed_hosts 的第一项；没有可用主机时取实际监听地址并在 warnings 里提示替换成设备可访问的主机。
+  string pair_url = 1;
+  // 链接失效时刻。
+  int64 expires_at_ns = 2;
+  // 设备显示名与角色（回显，便于核对）。
+  string name = 3;
+  RemoteRole role = 4;
+  // 风险说明（角色权限提示、非回环监听提示等）。
+  repeated string warnings = 5;
+}
+
+// RemoteDevice 是一台已配对的设备。不含会话令牌、Cookie 与 Passkey 公钥。
+message RemoteDevice {
+  // 设备标识：16 字节随机数的小写十六进制（32 位）。
+  string device_id = 1;
+  string name = 2;
+  RemoteRole role = 3;
+  int64 created_at_ns = 4;
+  // 最近一次访问的时刻（节流更新，精度约分钟级）。
+  int64 last_seen_ns = 5;
+  // 吊销时刻；未吊销为 0。
+  int64 revoked_at_ns = 6;
+}
+
+message ListDevicesRequest {
+  // 为真时包含已吊销的设备。
+  bool include_revoked = 1;
+}
+
+message ListDevicesResponse {
+  // 按配对时间（再按 device_id）升序。
+  repeated RemoteDevice devices = 1;
+}
+
+message RevokeDeviceRequest {
+  // 设备标识（RemoteDevice.device_id）。
+  string device_id = 1;
+}
+
+message RevokeDeviceResponse {
+  // 吊销后的设备快照。
+  RemoteDevice device = 1;
+  // 本次调用是否真的吊销了它（已吊销的设备为假）。
+  bool newly_revoked = 2;
+}
+
+message CreateConfirmCodeRequest {
+  // 有效期（秒）：0 取默认 2 分钟；必须在 [1, 600]。
+  int32 ttl_seconds = 1;
+}
+
+message CreateConfirmCodeResponse {
+  // 8 位一次性确认码（Crockford Base32 字符集）：它是凭证，只展示给发起调用的人，不写日志与审计。
+  string code = 1;
+  // 失效时刻。
+  int64 expires_at_ns = 2;
+}

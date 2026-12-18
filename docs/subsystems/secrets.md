@@ -1,6 +1,6 @@
 # 密钥库（Secrets）
 
-本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，并已由 daemon 装配（Issue #85 G3b-1：配对 / 解除配对经控制 API 触发），其余没有调用方。`file` 后端另可经 `--secrets-deferred-unlock` 以**锁定态**启动并稍后在内存中解锁（Issue #86 R2c，`LockedStore`，见“锁定态启动与内存解锁”一节）；远程解锁 HTTP 接口已由 `remote.Server` 落地（R3a-1，口令请求体经 `ReadPassphrase` 读入），daemon 尚未装配（R3a-2），界面尚未实现（R3c）。本文只记录当前已落地的实现。
+本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，并已由 daemon 装配（Issue #85 G3b-1：配对 / 解除配对经控制 API 触发），其余没有调用方。`file` 后端另可经 `--secrets-deferred-unlock` 以**锁定态**启动并稍后在内存中解锁（Issue #86 R2c，`LockedStore`，见“锁定态启动与内存解锁”一节）；远程解锁 HTTP 接口已由 `remote.Server` 落地（R3a-1，口令请求体经 `ReadPassphrase` 读入），daemon 已装配（R3a-2），界面尚未实现（R3c）。本文只记录当前已落地的实现。
 
 ## 职责与边界
 

@@ -111,6 +111,10 @@ type Options struct {
 	// Gateways 提供跨机网关的列表、配对与解除配对（Issue #85 G3b-1），必填。
 	Gateways GatewayController
 
+	// RemoteAdmin 提供远程网页管理的本机管理面 RemoteAdminService（Issue #86 R3b）；nil 表示不挂载该服务（路径返回 404）。
+	// 它只会被 Serve 挂在本机回环控制 API 上；NewServiceHandler（远程端口复用）不接受也不挂载它。
+	RemoteAdmin RemoteAdminController
+
 	// PluginLock 串行化 StartPlugin / StopPlugin（停用列表的读改写）；nil 为服务自带的互斥锁。
 	// 同一进程里另有经 [NewServiceHandler] 构造的 handler 与本服务共用同一份停用列表时，必须传同一把锁，否则两边的读改写会丢更新。
 	PluginLock sync.Locker
@@ -180,6 +184,9 @@ func serve(opts Options, wrap func(base kernelv1connect.KernelServiceHandler, s 
 	mux := http.NewServeMux()
 	path, h := s.kernelService(wrap)
 	mux.Handle(path, h)
+	if rp, rh, ok := s.remoteAdminService(); ok {
+		mux.Handle(rp, rh)
+	}
 
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
