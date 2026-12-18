@@ -1,5 +1,5 @@
 // Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前含 R1a：远程管理配置与已配对设备、设备 Passkey 的
-// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]），以及 R2b-2a：WebAuthn 数据解析与验签纯函数（[VerifyRegistration]、[VerifyAssertion]），以及 R2b-2b：Passkey 注册与断言流程（[Passkeys]、[CheckPasskeyOrigin]、[SignCountOK]；HTTPS 服务由后续子任务在本包内增加）。
+// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]），以及 R2b-2a：WebAuthn 数据解析与验签纯函数（[VerifyRegistration]、[VerifyAssertion]），以及 R2b-2b：Passkey 注册与断言流程（[Passkeys]、[CheckPasskeyOrigin]、[SignCountOK]），以及 R3a-1：HTTPS 服务封装与会话信息、远程解锁接口（[Server]）。
 //
 // # 表与单一写入口
 //
@@ -96,7 +96,7 @@
 //
 // # Passkey 注册与断言流程（R2b-2b）
 //
-// [Passkeys] 把上面的纯函数接成路径 A（二次验证用 Passkey），自己不接 HTTP，由 R3a-1 解码请求后调用：
+// [Passkeys] 把上面的纯函数接成路径 A（二次验证用 Passkey），自己不接 HTTP，由 [Server]（R3a-1）解码请求后调用：
 //
 //   - 来源：[CheckPasskeyOrigin] 要求 HTTPS + 非 IP 域名；纯 IP（含 Tailscale / 局域网 IP）与明文 HTTP 返回 [*PasskeyUnavailableError]（[ErrPasskeyUnavailable]），
 //     其 Hint 引导改用本机确认码（duohelm remote confirm-code）。
@@ -107,8 +107,35 @@
 //     回退同事务写 remote.security 审计并返回 [ErrSignCountRegression]。
 //   - 失败计入 [Limiter] 并写 remote.security 审计（[Store.RecordSecurity]，不含挑战、签名与公钥）；设备吊销时 [Store.Revoke] 已同事务使其 Passkey 失效。
 //
+// # HTTPS 服务封装与远程自有接口（R3a-1）
+//
+// [Server] 把上面各层装配成一个 http.Handler 与 [Server.Serve]（先 [CheckListen]，TLS 模式非空时用 [NewTLS] 的配置包装监听器，ALPN 协商 h2 / http/1.1，h2 由单测断言）。
+// 它不决定何时启停、不读写 remote_settings，也不创建 Store / Auth 等依赖，全部由 [ServerOptions] 注入（daemon 装配与启停控制器属 R3a-2）：
+//
+//   - 路由：[Security.Guard] 包在整个路由外层（先于 ServeMux 的路径规范化重定向，//api/x、/api 等也先过 Host / Origin 校验）；/pair/ 交给 [Auth.PairHandler]（配对尚无会话）；/api/ 走 [Security.Authenticate]（认证）→ [Authorize] → 二次验证
+//     → 去掉 /api 前缀后交给注入的 KernelService handler（R0，由调用方用 api.NewServiceHandler 构造，本包不 import api）；
+//     其余路径是只读静态前端（web.Files()，仅 GET / HEAD，不列目录，/api 的任何大小写变体都不回退到前端）。
+//   - 安全响应头：每个响应（含 403 / 404 / 405 与明文拒绝）都带严格 CSP（default-src 'self'，无内联脚本，frame-ancestors 'none'）、
+//     nosniff、X-Frame-Options、no-referrer、COOP / CORP、Permissions-Policy 与 Cache-Control: no-store；静态文件为 no-cache；
+//     HSTS 只在 HTTPS 且 Host 非回环时发送。非回环来源的明文 HTTP 请求一律 403（[Server] 自己再做一次传输检查，不只依赖监听检查）。
+//   - 二次验证：[Authorize] 返回 requireReauth 时，从请求头 Duohelm-Reauth-Token 取令牌调用 [Reauth.Consume]（令牌绑定设备与完整方法名、单次有效）；
+//     失败返回 403 且带 Duohelm-Reauth: required；该头在转发给内层 handler 前删除，成功的授权方式与凭据 ID 经 [Security.WithReauthGrant]
+//     写入 [AuditInfo]（ReauthMethod / ReauthCredID），随 R0 写操作的审计带出。
+//   - 远程自有接口（OwnServicePrefix = /duohelm.remote.v1/，JSON over POST，Origin 校验同 /api）共 7 个：GetSession（只读）、UnlockSecrets、
+//     RedeemConfirmCode、Begin/FinishAssertion、Begin/FinishRegistration。它们只做会话信息、二次验证与密钥库解锁，
+//     **没有**修改 remote_settings、启停远程、创建配对链接或改角色的接口（server_test.go 的 TestRemotePortHasNoConfigEndpoints 锁定路由集合）。
+//   - GetSession：返回当前设备、角色、是否监听在非回环地址及风险提示、密钥库锁态与 Passkey 可用性；readonly / ops 只看到自己的设备，admin 看到全部未吊销设备
+//     （不含 Cookie 哈希、公钥等敏感字段）。
+//   - UnlockSecrets：admin + 二次验证（[MethodUnlockSecrets] 在 [Authorize] 里要求 reauth）。口令是请求体（application/octet-stream），
+//     经 secrets.ReadPassphrase 流式读进 []byte 后交给 [SecretsUnlocker].Unlock，全程不转 string、不经 JSON；口令错误计入 Server 自有的独立 [Limiter]（不与配对、二次验证共用：二次验证成功会清零所在来源的失败计数），
+//     成败都写 remote.security 审计（[ReasonSecretsUnlocked] / [ReasonSecretsUnlockFailed]，只含设备、角色与二次验证方式，不含口令）。
+//     没有注入 SecretsUnlocker（密钥库不是延迟解锁模式）时返回 400 not_supported。
+//   - 首次初始化：secrets.enc 不存在时，admin 经二次验证提交的第一个口令即成为该密钥库的口令（与本机 --secrets-passphrase-file 首次创建一致），
+//     之后须提交同一口令。
+//
 // # 边界
 //
-// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。角色裁决 [Authorize]、[Reauth] 与 [Passkeys] 接到 /api 与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
+// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。[Server] 把角色裁决 [Authorize]、[Reauth] 与 [Passkeys] 接到 /api 与 HTTPS 服务，
+// 但目前没有任何 daemon 装配（属 R3a-2）。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
 // 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。
 package remote

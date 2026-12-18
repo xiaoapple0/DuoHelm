@@ -11,6 +11,7 @@ const (
 	MetaRole         = "role"
 	MetaRemoteAddr   = "remote_addr"
 	MetaReauthCredID = "reauth_cred_id"
+	MetaReauthMethod = "reauth_method"
 )
 
 // AuditInfo 是认证中间件为一个已认证的远程请求构造的审计上下文：这个请求是谁（哪台设备、什么角色）、从哪来、
@@ -21,14 +22,18 @@ type AuditInfo struct {
 	Role         Role
 	RemoteAddr   string // 只含 IP（无端口）；无法解析时为空。不信任 X-Forwarded-For 一类头
 	ReauthCredID string // 二次验证所用 Passkey 的 cred_id；没有（未做二次验证或走本机确认码）时为空
+	ReauthMethod string // 二次验证所用路径（passkey / confirm_code，见 [ReauthMethod]）；没有做二次验证时为空
 }
 
-// Meta 返回写进审计 payload 的元数据：device_id 与 role 恒有；remote_addr 与 reauth_cred_id 非空才有。
+// Meta 返回写进审计 payload 的元数据：device_id 与 role 恒有；remote_addr、reauth_method 与 reauth_cred_id 非空才有。
 // 每次返回新 map，调用方可以随意修改。
 func (i AuditInfo) Meta() map[string]any {
 	m := map[string]any{MetaDeviceID: i.DeviceID, MetaRole: string(i.Role)}
 	if i.RemoteAddr != "" {
 		m[MetaRemoteAddr] = i.RemoteAddr
+	}
+	if i.ReauthMethod != "" {
+		m[MetaReauthMethod] = i.ReauthMethod
 	}
 	if i.ReauthCredID != "" {
 		m[MetaReauthCredID] = i.ReauthCredID

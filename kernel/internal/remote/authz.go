@@ -2,7 +2,7 @@ package remote
 
 import "github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1/kernelv1connect"
 
-// MethodUnlockSecrets 是远程“解锁密钥库”接口在角色表里的方法名（R3a-1 实现该接口时用它调用 [Authorize]）。
+// MethodUnlockSecrets 是远程“解锁密钥库”接口在角色表里的方法名（[Server] 的 UnlockSecrets 处理器用它调用 [Authorize]）。
 // 它不是 KernelService 的方法，而是远程端口自己的接口，所以不带 KernelService 的服务名前缀。
 const MethodUnlockSecrets = "/duohelm.remote.v1/UnlockSecrets"
 

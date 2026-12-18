@@ -19,6 +19,9 @@ const (
 	ReasonAssertionRejected   = "passkey_assertion_rejected"
 	ReasonRegistrationFailed  = "passkey_registration_rejected"
 	ReasonChallengeInvalid    = "passkey_challenge_invalid"
+	// 远程解锁密钥库（R3a-1）：高危操作的安全事件。payload 只含 device_id 与 role、二次验证路径，绝不含口令。
+	ReasonSecretsUnlocked     = "secrets_unlocked"
+	ReasonSecretsUnlockFailed = "secrets_unlock_failed" // 口令错误等未能解锁（同时计入来源限速）
 )
 
 // ErrSignCountRegression 表示断言的 sign_count 不满足规则（存储值非 0 时必须严格递增）。
@@ -119,7 +122,7 @@ func (s *Store) RecordSecurity(ctx context.Context, o Origin, reason string, fie
 		return err
 	}
 	switch reason {
-	case ReasonSignCountRegression, ReasonAssertionRejected, ReasonRegistrationFailed, ReasonChallengeInvalid:
+	case ReasonSignCountRegression, ReasonAssertionRejected, ReasonRegistrationFailed, ReasonChallengeInvalid, ReasonSecretsUnlocked, ReasonSecretsUnlockFailed:
 	default:
 		return fmt.Errorf("%w: 未知的安全事件原因 %q", ErrInvalid, reason)
 	}

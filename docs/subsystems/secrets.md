@@ -1,6 +1,6 @@
 # 密钥库（Secrets）
 
-本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，并已由 daemon 装配（Issue #85 G3b-1：配对 / 解除配对经控制 API 触发），其余没有调用方。`file` 后端另可经 `--secrets-deferred-unlock` 以**锁定态**启动并稍后在内存中解锁（Issue #86 R2c，`LockedStore`，见“锁定态启动与内存解锁”一节）；远程解锁接口与界面尚未实现（属 R3a-1 / R3c）。本文只记录当前已落地的实现。
+本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，并已由 daemon 装配（Issue #85 G3b-1：配对 / 解除配对经控制 API 触发），其余没有调用方。`file` 后端另可经 `--secrets-deferred-unlock` 以**锁定态**启动并稍后在内存中解锁（Issue #86 R2c，`LockedStore`，见“锁定态启动与内存解锁”一节）；远程解锁 HTTP 接口已由 `remote.Server` 落地（R3a-1，口令请求体经 `ReadPassphrase` 读入），daemon 尚未装配（R3a-2），界面尚未实现（R3c）。本文只记录当前已落地的实现。
 
 ## 职责与边界
 
@@ -13,7 +13,7 @@
 - **不负责**：
   - 数据目录的创建与私有权限（POSIX 为 `0700`，Windows 为受保护的私有 DACL）、单实例锁（属 [本地存储](storage.md)；调用方须在持有数据目录锁之后才 `Open`）；
   - 把密钥按清单注入插件进程、`permissions.secrets` 的运行期执行（Issue #36 非目标）；
-  - 远程 / 交互式解锁入口与界面（属 Issue #86 的 R3a-1 / R3c；本包只提供 `LockedStore.Unlock` 原语与 `ReadPassphrase` 流式读口令辅助，目前 `--secrets-backend file` 要么经 `--secrets-passphrase-file` 启动即解锁，要么经 `--secrets-deferred-unlock` 锁定启动、尚无调用方提交口令）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
+  - 远程 / 交互式解锁入口与界面（远程解锁 HTTP 接口已由 Issue #86 R3a-1 的 `remote.Server` 落地，界面属 R3c，daemon 装配属 R3a-2；本包只提供 `LockedStore.Unlock` 原语与 `ReadPassphrase` 流式读口令辅助，目前 `--secrets-backend file` 要么经 `--secrets-passphrase-file` 启动即解锁，要么经 `--secrets-deferred-unlock` 锁定启动、daemon 尚未装配远程服务，所以暂无调用方提交口令）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
   - 配置存储：配置**不得**存放密钥，密钥走本包。
 - 依赖方向：只依赖 `kernel/internal/manifest`（复用 `ValidateIdentifier`）、`golang.org/x/crypto`（`argon2`、`chacha20poly1305`），以及系统密钥库后端的平台依赖：Windows 的 `golang.org/x/sys/windows`、Linux 的 `github.com/godbus/dbus/v5`（M2.6b 新增，纯 Go，无 CGO）；macOS 只用标准库 `os/exec`。其 `archtest` 依赖方向规则是 R9（不依赖 `supervisor`、`proctree`、`pluginipc`）、R11（运行时层与清单层不得反向依赖它）与 R14（不得依赖 `audit`、`config`、`scheduler`），见 [本地存储](storage.md) 的“包依赖方向”一节。
 
@@ -82,7 +82,7 @@
 
 - **创建**：`OpenLocked(LockedOptions{DataDir, OnStateChange})` 只校验数据目录（绝对路径且存在），**不读口令文件、不碰 `secrets.enc`**（它不存在也不创建）。后端固定为 `file`。
 - **锁定态**：`Get` / `Set` / `Delete` 一律返回 `ErrLocked`，**先于**参数校验（非法 id 也得到 `ErrLocked`）；`Status()` 返回 `(BackendFile, locked)`。
-- **`Unlock(ctx, passphrase []byte)`**：接管口令并在返回前**无论成败都尽力清零**它（含参数非法、ctx 已取消、已解锁、已关闭的路径），调用方不得再使用该切片。空口令或超过 `MaxPassphraseSize`（8192 字节）返回 `ErrInvalidArgument`；错口令返回 `ErrBadPassphrase` 且**保持锁定**；`secrets.enc` 损坏 / 权限过宽等同 `Open`（`ErrCorrupted` / `ErrInsecurePermissions`，文件不被覆盖）；已解锁返回 `ErrAlreadyUnlocked`；已关闭返回 `ErrClosed`。成功后内部持有一个与 `Open` 完全同一口径的文件后端（共用 `openFileWithPass`）。**`secrets.enc` 不存在时 `Unlock` 会像 `Open` 一样创建它，提交的第一个口令即成为密钥库口令**（远程首次初始化是否允许由 R3a-1 的接口决定）。
+- **`Unlock(ctx, passphrase []byte)`**：接管口令并在返回前**无论成败都尽力清零**它（含参数非法、ctx 已取消、已解锁、已关闭的路径），调用方不得再使用该切片。空口令或超过 `MaxPassphraseSize`（8192 字节）返回 `ErrInvalidArgument`；错口令返回 `ErrBadPassphrase` 且**保持锁定**；`secrets.enc` 损坏 / 权限过宽等同 `Open`（`ErrCorrupted` / `ErrInsecurePermissions`，文件不被覆盖）；已解锁返回 `ErrAlreadyUnlocked`；已关闭返回 `ErrClosed`。成功后内部持有一个与 `Open` 完全同一口径的文件后端（共用 `openFileWithPass`）。**`secrets.enc` 不存在时 `Unlock` 会像 `Open` 一样创建它，提交的第一个口令即成为密钥库口令**（R3a-1 的远程解锁接口允许首次初始化：admin 经二次验证提交的第一个口令即成为密钥库口令，口令经 `ReadPassphrase` 流式读入，见 [本地存储](storage.md) “HTTPS 服务封装与远程自有接口”）。
 - **`Lock()`**：清零派生密钥并回到锁定态，会等进行中的读写完成；已锁定时是无操作。之后可再次 `Unlock`，数据不丢。
 - **`Close()`**：之后一切返回 `ErrClosed`，幂等，**不触发**回调；`Status` 对已关闭的库报告锁定。
 - **并发**：`Unlock` 由独立的互斥锁串行化，Argon2（秒级）期间**不持有**保护读写的状态锁，所以 `Status` / `Get` / `Lock` 不被拖住（锁定态 `Get` 立即返回 `ErrLocked`）；并发的第二个 `Unlock` 排队，前一个成功后得到 `ErrAlreadyUnlocked`；Argon2 期间 `Close` 会让进行中的 `Unlock` 返回 `ErrClosed` 并丢弃已派生的密钥。读写在读锁内委托给内部文件后端，所以 `Lock` / `Close` 不会与进行中的读写撞上被清零的密钥。
