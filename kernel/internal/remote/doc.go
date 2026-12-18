@@ -1,5 +1,5 @@
 // Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前含 R1a：远程管理配置与已配对设备、设备 Passkey 的
-// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]；Passkey 二次验证流程与 HTTPS 服务由后续子任务在本包内增加）。
+// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]），以及 R2b-2a：WebAuthn 数据解析与验签纯函数（[VerifyRegistration]、[VerifyAssertion]；Passkey 二次验证流程与 HTTPS 服务由后续子任务在本包内增加）。
 //
 // # 表与单一写入口
 //
@@ -77,8 +77,25 @@
 //     失败计入 [Limiter]（可与 [Auth.Limiter] 共用），锁定期间返回 [ErrLocked] 且不消费确认码。
 //   - [ReauthToken] 与 [ConfirmCode] 的格式化与 slog 输出都是 [REDACTED]，错误文案不含输入。
 //
+// # WebAuthn 解析与验签原语（R2b-2a）
+//
+// cbor.go、cose.go、webauthn.go 是纯函数（不读时钟、不访问存储、不写日志与审计），自研最小实现（门禁 WEBAUTHN_LIB 取推荐方案），
+// 无第三方依赖，只支持 attestation fmt = none、ES256（ECDSA P-256 + SHA-256）与不含扩展的 authenticatorData：
+//
+//   - 最小 CBOR 子集（cbor.go）：只认整数、byte string、text string 与 map；拒绝不定长、数组、tag、浮点与 simple value、重复键、
+//     非整数或 text 的键、非法 UTF-8、超出 int64 的整数、超过 4 层的 map 嵌套、超过 32 项的 map、超过 [MaxCBORInputBytes] 的输入与尾部多余字节。
+//   - [ParseCOSEKeyES256]：kty = 2、alg = -7、crv = 1、x / y 各 32 字节且点在曲线上，未知标签返回 [ErrWebAuthnUnsupported]。
+//   - [ParseAuthData]、[ParseAttestationObject]：rpIdHash、UP / UV / BE / BS / AT / ED 标志、sign_count、attested credential data；
+//     ED（扩展数据）与非 none 的 attestation 返回 [ErrWebAuthnUnsupported]；[AuthData.CheckRPID]、[AuthData.CheckFlags] 核对 rpIdHash 与 UP / UV。
+//   - [VerifyClientData]：type / challenge / origin 逐字节核对，键不得重复且区分大小写，challenge 必须是规范的 base64url，拒绝 crossOrigin 与 topOrigin。
+//   - [VerifyAssertionSignature]：对 authenticatorData || SHA-256(clientDataJSON) 做 DER 编码的 ECDSA P-256 验签；
+//     [VerifyAssertion] 与 [VerifyRegistration] 把上述步骤按固定顺序串起来，供 R2b-2b 的注册 / 断言流程直接调用。
+//
+// 所有拒绝都带哨兵：[ErrWebAuthnMalformed]、[ErrWebAuthnUnsupported]、[ErrWebAuthnMismatch]、[ErrWebAuthnFlags]、[ErrWebAuthnSignature]；
+// 调用方参数不合规（空 RP ID / origin、挑战不足 16 字节）返回 [ErrInvalid]。挑战签发与过期、sign_count 规则、审计与授权令牌属 R2b-2b。
+//
 // # 边界
 //
-// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。角色裁决 [Authorize] 与 [Reauth] 接到 /api、Passkey 二次验证流程与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
+// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。角色裁决 [Authorize] 与 [Reauth] 接到 /api、Passkey 注册 / 断言流程（R2b-2b）与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
 // 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。
 package remote
