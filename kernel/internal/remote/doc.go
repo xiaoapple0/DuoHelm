@@ -1,5 +1,5 @@
 // Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前含 R1a：远程管理配置与已配对设备、设备 Passkey 的
-// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]；二次验证与 HTTPS 服务由后续子任务在本包内增加）。
+// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]；Passkey 二次验证流程与 HTTPS 服务由后续子任务在本包内增加）。
 //
 // # 表与单一写入口
 //
@@ -66,8 +66,19 @@
 // 本包不能导入 api（archtest R17），所以审计上下文经 [SecurityOptions.InjectAudit]（[AuditInjector]）由 daemon 的适配器注入控制 API：
 // client = web、device_id、role、remote_addr，高危操作经 [Security.WithReauthCredID] 追加 reauth_cred_id。
 //
+// # 高危操作二次验证（R2b-1）
+//
+// [Reauth] 在内存里维护授权令牌与本机一次性确认码（不落盘、内存只存 SHA-256、单次使用、时间经 [Clock]、不写日志与审计）：
+//
+//   - 授权令牌：二次验证通过后签发（[Reauth.IssueToken]，路径 A 的 Passkey 流程用；[Reauth.RedeemConfirmCode] 内部为路径 B 签发），默认 60 秒，
+//     绑定 device_id 与目标动作（[Authorize] 登记为 requireReauth 的完整方法名）。requireReauth 的方法必须经 [Reauth.Consume] 核验并消费，
+//     设备或动作不符、过期、重用一律 [ErrReauthInvalid]，绑定不符时令牌同时作废。
+//   - 本机确认码（路径 B）：[Reauth.CreateConfirmCode] 生成 8 位（40 位熵）、默认 2 分钟；[Reauth.RedeemConfirmCode] 单次核销换取授权令牌，
+//     失败计入 [Limiter]（可与 [Auth.Limiter] 共用），锁定期间返回 [ErrLocked] 且不消费确认码。
+//   - [ReauthToken] 与 [ConfirmCode] 的格式化与 slog 输出都是 [REDACTED]，错误文案不含输入。
+//
 // # 边界
 //
-// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。角色裁决 [Authorize] 接到 /api、二次验证与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
+// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。角色裁决 [Authorize] 与 [Reauth] 接到 /api、Passkey 二次验证流程与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
 // 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。
 package remote
