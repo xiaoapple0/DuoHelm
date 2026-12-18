@@ -65,7 +65,7 @@ CREATE TABLE halt_state (
 | --- | --- |
 | 审计 action | `kernel.halt`（进入急停）、`kernel.resume`（解除） |
 | 审计 actor | 由调用方传入；客户端发起的操作为 `user`（audit 校验其格式） |
-| 审计 payload | `{"client": <客户端类型>, "reason": <原因，可为空串>}`（明文；键名不命中 audit 的脱敏子串） |
+| 审计 payload | `{"client": <客户端类型>, "reason": <原因，可为空串>}`（明文；键名不命中 audit 的脱敏子串）。调用方可经 `halt.WithAuditExtra(ctx, extra)` 附加字段（如远程管理的 `device_id`、`role`、`remote_addr`）并入 payload；与 `client`、`reason` 同名的附加键被丢弃，幂等空操作不写审计所以附加字段不生效；附加值须是可 JSON 序列化的标量，不得含口令、Token 等敏感值；无附加字段时 payload 与此前逐字节一致 |
 | 同事务保证 | 急停 / 解除与它的审计**在同一事务里提交**，不会出现有状态变化没有审计（或有审计状态没变） |
 | 事件 Topic | `kernel.halt`（急停与解除都用它，由 `State.Halted` 区分），Payload 是 `halt.State`（**按值**） |
 | 事件时机 | 在事务**提交之后**发布；不保证送达（总线满缓冲丢弃），需要可靠状态请读 `State()` 或审计 |

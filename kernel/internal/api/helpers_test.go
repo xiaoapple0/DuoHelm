@@ -337,6 +337,12 @@ var testStart = time.Date(2026, 12, 12, 9, 30, 0, 0, time.UTC)
 // newEnv 在沙箱里启动服务（只监听 127.0.0.1），测试结束时有序停机。
 func newEnv(t *testing.T, wrap func(base kernelv1connect.KernelServiceHandler, s *Server) kernelv1connect.KernelServiceHandler) *env {
 	t.Helper()
+	return newEnvOpts(t, wrap, nil)
+}
+
+// newEnvOpts 与 newEnv 相同，另允许在启动前调整 Options（mutate 可为 nil）。
+func newEnvOpts(t *testing.T, wrap func(base kernelv1connect.KernelServiceHandler, s *Server) kernelv1connect.KernelServiceHandler, mutate func(*Options)) *env {
+	t.Helper()
 	testsandbox.New(t)
 	e := &env{
 		t: t, dir: t.TempDir(), src: &fakeSources{}, w: newFakeWriter(), clock: newFakeClock(testStart), ev: newFakeEvents(), logs: &logCapture{},
@@ -346,6 +352,9 @@ func newEnv(t *testing.T, wrap func(base kernelv1connect.KernelServiceHandler, s
 		Logger: slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Halt:   e.src, Plugins: e.src, Tasks: e.src, Audit: e.src,
 		PluginCtl: e.w, Disabled: e.w, Recorder: e.w, HaltCtl: e.w, Events: e.ev, Gateways: e.w,
+	}
+	if mutate != nil {
+		mutate(&opts)
 	}
 	srv, err := serve(opts, wrap)
 	if err != nil {

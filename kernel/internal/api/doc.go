@@ -19,6 +19,14 @@
 // gateway.state 事件映射为 gateway_state_changed（[GatewayStateEvent]）。
 // 只读查询只做参数校验、排序、枚举映射与错误映射：读取失败一律是 CodeInternal（取消与超时是 CodeCanceled），细节只写日志，不报成空结果。
 //
+// # 无鉴权服务 handler 与审计元数据（Issue #86 R0）
+//
+// [NewServiceHandler] 只构造 KernelService 的服务实现（无监听、不写状态文件、不含 Host / Origin / Bearer 校验），供远程网页管理这类自带鉴权的前置层复用；
+// [Serve] 内部用同一份实现再套 guard。调用方必须自行完成全部认证，不得把它直接暴露到监听上。前置层用 [WithClient] 固定客户端类型，
+// 用 [WithAuditMeta] 把 device_id 等字段送进审计：插件操作的审计 payload 并入这些字段（服务端字段优先，同名键被丢弃），
+// 急停与网关写操作的 context 保留它们，由适配器经 [AuditMetaFrom] 读取并转交（kernel.halt 见 halt.WithAuditExtra）。
+// 与 [Serve] 共用停用列表时用同一把 [Options.PluginLock] / [HandlerOptions.PluginLock]。
+//
 // # 依赖方向
 //
 // 本包不导入任何其他 kernel/internal 包（archtest R16，且本包必须保持单包，不建子包）：它在本包里定义自己需要的小接口
