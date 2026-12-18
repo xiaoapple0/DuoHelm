@@ -45,7 +45,7 @@
 | 运行记录倒序读取 `Store.ListRunsDesc` | [`kernel/internal/scheduler/store.go`](../../kernel/internal/scheduler/store.go) |
 | 可注入时钟与定时器（`Clock.Now` / `Clock.NewTimer`，心跳用） | [`kernel/internal/api/clock.go`](../../kernel/internal/api/clock.go) |
 | 守卫（非测试代码不得直接读系统时间、不得导入其他 `kernel/internal` 包） | [`kernel/internal/api/guard_test.go`](../../kernel/internal/api/guard_test.go) |
-| daemon 装配（启动 / 停机顺序、`--api`、`ready` 测试钩子）与适配器（`pluginAdapter`、`disabledList`、`taskAdapter`、`auditAdapter`、`haltAdapter`、`eventAdapter`） | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`kernel/cmd/duohelm/controlapi.go`](../../kernel/cmd/duohelm/controlapi.go) |
+| daemon 装配（启动 / 停机顺序、`--api`、`ready` 测试钩子）与适配器（`pluginAdapter`、`disabledList`、`taskAdapter`、`auditAdapter`、`haltAdapter`、`eventAdapter`） | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`kernel/cmd/duohelm/controlapi.go`](../../kernel/cmd/duohelm/controlapi.go)；远程网页管理的装配与热生效控制器见 [`remotectl.go`](../../kernel/cmd/duohelm/remotectl.go) |
 | daemon 端到端测试（状态文件与鉴权、停用持久化与重启、急停拦截、事件流、审计与 Token 脱敏、非法 `plugins.disabled`、停机） | [`kernel/cmd/duohelm/daemon_api_test.go`](../../kernel/cmd/duohelm/daemon_api_test.go)、[`controlapi_test.go`](../../kernel/cmd/duohelm/controlapi_test.go) |
 | 跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`）、`GatewayController` 接口、`GatewayInfo` / `GatewayState` / `PairingCode` 与网关错误哨兵、`gateway.state` 的值类型 `GatewayStateEvent`（`events.go`） | [`kernel/internal/api/gateway.go`](../../kernel/internal/api/gateway.go)、[`events.go`](../../kernel/internal/api/events.go) |
 | 网关适配器 `gatewayAdapter`、急停转发 `haltForwarder`、daemon 装配 | [`kernel/cmd/duohelm/gateway.go`](../../kernel/cmd/duohelm/gateway.go)、[`daemon.go`](../../kernel/cmd/duohelm/daemon.go) |
@@ -308,7 +308,15 @@
 元数据的流向：
 - 插件操作（`plugin.start` / `plugin.stop` / `plugin.pause`）：`api` 在调用 `AuditWriter.Record` 前把元数据并入 payload；
 - 急停 / 解除：`kernel.halt` / `kernel.resume` 审计由 `halt.Controller` 在自己的写事务里写，`api` 把带元数据的 ctx 原样交给 `HaltController`，`haltAdapter` 用 `halt.WithAuditExtra(ctx, api.AuditMetaFrom(ctx))` 转交（`halt` 不能导入 `api`，R17），`client` 与 `reason` 仍以控制器给出的为准；
-- 跨机网关：写操作的 context 经 `context.WithoutCancel` 派生，保留元数据，`GatewayController` 适配器可经 `AuditMetaFrom` 读取；`gateway.pair` / `gateway.unpair` 审计由网关客户端在持久化事务里写，**目前没有消费元数据**（R3a-1 只封装 HTTPS 服务、不改网关客户端；远程来源的 `gateway.pair` / `gateway.unpair` 审计要不要带 `device_id` 留待 daemon 装配的 R3a-2 评估）。
+- 跨机网关：写操作的 context 经 `context.WithoutCancel` 派生，保留元数据，`GatewayController` 适配器可经 `AuditMetaFrom` 读取；`gateway.pair` / `gateway.unpair` 审计由网关客户端在持久化事务里写，**目前没有消费元数据**（R3a-1 只封装 HTTPS 服务；R3a-2 装配后评估：远程来源的 `gateway.pair` / `gateway.unpair` 审计要带 `device_id` 需改 `gatewayclient` 的签名，保持不变，留待后续，但 `remoteAuditInjector` 已把元数据放进 context，适配器随时可经 `AuditMetaFrom` 读取）。
+
+## 远程网页管理的 daemon 装配（Issue #86 R3a-2）
+
+`duohelm daemon` 在控制 API 之后（第 8 步）创建 `remoteController`（`kernel/cmd/duohelm/remotectl.go`），把 R0 的 `api.NewServiceHandler` 注入 `remote.Server`：
+- **共享与隔离**：远程 handler 与本机 `api.Serve` 使用同一份 `api.HandlerOptions`（同一批插件 / 任务 / 审计 / 急停 / 事件 / 网关适配器）与**同一把** `PluginLock`（二者并发 `StartPlugin` / `StopPlugin` 不会互相覆盖 `plugins.disabled`），但各有自己的 `StreamContext`：停止远程只取消远程的 `WatchEvents` 流，不影响本机控制 API。`remoteAuditInjector` 对每个已认证请求执行 `api.WithClient(ctx, web)` 与 `api.WithAuditMeta(ctx, AuditInfo.Meta())`，所以远程操作写入的 `plugin.*` / `kernel.halt` / `kernel.resume` 审计带 `client = web`、`device_id`、`role`、`remote_addr`。
+- **`--api=false`**：只关闭本机控制 API，不影响远程按 `remote_settings` 启动；远程默认关闭，`remote_settings.enabled = 0`（或没有该行）时不监听、不占端口。
+- **停机**：收尾最先 `remoteController.Close`（取消远程长流 → 停监听 → 等协程退出），之后才关闭本机控制 API，网关与存储随后关闭。
+- 控制器的启停 / 热生效语义、失败处理与已知边界见 [本地存储](storage.md) 的“daemon 装配与热生效控制器（R3a-2）”要点；测试见 `kernel/cmd/duohelm/remotectl_test.go` 与 `e2e_remote_test.go`。
 
 ## 停机
 
