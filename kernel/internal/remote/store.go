@@ -30,6 +30,8 @@ const (
 	ActionPair            = "remote.pair"
 	ActionRevoke          = "remote.revoke"
 	ActionPasskeyRegister = "remote.passkey_register"
+	// ActionAuthLockout 是防暴力限速器触发临时锁定时写的审计 action（R1c），由 [Store.RecordLockout] 写入。
+	ActionAuthLockout = "remote.auth_lockout"
 
 	// DeviceIDLen 是 device_id 的长度：16 字节随机数的小写十六进制。
 	DeviceIDLen = 32
@@ -338,6 +340,39 @@ func (s *Store) GetDevice(ctx context.Context, deviceID string) (Device, error) 
 		return Device{}, ErrDeviceNotFound
 	}
 	return d, nil
+}
+
+// DeviceByTokenHash 按会话令牌哈希（[SessionTokenHash] 的结果）查设备，供 Cookie 认证使用；含已吊销的设备，由调用方检查 [Device.Revoked]。
+// 哈希格式不合规返回 [ErrInvalid]，没有该哈希的设备返回 [ErrDeviceNotFound]，行不合法返回 [ErrCorrupt]（绝不当作“没有”）。
+func (s *Store) DeviceByTokenHash(ctx context.Context, tokenHash string) (Device, error) {
+	if !validHex(tokenHash, TokenHashLen) {
+		return Device{}, fmt.Errorf("%w: 会话令牌哈希必须是 %d 位小写十六进制", ErrInvalid, TokenHashLen)
+	}
+	rows, err := s.st.DB().QueryContext(ctx, deviceSelect+` WHERE session_token_hash = ?`, tokenHash)
+	if err != nil {
+		return Device{}, fmt.Errorf("remote: 读取 remote_devices: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return Device{}, fmt.Errorf("remote: 读取 remote_devices: %w", err)
+		}
+		return Device{}, ErrDeviceNotFound
+	}
+	return scanDevice(rows)
+}
+
+// RecordLockout 写一条 remote.auth_lockout 审计（actor 为 system，client 为 web）。payload 只含限速范围、来源桶、失败次数与锁定时长，
+// 不含任何令牌或 Cookie。它不属于某个状态变更的事务，所以直接 Append；失败由调用方记日志，不影响锁定本身（锁定在内存里，先于审计生效）。
+func (s *Store) RecordLockout(ctx context.Context, ev LockoutEvent) error {
+	_, err := s.log.Append(ctx, audit.Entry{Actor: "system", Action: ActionAuthLockout, Payload: map[string]any{
+		"client": "web", "scope": ev.Scope, "source": ev.Source, "failures": ev.Failures,
+		"window_ns": int64(ev.Window), "lockout_ns": int64(ev.Duration), "locked_until_ns": ev.Until.UnixNano(),
+	}})
+	if err != nil {
+		return fmt.Errorf("remote: 写审计: %w", err)
+	}
+	return nil
 }
 
 // ListDevices 按配对时间（再按 device_id）升序列出设备；includeRevoked 为假时不含已吊销的。没有设备时返回空切片。
