@@ -16,7 +16,7 @@ import (
 
 // 高危操作二次验证（R2b-1）：本文件是“授权令牌框架”与“路径 B：本机一次性确认码”。
 //
-// 流程：二次验证通过（路径 A 的 Passkey 断言由 R2b-2b 完成，路径 B 的确认码在 [Reauth.RedeemConfirmCode] 核销）后签发一个短期、单次、
+// 流程：二次验证通过（路径 A 的 Passkey 断言由 [Passkeys.FinishAssertion] 完成，路径 B 的确认码在 [Reauth.RedeemConfirmCode] 核销）后签发一个短期、单次、
 // 绑定 device_id 与目标动作（完整方法名，如 "/duohelm.kernel.v1.KernelService/Resume"）的授权令牌；[Authorize] 返回 requireReauth 的方法，
 // 调用方必须在放行前用 [Reauth.Consume] 核验并消费该令牌。
 
@@ -109,7 +109,7 @@ type pendingCode struct{ expires time.Time }
 // Reauth 在内存里维护高危操作的授权令牌与本机一次性确认码：都不落盘（重启即全部失效），内存里只保存 SHA-256，不保存明文；
 // 令牌与确认码都是单次使用；时间只经注入的 [Clock] 读取；确认码核销失败计入 [Limiter]。可被多个 goroutine 并发使用。
 //
-// 本类型不写审计也不写日志：令牌签发 / 确认码生成的审计由调用方（R2b-2b 的 Passkey 流程、R3b 的本机 RemoteAdminService）负责，
+// 本类型不写审计也不写日志：令牌签发 / 确认码生成的审计由调用方（[Passkeys] 的 Passkey 流程、R3b 的本机 RemoteAdminService）负责，
 // 限速锁定的审计由 [Limiter] 的 OnLockout 负责。
 type Reauth struct {
 	clock   Clock
