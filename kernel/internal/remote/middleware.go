@@ -27,7 +27,7 @@ type SecurityOptions struct {
 	// Auth 校验设备 Cookie；不能为空。
 	Auth *Auth
 	// AllowedHosts 返回当前允许的 Host 列表（配置里的 allowed_hosts；回环地址与 localhost 恒允许，不必列出）。
-	// 每个请求调用一次，所以由 R3a-2 的热生效控制器返回最新值；为 nil 时只允许回环。
+	// 每个请求调用一次，所以由 daemon 的热生效控制器（kernel/cmd/duohelm 的 remoteController，R3a-2）返回最新值；为 nil 时只允许回环。
 	AllowedHosts func() []string
 	// LastSeenInterval 是 last_seen_ns 的最小更新间隔；0 取 [DefaultLastSeenInterval]，不能为负。
 	LastSeenInterval time.Duration

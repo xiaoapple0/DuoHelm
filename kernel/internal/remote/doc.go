@@ -1,5 +1,5 @@
 // Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前含 R1a：远程管理配置与已配对设备、设备 Passkey 的
-// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]），以及 R2b-2a：WebAuthn 数据解析与验签纯函数（[VerifyRegistration]、[VerifyAssertion]），以及 R2b-2b：Passkey 注册与断言流程（[Passkeys]、[CheckPasskeyOrigin]、[SignCountOK]），以及 R3a-1：HTTPS 服务封装与会话信息、远程解锁接口（[Server]）。
+// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]），以及 R2b-2a：WebAuthn 数据解析与验签纯函数（[VerifyRegistration]、[VerifyAssertion]），以及 R2b-2b：Passkey 注册与断言流程（[Passkeys]、[CheckPasskeyOrigin]、[SignCountOK]），以及 R3a-1：HTTPS 服务封装与会话信息、远程解锁接口（[Server]）。启停由 kernel/cmd/duohelm 的热生效控制器负责（R3a-2，本包不含，因 R17 只允许 cmd 层同时依赖 api 与本包）。
 //
 // # 表与单一写入口
 //
@@ -110,7 +110,7 @@
 // # HTTPS 服务封装与远程自有接口（R3a-1）
 //
 // [Server] 把上面各层装配成一个 http.Handler 与 [Server.Serve]（先 [CheckListen]，TLS 模式非空时用 [NewTLS] 的配置包装监听器，ALPN 协商 h2 / http/1.1，h2 由单测断言）。
-// 它不决定何时启停、不读写 remote_settings，也不创建 Store / Auth 等依赖，全部由 [ServerOptions] 注入（daemon 装配与启停控制器属 R3a-2）：
+// 它不决定何时启停、不读写 remote_settings，也不创建 Store / Auth 等依赖，全部由 [ServerOptions] 注入（daemon 装配与热生效启停控制器在 kernel/cmd/duohelm 的 remoteController，R3a-2）：
 //
 //   - 路由：[Security.Guard] 包在整个路由外层（先于 ServeMux 的路径规范化重定向，//api/x、/api 等也先过 Host / Origin 校验）；/pair/ 交给 [Auth.PairHandler]（配对尚无会话）；/api/ 走 [Security.Authenticate]（认证）→ [Authorize] → 二次验证
 //     → 去掉 /api 前缀后交给注入的 KernelService handler（R0，由调用方用 api.NewServiceHandler 构造，本包不 import api）；
@@ -136,6 +136,6 @@
 // # 边界
 //
 // 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。[Server] 把角色裁决 [Authorize]、[Reauth] 与 [Passkeys] 接到 /api 与 HTTPS 服务，
-// 但目前没有任何 daemon 装配（属 R3a-2）。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
+// daemon 在 kernel/cmd/duohelm 装配它（R3a-2，仅当 remote_settings.enabled = 1 才监听）。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
 // 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。
 package remote

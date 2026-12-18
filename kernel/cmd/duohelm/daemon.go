@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/gatewayclient"
 	"github.com/xiaoapple0/duohelm/kernel/internal/halt"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
+	"github.com/xiaoapple0/duohelm/kernel/internal/remote"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler/civil"
 	"github.com/xiaoapple0/duohelm/kernel/internal/secrets"
@@ -79,6 +82,8 @@ type daemonConfig struct {
 	gatewayTune func(*gatewayclient.ManagerConfig)
 	// beforeStopPlugins 在停机时、停用插件之前调用（测试用它模拟“停用插件很慢”）；nil 表示不调用。
 	beforeStopPlugins func()
+	// remoteTune 在创建远程管理控制器之前调整它的选项（测试用它注入时钟、缩短风险日志间隔与停止超时）；nil 表示不调整。
+	remoteTune func(*remoteControllerOptions)
 }
 
 // daemonReady 是 ready 钩子交出的、daemon 已装配好的组件（只供测试）。API 未启动（--api=false）时 APIState 为零值。
@@ -97,6 +102,10 @@ type daemonReady struct {
 	LockedSecrets *secrets.LockedStore
 	// Bus 是 daemon 的事件总线（测试用它订阅 secrets.lock_state 等事件）。
 	Bus *eventbus.Bus
+	// Remote 是远程网页管理的热生效控制器（Issue #86 R3a-2）：本机 RemoteAdminService（R3b）经它启停；测试直接调用它。
+	Remote *remoteController
+	// RemoteStore 是远程管理配置与设备存储（测试用它写 remote_settings 再经 Remote.Reconfigure 热生效；R3b 的本机 RemoteAdminService 同样如此）。
+	RemoteStore *remote.Store
 }
 
 // validateSecretsFlags 校验密钥库后端、口令文件与延迟解锁的组合：未知后端、file 既没有口令文件也没有 --secrets-deferred-unlock、
@@ -312,14 +321,16 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），启动调度器（WeekdayCalendar 覆盖当年与次年、Gate 为急停控制器、不注册任何任务）；
 //  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
 //     plugins.disabled 里的插件仍登记进 Manager（状态 off），只是不启动；
-//  7. 启动控制 API（kernel/internal/api）并写状态文件 <数据目录>/api.json（--api=false 时跳过）。
+//  7. 启动控制 API（kernel/internal/api）并写状态文件 <数据目录>/api.json（--api=false 时跳过）；
+//  8. 创建远程网页管理的热生效控制器（remoteController，Issue #86 R3a-2）：仅当 remote_settings.enabled = 1 才监听 HTTPS，默认不监听；
+//     启动失败只记日志、远程保持关闭，不让 daemon 退出（--api=false 时远程仍可按配置启动，它与本机控制 API 独立，只共享同一份 handler 选项与 PluginLock）。
 //
 // 跨机网关（Issue #85 G3b-1）在第 5 步的急停状态就绪之后装配：gatewayclient.Manager 读出已配对网关并为每个已启用的网关启动常驻连接
 // （密钥库不可用时全部为 locked，不连接；读不到网关列表或行不合法即拒绝启动），急停控制器的 kernel.halt 事件经 haltForwarder
 // 转给它，急停与解除时向在线网关推送 SyncSafetyState；控制 API 的 ListGateways / PairGateway / UnpairGateway 经 gatewayAdapter 接到它。
 // --api=false 时仍保持已配对网关的连接与急停同步，只是没有配对入口。
 //
-// 停机：关闭控制 API（最先：不再接受客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
+// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
 // → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（释放锁）。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
 //
@@ -414,6 +425,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		eng  *scheduler.Engine
 		mgr  = supervisor.NewManager()
 		srv  *api.Server
+		rctl *remoteController
 
 		gwMgr *gatewayclient.Manager
 		fwd   *haltForwarder
@@ -426,7 +438,16 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	}
 	teardown := func(reason string) error {
 		var errs []error
-		// 最先关闭控制 API：之后不再接受客户端操作，也不会有新的写操作与停机交错；它先取消活跃的事件流再关闭 HTTP 服务并删除状态文件。
+		// 远程网页管理最先关闭（它是暴露面最大的入口）：先取消它的活跃长流、关闭监听器与全部连接，再关闭本机控制 API；
+		// Close 之后任何并发的启动 / 重新配置请求都被拒绝，不会在停机过程中重新打开监听。
+		if rctl != nil {
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
+			if e := rctl.Close(rctx); e != nil {
+				errs = append(errs, fmt.Errorf("关闭远程管理服务: %w", e))
+			}
+			rcancel()
+		}
+		// 其次关闭控制 API：之后不再接受客户端操作，也不会有新的写操作与停机交错；它先取消活跃的事件流再关闭 HTTP 服务并删除状态文件。
 		if srv != nil {
 			actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
 			if e := srv.Shutdown(actx); e != nil {
@@ -593,27 +614,71 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	}
 
 	// 7. 控制 API：全部插件与调度器就绪之后才开放，客户端看到的永远是完整装配好的内核。
+	// 本机控制 API 与远程网页管理共用同一套适配器与同一把 PluginLock（二者读改写同一份停用列表）。
+	plugins := &pluginAdapter{mgr: mgr, disabled: disabled}
+	auditor := &auditAdapter{log: alog}
+	halts := &haltAdapter{ctl: haltCtl}
+	pluginLock := &sync.Mutex{}
+	startedAt := time.Now()
+	handlerOpts := api.HandlerOptions{
+		KernelVersion: version, StartedAt: startedAt, Logger: logger,
+		Halt: halts, Plugins: plugins, Tasks: &taskAdapter{store: taskStore, cal: cal, now: time.Now}, Audit: auditor,
+		PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: &eventAdapter{bus: bus},
+		Gateways: &gatewayAdapter{mgr: gwMgr, log: logger}, PluginLock: pluginLock,
+	}
 	var apiState apistate.State
 	if cfg.DisableAPI {
 		logger.Info("控制 API 已关闭（--api=false）：不监听端口，不写状态文件")
 	} else {
-		plugins := &pluginAdapter{mgr: mgr, disabled: disabled}
-		auditor := &auditAdapter{log: alog}
-		halts := &haltAdapter{ctl: haltCtl}
 		srv, err = api.Serve(api.Options{
-			DataDir: dataDir, KernelVersion: version, Logger: logger,
-			Halt: halts, Plugins: plugins, Tasks: &taskAdapter{store: taskStore, cal: cal, now: time.Now}, Audit: auditor,
-			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: &eventAdapter{bus: bus},
-			Gateways: &gatewayAdapter{mgr: gwMgr, log: logger},
+			DataDir: dataDir, KernelVersion: version, StartedAt: startedAt, Logger: logger,
+			Halt: halts, Plugins: plugins, Tasks: handlerOpts.Tasks, Audit: auditor,
+			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: handlerOpts.Events,
+			Gateways: handlerOpts.Gateways, PluginLock: pluginLock,
 		})
 		if err != nil {
 			return fail(fmt.Errorf("启动控制 API: %w", err))
 		}
 		apiState = srv.State()
 	}
+
+	// 8. 远程网页管理（Issue #86）：remote_settings.enabled == 1 才监听，默认关闭、不占任何端口。
+	// 它启动失败（端口被占用、证书无效、配置行不合法）只记错误日志并保持关闭：远程只是附加的访问面，不应让内核起不来，
+	// 而“状态未知时绝不监听”由控制器保证；本机 CLI 仍可经控制 API 管理（运行中改配置经 remoteController.Reconfigure 热生效）。
+	remoteStore, err := remote.New(st, alog, nil)
+	if err != nil {
+		return fail(fmt.Errorf("创建远程管理存储: %w", err))
+	}
+	var secUnlocker remote.SecretsUnlocker // 只有锁定态启动时才有可远程解锁的密钥库（避免装入带类型的 nil）
+	if lockedSec != nil {
+		secUnlocker = lockedSec
+	}
+	rctlOpts := remoteControllerOptions{
+		Store: remoteStore, DataDir: dataDir, Logger: logger, Secrets: secUnlocker,
+		NewAPI: func(streamCtx context.Context) (string, http.Handler) {
+			o := handlerOpts
+			o.StreamContext = streamCtx
+			return api.NewServiceHandler(o)
+		},
+		Inject: remoteAuditInjector,
+	}
+	if cfg.remoteTune != nil {
+		cfg.remoteTune(&rctlOpts)
+	}
+	rctl, err = newRemoteController(rctlOpts)
+	if err != nil {
+		return fail(fmt.Errorf("创建远程管理控制器: %w", err))
+	}
+	if err := rctl.Start(ctx); err != nil {
+		logger.Error("远程管理服务未启动（配置读取或启动失败），保持关闭", "error", err)
+	}
+
 	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs), "api_addr", apiState.Addr)
 	if cfg.ready != nil {
-		cfg.ready(daemonReady{Manager: mgr, APIState: apiState, DataDir: dataDir, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus})
+		cfg.ready(daemonReady{
+			Manager: mgr, APIState: apiState, DataDir: dataDir, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
+			Remote: rctl, RemoteStore: remoteStore,
+		})
 	}
 
 	<-ctx.Done()
