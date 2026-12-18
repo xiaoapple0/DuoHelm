@@ -25,8 +25,11 @@ const (
 var ErrSignCountRegression = errors.New("remote: Passkey 的 sign_count 回退，拒绝本次断言")
 
 // SignCountOK 是 sign_count 规则的纯函数形式：存储值与收到值都为 0（同步型 Passkey 如 iCloud 钥匙串、Google 密码管理器
-// 始终返回 0）放行；否则收到值必须严格大于存储值。
+// 始终返回 0）放行；否则收到值必须严格大于存储值；存储值为负不可能由本库写出，按不可信拒绝（fail-closed）。
 func SignCountOK(stored int64, got uint32) bool {
+	if stored < 0 {
+		return false
+	}
 	if stored == 0 && got == 0 {
 		return true
 	}

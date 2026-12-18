@@ -223,6 +223,9 @@ func NewPasskeys(s *Store, r *Reauth, clock Clock, opts PasskeyOptions) (*Passke
 	if opts.ChallengeTTL < 0 || opts.ChallengeTTL > MaxPasskeyChallengeTTL {
 		return nil, fmt.Errorf("%w: Passkey 挑战有效期必须在 (0, %s] 内", ErrInvalid, MaxPasskeyChallengeTTL)
 	}
+	if opts.TokenTTL < 0 || opts.TokenTTL > MaxReauthTokenTTL {
+		return nil, fmt.Errorf("%w: Passkey 授权令牌有效期必须在 [0, %s] 内", ErrInvalid, MaxReauthTokenTTL)
+	}
 	if opts.Limiter == nil {
 		opts.Limiter = r.limiter
 	}
@@ -358,9 +361,12 @@ func (p *Passkeys) BeginRegistration(ctx context.Context, req PasskeyRequest) (R
 }
 
 // FinishRegistration 校验注册响应并把 Passkey（只含公钥与凭据 ID）写入 remote_passkeys。
-// 来源被锁定返回 [ErrLocked]（挑战不被消耗）；挑战无效返回 [ErrPasskeyChallengeInvalid]；注册数据不通过返回 [ErrPasskeyInvalid]
+// device_id 格式不合法返回 [ErrInvalid]（先于限速与挑战，不写审计）；来源被锁定返回 [ErrLocked]（挑战不被消耗）；挑战无效返回 [ErrPasskeyChallengeInvalid]；注册数据不通过返回 [ErrPasskeyInvalid]
 // （同时满足底层 WebAuthn 哨兵）；凭据已登记返回 [ErrPasskeyExists]。后两类与挑战无效都计入限速并写 remote.security 审计。
 func (p *Passkeys) FinishRegistration(ctx context.Context, req PasskeyRequest, attestationObject, clientDataJSON []byte) (Passkey, error) {
+	if !validHex(req.DeviceID, DeviceIDLen) {
+		return Passkey{}, fmt.Errorf("%w: device_id 必须是 %d 位小写十六进制", ErrInvalid, DeviceIDLen)
+	}
 	if err := p.locked(req); err != nil {
 		return Passkey{}, err
 	}
@@ -389,6 +395,10 @@ func (p *Passkeys) FinishRegistration(ctx context.Context, req PasskeyRequest, a
 		DeviceID: dev.DeviceID, CredID: cred.CredID, PublicKeyCOSE: cred.PublicKeyCOSE, SignCount: int64(cred.SignCount), RPID: po.RPID,
 	})
 	if err != nil {
+		if errors.Is(err, ErrPasskeyExists) {
+			// 当前只支持 none attestation，调用方可构造任意 cred_id；重复登记与其他注册失败同样计入限速并审计，不能不受限地探测已登记的凭据。
+			p.fail(ctx, req, ReasonRegistrationFailed, map[string]any{"cred_id": cred.CredID})
+		}
 		return Passkey{}, err
 	}
 	p.limiter.Succeed(SourceKey(req.RemoteAddr))

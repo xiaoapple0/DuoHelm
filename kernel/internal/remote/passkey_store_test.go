@@ -15,6 +15,7 @@ func TestSignCountOK(t *testing.T) {
 	}{
 		{0, 0, true}, {0, 1, true}, {5, 6, true}, {5, 5, false}, {5, 4, false}, {5, 0, false},
 		{4294967294, 4294967295, true}, {4294967295, 4294967295, false},
+		{-1, 0, false}, {-1, 1, false},
 	}
 	for _, c := range cases {
 		if got := SignCountOK(c.stored, c.got); got != c.want {

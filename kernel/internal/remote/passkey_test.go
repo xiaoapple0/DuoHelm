@@ -237,6 +237,60 @@ func TestRegistrationOptionsExcludeExistingAndCarryDevice(t *testing.T) {
 	}
 }
 
+// 重复登记（探测已登记 cred_id）与其他注册失败一样计入限速并写 remote.security 审计，探测不能不受限。
+func TestDuplicateRegistrationIsRateLimitedAndAudited(t *testing.T) {
+	pe := newPKEnv(t)
+	pe.register(t, 0)
+	if got := pe.securityReasons(t); len(got) != 0 {
+		t.Fatalf("成功注册不应写 remote.security：%v", got)
+	}
+	for i := 0; i < DefaultIPThreshold; i++ {
+		opts, err := pe.p.BeginRegistration(ctx(), pe.req)
+		if err != nil {
+			t.Fatalf("第 %d 次 Begin: %v", i, err)
+		}
+		pe.f.challenge = mustB64(t, opts.Challenge)
+		in := pe.f.registration(flagsUPUV, 0)
+		if _, err := pe.p.FinishRegistration(ctx(), pe.req, in.AttestationObject, in.ClientDataJSON); !errors.Is(err, ErrPasskeyExists) {
+			t.Fatalf("第 %d 次重复登记 = %v", i, err)
+		}
+	}
+	reasons := pe.securityReasons(t)
+	if len(reasons) != DefaultIPThreshold {
+		t.Fatalf("每次重复登记都应写一条 remote.security：%v", reasons)
+	}
+	for _, r := range reasons {
+		if r != ReasonRegistrationFailed {
+			t.Errorf("reason = %q，期望 %q", r, ReasonRegistrationFailed)
+		}
+	}
+	opts, err := pe.p.BeginRegistration(ctx(), pe.req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pe.f.challenge = mustB64(t, opts.Challenge)
+	in := pe.f.registration(flagsUPUV, 0)
+	if _, err := pe.p.FinishRegistration(ctx(), pe.req, in.AttestationObject, in.ClientDataJSON); !errors.Is(err, ErrLocked) {
+		t.Fatalf("达到阈值后应被锁定：%v", err)
+	}
+}
+
+// 非法 device_id 在检查限速、消耗挑战与写审计之前就以 ErrInvalid 拒绝，不把未校验的值写进审计。
+func TestFinishRegistrationRejectsMalformedDeviceIDBeforeAudit(t *testing.T) {
+	pe := newPKEnv(t)
+	in := pe.f.registration(flagsUPUV, 0)
+	for _, id := range []string{"", "ZZ", pe.dev.DeviceID + "00", "../x"} {
+		req := pe.req
+		req.DeviceID = id
+		if _, err := pe.p.FinishRegistration(ctx(), req, in.AttestationObject, in.ClientDataJSON); !errors.Is(err, ErrInvalid) {
+			t.Errorf("DeviceID=%q: %v，期望 ErrInvalid", id, err)
+		}
+	}
+	if got := pe.securityReasons(t); len(got) != 0 {
+		t.Errorf("非法 device_id 不应写审计：%v", got)
+	}
+}
+
 // ---- 只有 admin 可绑定 / 使用 ----
 
 func TestOnlyAdminCanRegisterOrAssert(t *testing.T) {
@@ -677,6 +731,11 @@ func TestNewPasskeysValidation(t *testing.T) {
 	for _, d := range []time.Duration{-time.Second, MaxPasskeyChallengeTTL + 1} {
 		if _, err := NewPasskeys(e.s, r, e.clk, PasskeyOptions{ChallengeTTL: d}); !errors.Is(err, ErrInvalid) {
 			t.Errorf("ChallengeTTL=%v: %v", d, err)
+		}
+	}
+	for _, d := range []time.Duration{-time.Second, MaxReauthTokenTTL + 1} {
+		if _, err := NewPasskeys(e.s, r, e.clk, PasskeyOptions{TokenTTL: d}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("TokenTTL=%v 应在构造时快速失败：%v", d, err)
 		}
 	}
 	if _, err := NewPasskeys(e.s, r, nil, PasskeyOptions{}); err != nil {
