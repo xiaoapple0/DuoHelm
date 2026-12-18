@@ -177,7 +177,7 @@
 | --- | --- |
 | R6 | `manifest` 不得（直接或间接）依赖 `supervisor`、`internal/proctree`、`internal/pluginipc`：清单解析层不得依赖运行时层 |
 | R7 | `internal/proctree` 与 `internal/pluginipc` 互不依赖，且都不得依赖 `supervisor`：两个底层原语只在 `supervisor` 汇合。下沉到根 `internal/` 后它们同时受 R3（根 `internal` 不得依赖 `kernel`、`gateway`）约束，R7 对 `supervisor` 方向的约束与 R3 重叠，保留以便规则表仍逐项写明运行时层边界 |
-| R8 | 除 `supervisor`（及 `internal/proctree` 自己）外，`kernel/internal` 与根 `internal` 下的包不得**直接**依赖 `proctree`：进程树管理统一收口在 `supervisor`（`proctree` 下沉到根 `internal` 后，来源范围随之纳入根 `internal`，保持“除 `supervisor` 外无人可直接依赖”的不变量；`gateway` 托管真实插件需要直接使用它——目前唯一的调用方是 `gateway/internal/host`（Issue #85 G2e，网关侧最小插件宿主：只解析清单所需字段，不复制 supervisor 的六状态机与退避重启），其约束由后续的网关架构守卫给出）。只检查直接 import，经 `supervisor` 间接依赖是合法的；`kernel/cmd` 不在 R8 范围内 |
+| R8 | 除 `supervisor`（及 `internal/proctree` 自己）外，`kernel/internal` 与根 `internal` 下的包不得**直接**依赖 `proctree`：进程树管理统一收口在 `supervisor`（`proctree` 下沉到根 `internal` 后，来源范围随之纳入根 `internal`，保持“除 `supervisor` 外无人可直接依赖”的不变量；`gateway` 托管真实插件需要直接使用它——目前唯一的调用方是 `gateway/internal/host`（Issue #85 G2e，网关侧最小插件宿主：只解析清单所需字段，不复制 supervisor 的六状态机与退避重启），其约束由 R29 与 R30 给出：网关内只有 `gateway/internal/host` 可以直接依赖 `proctree` 与 `pluginipc`，见 [跨机网关](gateway.md)）。只检查直接 import，经 `supervisor` 间接依赖是合法的；`kernel/cmd` 不在 R8 范围内 |
 | R11 | `supervisor`、`internal/proctree`、`internal/pluginipc`、`manifest` 不得依赖任何 M2 基础设施包（`store`、`audit`、`config`、`secrets`、`eventbus`、`scheduler`）：`supervisor` 与事件总线、审计的连接只在 daemon（`kernel/cmd/duohelm`）里经 `OnStateChange` 回调完成。基础设施层自身的方向（R9、R10、R12–R15）见 [本地存储](storage.md) 的“包依赖方向”一节 |
 
 ## 重要约束

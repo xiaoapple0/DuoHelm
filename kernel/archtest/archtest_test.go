@@ -78,6 +78,18 @@ func TestEgressRuleTargetExists(t *testing.T) {
 	}
 }
 
+// R27 的禁止目标 kernel/internal/gatewayclient 同理必须真实存在（R26 的来源模式在目录消失时会自行报“没有匹配到任何包”，R27 的目标不会）。
+func TestGatewayclientRuleTargetExists(t *testing.T) {
+	root := repoRoot(t)
+	g, err := loadGraph(root, realModule)
+	if err != nil {
+		t.Fatalf("扫描仓库失败（未知状态）: %v", err)
+	}
+	if _, ok := g.Pkgs[realModule+"/kernel/internal/gatewayclient"]; !ok {
+		t.Fatal("R27 的禁止目标 kernel/internal/gatewayclient 不存在，规则已形同虚设；包被改名或搬走时必须同步更新规则")
+	}
+}
+
 // cleanFiles 是一个满足全部规则的最小模块，每条规则的来源范围都至少有一个包。
 func cleanFiles() map[string]string {
 	return map[string]string{
@@ -85,9 +97,22 @@ func cleanFiles() map[string]string {
 		"gen/go/duohelm/v1/gen.go": "package v1\n",
 		"internal/lib/lib.go":      "package lib\n",
 		// Issue #85 G0a（R24）：egress 只能被 gatewayclient 与 update 直接导入，干净模块里两条合法边同时是 R24 的正向对照。
-		"internal/egress/e.go":               "package egress\n",
-		"internal/update/u.go":               impAs("update", "internal/egress"),
-		"kernel/internal/gatewayclient/g.go": impAs("gatewayclient", "internal/egress"),
+		"internal/egress/e.go": "package egress\n",
+		"internal/update/u.go": impAs("update", "internal/egress"),
+		// Issue #85 G4b（R25–R30）：gatewayclient 的依赖恰好是 R26 允许的范围（经 secrets 间接依赖 manifest 不被误报）；
+		// gwcrypto 只用标准库，测试文件可以用根 internal 的辅助包；网关各包的依赖恰好是 R30 允许的分层（host 是叶子）。
+		// host 依赖 proctree 与 pluginipc（R29 唯一允许的方向）与 cmd 依赖 host、kernel/apistate 的正向对照放在 TestAllowedRuntimeEdgesAreNotFlagged 里：
+		// 放进干净模块会让那些“proctree / pluginipc / apistate 依赖了 kernel/internal”的反例同时被 R2 报告。
+		"kernel/internal/gatewayclient/g.go": importsOf("gatewayclient", "internal/egress", "internal/gwcrypto", "gen/go/duohelm/v1",
+			"kernel/internal/store", "kernel/internal/audit", "kernel/internal/secrets", "kernel/internal/eventbus"),
+		"internal/gwcrypto/g.go":       "package gwcrypto\n\nimport (\n\t_ \"crypto/ecdsa\"\n\t_ \"crypto/tls\"\n)\n",
+		"internal/gwcrypto/g_test.go":  impAs("gwcrypto", "internal/lib"),
+		"gateway/internal/state/s.go":  importsOf("state", "internal/gwcrypto"),
+		"gateway/internal/auth/a.go":   importsOf("auth", "gateway/internal/state", "internal/gwcrypto"),
+		"gateway/internal/guard/g.go":  importsOf("guard", "gateway/internal/state"),
+		"gateway/internal/server/s.go": importsOf("server", "gateway/internal/auth", "gateway/internal/guard", "gen/go/duohelm/v1"),
+		"gateway/internal/admin/a.go":  importsOf("admin", "gateway/internal/auth", "gateway/internal/guard", "gateway/internal/server", "gateway/internal/state"),
+		"gateway/internal/host/h.go":   importsOf("host", "gen/go/duohelm/v1"),
 		// M3 的客户端：cli 导入 cobra、tui 导入 charmbracelet 是 R19、R20 允许的方向（干净模块同时是这两条规则的正向对照）。
 		"kernel/cli/cli.go":         "package cli\n\nimport (\n\t_ \"" + realModule + "/gen/go/duohelm/v1\"\n\t_ \"github.com/spf13/cobra\"\n)\n",
 		"kernel/tui/tui.go":         "package tui\n\nimport (\n\t_ \"" + realModule + "/gen/go/duohelm/v1\"\n\t_ \"github.com/charmbracelet/bubbletea\"\n\t_ \"github.com/charmbracelet/lipgloss\"\n)\n",
@@ -117,7 +142,7 @@ func cleanFiles() map[string]string {
 		"kernel/internal/halt/h.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler"),
 		// duohelm（daemon 与客户端同一个二进制）是 supervisor、基础设施层、api 与 halt 唯一的汇合点，不受 R9–R11、R17 约束。
 		"kernel/cmd/duohelm/main.go": "package main\n\nimport (\n" + importLines("kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/config",
-			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/api", "kernel/internal/halt") + ")\n\nfunc main() {}\n",
+			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/api", "kernel/internal/halt", "kernel/internal/gatewayclient") + ")\n\nfunc main() {}\n",
 		"kernel/cmd/app/main.go": "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
 		"gateway/cmd/gw/main.go": "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
 		// Issue #84 D3：零构建前端嵌入包只依赖标准库（R21）；桌面外壳是独立模块 desktop/（R22），可以依赖根模块的 web、internal、
@@ -579,6 +604,96 @@ var violationCases = []struct {
 	{"R23 根 go.mod 在 require 块里间接引入 Wails", "R23", map[string]string{
 		"go.mod": "module " + realModule + "\n\ngo 1.26\n\nrequire (\n\tgithub.com/wailsapp/go-webview2 v1.0.0 // indirect\n)\n",
 	}, "go.mod 不得 require Wails 模块"},
+
+	// R25：gwcrypto 只依赖标准库与根 internal 的其他包（纯 Go 密码学原语，零第三方依赖、无 CGO）。
+	{"R25 gwcrypto 依赖第三方密码库", "R25", map[string]string{"internal/gwcrypto/x.go": impExt("gwcrypto", "golang.org/x/crypto/argon2")}, "internal/gwcrypto → golang.org/x/crypto/argon2"},
+	{"R25 gwcrypto 的子包依赖第三方库", "R25", map[string]string{"internal/gwcrypto/sub/x.go": impExt("sub", "github.com/example/lib")}, "internal/gwcrypto/sub → github.com/example/lib"},
+	{"R25 gwcrypto 的测试文件依赖第三方库", "R25", map[string]string{"internal/gwcrypto/x_test.go": impExt("gwcrypto", "github.com/stretchr/testify/require")}, "internal/gwcrypto → github.com/stretchr/testify/require"},
+	{"R25 gwcrypto 的外部测试包依赖第三方库", "R25", map[string]string{"internal/gwcrypto/x_x_test.go": impExt("gwcrypto_test", "github.com/example/lib")}, "internal/gwcrypto → github.com/example/lib"},
+	{"R25 gwcrypto 仅 windows 才编译的文件依赖第三方库", "R25", map[string]string{"internal/gwcrypto/x_windows.go": impExt("gwcrypto", "golang.org/x/sys/windows")}, "internal/gwcrypto → golang.org/x/sys/windows"},
+	{"R25 gwcrypto 仅 CGO 开启才编译的文件 import \"C\"", "R25", map[string]string{"internal/gwcrypto/cgo.go": "package gwcrypto\n\n// #include <stdio.h>\nimport \"C\"\n"}, "internal/gwcrypto → C"},
+	{"R25 gwcrypto 依赖名字与根模块相近的第三方库", "R25", map[string]string{"internal/gwcrypto/x.go": impExt("gwcrypto", realModule+"x/lib")}, "internal/gwcrypto → " + realModule + "x/lib"},
+	{"R25 gwcrypto 依赖生成契约 gen", "R25", map[string]string{"internal/gwcrypto/x.go": impAs("gwcrypto", "gen/go/duohelm/v1")}, "internal/gwcrypto → gen/go/duohelm/v1"},
+	{"R25 gwcrypto 的测试文件依赖生成契约 gen", "R25", map[string]string{"internal/gwcrypto/x_test.go": impAs("gwcrypto", "gen/go/duohelm/v1")}, "internal/gwcrypto → gen/go/duohelm/v1"},
+
+	// R26：gatewayclient 的依赖面固定（直接 import，含测试文件）。
+	{"R26 gatewayclient 依赖 config", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/internal/config")}, "kernel/internal/gatewayclient → kernel/internal/config"},
+	{"R26 gatewayclient 依赖 scheduler", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/internal/scheduler")}, "kernel/internal/gatewayclient → kernel/internal/scheduler"},
+	{"R26 gatewayclient 依赖 manifest", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/internal/manifest")}, "kernel/internal/gatewayclient → kernel/internal/manifest"},
+	{"R26 gatewayclient 依赖 supervisor", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/internal/supervisor")}, "kernel/internal/gatewayclient → kernel/internal/supervisor"},
+	{"R26 gatewayclient 依赖 pluginipc", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "internal/pluginipc")}, "kernel/internal/gatewayclient → internal/pluginipc"},
+	{"R26 gatewayclient 依赖 proctree（同时违反 R8）", "R26+R8", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "internal/proctree")}, "kernel/internal/gatewayclient → internal/proctree"},
+	{"R26 gatewayclient 依赖 halt（同时违反 R17）", "R17+R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/internal/halt")}, "kernel/internal/gatewayclient → kernel/internal/halt"},
+	{"R26 gatewayclient 依赖 api（同时违反 R17）", "R17+R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/internal/api")}, "kernel/internal/gatewayclient → kernel/internal/api"},
+	{"R26 gatewayclient 依赖 kernel/client", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/client")}, "kernel/internal/gatewayclient → kernel/client"},
+	{"R26 gatewayclient 依赖 kernel/cli", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/cli")}, "kernel/internal/gatewayclient → kernel/cli"},
+	{"R26 gatewayclient 依赖 kernel/tui", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/tui")}, "kernel/internal/gatewayclient → kernel/tui"},
+	{"R26 gatewayclient 的测试文件依赖 config", "R26", map[string]string{"kernel/internal/gatewayclient/x_test.go": impAs("gatewayclient", "kernel/internal/config")}, "kernel/internal/gatewayclient → kernel/internal/config"},
+	{"R26 gatewayclient 的外部测试包依赖 scheduler", "R26", map[string]string{"kernel/internal/gatewayclient/x_x_test.go": "package gatewayclient_test\n\nimport _ \"" + realModule + "/kernel/internal/scheduler\"\n"}, "kernel/internal/gatewayclient → kernel/internal/scheduler"},
+	{"R26 gatewayclient 的子包依赖 config", "R26", map[string]string{"kernel/internal/gatewayclient/sub/x.go": impAs("sub", "kernel/internal/config")}, "kernel/internal/gatewayclient/sub → kernel/internal/config"},
+	{"R26 gatewayclient 仅 windows 才编译的文件依赖 config", "R26", map[string]string{"kernel/internal/gatewayclient/x_windows.go": impAs("gatewayclient", "kernel/internal/config")}, "kernel/internal/gatewayclient → kernel/internal/config"},
+
+	// R27：gatewayclient 只在 daemon 里汇合。
+	{"R27 其他 kernel 内部包导入 gatewayclient", "R27", map[string]string{"kernel/internal/core/x.go": impAs("core", "kernel/internal/gatewayclient")}, "kernel/internal/core → kernel/internal/gatewayclient"},
+	{"R27 daemon 的子包导入 gatewayclient", "R27", map[string]string{"kernel/cmd/duohelm/sub/s.go": impAs("sub", "kernel/internal/gatewayclient")}, "kernel/cmd/duohelm/sub → kernel/internal/gatewayclient"},
+	{"R27 其他命令导入 gatewayclient", "R27", map[string]string{"kernel/cmd/app/gw.go": impExt("main", realModule+"/kernel/internal/gatewayclient")}, "kernel/cmd/app → kernel/internal/gatewayclient"},
+	{"R27 其他 kernel 内部包的测试文件导入 gatewayclient", "R27", map[string]string{"kernel/internal/core/x_test.go": impAs("core", "kernel/internal/gatewayclient")}, "kernel/internal/core → kernel/internal/gatewayclient"},
+	{"R27 外部测试包导入 gatewayclient", "R27", map[string]string{"kernel/internal/core/x_x_test.go": "package core_test\n\nimport _ \"" + realModule + "/kernel/internal/gatewayclient\"\n"}, "kernel/internal/core → kernel/internal/gatewayclient"},
+	{"R27 名字相近的 gatewayclientx 不在豁免范围", "R27", map[string]string{"kernel/internal/gatewayclientx/g.go": impAs("gatewayclientx", "kernel/internal/gatewayclient")}, "kernel/internal/gatewayclientx → kernel/internal/gatewayclient"},
+	{"R27 控制 API 导入 gatewayclient（同时违反 R16）", "R16+R27", map[string]string{"kernel/internal/api/x.go": impAs("api", "kernel/internal/gatewayclient")}, "kernel/internal/api → kernel/internal/gatewayclient"},
+	{"R27 客户端 cli 导入 gatewayclient（同时违反 R1）", "R1+R27", map[string]string{"kernel/cli/gw.go": impAs("cli", "kernel/internal/gatewayclient")}, "kernel/cli → kernel/internal/gatewayclient"},
+	{"R27 gateway 导入 gatewayclient（同时违反 R2）", "R2+R27", map[string]string{"gateway/bad/bad.go": imp("kernel/internal/gatewayclient")}, "gateway/bad → kernel/internal/gatewayclient"},
+	{"R27 根 internal 导入 gatewayclient（同时违反 R3）", "R27+R3", map[string]string{"internal/bad/bad.go": imp("kernel/internal/gatewayclient")}, "internal/bad → kernel/internal/gatewayclient"},
+
+	// R28：kernel 不得依赖 gateway（传递依赖也算）。
+	{"R28 kernel 内部包依赖 gateway", "R28", map[string]string{"kernel/internal/core/x.go": impAs("core", "gateway/shared"), "gateway/shared/s.go": "package shared\n"}, "kernel/internal/core → gateway/shared"},
+	{"R28 daemon 依赖 gateway", "R28", map[string]string{"kernel/cmd/duohelm/gw.go": impExt("main", realModule+"/gateway/shared"), "gateway/shared/s.go": "package shared\n"}, "kernel/cmd/duohelm → gateway/shared"},
+	{"R28 客户端 cli 依赖 gateway", "R28", map[string]string{"kernel/cli/gw.go": impAs("cli", "gateway/shared"), "gateway/shared/s.go": "package shared\n"}, "kernel/cli → gateway/shared"},
+	{"R28 apistate 依赖 gateway", "R28", map[string]string{"kernel/apistate/gw.go": impAs("apistate", "gateway/shared"), "gateway/shared/s.go": "package shared\n"}, "kernel/apistate → gateway/shared"},
+	{"R28 kernel 的测试文件依赖 gateway", "R28", map[string]string{"kernel/internal/core/x_test.go": impAs("core", "gateway/shared"), "gateway/shared/s.go": "package shared\n"}, "kernel/internal/core → gateway/shared"},
+	{"R28 kernel 的外部测试包依赖 gateway", "R28", map[string]string{"kernel/internal/core/x_x_test.go": "package core_test\n\nimport _ \"" + realModule + "/gateway/shared\"\n", "gateway/shared/s.go": "package shared\n"}, "kernel/internal/core → gateway/shared"},
+	{"R28 kernel 仅 windows 才编译的文件依赖 gateway", "R28", map[string]string{"kernel/internal/core/x_windows.go": impAs("core", "gateway/shared"), "gateway/shared/s.go": "package shared\n"}, "kernel/internal/core → gateway/shared"},
+	{"R28 kernel 经非 internal 的 kernel 包间接依赖 gateway", "R28", map[string]string{
+		"kernel/internal/core/x.go": impAs("core", "kernel/shared"),
+		"kernel/shared/s.go":        impAs("shared", "gateway/shared"),
+		"gateway/shared/g.go":       "package shared\n",
+	}, "kernel/internal/core → kernel/shared → gateway/shared"},
+
+	// R29：网关内只有 host 可以直接依赖 proctree 与 pluginipc。
+	{"R29 网关服务端依赖 proctree", "R29", map[string]string{"gateway/internal/server/x.go": impAs("server", "internal/proctree")}, "gateway/internal/server → internal/proctree"},
+	{"R29 网关命令依赖 pluginipc", "R29", map[string]string{"gateway/cmd/gw/ipc.go": impExt("main", realModule+"/internal/pluginipc")}, "gateway/cmd/gw → internal/pluginipc"},
+	{"R29 网关管理服务的测试文件依赖 proctree", "R29", map[string]string{"gateway/internal/admin/x_test.go": impAs("admin", "internal/proctree")}, "gateway/internal/admin → internal/proctree"},
+	{"R29 网关外部测试包依赖 pluginipc", "R29", map[string]string{"gateway/internal/guard/x_x_test.go": "package guard_test\n\nimport _ \"" + realModule + "/internal/pluginipc\"\n"}, "gateway/internal/guard → internal/pluginipc"},
+	{"R29 名字相近的 hostx 不在豁免范围", "R29", map[string]string{"gateway/internal/hostx/h.go": impAs("hostx", "internal/proctree")}, "gateway/internal/hostx → internal/proctree"},
+	{"R29 网关其他包仅 windows 才编译的文件依赖 proctree", "R29", map[string]string{"gateway/internal/state/x_windows.go": impAs("state", "internal/proctree")}, "gateway/internal/state → internal/proctree"},
+
+	// R30：网关内部分层 state ← auth、guard ← server ← admin，host 是叶子。
+	{"R30 state 依赖 auth", "R30", map[string]string{"gateway/internal/state/x.go": impAs("state", "gateway/internal/auth")}, "gateway/internal/state → gateway/internal/auth"},
+	{"R30 state 依赖 guard", "R30", map[string]string{"gateway/internal/state/x.go": impAs("state", "gateway/internal/guard")}, "gateway/internal/state → gateway/internal/guard"},
+	{"R30 state 依赖 server", "R30", map[string]string{"gateway/internal/state/x.go": impAs("state", "gateway/internal/server")}, "gateway/internal/state → gateway/internal/server"},
+	{"R30 state 依赖 admin", "R30", map[string]string{"gateway/internal/state/x.go": impAs("state", "gateway/internal/admin")}, "gateway/internal/state → gateway/internal/admin"},
+	{"R30 state 依赖 host", "R30", map[string]string{"gateway/internal/state/x.go": impAs("state", "gateway/internal/host")}, "gateway/internal/state → gateway/internal/host"},
+	{"R30 auth 依赖 server", "R30", map[string]string{"gateway/internal/auth/x.go": impAs("auth", "gateway/internal/server")}, "gateway/internal/auth → gateway/internal/server"},
+	{"R30 auth 依赖 admin", "R30", map[string]string{"gateway/internal/auth/x.go": impAs("auth", "gateway/internal/admin")}, "gateway/internal/auth → gateway/internal/admin"},
+	{"R30 auth 依赖 host", "R30", map[string]string{"gateway/internal/auth/x.go": impAs("auth", "gateway/internal/host")}, "gateway/internal/auth → gateway/internal/host"},
+	{"R30 guard 依赖 server", "R30", map[string]string{"gateway/internal/guard/x.go": impAs("guard", "gateway/internal/server")}, "gateway/internal/guard → gateway/internal/server"},
+	{"R30 guard 依赖 admin", "R30", map[string]string{"gateway/internal/guard/x.go": impAs("guard", "gateway/internal/admin")}, "gateway/internal/guard → gateway/internal/admin"},
+	{"R30 server 依赖 admin", "R30", map[string]string{"gateway/internal/server/x.go": impAs("server", "gateway/internal/admin")}, "gateway/internal/server → gateway/internal/admin"},
+	{"R30 server 依赖 host", "R30", map[string]string{"gateway/internal/server/x.go": impAs("server", "gateway/internal/host")}, "gateway/internal/server → gateway/internal/host"},
+	{"R30 admin 依赖 host", "R30", map[string]string{"gateway/internal/admin/x.go": impAs("admin", "gateway/internal/host")}, "gateway/internal/admin → gateway/internal/host"},
+	{"R30 host 依赖 state", "R30", map[string]string{"gateway/internal/host/x.go": impAs("host", "gateway/internal/state")}, "gateway/internal/host → gateway/internal/state"},
+	{"R30 host 依赖 auth", "R30", map[string]string{"gateway/internal/host/x.go": impAs("host", "gateway/internal/auth")}, "gateway/internal/host → gateway/internal/auth"},
+	{"R30 host 依赖 guard", "R30", map[string]string{"gateway/internal/host/x.go": impAs("host", "gateway/internal/guard")}, "gateway/internal/host → gateway/internal/guard"},
+	{"R30 host 依赖 server", "R30", map[string]string{"gateway/internal/host/x.go": impAs("host", "gateway/internal/server")}, "gateway/internal/host → gateway/internal/server"},
+	{"R30 host 依赖 admin", "R30", map[string]string{"gateway/internal/host/x.go": impAs("host", "gateway/internal/admin")}, "gateway/internal/host → gateway/internal/admin"},
+	{"R30 state 的测试文件依赖 server", "R30", map[string]string{"gateway/internal/state/x_test.go": impAs("state", "gateway/internal/server")}, "gateway/internal/state → gateway/internal/server"},
+	{"R30 auth 的外部测试包依赖 server", "R30", map[string]string{"gateway/internal/auth/x_x_test.go": "package auth_test\n\nimport _ \"" + realModule + "/gateway/internal/server\"\n"}, "gateway/internal/auth → gateway/internal/server"},
+	{"R30 state 的子包依赖 server", "R30", map[string]string{"gateway/internal/state/sub/x.go": impAs("sub", "gateway/internal/server")}, "gateway/internal/state/sub → gateway/internal/server"},
+	{"R30 state 经中间包间接依赖 server", "R30", map[string]string{
+		"gateway/internal/state/x.go": impAs("state", "gateway/internal/mid"),
+		"gateway/internal/mid/m.go":   impAs("mid", "gateway/internal/server"),
+	}, "gateway/internal/state → gateway/internal/mid → gateway/internal/server"},
+	{"R30 server 仅 windows 才编译的文件依赖 host", "R30", map[string]string{"gateway/internal/server/x_windows.go": impAs("server", "gateway/internal/host")}, "gateway/internal/server → gateway/internal/host"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
@@ -675,6 +790,42 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 		}},
 		{"egress 的子包导入 egress 本身", map[string]string{"internal/egress/sub/s.go": impAs("sub", "internal/egress")}},
 		{"daemon 只经 gatewayclient 间接依赖 egress", map[string]string{"kernel/cmd/duohelm/gw.go": impExt("main", realModule+"/kernel/internal/gatewayclient")}},
+		// R25–R30 的正向对照：允许的依赖方向、测试文件、子包与名字相近的路径不能被误报。
+		{"gwcrypto 的子包与测试文件只依赖标准库与根 internal 的辅助包", map[string]string{
+			"internal/gwcrypto/sub/s.go":      "package sub\n\nimport _ \"crypto/x509\"\n",
+			"internal/gwcrypto/sub/s_test.go": importsOf("sub", "internal/lib"),
+			"internal/gwcrypto/x_test.go":     "package gwcrypto\n\nimport _ \"testing\"\n",
+		}},
+		{"gatewayclient 的测试文件与子包依赖 store、audit、secrets、eventbus、egress、gwcrypto", map[string]string{
+			"kernel/internal/gatewayclient/x_test.go": importsOf("gatewayclient", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/secrets", "kernel/internal/eventbus", "internal/egress", "internal/gwcrypto"),
+			"kernel/internal/gatewayclient/sub/s.go":  importsOf("sub", "kernel/internal/gatewayclient", "kernel/internal/store"),
+		}},
+		{"daemon 及其测试文件直接依赖 gatewayclient", map[string]string{"kernel/cmd/duohelm/gw_test.go": impAs("main", "kernel/internal/gatewayclient")}},
+		{"名字相近的 gatewayx 不是 gateway（kernel 可以依赖）", map[string]string{
+			"kernel/internal/core/x.go": impAs("core", "gatewayx/shared"),
+			"gatewayx/shared/s.go":      "package shared\n",
+		}},
+		{"gateway 依赖 kernel/apistate（状态文件格式是双端共用的）", map[string]string{"gateway/internal/state/x.go": impAs("state", "kernel/apistate")}},
+		{"host 的子包与测试文件直接依赖 proctree 与 pluginipc", map[string]string{
+			"gateway/internal/host/sub/s.go":  importsOf("sub", "internal/proctree", "internal/pluginipc"),
+			"gateway/internal/host/h_test.go": importsOf("host", "internal/proctree", "internal/pluginipc"),
+		}},
+		{"网关命令只经 host 间接依赖 proctree 与 pluginipc", map[string]string{
+			"gateway/internal/host/launch.go": importsOf("host", "internal/proctree", "internal/pluginipc"),
+			"gateway/cmd/gw/host.go":          impExt("main", realModule+"/gateway/internal/host"),
+		}},
+		{"网关 admin 与 cmd 依赖 kernel/apistate（状态文件格式双端共用）", map[string]string{
+			"gateway/internal/admin/f.go": impAs("admin", "kernel/apistate"),
+			"gateway/cmd/gw/api.go":       impExt("main", realModule+"/kernel/apistate"),
+		}},
+		{"网关各包的测试文件依赖允许方向上的下层包", map[string]string{
+			"gateway/internal/server/s_test.go": importsOf("server", "gateway/internal/auth", "gateway/internal/guard", "gateway/internal/state"),
+			"gateway/internal/admin/a_test.go":  importsOf("admin", "gateway/internal/server", "gateway/internal/auth", "gateway/internal/guard", "gateway/internal/state"),
+		}},
+		{"名字相近的 statex 与 hostx 不在 R30 的分层范围内", map[string]string{
+			"gateway/internal/statex/s.go": importsOf("statex", "gateway/internal/server", "gateway/internal/admin", "gateway/internal/host"),
+			"gateway/internal/hostx/h.go":  importsOf("hostx", "gateway/internal/state", "gateway/internal/server"),
+		}},
 		{"halt 的测试文件依赖 store、audit、eventbus、scheduler、manifest", map[string]string{"kernel/internal/halt/x_test.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/manifest")}},
 	}
 	for _, tc := range cases {
@@ -886,6 +1037,17 @@ func TestMatchPattern(t *testing.T) {
 		{nonStdlibPattern, "./local", true},
 		{nonStdlibPattern, "../up", true},
 		{nonStdlibPattern, "", true},
+		// thirdPartyPattern 只匹配第三方路径：标准库与根模块之内的项目内包（含根模块自身）不算；cgo 伪包 "C"、相对路径、空路径与名字和根模块相近的路径都算（Fail-Closed）。
+		{thirdPartyPattern, "crypto/tls", false},
+		{thirdPartyPattern, "unsafe", false},
+		{thirdPartyPattern, m, false},
+		{thirdPartyPattern, m + "/internal/lib", false},
+		{thirdPartyPattern, m + "x/lib", true},
+		{thirdPartyPattern, "golang.org/x/crypto/argon2", true},
+		{thirdPartyPattern, "other.com/m/internal/lib", true},
+		{thirdPartyPattern, "C", true},
+		{thirdPartyPattern, "./local", true},
+		{thirdPartyPattern, "", true},
 	} {
 		if got := matchPattern(m, tc.pattern, tc.path); got != tc.want {
 			t.Errorf("matchPattern(%q, %q) = %v，期望 %v", tc.pattern, tc.path, got, tc.want)
