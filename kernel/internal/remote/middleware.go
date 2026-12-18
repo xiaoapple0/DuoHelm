@@ -83,7 +83,7 @@ func (s *Security) Handler(next http.Handler) http.Handler {
 func (s *Security) Guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if reason := s.check(r); reason != "" {
-			s.log.Warn("远程请求被安全中间件拒绝", "reason", reason, "remote", r.RemoteAddr, "method", r.Method, "path", r.URL.Path, "host", r.Host)
+			s.log.Warn("远程请求被安全中间件拒绝", "reason", reason, "remote", r.RemoteAddr, "method", r.Method, "path", loggablePath(r.URL.Path), "host", r.Host)
 			w.Header().Set("Cache-Control", "no-store")
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
@@ -186,6 +186,17 @@ func (s *Security) check(r *http.Request) string {
 func isAPIPath(p string) bool {
 	c := strings.ToLower(path.Clean("/" + p))
 	return c == APIPathPrefix || strings.HasPrefix(c, APIPathPrefix+"/")
+}
+
+// loggablePath 返回可以写进日志的请求路径：/pair/<token> 里的一次性配对令牌在被拒绝时仍然有效，绝不能落盘。
+// 与 [isAPIPath] 同样先清理并小写再判断（fail-closed）：/./pair/x、//pair/x、/PAIR/x（r.URL.Path 已做百分号解码）都按配对路径处理，
+// 命中时只保留 "/pair/[REDACTED]"；其他路径原样返回。
+func loggablePath(p string) string {
+	c := strings.ToLower(path.Clean("/" + p))
+	if c == strings.TrimSuffix(PairPathPrefix, "/") || strings.HasPrefix(c, PairPathPrefix) {
+		return PairPathPrefix + "[REDACTED]"
+	}
+	return p
 }
 
 // framedReason 实现 noFramedAPI：被嵌入、沙箱 iframe（Origin: null）或跨站发起的请求一律拒绝。每个头的每个取值都要检查。

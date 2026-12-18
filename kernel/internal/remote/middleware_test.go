@@ -702,3 +702,44 @@ func TestFramedReason(t *testing.T) {
 		}
 	}
 }
+
+// 拒绝日志不得泄露还没消费的一次性配对令牌：/pair/<token> 因 Host、Origin 等被 Guard 拒绝时，path 字段必须脱敏，
+// 路径变体（/./、//、大小写、% 编码）同样处理；非配对路径保持原样便于排障。
+func TestGuardRejectLogRedactsPairToken(t *testing.T) {
+	const token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE"
+	cases := []struct {
+		name     string
+		method   string
+		target   string
+		host     string
+		hdr      map[string]string
+		wantPath string
+	}{
+		{"Host 不在白名单", "GET", "/pair/" + token, "evil.example", nil, "/pair/[REDACTED]"},
+		{"POST 缺 Origin", "POST", "/pair/" + token, testHost, nil, "/pair/[REDACTED]"},
+		{"POST 跨站 Origin", "POST", "/pair/" + token, testHost, map[string]string{"Origin": "https://evil.example"}, "/pair/[REDACTED]"},
+		{"点段变体", "POST", "/./pair/" + token, testHost, nil, "/pair/[REDACTED]"},
+		{"双斜杠变体", "POST", "//pair/" + token, testHost, nil, "/pair/[REDACTED]"},
+		{"大小写变体", "POST", "/PAIR/" + token, testHost, nil, "/pair/[REDACTED]"},
+		{"百分号编码变体", "POST", "/%70air/" + token, testHost, nil, "/pair/[REDACTED]"},
+		{"非配对路径保持原样", "POST", "/other/page", testHost, nil, "/other/page"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			se := newSecEnv(t)
+			var buf strings.Builder
+			se.sec.log = slog.New(slog.NewTextHandler(&buf, nil))
+			w := serve(se.sec.Guard(se.next()), tlsReq(c.method, c.target, c.host, c.hdr))
+			if w.Code != http.StatusForbidden || se.called != 0 {
+				t.Fatalf("应 403 且不进入下游：code=%d called=%d", w.Code, se.called)
+			}
+			out := buf.String()
+			if strings.Contains(out, token) {
+				t.Errorf("拒绝日志泄露了配对令牌：%s", out)
+			}
+			if !strings.Contains(out, "path="+c.wantPath) {
+				t.Errorf("日志 path 字段应为 %q，实际日志：%s", c.wantPath, out)
+			}
+		})
+	}
+}
