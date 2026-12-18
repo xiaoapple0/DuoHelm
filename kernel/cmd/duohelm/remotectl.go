@@ -150,8 +150,11 @@ func (c *remoteController) Start(ctx context.Context) error {
 	if c.closed {
 		return errRemoteClosed
 	}
-	if c.run != nil {
+	if c.runningLocked() {
 		return errRemoteRunning
+	}
+	if err := c.stopLocked(ctx); err != nil { // Serve 已异常退出的旧实例：先清理残留再按配置启动
+		c.o.Logger.Warn("清理已异常退出的远程管理服务时出错，继续按配置启动", "error", err)
 	}
 	settings, err := c.o.Store.GetSettings(ctx)
 	if err != nil {
@@ -203,7 +206,7 @@ func (c *remoteController) Reconfigure(ctx context.Context) error {
 		c.lastErr = nil
 		return c.stopLocked(ctx)
 	}
-	if c.run != nil && c.run.serveErr.Load() == nil && sameRemoteSettings(c.run.settings, settings) {
+	if c.runningLocked() && sameRemoteSettings(c.run.settings, settings) {
 		if err := c.run.tls.Reload(); err != nil {
 			return c.fail(fmt.Errorf("重载 TLS 证书（仍使用旧证书）: %w", err))
 		}
@@ -238,7 +241,7 @@ func (c *remoteController) Status() remoteStatus {
 func (c *remoteController) CreatePairing(name string, role remote.Role, ttl time.Duration) (remote.PairTicket, string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.run == nil {
+	if !c.runningLocked() {
 		return remote.PairTicket{}, "", errRemoteNotRunning
 	}
 	t, err := c.run.auth.CreatePairing(name, role, ttl)
@@ -249,7 +252,7 @@ func (c *remoteController) CreatePairing(name string, role remote.Role, ttl time
 func (c *remoteController) CreateConfirmCode(ttl time.Duration) (remote.ConfirmCode, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.run == nil {
+	if !c.runningLocked() {
 		return remote.ConfirmCode{}, errRemoteNotRunning
 	}
 	return c.run.reauth.CreateConfirmCode(ttl)
@@ -259,10 +262,16 @@ func (c *remoteController) CreateConfirmCode(ttl time.Duration) (remote.ConfirmC
 func (c *remoteController) CACertPEM() ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.run == nil {
+	if !c.runningLocked() {
 		return nil, errRemoteNotRunning
 	}
 	return c.run.tls.CACertPEM()
+}
+
+// runningLocked 报告远程服务是否正在运行：有实例且 Serve 没有异常退出。Status 的 Running、Start、Reconfigure、CreatePairing、
+// CreateConfirmCode、CACertPEM 共用这一口径，Serve 异常退出后的死监听器不再签发配对链接或确认码。调用方持有 c.mu。
+func (c *remoteController) runningLocked() bool {
+	return c.run != nil && c.run.serveErr.Load() == nil
 }
 
 // fail 记录最近一次失败原因并原样返回。调用方已持有 c.mu。
@@ -362,7 +371,7 @@ func (c *remoteController) startLocked(settings remote.Settings) (err error) {
 	return nil
 }
 
-// riskLoop 在监听非回环地址期间持续记录风险日志：启动时一次，之后每个间隔一次，直到 riskStop 关闭。
+// riskLoop 在监听非回环地址期间持续记录风险日志：启动时一次，之后每个间隔一次，直到 riskStop 关闭或 Serve 退出。
 func (c *remoteController) riskLoop(r *remoteRun) {
 	defer close(r.riskDone)
 	c.logRisk(r)
@@ -373,6 +382,8 @@ func (c *remoteController) riskLoop(r *remoteRun) {
 		case <-t.C:
 			c.logRisk(r)
 		case <-r.riskStop:
+			return
+		case <-r.serveDone: // Serve 已退出：不再对已死监听器重复提示“正在监听”
 			return
 		}
 	}

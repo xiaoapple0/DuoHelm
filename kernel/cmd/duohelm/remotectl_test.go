@@ -652,6 +652,62 @@ func TestRemoteRiskLoopLogsRepeatedlyUntilStopped(t *testing.T) {
 	}
 }
 
+// Serve 异常退出（这里经关闭底层监听器制造真实的 Accept 失败）后，“是否运行中”在所有判定点口径一致：
+// Status 报未运行，CreatePairing / CreateConfirmCode / CACertPEM 不再为死监听器签发东西，Start 清理旧实例后按配置重新启动而不是误报 errRemoteRunning。
+func TestRemoteControllerServeExitedUnifiedRunningView(t *testing.T) {
+	e := newCtlEnv(t, nil)
+	ctx := context.Background()
+	addr := loopAddr(freePort(t))
+	e.enable(autoCASettings(addr))
+	if err := e.ctl.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.ctl.mu.Lock()
+	ln := e.ctl.run.ln
+	e.ctl.mu.Unlock()
+	_ = ln.Close() // Serve 的 Accept 失败 → 异常退出
+	eventually(t, 10*time.Second, "Status 报告 Serve 已异常退出", func() bool { return !e.status().Running })
+	if st := e.status(); st.LastError == "" {
+		t.Errorf("异常退出应带原因：%+v", st)
+	}
+	if _, _, err := e.ctl.CreatePairing("x", remote.RoleReadonly, 0); !errors.Is(err, errRemoteNotRunning) {
+		t.Errorf("Serve 已退出时 CreatePairing = %v，期望 errRemoteNotRunning", err)
+	}
+	if _, err := e.ctl.CreateConfirmCode(0); !errors.Is(err, errRemoteNotRunning) {
+		t.Errorf("Serve 已退出时 CreateConfirmCode = %v，期望 errRemoteNotRunning", err)
+	}
+	if _, err := e.ctl.CACertPEM(); !errors.Is(err, errRemoteNotRunning) {
+		t.Errorf("Serve 已退出时 CACertPEM = %v，期望 errRemoteNotRunning", err)
+	}
+	if err := e.ctl.Start(ctx); err != nil {
+		t.Fatalf("Serve 已退出后 Start 应清理旧实例并重新启动：%v", err)
+	}
+	if st := e.status(); !st.Running || st.LastError != "" {
+		t.Fatalf("重新启动后应运行且清空错误：%+v", st)
+	}
+	if _, _, err := e.ctl.CreatePairing("x", remote.RoleReadonly, 0); err != nil {
+		t.Errorf("重新启动后 CreatePairing: %v", err)
+	}
+}
+
+// Serve 退出后风险日志循环自行结束（不必等到 Stop / Reconfigure / Close）。
+func TestRemoteRiskLoopStopsWhenServeExits(t *testing.T) {
+	logs := &logBuf{}
+	c, err := newRemoteController(remoteControllerOptions{
+		Store: &remote.Store{}, DataDir: t.TempDir(), Logger: logs.logger(), RiskLogInterval: time.Hour,
+		NewAPI: func(context.Context) (string, http.Handler) { return "/x/", http.NotFoundHandler() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &remoteRun{addr: "0.0.0.0:8443", settings: remote.Settings{TLSMode: remote.TLSAutoCA},
+		riskStop: make(chan struct{}), riskDone: make(chan struct{}), serveDone: make(chan struct{})}
+	go c.riskLoop(r)
+	eventually(t, 10*time.Second, "启动时先记一次风险日志", func() bool { return strings.Contains(logs.String(), "安全风险") })
+	close(r.serveDone) // 模拟 Serve 退出；riskStop 不关闭
+	waitDone(t, closedAsErr(r.riskDone), "Serve 退出后风险日志循环应自行结束")
+}
+
 func closedAsErr(c <-chan struct{}) <-chan error {
 	out := make(chan error, 1)
 	go func() { <-c; out <- nil }()

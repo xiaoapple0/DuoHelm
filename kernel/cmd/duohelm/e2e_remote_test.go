@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -422,34 +423,9 @@ func TestRemoteE2EHotToggleAndChangeAddr(t *testing.T) {
 	}
 	dev := pairDevice(t, ctl, remote.RoleReadonly)
 
-	// 远程事件流：readonly 可订阅。反复经本机切换急停产生事件，直到远程流收到第一条 kernel.halt。
+	// 远程事件流：readonly 可订阅。反复经本机切换急停产生事件，直到远程流收到第一条事件。
 	events, streamErr := watch(t, dev.kernel, ctx)
-	halted := false
-	deadline := time.Now().Add(30 * time.Second)
-	var got *kernelv1.Event
-	for got == nil {
-		if time.Now().After(deadline) {
-			t.Fatal("30 秒内远程事件流没有收到 kernel.halt 事件")
-		}
-		var err error
-		if halted {
-			_, err = local.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{Reason: "e2e"}))
-		} else {
-			_, err = local.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{Reason: "e2e"}))
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		halted = !halted
-		select {
-		case ev, ok := <-events:
-			if !ok {
-				t.Fatalf("远程事件流意外结束：%v", streamErr.Load())
-			}
-			got = ev
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
+	waitRemoteStreamReady(t, local, events, streamErr, "e2e")
 
 	// 改监听地址：旧端口关闭、远程长流断开；新端口可用，旧 Cookie（设备在库里）继续有效。
 	if _, err := rs.Enable(ctx, cliOrigin, autoCASettings(addrB)); err != nil {
@@ -469,24 +445,8 @@ func TestRemoteE2EHotToggleAndChangeAddr(t *testing.T) {
 	}
 
 	// 停用：新端口关闭、再开一条远程长流也被断开；本机 API 仍可用。
-	events2, _ := watch(t, moved.kernel, ctx)
-	for range 3 { // 让流真正建立（服务端在第一条消息才发响应头）
-		if _, err := local.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{Reason: "e2e2"})); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := local.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{Reason: "e2e2"})); err != nil {
-			t.Fatal(err)
-		}
-	}
-	select {
-	case ev, ok := <-events2:
-		if !ok {
-			t.Fatal("第二条远程事件流意外结束")
-		}
-		_ = ev
-	case <-time.After(30 * time.Second):
-		t.Fatal("第二条远程事件流 30 秒内没有收到事件")
-	}
+	events2, streamErr2 := watch(t, moved.kernel, ctx)
+	waitRemoteStreamReady(t, local, events2, streamErr2, "e2e2")
 	if err := rs.Disable(ctx, cliOrigin); err != nil {
 		t.Fatal(err)
 	}
@@ -522,6 +482,36 @@ func TestRemoteE2EHotToggleAndChangeAddr(t *testing.T) {
 	wantCode(t, "吊销后 GetStatus", err, connect.CodeUnauthenticated)
 }
 
+// waitRemoteStreamReady 让刚发起的远程事件流真正建立并收到第一条事件。`watch` 在独立协程里异步建立请求并订阅事件总线，
+// 订阅完成的时刻不可预知，所以不能只触发固定次数的事件：这里反复经本机切换急停产生事件，直到远程流收到第一条（30 秒上限）。
+func waitRemoteStreamReady(t *testing.T, local kernelv1connect.KernelServiceClient, events <-chan *kernelv1.Event, streamErr *atomic.Value, reason string) *kernelv1.Event {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(30 * time.Second)
+	for halted := false; ; halted = !halted {
+		if time.Now().After(deadline) {
+			t.Fatal("30 秒内远程事件流没有收到事件")
+		}
+		var err error
+		if halted {
+			_, err = local.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{Reason: reason}))
+		} else {
+			_, err = local.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{Reason: reason}))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatalf("远程事件流意外结束：%v", streamErr.Load())
+			}
+			return ev
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 func drainUntilClosed(t *testing.T, events <-chan *kernelv1.Event, what string) {
 	t.Helper()
 	deadline := time.After(15 * time.Second)
@@ -549,24 +539,8 @@ func TestRemoteE2EShutdownClosesRemoteStreams(t *testing.T) {
 	}
 	local, ctx := cliClient(t, h), context.Background()
 	dev := pairDevice(t, h.ready.Remote, remote.RoleReadonly)
-	events, _ := watch(t, dev.kernel, ctx)
-	for i := 0; ; i++ { // 让远程流建立并收到第一条事件
-		if i > 100 {
-			t.Fatal("远程事件流没有收到事件")
-		}
-		if _, err := local.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{Reason: "e2e"})); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := local.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{Reason: "e2e"})); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-events:
-		case <-time.After(200 * time.Millisecond):
-			continue
-		}
-		break
-	}
+	events, streamErr := watch(t, dev.kernel, ctx)
+	waitRemoteStreamReady(t, local, events, streamErr, "e2e")
 	start := time.Now()
 	if err := h.stop(t); err != nil {
 		t.Fatalf("daemon 退出: %v", err)
