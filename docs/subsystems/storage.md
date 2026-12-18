@@ -89,7 +89,7 @@
 - 迁移器只加载扩展名为 `.sql`（不区分大小写）的条目，`README.md` 等其他文件被忽略；**凡扩展名是 `.sql` 的条目**，文件名不合规、版本重复、版本为 `0000`、是目录或内容为空，`Open` 一律报错（`ErrInvalidMigration`），不会因拼错大小写之类被静默忽略。版本严格唯一、按数字升序应用，不要求连续。
 - 版本表 `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)` 由迁移器自己创建。
 - **每个迁移一个写事务**：任何一条语句失败，整个迁移回滚、不记入版本表，`Open` 返回错误（带迁移名），后续迁移不再执行。因此迁移文件里不要写 `BEGIN` / `COMMIT` / `ROLLBACK`；`PRAGMA foreign_keys` 在事务内是空操作，`VACUUM` 不能在事务内执行。
-- 编号预先分配（避免并行 PR 冲突）：`store` 不建业务表；`audit` 用 `0010_audit.sql`，`config` 用 `0020_config.sql`，`scheduler` 用 `0030_scheduler.sql`，`halt` 用 `0040_halt.sql`，`gatewayclient` 用 `0050_gateway.sql`（五者均已落地；`sched_task` / `sched_run` 的契约见 [scheduler.md](scheduler.md)，`halt_state` 的契约见 [halt.md](halt.md)，`gateway_peers` 见下文“已配对网关存储”一节）。**迁移只增不改**：已合入 `main` 的迁移文件禁止修改或改名，需要调整时新增更大编号的迁移。
+- 编号预先分配（避免并行 PR 冲突）：`store` 不建业务表；`audit` 用 `0010_audit.sql`，`config` 用 `0020_config.sql`，`scheduler` 用 `0030_scheduler.sql`，`halt` 用 `0040_halt.sql`，`gatewayclient` 用 `0050_gateway.sql`，`remote` 用 `0060_remote.sql`（六者均已落地；`sched_task` / `sched_run` 的契约见 [scheduler.md](scheduler.md)，`halt_state` 的契约见 [halt.md](halt.md)，`gateway_peers` 见下文“已配对网关存储”一节，`remote_*` 三张表见末尾“远程管理存储”一节）。**迁移只增不改**：已合入 `main` 的迁移文件禁止修改或改名，需要调整时新增更大编号的迁移。
 - 编号预先分配意味着合入顺序不一定递增：低于数据库已应用最高版本、但尚未应用的迁移**同样会被应用**（按版本升序）。
 
 ## 状态转换
@@ -322,3 +322,15 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 - **时间可注入**：心跳节拍、超时与退避只经 `Timers` / `Clock`（`clock.go` 是唯一允许直接用 `time` 定时器的文件，由 `guard_test.go` 机械检查）；测试用与假时钟联动的假定时器推进，不靠 sleep。
 - 真相源：[`session.go`](../../kernel/internal/gatewayclient/session.go)、[`event.go`](../../kernel/internal/gatewayclient/event.go)、[`clock.go`](../../kernel/internal/gatewayclient/clock.go)、[`manager.go`](../../kernel/internal/gatewayclient/manager.go)、[`doc.go`](../../kernel/internal/gatewayclient/doc.go)；测试 [`session_test.go`](../../kernel/internal/gatewayclient/session_test.go)（真实 mTLS + gRPC 的假网关，覆盖断流 / 静默断网 Fail-Closed、未核对前拒收、对账恢复、急停全量推送、可注入时钟下的退避序列与协议违规）。
 - 真实 `duohelm` 与真实 `duohelm-gateway`（进程内模拟回声后端）两个独立进程的端到端（配对 → 在线 → 急停同步 → 停网关 Fail-Closed → 重启重连）由 G3b-2 的 `kernel/cmd/duohelm/e2e_gateway_test.go` 覆盖；该测试只经命令行观察网关的安全状态，不经 `EchoService` 实际转发调用（那是探针 P6，G4a）。尚未覆盖：托管真实 `sim-echo` 子进程的后端（G2e）与三平台探针 P6（G4a）；daemon 装配、`HaltChanged` 的调用接线与控制 API 事件映射已由 G3b-1 落地并经 `kernel/cmd/duohelm/gateway_test.go`（真实 daemon 对假 mTLS 网关）覆盖。
+
+## 远程管理存储（Issue #86 R1a：remote_settings、remote_devices、remote_passkeys 与 remote.Store）
+
+`kernel/internal/remote` 的 `Store` 在 `store` 与 `audit` 之上持久化“远程网页管理”的配置、已配对设备与设备 Passkey（迁移 `0060_remote.sql`）。目前只有存储层（R1a）：TLS、配对会话、角色权限矩阵、中间件、二次验证与 HTTPS 服务由 Issue #86 后续子任务在同一个包里增加，尚无调用方接入（daemon 装配属 R3a-2）。
+
+- **表 `remote_settings`**：至多一行（`id` 固定为 1，`CHECK (id = 1)`）；没有这一行视为默认配置——未启用。字段：`enabled`（`CHECK IN (0, 1)`，默认 0）、`listen_addr`（`host:port`，未启用时可为空串）、`tls_mode`（`auto_ca` / `files`）、`tls_cert_path` / `tls_key_path`（`files` 模式的绝对路径，只存路径不存私钥；`auto_ca` 模式必须为空）、`allowed_hosts_json`（小写、不重复、至多 32 项的 JSON 字符串数组）、`updated_at_ns`。
+- **表 `remote_devices`**：`device_id`（主键，16 字节随机数的小写十六进制）、`name`、`role`（`CHECK IN ('readonly', 'ops', 'admin')`）、`session_token_hash`（会话 Cookie 的 SHA-256 小写十六进制，`CHECK (length = 64)` 加唯一索引，**只存哈希，Cookie 明文不进库、审计与日志**）、`created_at_ns`、`last_seen_ns`、`revoked_at_ns`（非空即立即失效；行永不删除）。
+- **表 `remote_passkeys`**：`cred_id`（主键，base64url 无填充）、`device_id`（外键引用 `remote_devices`）、`public_key_cose`（BLOB）、`sign_count`（`CHECK >= 0`，Go 侧限 32 位无符号）、`rp_id`、`created_at_ns`、`revoked_at_ns`。只存公钥与凭据 ID。
+- **写操作与同事务审计**：`Enable` / `Disable` / `Pair` / `Revoke` / `RegisterPasskey` 都只经 `store.WithWriteTx`，在同一个写事务里写表并经 `audit.AppendTx` 写审计（action 依次为 `remote.enable` / `remote.disable` / `remote.pair` / `remote.revoke` / `remote.passkey_register`）；审计写入失败整个事务回滚，表不变。`Revoke` 在同一事务里把该设备全部有效 Passkey 一并标记失效（审计 payload 含 `passkeys_revoked`）。payload 固定含 `client`，来源地址非空时含 `remote_addr`；不含会话令牌哈希与 Passkey 公钥。
+- **幂等与边界**：`Disable` 在本来就未启用（含没有行）时、`Revoke` 在设备已吊销时都是空操作，不写库、不写审计；`Enable` 在已启用时再次调用即修改配置，同样写审计。`Disable` 只读 `enabled` 一列，配置损坏时也必须能关闭。`RegisterPasskey` 要求设备存在、未吊销且是 `admin`。监听地址是否回环、非回环是否必须 TLS 属 R1b，一次性配对令牌与角色矩阵属 R1c，本包存储层不判断。
+- **Fail-Closed**：读取按动态类型严格校验整行（角色、哈希格式、时间戳为正、Host 列表为字符串数组、`files` 模式路径等），不合法返回 `ErrCorrupt`，绝不当作“没有”或默认值；写入前对新值使用同一套校验。
+- 真相源：[`kernel/internal/remote/store.go`](../../kernel/internal/remote/store.go)、[`doc.go`](../../kernel/internal/remote/doc.go)、[`0060_remote.sql`](../../kernel/internal/store/migrations/0060_remote.sql)；测试 [`store_test.go`](../../kernel/internal/remote/store_test.go) 与 `guard_test.go`（非测试代码不得直接读取系统时间）。`archtest` 尚无专门针对 `remote` 的依赖规则（属 R4b）；它目前只依赖 `store` 与 `audit`。
