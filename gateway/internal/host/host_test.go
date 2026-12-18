@@ -111,7 +111,10 @@ func TestStartFailureModesLeaveNothingBehind(t *testing.T) {
 		want string
 	}{
 		{"启动即崩溃", modeCrashAtStart, nil, "插件进程已退出"},
-		{"从不就绪（握手超时）", modeNeverReady, func(c *Config) { c.HandshakeTimeout = 500 * time.Millisecond }, "握手超时"},
+		// 握手时限从拉起进程时开始计时，而替身插件要先冷启动测试二进制才会写 pid 标记；
+		// 时限若短于慢 CI（Windows）的冷启动耗时，宿主会在 pid 写出前就杀掉进程，requireDead 只能空等标记。
+		// 5s 既给冷启动留足余量，又不至于让用例拖得过久。
+		{"从不就绪（握手超时）", modeNeverReady, func(c *Config) { c.HandshakeTimeout = 5 * time.Second }, "握手超时"},
 		{"Token 鉴权失败", modeBadToken, nil, "Token 鉴权失败"},
 		{"首次 Health 未就绪", modeFirstNotReady, nil, "首次 Health 未就绪"},
 	} {
