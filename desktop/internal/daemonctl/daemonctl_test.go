@@ -47,7 +47,10 @@ func testOptions(t *testing.T, dir string, daemonArgs ...string) Options {
 	}
 }
 
-func startedCount(dir string) int { return len(markerNames(dir, startMarkerPrefix)) }
+// startedCount 返回本数据目录里 Ensure 已成功拉起的子进程数。它数父进程侧的 onLaunch 登记（Ensure 返回前同步完成），
+// 而不是数子进程自己写的启动标记：标记由子进程在运行时异步写入，慢速 CI（如 -race）里一个子进程可能在另一个子进程
+// 已发布状态、两个 Ensure 都返回之后才写标记，按标记计数会把“已拉起”误判为“没拉起”，也会让“不应拉起”的断言假通过。
+func startedCount(dir string) int { return len(registryFor(dir).snapshot()) }
 
 // 复用：内核已在运行且 GetStatus 成功，不拉起任何进程；请求带 Token 与 DuoHelm-Client: desktop。
 func TestEnsureReusesRunningKernel(t *testing.T) {
