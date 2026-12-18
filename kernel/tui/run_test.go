@@ -41,6 +41,8 @@ type fakeKernel struct {
 	stopHook func(ctx context.Context) // 非 nil 时 StopPlugin 先调用它（用于让请求挂起）
 
 	halted       bool
+	haltDelay    time.Duration        // 非 0 时 Halt / Resume 处理完状态后先等这么久再返回响应（注入“事件先于响应到达客户端”的时序）
+	noHaltEvents bool                 // true 时 Halt / Resume 不发布 HaltChanged 事件：界面只能经 RPC 响应得知结果
 	haltReason   string               // 急停时 GetStatus 报告的原因
 	events       chan *kernelv1.Event // 测试往里放事件，默认的 WatchEvents 把它们转发给客户端
 	watchEntered chan struct{}        // 每次 WatchEvents 进入处理器时送一个值（容量 16，不阻塞）
@@ -92,7 +94,7 @@ func (f *fakeKernel) Halt(context.Context, *connect.Request[kernelv1.HaltRequest
 	f.halted = true
 	f.mu.Unlock()
 	h := &kernelv1.HaltState{Halted: true, ByClient: "tui"}
-	f.publish(&kernelv1.Event{Topic: "kernel.halt", Payload: &kernelv1.Event_HaltChanged{HaltChanged: &kernelv1.HaltChanged{Halt: h}}})
+	f.announceHalt(h)
 	return connect.NewResponse(&kernelv1.HaltResponse{Halt: h}), nil
 }
 
@@ -102,8 +104,19 @@ func (f *fakeKernel) Resume(context.Context, *connect.Request[kernelv1.ResumeReq
 	f.halted = false
 	f.mu.Unlock()
 	h := &kernelv1.HaltState{}
-	f.publish(&kernelv1.Event{Topic: "kernel.halt", Payload: &kernelv1.Event_HaltChanged{HaltChanged: &kernelv1.HaltChanged{Halt: h}}})
+	f.announceHalt(h)
 	return connect.NewResponse(&kernelv1.ResumeResponse{Halt: h}), nil
+}
+
+// announceHalt 在 Halt / Resume 返回响应之前发布 HaltChanged 事件（除非 noHaltEvents），再按 haltDelay 推迟响应。
+func (f *fakeKernel) announceHalt(h *kernelv1.HaltState) {
+	f.mu.Lock()
+	quiet, delay := f.noHaltEvents, f.haltDelay
+	f.mu.Unlock()
+	if !quiet {
+		f.publish(&kernelv1.Event{Topic: "kernel.halt", Payload: &kernelv1.Event_HaltChanged{HaltChanged: &kernelv1.HaltChanged{Halt: h}}})
+	}
+	time.Sleep(delay)
 }
 
 // callCount 返回某个 RPC 被调用的次数。
