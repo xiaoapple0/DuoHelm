@@ -1,5 +1,5 @@
 // Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前含 R1a：远程管理配置与已配对设备、设备 Passkey 的
-// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]；配对会话、中间件、二次验证与 HTTPS 服务由后续子任务在本包内增加）。
+// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]；中间件、二次验证与 HTTPS 服务由后续子任务在本包内增加）。
 //
 // # 表与单一写入口
 //
@@ -43,8 +43,17 @@
 //   - [TLSAutoCA]：数据目录下私有子目录 [AutoCADirName]（POSIX 0700 / Windows winacl）里首次生成自签 CA 与带 SAN 的服务端证书
 //     （私钥文件 POSIX 0600 / Windows 受保护 DACL），之后复用同一个 CA；不会静默重建 CA。[TLS.CACertPEM] 与 [ReadCACert] 导出 CA 公钥 PEM。
 //
+// # 配对、会话与角色矩阵（R1c）
+//
+//   - [Pairings]：内存里的一次性配对令牌（不落盘、32 字节熵、默认 5 分钟、单次兑换，内存只存哈希）。[Auth.PairHandler] 的 GET / HEAD /pair/<token> 只渲染确认页、
+//     绝不消费令牌（链接预览会自动 GET），POST 才兑换并签发会话 Cookie。
+//   - [Auth.Authenticate]：HTTPS 下只认 __Host-duohelm_session，回环明文只认 duohelm_session（均 HttpOnly、SameSite=Strict、Path=/），回环同样须先配对；
+//     每次认证查库，设备吊销后下一次请求即 [ErrUnauthenticated]；非 TLS 且本地地址不是回环的请求返回 [ErrInsecureTransport]。
+//   - [Limiter]：按来源（IPv6 取 /64）与全局桶计失败，达到阈值临时锁定，触发时写 remote.auth_lockout 审计；时间全部经注入的 [Clock]。
+//   - [Authorize]：按完整方法名的白名单、默认拒绝；急停 Halt 对所有角色开放，高危操作返回 requireReauth。
+//
 // # 边界
 //
-// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断），一次性配对令牌、Cookie 签发与角色权限矩阵属 R1c，本包不判断。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
+// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。Origin / Host / noFramedAPI 中间件、二次验证与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
 // 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。
 package remote
