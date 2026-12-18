@@ -71,10 +71,10 @@ test("styles.css：状态栏与急停按钮在任何宽度都不被隐藏或移�
   assert.match(rulesFor(css, ".view").find((r) => r.selector === ".view").body, /overflow:\s*auto/);
 });
 
-test("styles.css：窄屏改为顶部紧凑导航（单列三行，状态栏最后一行）", () => {
+test("styles.css：窄屏改为顶部紧凑导航（单列四行：横幅、导航、视图、状态栏最后一行）", () => {
   const media = /@media \(max-width: 640px\)\s*\{([\s\S]*)\r?\n\}\s*$/.exec(css);
   assert.ok(media, "窄屏媒体查询应在文件末尾");
-  assert.match(media[1], /grid-template-areas:\s*"nav"\s*"view"\s*"status"/);
+  assert.match(media[1], /grid-template-areas:\s*"banner"\s*"nav"\s*"view"\s*"status"/);
   assert.match(media[1], /\.nav\s*\{[^}]*flex-direction:\s*row/);
 });
 
@@ -115,7 +115,7 @@ test("styles.css：已急停的高亮不只靠颜色（斜纹边框 + 固定文�
 });
 
 test("运行脚本不使用 innerHTML / eval / 内联样式等与严格 CSP 冲突的写法", () => {
-  for (const f of ["../app.js", "../lib/ui.js", "../pages/common.js", "../pages/plugins.js", "../pages/tasks.js", "../pages/audit.js"]) {
+  for (const f of ["../app.js", "../lib/ui.js", "../lib/remote.js", "../pages/common.js", "../pages/plugins.js", "../pages/tasks.js", "../pages/audit.js", "../pages/remote.js"]) {
     const src = read(f);
     for (const bad of [/\.innerHTML\b/, /\.outerHTML\b/, /insertAdjacentHTML/, /document\.write/, /\beval\s*\(/, /new Function\b/, /setAttribute\(\s*["']style["']/, /\.cssText\b/]) {
       assert.equal(bad.test(src), false, `${f} 含 ${bad}`);

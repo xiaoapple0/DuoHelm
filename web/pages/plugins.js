@@ -69,6 +69,17 @@ function startWhy(stateKey) {
   }
 }
 
+/**
+ * 远程模式的角色裁剪：当前角色没有插件写权限（readonly）时，三个写按钮一律禁用并给出原因。
+ * 这只是界面提示，真正的裁决在服务端（Authorize 白名单）。denied 为空串表示不裁剪。
+ */
+export function applyRoleDenial(buttons, denied) {
+  if (!denied) return buttons;
+  const out = {};
+  for (const [action, b] of Object.entries(buttons)) out[action] = { disabled: true, why: denied, denied: true };
+  return out;
+}
+
 /** PluginInfo → 展示数据。缺省的布尔与数字按 proto3 零值处理；name 缺失时不可操作。 */
 export function mapPlugin(info) {
   const p = itemObject(info, "插件列表");
@@ -153,13 +164,14 @@ function buildCard(doc, p, ui) {
   const busy = ui.busy.get(p.name);
   const actions = h(doc, "div", "card-actions");
   for (const [action, meta] of Object.entries(ACTIONS)) {
-    const b = p.buttons[action];
+    const b = ui.denied ? applyRoleDenial(p.buttons, ui.denied)[action] : p.buttons[action];
     const btn = h(doc, "button", action === "start" ? "btn btn-primary" : "btn", meta.label);
     btn.type = "button";
     btn.setAttribute("data-action", action);
     btn.setAttribute("data-plugin", p.name);
     if (b.disabled || busy) btn.setAttribute("disabled", "");
     if (b.disabled && b.why) btn.setAttribute("title", b.why);
+    if (b.denied) btn.setAttribute("data-denied", "role");
     if (busy === action) btn.setAttribute("aria-busy", "true");
     if (!b.disabled && !busy) btn.addEventListener("click", () => ui.act(p.name, action));
     ui.register(buttonKey(p.name, action), btn);
@@ -173,6 +185,7 @@ function buildCard(doc, p, ui) {
 export async function render(container, ctx) {
   const doc = container.ownerDocument;
   const ui = {
+    denied: "", // 远程模式下当前角色无插件写权限的原因（空串 = 不裁剪）
     busy: new Map(), // name → 正在进行的操作
     errors: new Map(), // name → 最近一次操作失败的后端文案
     act: (name, action) => act(name, action),
@@ -192,8 +205,20 @@ export async function render(container, ctx) {
   const banner = h(doc, "div", "page-banner", "");
   banner.setAttribute("role", "alert");
   banner.setAttribute("hidden", "");
+  const roleNote = h(doc, "p", "page-note", "");
+  roleNote.setAttribute("data-role", "role-note");
+  roleNote.setAttribute("hidden", "");
   const grid = h(doc, "div", "plugin-grid");
-  container.append(title, toolbar, banner, grid);
+  container.append(title, toolbar, roleNote, banner, grid);
+
+  // 当前角色的写权限（远程模式）：每次重绘都重新读取，角色或会话变化后立即反映
+  function syncRole() {
+    const caps = ctx.caps?.();
+    ui.denied = caps && !caps.pluginWrite ? ctx.denyReason?.("pluginWrite") || "当前设备角色无权启停插件" : "";
+    roleNote.textContent = ui.denied;
+    if (ui.denied) roleNote.removeAttribute("hidden");
+    else roleNote.setAttribute("hidden", "");
+  }
 
   function dead() {
     return Boolean(ctx.signal && ctx.signal.aborted);
@@ -201,6 +226,7 @@ export async function render(container, ctx) {
 
   function draw() {
     if (dead()) return;
+    syncRole();
     // 重绘会销毁按钮：记住焦点在哪个按钮上，重绘后还给同一个按钮（键盘操作不丢焦点）。
     const active = doc.activeElement;
     let focusKey = pendingFocus;
@@ -244,7 +270,7 @@ export async function render(container, ctx) {
   });
 
   async function act(name, action) {
-    if (!name || ui.busy.has(name)) return;
+    if (!name || ui.busy.has(name) || ui.denied) return;
     ui.busy.set(name, action);
     ui.errors.delete(name);
     pendingFocus = buttonKey(name, action);
@@ -269,6 +295,7 @@ export async function render(container, ctx) {
   // 实时刷新：插件状态变化与全量重同步（重连 / eventsDropped）都重新拉取列表。
   ctx.onLive?.((ev) => {
     if (ev.kind === "pluginStateChanged" || ev.kind === "resync") refresher.request();
+    else if (ev.kind === "session") draw();
   });
 
   await refresher.initial();

@@ -109,7 +109,7 @@ function isFocusable(el) {
   return tabindex !== null && tabindex !== "-1";
 }
 
-function focusableIn(root) {
+export function focusableIn(root) {
   const out = [];
   const walk = (node) => {
     for (const child of node.children ?? []) {

@@ -11,6 +11,9 @@
 </head>
 <body>
   <div class="shell">
+    <!-- 远程模式且监听非回环地址时的常驻风险提示（app.js 按会话信息显示 / 隐藏） -->
+    <div id="remote-banner" class="remote-banner" role="alert" hidden></div>
+
     <nav class="nav" aria-label="主导航">
       <div class="brand">DuoHelm</div>
       <ul id="nav-list" class="nav-list"></ul>
@@ -29,6 +32,8 @@
         </span>
         <span id="status-version" class="status-item">内核 —</span>
         <span id="status-plugins" class="status-item">插件 —</span>
+        <span id="status-secrets" class="status-item status-secrets" role="status" hidden></span>
+        <button id="status-unlock" type="button" class="btn status-unlock" hidden>解锁密钥库</button>
       </div>
       <div class="halt-zone">
         <span id="status-halt" class="halt-badge" data-halt="unknown">急停状态未知</span>

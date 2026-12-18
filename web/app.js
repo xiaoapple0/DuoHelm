@@ -8,6 +8,12 @@
 //     时钟 / 事件流）都由 env 注入。
 // 在没有 document 的环境（node:test）里导入本模块不会自启动；浏览器里加载页面时在文件末尾自动 start。
 //
+// 远程模式（Issue #86 R3c）：同一份前端也由 `duohelm remote` 开启的 HTTPS 远程端口提供。启动时探测 GetSession：
+//   - 404 → 本机模式（桌面外壳 / 回环），行为与此前完全一致；
+//   - 401 → 未配对或会话失效，只渲染配对提示页，不启动事件流与轮询；
+//   - 200 → 已配对：按角色裁剪写按钮、非回环监听时常驻风险横幅、密钥库锁定态提示与 admin 解锁、解除急停走二次验证。
+// 界面裁剪只是提示，裁决始终在服务端；探测失败（unknown）时按最小权限展示并在每次轮询时重试。
+//
 // 安全相关的取舍：
 //   - 急停是安全操作：点击立即调用 Halt，不弹确认；原因（可选）本地清洗并按 UTF-8 字节截断，
 //     绝不因为原因过长或含控制字符被服务端拒绝而急停失败。
@@ -16,6 +22,17 @@
 //   - 状态栏与页面区域互相隔离：页面渲染经 mountSafe，抛错只影响页面区域。
 
 import { callUnary, defaultClock, watchEvents } from "./lib/connect.js";
+import {
+  ACTION_RESUME,
+  REAUTH_HEADER,
+  bannerView,
+  capabilitiesFor,
+  denyReason,
+  makeRemoteApi,
+  probeRemote,
+  secretsView,
+  webauthnSupported,
+} from "./lib/remote.js";
 import {
   THEME_LABELS,
   applyTheme,
@@ -30,6 +47,7 @@ import {
 } from "./lib/ui.js";
 import auditPage from "./pages/audit.js";
 import pluginsPage from "./pages/plugins.js";
+import securityPage, { renderUnauthenticated, requestReauth, unlockSecretsFlow } from "./pages/remote.js";
 import tasksPage from "./pages/tasks.js";
 
 /** 周期性 GetStatus 的间隔：事件流只在 90 秒无消息后才判死，轮询让“内核未响应”更快显现。 */
@@ -56,6 +74,9 @@ export const REQUIRED_IDS = [
   "halt-reason",
   "halt-button",
   "status-notice",
+  "remote-banner",
+  "status-secrets",
+  "status-unlock",
 ];
 
 const CONN_LABELS = {
@@ -164,8 +185,11 @@ export function connectionOf(state) {
   }
 }
 
-/** 状态 → 展示数据（纯函数）。 */
-export function viewModel(state) {
+/**
+ * 状态 → 展示数据（纯函数）。remote 是 { kind, session? }（见 lib/remote.js），缺省为本机模式（不裁剪）：
+ * 远程模式下，没有“解除急停”能力的角色（非 admin）看到的解除按钮是禁用的并带原因；未配对时急停按钮也不可用。
+ */
+export function viewModel(state, remote = { kind: "local" }) {
   const conn = connectionOf(state);
 
   // 急停显示是 fail-closed 的：从未读到状态，或内核无响应时最后一次读到的是“未急停”，都显示“未知”，
@@ -196,6 +220,15 @@ export function viewModel(state) {
   else if (busy === "resuming") button = { action: "resume", label: "正在解除…", disabled: true };
   else if (mode === "halted") button = { action: "resume", label: "解除急停", disabled: false };
   else button = { action: "halt", label: "急停", disabled: false };
+  button.why = "";
+  const caps = capabilitiesFor(remote);
+  if (button.action === "halt" && !caps.halt) {
+    button.disabled = true;
+    button.why = denyReason("halt", remote);
+  } else if (button.action === "resume" && !caps.resume) {
+    button.disabled = true;
+    button.why = denyReason("resume", remote);
+  }
 
   const p = state.plugins;
   let pluginsText = "插件 —";
@@ -210,8 +243,9 @@ export function viewModel(state) {
   }
 
   return {
-    conn,
-    connLabel: CONN_LABELS[conn],
+    conn: remote.kind === "unauthenticated" ? "unreachable" : conn,
+    // 未配对时不是“内核未响应”，而是根本没有会话
+    connLabel: remote.kind === "unauthenticated" ? "未配对" : CONN_LABELS[conn],
     version: state.kernelVersion ? `内核 ${state.kernelVersion}` : "内核 —",
     pluginsText,
     pluginsTitle,
@@ -256,11 +290,22 @@ function errMessage(e) {
  *   doc: Document, win: Window, storage?: Storage, pages?: typeof PAGES,
  *   call?: typeof callUnary, watch?: typeof watchEvents, confirm?: typeof confirmDialog,
  *   clock?: typeof defaultClock, fetch?: typeof fetch,
+ *   probe?: typeof probeRemote, remoteApi?: ReturnType<typeof makeRemoteApi>, credentials?: CredentialsContainer,
+ *   webauthn?: boolean, reauth?: typeof requestReauth, unlock?: typeof unlockSecretsFlow,
  * }} env
  */
 export function createApp(env) {
   const { doc, win, storage, pages = PAGES, call = callUnary, watch = watchEvents, confirm = confirmDialog } = env;
   const clock = env.clock ?? defaultClock;
+  const probe = env.probe ?? probeRemote;
+  const reauth = env.reauth ?? requestReauth;
+  const unlock = env.unlock ?? unlockSecretsFlow;
+  // 远程模式的依赖：远程客户端、浏览器 WebAuthn 与二次验证框都可注入（测试里用替身，浏览器里取真实实现）
+  const remoteDeps = {
+    api: env.remoteApi ?? makeRemoteApi({ fetch: env.fetch, clock }),
+    credentials: env.credentials ?? win.navigator?.credentials,
+    webauthn: env.webauthn ?? webauthnSupported(win),
+  };
 
   const els = {};
   for (const id of REQUIRED_IDS) {
@@ -279,6 +324,10 @@ export function createApp(env) {
   let viewCtl = null; // 当前页面的取消控制器：换页、重试、stop 时取消
   let liveHandler = null; // 当前页面注册的实时刷新处理器
   const abort = new AbortController();
+  let runCtl = null; // 事件流与轮询的取消控制器：会话失效时只停这一层，配对后重新建立
+  // 远程探测结果 { kind: local | remote | unauthenticated | unknown, session? }；探测完成之前按未知（最小权限）处理
+  let remote = { kind: "unknown" };
+  let unlocking = false;
 
   // extra.signal 仅用于可随 stop() 取消的只读调用（GetStatus）；Halt / Resume 不传，已发出的急停请求不被取消。
   const api = (method, req, extra = {}) =>
@@ -287,7 +336,7 @@ export function createApp(env) {
   // ----- 状态栏渲染（只写状态栏自己的元素；任何异常都不外抛） -----
   function renderStatus() {
     try {
-      const vm = viewModel(state);
+      const vm = viewModel(state, remote);
       els["status-conn"].setAttribute("data-state", vm.conn);
       els["status-conn-text"].textContent = vm.connLabel;
       els["status-version"].textContent = vm.version;
@@ -299,7 +348,9 @@ export function createApp(env) {
       els.statusbar.setAttribute("data-halt", vm.mode);
       els["halt-button"].textContent = vm.button.label;
       els["halt-button"].setAttribute("data-action", vm.button.action);
-      els["halt-button"].setAttribute("aria-busy", vm.button.disabled ? "true" : "false");
+      els["halt-button"].setAttribute("aria-busy", state.busy ? "true" : "false");
+      if (vm.button.why) els["halt-button"].setAttribute("title", vm.button.why);
+      else els["halt-button"].removeAttribute("title");
       toggleAttr(els["halt-button"], "disabled", vm.button.disabled);
       toggleAttr(els["halt-reason"], "hidden", !vm.showReason);
       const notice = els["status-notice"];
@@ -307,9 +358,24 @@ export function createApp(env) {
       notice.setAttribute("data-kind", vm.notice ? vm.notice.kind : "");
       toggleAttr(notice, "hidden", !vm.notice);
       doc.title = vm.title;
+      renderRemoteBars();
     } catch (e) {
       console.error("状态栏渲染失败", e);
     }
+  }
+
+  // 风险横幅与密钥库锁定提示（远程模式专有；其他模式恒隐藏）
+  function renderRemoteBars() {
+    const banner = bannerView(remote);
+    els["remote-banner"].textContent = banner.text;
+    toggleAttr(els["remote-banner"], "hidden", !banner.visible);
+    const sv = secretsView(remote);
+    els["status-secrets"].textContent = sv.text;
+    toggleAttr(els["status-secrets"], "hidden", !sv.visible);
+    toggleAttr(els["status-unlock"], "hidden", !sv.visible);
+    toggleAttr(els["status-unlock"], "disabled", !sv.canUnlock || unlocking);
+    if (sv.why) els["status-unlock"].setAttribute("title", sv.why);
+    else els["status-unlock"].removeAttribute("title");
   }
 
   function toggleAttr(el, name, on) {
@@ -346,9 +412,11 @@ export function createApp(env) {
           const stale = epoch !== haltEpoch;
           dispatch({ type: "snapshot", res, keepHalt: stale });
           if (stale) refreshAgain = true;
-        } catch {
+        } catch (e) {
           if (stopped) return;
           dispatch({ type: "snapshotFailed" });
+          // 远程会话被吊销 / 过期：立即重新探测，让界面落到“请重新配对”，而不是一直显示“内核未响应”
+          if (e && e.code === "unauthenticated" && remote.kind === "remote") refreshSession();
         }
       } while (refreshAgain && !stopped);
     } finally {
@@ -357,12 +425,98 @@ export function createApp(env) {
   }
 
   function schedulePoll() {
-    if (stopped) return;
+    if (stopped || !runCtl) return;
     pollTimer = clock.setTimeout(async () => {
       pollTimer = null;
       await refresh();
+      await refreshSession(); // 远程模式：角色变化、吊销与密钥库锁定态；本机模式立即返回
       schedulePoll();
     }, POLL_MS);
+  }
+
+  // ----- 远程会话 -----
+  const probeOpts = () => ({ signal: abort.signal, clock, ...(env.fetch ? { fetch: env.fetch } : {}) });
+  let sessionRefreshing = null;
+  /** 重新探测远程会话（本机模式不探测）；并发调用合并。 */
+  function refreshSession() {
+    if (stopped || remote.kind === "local") return Promise.resolve();
+    if (sessionRefreshing) return sessionRefreshing;
+    sessionRefreshing = (async () => {
+      try {
+        const res = await probe(probeOpts());
+        if (!stopped) await applyProbe(res);
+      } finally {
+        sessionRefreshing = null;
+      }
+    })();
+    return sessionRefreshing;
+  }
+
+  const securityPg = env.securityPage ?? securityPage;
+  /** 当前可见的页面：远程模式多一个“设备与安全”；未配对时没有页面。 */
+  function activePages() {
+    if (remote.kind === "remote") return [...pages, securityPg];
+    if (remote.kind === "unauthenticated") return [];
+    return pages;
+  }
+
+  /** 应用一次探测结果：切换模式、启停事件流与轮询、刷新导航 / 页面 / 状态栏。返回首次装配的完成 Promise。 */
+  async function applyProbe(res) {
+    const prev = remote;
+    // 暂时性故障（网络、5xx）不推翻最后一次已知的远程会话：服务端仍逐请求裁决；下次轮询继续重试
+    if (res.kind === "unknown" && prev.kind === "remote") return;
+    remote = res.kind === "remote" ? { kind: "remote", session: res.session } : { kind: res.kind };
+    if (remote.kind === "unauthenticated") {
+      await showUnauth();
+      return;
+    }
+    const firstStart = !runCtl;
+    const roleChanged = prev.kind === "remote" && remote.kind === "remote" && prev.session.device.role !== remote.session.device.role;
+    renderStatus();
+    let first;
+    if (firstStart || prev.kind !== remote.kind || roleChanged) {
+      renderNav();
+      first = renderRoute();
+    } else {
+      dispatchLive({ kind: "session" });
+    }
+    const initial = startRuntime();
+    await Promise.all([first, initial]);
+  }
+
+  function showUnauth() {
+    stopRuntime();
+    state = initialState(); // 会话已失效：旧的状态与急停信息不再可信，回到“未知”
+    if (viewCtl) viewCtl.abort();
+    const ctl = new AbortController();
+    viewCtl = ctl;
+    liveHandler = null;
+    currentRoute = null;
+    renderNav();
+    renderStatus();
+    return mountSafe(els.view, (c) => renderUnauthenticated(c, { onPaired, fetch: env.fetch, signal: ctl.signal }), () => showUnauth());
+  }
+
+  async function onPaired() {
+    const res = await probe(probeOpts());
+    if (res.kind === "unauthenticated") {
+      throw new Error("配对已被接受，但浏览器没有保存会话；请确认没有禁用 Cookie，并通过 HTTPS（或回环地址）访问");
+    }
+    await applyProbe(res);
+  }
+
+  async function unlockSecrets() {
+    if (unlocking || remote.kind !== "remote" || !capabilitiesFor(remote).unlockSecrets) return false;
+    unlocking = true;
+    renderRemoteBars();
+    try {
+      const ok = await unlock(doc, remoteDeps, () => remote.session);
+      if (ok) await refreshSession();
+      return ok;
+    } finally {
+      unlocking = false;
+      renderRemoteBars();
+    }
   }
 
   // ----- 事件流 -----
@@ -420,7 +574,7 @@ export function createApp(env) {
   }
 
   async function doResume() {
-    if (state.busy) return;
+    if (state.busy || !capabilitiesFor(remote).resume) return;
     const answer = await confirm(doc, {
       title: "解除全局急停？",
       message: "解除后调度器将恢复放行任务触发；急停期间错过的触发不会补偿。请确认已排除急停原因。",
@@ -430,11 +584,22 @@ export function createApp(env) {
       input: { label: "解除原因（可选）", placeholder: "例如：已排查完毕", maxLength: REASON_MAX_BYTES },
     });
     if (!answer.confirmed || state.busy) return;
+    // 远程模式：解除急停是高危操作，须先完成二次验证（Passkey，或本机一次性确认码），授权令牌随请求头发出
+    let extra = {};
+    if (remote.kind === "remote") {
+      const r = await reauth(
+        doc,
+        { title: "解除急停：二次验证", message: "解除急停属于高危操作，需要再验证一次。", action: ACTION_RESUME, session: remote.session, confirmLabel: "验证并解除" },
+        remoteDeps,
+      );
+      if (!r || state.busy) return;
+      extra = { headers: { [REAUTH_HEADER]: r.token } };
+    }
     const { text, truncated } = truncateUtf8(cleanReason(answer.value), REASON_MAX_BYTES);
     dispatch({ type: "notice", notice: null });
     dispatch({ type: "busy", busy: "resuming" });
     try {
-      const res = await api("Resume", text ? { reason: text } : {});
+      const res = await api("Resume", text ? { reason: text } : {}, extra);
       const halt = normalizeHalt(res && res.halt);
       if (!halt || halt.halted) throw new Error("内核响应的状态仍是已急停");
       applyHalt(halt);
@@ -448,7 +613,7 @@ export function createApp(env) {
   }
 
   function onHaltClick() {
-    const run = viewModel(state).button.action === "resume" ? doResume : doHalt;
+    const run = viewModel(state, remote).button.action === "resume" ? doResume : doHalt;
     run().catch((e) => console.error("急停操作异常", e));
   }
 
@@ -470,7 +635,7 @@ export function createApp(env) {
   function renderNav() {
     const list = els["nav-list"];
     list.replaceChildren();
-    for (const page of pages) {
+    for (const page of activePages()) {
       const li = doc.createElement("li");
       const a = doc.createElement("a");
       a.className = "nav-link";
@@ -492,9 +657,11 @@ export function createApp(env) {
   }
 
   function renderRoute() {
-    const id = routeFromHash(win.location.hash, pages);
+    const list = activePages();
+    if (list.length === 0) return Promise.resolve(false); // 未配对：没有页面，由 showUnauth 接管视图
+    const id = routeFromHash(win.location.hash, list);
     currentRoute = id;
-    const page = pages.find((p) => p.id === id);
+    const page = list.find((p) => p.id === id);
     try {
       markNav(id);
     } catch (e) {
@@ -507,6 +674,13 @@ export function createApp(env) {
     const ctx = {
       call: api,
       signal: ctl.signal,
+      // 远程模式：当前能力（界面提示用，裁决在服务端）、会话与二次验证依赖
+      caps: () => capabilitiesFor(remote),
+      denyReason: (cap) => denyReason(cap, remote),
+      remote: () => remote,
+      deps: remoteDeps,
+      refreshSession,
+      unlockSecrets,
       onLive(handler) {
         if (viewCtl === ctl && !ctl.signal.aborted) liveHandler = handler;
       },
@@ -518,11 +692,51 @@ export function createApp(env) {
   const onHashChange = () => {
     renderRoute();
   };
+  const onUnlockClick = () => {
+    unlockSecrets().catch((e) => console.error("解锁密钥库异常", e));
+  };
+
+  // ----- 事件流与轮询的生命周期（会话失效时停、重新配对后再启） -----
+  function startRuntime() {
+    if (runCtl || stopped) return Promise.resolve();
+    const ctl = new AbortController();
+    runCtl = ctl;
+    watcher = watch({
+      topicPrefixes: [],
+      signal: ctl.signal,
+      clock,
+      ...(env.fetch ? { fetch: env.fetch } : {}),
+      onEvent,
+      onResync: (info) => {
+        refresh();
+        refreshSession();
+        dispatchLive({ kind: "resync", reason: info && info.reason });
+      },
+      onStatusChange: (status) => {
+        if (runCtl === ctl) dispatch({ type: "watch", status });
+      },
+    });
+    const initial = refresh();
+    schedulePoll();
+    return initial;
+  }
+
+  function stopRuntime() {
+    if (!runCtl) return;
+    runCtl.abort();
+    runCtl = null;
+    if (pollTimer !== null) clock.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
 
   return {
     els,
     getState: () => state,
-    viewModel: () => viewModel(state),
+    viewModel: () => viewModel(state, remote),
+    get remote() {
+      return remote;
+    },
+    refreshSession,
     get route() {
       return currentRoute;
     },
@@ -531,38 +745,27 @@ export function createApp(env) {
     haltNow: doHalt,
     resumeFlow: doResume,
 
-    start() {
+    async start() {
       renderTheme();
       renderNav();
       renderStatus();
       els["halt-button"].addEventListener("click", onHaltClick);
       els["theme-toggle"].addEventListener("click", onThemeClick);
+      els["status-unlock"].addEventListener("click", onUnlockClick);
       win.addEventListener("hashchange", onHashChange);
-      const first = renderRoute();
-      watcher = watch({
-        topicPrefixes: [],
-        signal: abort.signal,
-        clock,
-        ...(env.fetch ? { fetch: env.fetch } : {}),
-        onEvent,
-        onResync: (info) => {
-          refresh();
-          dispatchLive({ kind: "resync", reason: info && info.reason });
-        },
-        onStatusChange: (status) => dispatch({ type: "watch", status }),
-      });
-      const initial = refresh();
-      schedulePoll();
-      return Promise.all([first, initial]).then(() => undefined);
+      // 先判定模式再启动事件流：未配对的远程浏览器不该去连必然 401 的事件流与轮询
+      const res = await probe(probeOpts());
+      if (stopped) return;
+      await applyProbe(res);
     },
 
     stop() {
       stopped = true;
       abort.abort();
+      stopRuntime();
       if (viewCtl) viewCtl.abort();
       liveHandler = null;
-      if (pollTimer !== null) clock.clearTimeout(pollTimer);
-      pollTimer = null;
+      els["status-unlock"].removeEventListener("click", onUnlockClick);
       els["halt-button"].removeEventListener("click", onHaltClick);
       els["theme-toggle"].removeEventListener("click", onThemeClick);
       win.removeEventListener("hashchange", onHashChange);

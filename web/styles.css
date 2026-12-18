@@ -116,8 +116,9 @@ body {
 .shell {
   display: grid;
   grid-template-columns: var(--nav-w) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   grid-template-areas:
+    "banner banner"
     "nav view"
     "status status";
   height: 100vh;
@@ -755,13 +756,121 @@ body {
   font-weight: 700;
 }
 
+/* ---------- 远程模式（Issue #86 R3c）：风险横幅、密钥库锁定提示、配对页、二次验证框、设备与安全页 ----------
+ * 横幅是 .shell 的第一行（无内容时 [hidden] 使该行高度为 0）；只有 [hidden] 规则使用 display:none，
+ * 状态栏本身与急停按钮的规则不受影响。 */
+
+.remote-banner {
+  grid-area: banner;
+  padding: 0.5rem 1rem;
+  color: var(--text);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--warn);
+  border-left: 6px solid var(--warn);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.remote-banner[hidden] {
+  display: none;
+}
+
+.status-secrets {
+  white-space: normal;
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.status-secrets[hidden],
+.status-unlock[hidden] {
+  display: none;
+}
+
+.page-note {
+  margin: 0 0 0.75rem;
+  color: var(--text-muted);
+}
+
+.page-note[hidden] {
+  display: none;
+}
+
+.pair-page {
+  max-width: 36rem;
+}
+
+.pair-steps {
+  padding-left: 1.25rem;
+}
+
+.pair-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0.75rem 0;
+}
+
+.pair-input {
+  font: inherit;
+  padding: 0.5rem 0.6rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  min-width: 0;
+}
+
+.pair-status {
+  margin: 0.75rem 0 0;
+  overflow-wrap: anywhere;
+}
+
+.pair-status[hidden] {
+  display: none;
+}
+
+.reauth-title {
+  margin: 0 0 0.25rem;
+  font-weight: 600;
+}
+
+.modal-error {
+  margin: 0 0 0.75rem;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.modal-error:empty,
+.modal-error[hidden] {
+  display: none;
+}
+
+.modal-actions {
+  flex-wrap: wrap;
+}
+
+.sec-section {
+  margin: 0 0 1.25rem;
+}
+
+.sec-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.05rem;
+}
+
+.sec-line {
+  margin: 0.2rem 0;
+  overflow-wrap: anywhere;
+}
+
 /* ---------- 窄屏（手机）：侧栏变为顶部紧凑导航，状态栏仍是最后一行且常驻 ---------- */
 
 @media (max-width: 640px) {
   .shell {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
     grid-template-areas:
+      "banner"
       "nav"
       "view"
       "status";
@@ -812,5 +921,22 @@ body {
 
   .btn-halt {
     margin-left: auto;
+  }
+
+  /* 手机 375px：横幅与密钥库提示换行显示，解锁按钮占满一行；弹窗按钮纵向铺满，表格在 .table-scroll 内横向滚动 */
+  .remote-banner {
+    padding: 0.4rem 0.6rem;
+  }
+
+  .status-unlock {
+    flex: 1 1 100%;
+  }
+
+  .modal-actions .btn {
+    flex: 1 1 100%;
+  }
+
+  .pair-input {
+    width: 100%;
   }
 }

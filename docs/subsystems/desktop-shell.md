@@ -2,14 +2,15 @@
 
 本参考文档描述两个紧密配合、但依赖约束完全不同的部分：**零构建主壳前端 `web/`**（根模块里的纯静态资源包）与**桌面外壳 `desktop/`**（独立 Go 模块，可执行文件 `duohelm-desktop`，Wails v3）。它们是 [控制 API](control-api.md) 的两个客户端形态之一（另一个是 [CLI 与 TUI](cli-tui.md)），本身**没有任何业务功能**：只有插件管理、任务与运行记录只读页、审计浏览与链校验、全局急停 / 解除。
 
-> **状态**：Issue #84 的 D0–D3 已全部落地。技术决策（Wails `v3.1.0`、Windows 回环代理、Linux `-tags gtk3`）见 [平台技术选型决策记录](../decisions/platform-tech-stack.md) 的“客户端形态：桌面外壳”；探针 P7 的实测原始数据见 [probes/p7-desktop-shell](../../probes/p7-desktop-shell/README.md)（探针是历史留档，正式代码不依赖它）。
+> **状态**：Issue #84 的 D0–D3 已全部落地；Issue #86 R3c 在 `web/` 内落地远程模式前端（见“远程模式”一节）。技术决策（Wails `v3.1.0`、Windows 回环代理、Linux `-tags gtk3`）见 [平台技术选型决策记录](../decisions/platform-tech-stack.md) 的“客户端形态：桌面外壳”；探针 P7 的实测原始数据见 [probes/p7-desktop-shell](../../probes/p7-desktop-shell/README.md)（探针是历史留档，正式代码不依赖它）。
 
 ## 职责与边界
 
 - **`web/`（根模块 `github.com/xiaoapple0/duohelm/web`，纯 Go、无 CGO）**：
-  - 提供前端静态资源：原生 HTML / CSS / ES 模块，不使用任何前端框架、打包工具或 npm 运行时依赖；`//go:embed` **逐个列出运行文件**（`index.html styles.css app.js lib/connect.js lib/ui.js pages/*.js`，不用目录通配），因此 `*.test.mjs`、`*.testutil.mjs`、`*.d.ts` 不会进入二进制；导出 `func Files() fs.FS`，根目录就是 `web/` 本身；
-  - 前端只请求同源相对路径 `/api/duohelm.kernel.v1.KernelService/<方法>`（Connect JSON 一元调用与服务端流 `WatchEvents`），**不使用** Wails 的 Go 方法绑定或 Wails JS 事件，因此同一份前端可以被桌面外壳与后续的网页远程管理共用；
+  - 提供前端静态资源：原生 HTML / CSS / ES 模块，不使用任何前端框架、打包工具或 npm 运行时依赖；`//go:embed` **逐个列出运行文件**（`index.html styles.css app.js lib/connect.js lib/remote.js lib/ui.js pages/*.js`，不用目录通配），因此 `*.test.mjs`、`*.testutil.mjs`、`*.d.ts` 不会进入二进制；导出 `func Files() fs.FS`，根目录就是 `web/` 本身；
+  - 前端只请求同源相对路径 `/api/duohelm.kernel.v1.KernelService/<方法>`（Connect JSON 一元调用与服务端流 `WatchEvents`），**不使用** Wails 的 Go 方法绑定或 Wails JS 事件，因此同一份前端被桌面外壳与网页远程管理（`kernel/internal/remote` 的 `web.Files()` 静态前端）共用；远程模式下另请求同源 `/api/duohelm.remote.v1/<方法>`（见下文“远程模式（Issue #86 R3c）”）；
   - 页面：底部常驻状态栏（连接状态、内核版本、插件计数、固定文字 `已急停 HALTED`、急停 / 解除二次确认）、插件卡片墙、任务与运行记录、审计日志与哈希链校验；区域级错误边界保证任一页面抛错都不影响状态栏与急停按钮；
+  - 远程模式（R3c）：启动时探测 `GetSession` 判定本机 / 远程 / 未配对；未配对页（POST 确认配对）、非回环监听风险横幅、按角色裁剪写操作、“设备与安全”页、高危操作统一二次验证弹窗、密钥库锁定提示与远程解锁、375px 手机布局；
   - 只包含静态资源与浏览器端逻辑，**不能**读取 `api.json`、不持有 Token。
 - **`desktop/`（独立模块 `github.com/xiaoapple0/duohelm/desktop`）**：
   - `duohelm-desktop` 主程序：Wails 窗口、系统托盘、单实例、最小系统通知；
@@ -20,7 +21,8 @@
 - **不负责**：
   - 任何业务功能（行情、交易、通知、日报、配置表单、网关配对、iframe UI 插件宿主——主壳只在插件页预留插槽的占位注释）；
   - 服务端、鉴权与状态文件写入（[控制 API](control-api.md)）；
-  - 网页远程管理（HTTPS、设备配对、角色授权）、开机自启、安装包、代码签名与自动更新（平台后续阶段）；
+  - 网页远程管理的服务端（HTTPS、设备配对、角色授权、二次验证，属 `kernel/internal/remote`，见 [本地存储](storage.md)）：本文档只描述 `web/` 里的前端部分；桌面外壳的反向代理不转发 `RemoteAdminService` 与 `duohelm.remote.v1`，桌面里的页面按本机模式运行；
+  - 开机自启、安装包、代码签名与自动更新（平台后续阶段）；
   - 删除 `probes/p7-desktop-shell/`。
 
 ## 单一真相源（Source of Truth）
@@ -31,6 +33,8 @@
 | Connect JSON 客户端、分帧解码、退避重连与 90 秒看门狗 | [`web/lib/connect.js`](../../web/lib/connect.js)，类型声明 [`web/lib/types.d.ts`](../../web/lib/types.d.ts) |
 | 主壳、状态栏与急停 | [`web/index.html`](../../web/index.html)、[`web/styles.css`](../../web/styles.css)、[`web/app.js`](../../web/app.js)、[`web/lib/ui.js`](../../web/lib/ui.js) |
 | 三个主视图 | [`web/pages/`](../../web/pages) |
+| 远程模式客户端与纯逻辑（会话探测、能力矩阵、二次验证方案、横幅 / 密钥库视图、配对提交） | [`web/lib/remote.js`](../../web/lib/remote.js) |
+| 未配对页、二次验证弹窗、远程解锁流程、“设备与安全”页 | [`web/pages/remote.js`](../../web/pages/remote.js) |
 | 内核复用 / 拉起、残留判定、进程脱离 | [`desktop/internal/daemonctl`](../../desktop/internal/daemonctl)（`platform_unix.go`、`platform_windows.go`） |
 | 同源代理、崩溃恢复 | [`desktop/internal/proxy`](../../desktop/internal/proxy) |
 | Windows 回环承载层与四道访问控制 | [`desktop/internal/loopback`](../../desktop/internal/loopback) |
@@ -110,6 +114,24 @@
 - 流式请求不重放：上游中断返回 502，由前端按 1 s–30 s 指数退避重连并重新取快照。
 - 启动期拉起内核失败不阻止窗口创建；系统通知失败只记日志。
 - 兼容性：`web/` 与 `desktop/` 只依赖 `KernelService` 的已发布 Connect 契约（`proto/duohelm/kernel/v1/kernel.proto`），契约的破坏性变更由 `task buf:breaking` 在 PR 阶段拦截；`desktop/` 对根模块的 `web`、`kernel/apistate`、`kernel/client`、`internal/netguard`、`gen/go` 导出面的任何改动都会让 `desktop.yml` 在三平台编译与测试。
+
+## 远程模式（Issue #86 R3c）
+
+同一份 `web/` 前端既在桌面外壳（本机）里运行，也由 `kernel/internal/remote` 的 `Server` 经 `web.Files()` 提供给远程浏览器。前端启动时 POST `/api/duohelm.remote.v1/GetSession` 判定模式（`web/lib/remote.js` 的 `probeRemote`），之后每轮轮询顺带刷新一次：
+
+| GetSession 结果 | 模式 | 前端行为 |
+| --- | --- | --- |
+| 200 | `remote`（带角色与设备信息） | 按角色裁剪；非回环监听时显示常驻风险横幅 |
+| 401 | `unauthenticated` | 停止监听与轮询，只渲染“未配对 / 会话已失效”页 |
+| 404 | `local` | 桌面外壳或回环直连（反向代理对未知 `/api/` 路径返回 404），行为与此前一致，没有远程专属入口 |
+| 其他 / 网络错误 | `unknown` | 最小权限：只保留急停，下一轮重试；已有远程会话时短暂的 `unknown` 沿用上次会话 |
+
+- **未配对页**：用户粘贴配对链接或 43 位令牌，页面用 `fetch(POST /pair/<令牌>, redirect: "manual")` 兑换并由浏览器保存 `HttpOnly` 会话 Cookie，不使用表单提交（CSP `form-action 'none'`）；`GET /pair/<令牌>` 只由服务端渲染确认页、不消费令牌，因此消息软件的链接预览不会误兑换。令牌在点击后立即从输入框清除，不进入日志、错误文案或页面文本。
+- **角色裁剪（只是体验，授权永远以服务端为准）**：`readonly` 只保留急停；`ops` 增加插件启动 / 停用 / 暂停；`admin` 再增加解除急停、远程解锁密钥库、设备列表与 Passkey 绑定。被裁剪的按钮禁用并带“原因”文案（`title` 与页面说明），不是静默隐藏；未配对时连急停也禁用。本机模式保留原有全部能力，但没有远程专属能力（远程解锁、设备列表、Passkey）。
+- **高危操作二次验证**（`Resume`、`UnlockSecrets`）：`requestReauth` 统一弹窗；浏览器支持 WebAuthn 且会话允许 Passkey（HTTPS + 非 IP 域名）时优先 Passkey，否则回退本机一次性确认码（8 位 Crockford Base32，在本机经 `duohelm remote confirm-code` 取得）。成功后拿到单次、60 秒、绑定设备与动作的令牌，经 `Duohelm-Reauth-Token` 请求头发给目标方法（`connect.js` 的 `callUnary` 支持附加头）。令牌与确认码不进入日志或页面文本。
+- **密钥库锁定**：`GetSession` 报告密钥库锁定时状态栏显示“密钥库已锁定”；admin 可点“解锁”，经二次验证后把口令以 `application/octet-stream` 原始字节发送（不经 JSON 或字符串）并在 `finally` 里清零。解锁失败会消耗授权令牌，所以流程在口令错误时重新走二次验证；非 admin 只看到锁定提示与原因。
+- **“设备与安全”页**（`pages/remote.js`，仅远程模式出现在导航里）：本设备（角色、设备名）、已配对设备表（设备名、角色、最近访问时间、配对时间，当前设备带“本设备”标记；仅 admin 能列出全部设备，其他角色只看到本设备）、admin 的 Passkey 绑定（仅 HTTPS + 非 IP 域名可用，否则提示改用本机确认码）、密钥库状态与远程解锁入口。设备吊销、改角色与创建配对链接只能在本机 `duohelm remote` 命令里做，网页没有这些入口。
+- **375px 手机布局**：≤ 640px 时顶部横幅、紧凑导航、视图、状态栏四行堆叠；弹窗按钮铺满、配对输入框与解锁按钮不溢出。`shell.test.mjs` 机械核对 `.shell` 的 `grid-template-areas` 与窄屏断点位于样式表末尾。
 
 ## 依赖方向与守卫（`archtest` R21–R23）
 
