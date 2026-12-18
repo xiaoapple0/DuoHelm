@@ -615,6 +615,15 @@ var violationCases = []struct {
 	{"R25 gwcrypto 依赖名字与根模块相近的第三方库", "R25", map[string]string{"internal/gwcrypto/x.go": impExt("gwcrypto", realModule+"x/lib")}, "internal/gwcrypto → " + realModule + "x/lib"},
 	{"R25 gwcrypto 依赖生成契约 gen", "R25", map[string]string{"internal/gwcrypto/x.go": impAs("gwcrypto", "gen/go/duohelm/v1")}, "internal/gwcrypto → gen/go/duohelm/v1"},
 	{"R25 gwcrypto 的测试文件依赖生成契约 gen", "R25", map[string]string{"internal/gwcrypto/x_test.go": impAs("gwcrypto", "gen/go/duohelm/v1")}, "internal/gwcrypto → gen/go/duohelm/v1"},
+	// 白名单口径：internal 之外的项目内包（根模块的 web、独立模块 desktop、将来新增的顶层包与根模块自身）一律违规，不能因为“在根模块之内”而放行。
+	{"R25 gwcrypto 依赖根模块的 web 包", "R25", map[string]string{"internal/gwcrypto/x.go": impAs("gwcrypto", "web")}, "internal/gwcrypto → web"},
+	{"R25 gwcrypto 的测试文件依赖根模块的 web 子包", "R25", map[string]string{"internal/gwcrypto/x_test.go": impAs("gwcrypto", "web/assets")}, "internal/gwcrypto → web/assets"},
+	{"R25 gwcrypto 依赖 desktop 模块的包", "R25", map[string]string{"internal/gwcrypto/x.go": impAs("gwcrypto", "desktop/shell")}, "internal/gwcrypto → desktop/shell"},
+	{"R25 gwcrypto 依赖将来新增的非 internal 顶层包", "R25", map[string]string{"internal/gwcrypto/x.go": impAs("gwcrypto", "newtop/lib")}, "internal/gwcrypto → newtop/lib"},
+	{"R25 gwcrypto 依赖根模块自身", "R25", map[string]string{"internal/gwcrypto/x.go": impExt("gwcrypto", realModule)}, "internal/gwcrypto → " + realModule},
+	{"R25 gwcrypto 依赖名字与 internal 相近的顶层包 internalx", "R25", map[string]string{"internal/gwcrypto/x.go": impAs("gwcrypto", "internalx/lib")}, "internal/gwcrypto → internalx/lib"},
+	{"R25 gwcrypto 依赖 kernel（同时违反 R3）", "R25+R3", map[string]string{"internal/gwcrypto/x.go": impAs("gwcrypto", "kernel/apistate")}, "internal/gwcrypto → kernel/apistate"},
+	{"R25 gwcrypto 依赖 gateway（同时违反 R3；gatewayclient 经它间接依赖 gateway 故另触发 R28）", "R25+R28+R3", map[string]string{"internal/gwcrypto/x.go": impAs("gwcrypto", "gateway/internal/state")}, "internal/gwcrypto → gateway/internal/state"},
 
 	// R26：gatewayclient 的依赖面固定（直接 import，含测试文件）。
 	{"R26 gatewayclient 依赖 config", "R26", map[string]string{"kernel/internal/gatewayclient/x.go": impAs("gatewayclient", "kernel/internal/config")}, "kernel/internal/gatewayclient → kernel/internal/config"},
@@ -1037,17 +1046,29 @@ func TestMatchPattern(t *testing.T) {
 		{nonStdlibPattern, "./local", true},
 		{nonStdlibPattern, "../up", true},
 		{nonStdlibPattern, "", true},
-		// thirdPartyPattern 只匹配第三方路径：标准库与根模块之内的项目内包（含根模块自身）不算；cgo 伪包 "C"、相对路径、空路径与名字和根模块相近的路径都算（Fail-Closed）。
-		{thirdPartyPattern, "crypto/tls", false},
-		{thirdPartyPattern, "unsafe", false},
-		{thirdPartyPattern, m, false},
-		{thirdPartyPattern, m + "/internal/lib", false},
-		{thirdPartyPattern, m + "x/lib", true},
-		{thirdPartyPattern, "golang.org/x/crypto/argon2", true},
-		{thirdPartyPattern, "other.com/m/internal/lib", true},
-		{thirdPartyPattern, "C", true},
-		{thirdPartyPattern, "./local", true},
-		{thirdPartyPattern, "", true},
+		// nonInternalPattern 是“标准库 + 根模块 internal/...”之外的一切：只有标准库与根模块 internal 之内的包不算；
+		// 根模块的其他项目内包（web、desktop、kernel、gateway、probes、gen 与将来新增的顶层包）、根模块自身、cgo 伪包 "C"、相对路径、空路径与名字和根模块或 internal 相近的路径都算（Fail-Closed）。
+		{nonInternalPattern, "crypto/tls", false},
+		{nonInternalPattern, "unsafe", false},
+		{nonInternalPattern, m + "/internal", false},
+		{nonInternalPattern, m + "/internal/lib", false},
+		{nonInternalPattern, m + "/internal/lib/sub", false},
+		{nonInternalPattern, m, true},
+		{nonInternalPattern, m + "/web", true},
+		{nonInternalPattern, m + "/web/assets", true},
+		{nonInternalPattern, m + "/desktop/shell", true},
+		{nonInternalPattern, m + "/kernel/apistate", true},
+		{nonInternalPattern, m + "/gateway/internal/state", true},
+		{nonInternalPattern, m + "/probes/p6", true},
+		{nonInternalPattern, m + "/gen/go/duohelm/v1", true},
+		{nonInternalPattern, m + "/newtop/lib", true},
+		{nonInternalPattern, m + "/internalx/lib", true},
+		{nonInternalPattern, m + "x/internal/lib", true},
+		{nonInternalPattern, "golang.org/x/crypto/argon2", true},
+		{nonInternalPattern, "other.com/m/internal/lib", true},
+		{nonInternalPattern, "C", true},
+		{nonInternalPattern, "./local", true},
+		{nonInternalPattern, "", true},
 	} {
 		if got := matchPattern(m, tc.pattern, tc.path); got != tc.want {
 			t.Errorf("matchPattern(%q, %q) = %v，期望 %v", tc.pattern, tc.path, got, tc.want)

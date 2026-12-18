@@ -1,6 +1,6 @@
 # 跨机网关（独立网关协议层，模拟版）
 
-本文记录 DuoHelm 跨机网关协议层（[Issue #85](https://github.com/xiaoapple0/DuoHelm/issues/85)）当前的职责边界、单一真相源、主运行时路径、状态转换、重要约束与验证命令。它覆盖三部分：独立网关宿主 `duohelm-gateway`（`gateway/`）、内核侧网关客户端（`kernel/internal/gatewayclient`）与两端共用的密码学原语（`internal/gwcrypto`）；本机管理面、控制 API 与 CLI 的接线只在“与其他子系统的接口”一节列出入口，细节以各自的设计参考为准。
+本文记录 DuoHelm 跨机网关协议层（[Issue #85](https://github.com/xiaoapple0/DuoHelm/issues/85)）当前的职责边界、单一真相源、主运行时路径、状态转换、重要约束与验证命令。它覆盖三部分：独立网关宿主 `duohelm-gateway`（`gateway/`）、内核侧网关客户端（`kernel/internal/gatewayclient`）与两端共用的密码学原语（`internal/gwcrypto`）；本机管理面、控制 API 与 CLI 的接线只在“单一真相源”一节列出入口，细节以各自的设计参考为准。
 
 **范围声明（平台阶段）**：协议层与网关宿主用平台阶段的模拟插件 `sim-echo`（`duohelm.plugin.v1` + `duohelm.echo.v1`）验证，**仍然没有任何业务功能**——QMT / 券商交易接口、真实订单模型、资金持仓对账与风控规则，以及真实 QMT 插件装入网关，都属后续业务阶段，不在本阶段交付。决策记录见 [平台技术选型决策记录](../decisions/platform-tech-stack.md) 的“跨机网关协议”一行（已定，模拟版已落地）。
 
@@ -122,7 +122,7 @@
 | --- | --- |
 | R2 / R3（既有） | `gateway` 不得依赖 `kernel/internal`；根 `internal` 不得依赖 `kernel`、`gateway`。所以两端共用的代码只能放根 `internal`（如 `gwcrypto`、`egress`）、生成契约 `gen/go` 与 `kernel/apistate` |
 | R24 | 只有 `kernel/internal/gatewayclient` 与 `internal/update`（含各自测试文件）可以直接导入 `internal/egress` |
-| R25 | `internal/gwcrypto`（含子包与测试文件）只依赖标准库与根 `internal` 的其他包（目前只有 `netguard`、`testsandbox`；`kernel` / `gateway` 由 R3 禁止），不得依赖第三方库、`import "C"`（CGO）或生成契约 `gen` |
+| R25 | `internal/gwcrypto`（含子包与测试文件）只依赖标准库与根 `internal` 的其他包（目前只有 `netguard`、`testsandbox`），不得依赖第三方库、`import "C"`（CGO）、生成契约 `gen`，或 `internal` 之外的任何项目内包（`web`、`desktop`、`kernel`、`gateway`、`probes` 与将来新增的顶层包；以“标准库 + 根 `internal`”白名单表达，Fail-Closed，导入 `kernel` / `gateway` / `probes` 时与 R3 / R4 同时报告） |
 | R26 | `kernel/internal/gatewayclient` 只依赖 `store`、`audit`、`secrets`、`eventbus` 与 `egress`、`gwcrypto`、生成契约；不得直接依赖 `config`、`scheduler`、`halt`、`api`、`manifest`、`supervisor`、`proctree`、`pluginipc` 与 `kernel/cli`、`kernel/tui`、`kernel/client` |
 | R27 | 只有 `kernel/cmd/duohelm`（精确匹配，不含子包）与 `gatewayclient` 自身可以直接导入 `gatewayclient`——网关客户端只在 daemon 里汇合 |
 | R28 | `kernel` 的任何包（含传递依赖）不得依赖 `gateway`（R2 的反方向：内核进程不链接网关实现，网关的兜底防线保持独立） |

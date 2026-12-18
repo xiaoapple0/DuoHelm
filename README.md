@@ -1,6 +1,6 @@
 # DuoHelm
 
-DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0、Issue #20 的 M1 内核与插件托管、Issue #36 的 M2 本地基础设施，Issue #63 的 M3 控制 API 与 CLI / TUI 客户端，Issue #84 的零构建主壳前端 `web/` 与 Wails v3 桌面外壳 `duohelm-desktop`，以及 Issue #85 的跨机网关协议层（模拟版：独立网关宿主 `duohelm-gateway`、内核网关客户端与探针 P6，设计见 [跨机网关](docs/subsystems/gateway.md)；真实 QMT 等业务插件装入网关属后续业务阶段）**：已有 monorepo 骨架、构建与静态检查的工程护栏、Agent 协作基础设施，以及 M1 的**最小插件托管**与 M2 的**本地基础设施**（`duohelm daemon` 打开 SQLite 并校验审计链、按参数打开密钥库、启动事件总线、全局急停与调度器，再拉起插件目录下的插件，最后默认启动回环上的控制 API，收到信号时先关闭控制 API、再按相反顺序有序停机），**没有任何业务功能**（真实交易日历与调度任务等属于后续里程碑；M3.4a 起 `duohelm status`、M3.4b 起 `plugin` / `task` / `audit` 子命令、M3.4c 起 `halt` / `resume` / `events` 经控制 API 查看与操作内核，M3.5a 起 `duohelm tui` 提供终端界面：状态栏与插件卡片墙，M3.5b 起另有急停 / 解除、任务面板、事件流驱动的刷新与断线重连）。
+DuoHelm 目前处在**平台建设阶段（Issue #7 的 M0、Issue #20 的 M1 内核与插件托管、Issue #36 的 M2 本地基础设施，Issue #63 的 M3 控制 API 与 CLI / TUI 客户端，Issue #84 的零构建主壳前端 `web/` 与 Wails v3 桌面外壳 `duohelm-desktop`，以及 Issue #85 的跨机网关协议层（模拟版：独立网关宿主 `duohelm-gateway`、内核网关客户端与探针 P6，设计见 [跨机网关](docs/subsystems/gateway.md)；真实 QMT 等业务插件装入网关属后续业务阶段））**：已有 monorepo 骨架、构建与静态检查的工程护栏、Agent 协作基础设施，以及 M1 的**最小插件托管**与 M2 的**本地基础设施**（`duohelm daemon` 打开 SQLite 并校验审计链、按参数打开密钥库、启动事件总线、全局急停与调度器，再拉起插件目录下的插件，最后默认启动回环上的控制 API，收到信号时先关闭控制 API、再按相反顺序有序停机），**没有任何业务功能**（真实交易日历与调度任务等属于后续里程碑；M3.4a 起 `duohelm status`、M3.4b 起 `plugin` / `task` / `audit` 子命令、M3.4c 起 `halt` / `resume` / `events` 经控制 API 查看与操作内核，M3.5a 起 `duohelm tui` 提供终端界面：状态栏与插件卡片墙，M3.5b 起另有急停 / 解除、任务面板、事件流驱动的刷新与断线重连）。
 
 ## 当前交付内容
 

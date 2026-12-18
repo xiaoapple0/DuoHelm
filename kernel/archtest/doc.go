@@ -71,10 +71,10 @@
 //     根 internal/egress，所以 desktop_test.go 的 desktopRules 对整个 desktop 模块（含测试文件与 -tags gtk3 环境）单独施加同一条 R24。
 //
 // 跨机网关的架构守卫追加 6 条规则（Issue #85 G4b，编号接在 R24 之后；设计见 docs/subsystems/gateway.md）：
-//   - R25：internal/gwcrypto（含子包与测试文件）只能依赖标准库与根 internal 的其他包（目前只有 internal/netguard、internal/testsandbox；kernel / gateway 由 R3 禁止），
-//     不得依赖第三方库、import "C"（CGO）或生成契约 gen；只检查直接 import。目标用新增的 thirdPartyPattern 表达
-//     （既非标准库、也不在根模块之内；名字与根模块相近的路径、cgo 伪包 "C"、相对路径与空路径都算第三方，Fail-Closed）。
-//     对 kernel、gateway 的依赖由 R3 禁止，这里不重复。
+//   - R25：internal/gwcrypto（含子包与测试文件）只能依赖标准库与根 internal 的其他包（目前只有 internal/netguard、internal/testsandbox），
+//     不得依赖第三方库、import "C"（CGO）、生成契约 gen，或 internal 之外的任何项目内包（web、desktop、kernel、gateway、probes 与将来新增的顶层包）；只检查直接 import。
+//     目标用新增的 nonInternalPattern 表达白名单（既非标准库、也不在根模块 internal/... 之内；名字与根模块相近的路径、cgo 伪包 "C"、相对路径与空路径都算违规，Fail-Closed）。
+//     导入 kernel、gateway、probes 的违规会与 R3 / R4 同时报告，反例按 "R25+R3" 形式断言。
 //   - R26：kernel/internal/gatewayclient 只依赖 store、audit、secrets、eventbus 与 internal/egress、internal/gwcrypto、生成契约；
 //     不得直接依赖 config、scheduler、halt、api、manifest、supervisor、proctree、pluginipc 与 kernel/cli、kernel/tui、kernel/client。
 //     只检查直接 import（secrets 自己依赖 manifest 是合法的传递依赖）。

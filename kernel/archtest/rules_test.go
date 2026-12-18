@@ -319,14 +319,15 @@ var importRules = []importRule{
 	{
 		// gwcrypto 是内核与网关共用的纯密码学原语：只用标准库（crypto/ecdsa、crypto/x509、crypto/tls、crypto/sha256、crypto/subtle），
 		// 不引入任何第三方密码库、不使用 CGO，也不依赖生成契约（它不认识 gateway.proto，两端各自把契约字段交给它的原语）。
-		// 项目内包只有测试辅助（internal/netguard、internal/testsandbox）会出现在测试文件里；对它们不做限制，所以目标不是 nonStdlibPattern 而是 thirdPartyPattern。
-		// 对 kernel、gateway 的依赖已由 R3 禁止（根 internal 不得依赖上层），这里不重复列出，避免同一违规被两条规则同时报告。
+		// 项目内包只有测试辅助（internal/netguard、internal/testsandbox）会出现在测试文件里；对它们不做限制，所以目标不是 nonStdlibPattern 而是 nonInternalPattern：
+		// 白名单口径是“标准库 + 根模块 internal/...”，其余一律禁止（Fail-Closed）——包括根模块的 web、独立模块 desktop/...、probes、gen 与将来新增的任何非 internal 顶层包，
+		// 所以 gen/... 不必再单独列出。导入 kernel、gateway 的违规会被 R3 与本规则同时报告（两条规则各自成立，反例按 "R25+R3" 断言）。
 		// 只检查直接 import（含测试文件）：项目内的测试辅助包自己的依赖由它们各自的规则与评审把关。
 		ID:   ruleGwcryptoPure,
-		Desc: "internal/gwcrypto 只能依赖标准库与根 internal 的其他包（目前仅 netguard、testsandbox），不得依赖第三方库、import \"C\"（CGO）或生成契约 gen（纯 Go 密码学原语，两端各自把契约字段交给它）",
+		Desc: "internal/gwcrypto 只能依赖标准库与根 internal 的其他包（目前仅 netguard、testsandbox），不得依赖第三方库、import \"C\"（CGO）、生成契约 gen 或 internal 之外的任何项目内包（web、desktop、kernel、gateway、probes 等；纯 Go 密码学原语，两端各自把契约字段交给它）",
 		importClause: importClause{
 			From:      []string{"internal/gwcrypto/..."},
-			Forbidden: []string{thirdPartyPattern, "gen/..."},
+			Forbidden: []string{nonInternalPattern},
 			Direct:    true,
 		},
 	},
@@ -436,9 +437,10 @@ const extPrefix = "ext:"
 // 只用作 Forbidden，用来表达“只能依赖标准库”的白名单规则（R21）。
 const nonStdlibPattern = "nonstdlib"
 
-// thirdPartyPattern 是特殊的目标模式：匹配任何第三方 import 路径——既不是标准库、也不在根模块之内的路径（含 cgo 的伪包 "C"）。
-// 只用作 Forbidden，用来表达“只能依赖标准库与项目内包”的规则（R25）。
-const thirdPartyPattern = "thirdparty"
+// nonInternalPattern 是特殊的目标模式：匹配任何既不是标准库、也不在根模块 internal/... 之内的 import 路径
+// （第三方库、根模块 internal 之外的项目内包与根模块自身、名字与根模块相近的路径、cgo 的伪包 "C"、相对路径与空路径）。
+// 只用作 Forbidden，用来表达“只能依赖标准库与根 internal 的其他包”的白名单规则（R25）。
+const nonInternalPattern = "noninternal"
 
 // isStdlibPath 判断 import 路径是否属于标准库：第一个路径段不含 "."（标准库路径不带域名，项目内包与第三方包都以域名开头）。
 // 空路径、cgo 的伪包 "C"（不是标准库，会引入 CGO）与以 "." / ".." 开头的相对路径都算非标准库（Fail-Closed）。
@@ -457,8 +459,8 @@ func matchPattern(module, pattern, importPath string) bool {
 	if pattern == nonStdlibPattern {
 		return !isStdlibPath(importPath)
 	}
-	if pattern == thirdPartyPattern {
-		return !isStdlibPath(importPath) && !matchFull(module+"/...", importPath)
+	if pattern == nonInternalPattern {
+		return !isStdlibPath(importPath) && !matchFull(module+"/internal/...", importPath)
 	}
 	if abs, ok := strings.CutPrefix(pattern, extPrefix); ok {
 		return matchFull(abs, importPath)
