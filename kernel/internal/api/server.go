@@ -15,8 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"connectrpc.com/connect"
-
 	"github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1/kernelv1connect"
 	"github.com/xiaoapple0/duohelm/kernel/apistate"
 )
@@ -113,6 +111,10 @@ type Options struct {
 	// Gateways 提供跨机网关的列表、配对与解除配对（Issue #85 G3b-1），必填。
 	Gateways GatewayController
 
+	// PluginLock 串行化 StartPlugin / StopPlugin（停用列表的读改写）；nil 为服务自带的互斥锁。
+	// 同一进程里另有经 [NewServiceHandler] 构造的 handler 与本服务共用同一份停用列表时，必须传同一把锁，否则两边的读改写会丢更新。
+	PluginLock sync.Locker
+
 	// tokenSource 是 Token 随机源，nil 为 crypto/rand.Reader；仅供测试注入失败。
 	tokenSource io.Reader
 }
@@ -128,7 +130,7 @@ type Server struct {
 	httpSrv *http.Server
 
 	// pluginMu 串行化 StartPlugin / StopPlugin：插件操作、停用列表的读改写与审计整体在锁内完成。
-	pluginMu sync.Mutex
+	pluginMu sync.Locker
 
 	streamCtx    context.Context
 	cancelStream context.CancelFunc
@@ -170,28 +172,13 @@ func serve(opts Options, wrap func(base kernelv1connect.KernelServiceHandler, s 
 		return nil, fmt.Errorf("api: 实际监听地址 %s 不是回环地址", ln.Addr())
 	}
 
-	started := opts.StartedAt
-	if started.IsZero() {
-		started = opts.Clock.Now()
-	}
-	s := &Server{
-		opts:      opts,
-		log:       opts.Logger,
-		startNs:   started.UnixNano(),
-		serveDone: make(chan struct{}),
-		state: apistate.State{
-			Addr: actual.String(), Token: token, PID: os.Getpid(), StartedAtNs: started.UnixNano(),
-		},
-	}
+	streamCtx, cancelStream := context.WithCancel(context.Background())
+	s := newService(opts, streamCtx, cancelStream)
+	s.state = apistate.State{Addr: actual.String(), Token: token, PID: os.Getpid(), StartedAtNs: s.startNs}
 	s.hosts = allowedHosts(actual.Port())
-	s.streamCtx, s.cancelStream = context.WithCancel(context.Background())
 
-	var base kernelv1connect.KernelServiceHandler = &kernelHandler{s: s}
-	if wrap != nil {
-		base = wrap(base, s)
-	}
 	mux := http.NewServeMux()
-	path, h := kernelv1connect.NewKernelServiceHandler(base, connect.WithReadMaxBytes(maxRequestBytes))
+	path, h := s.kernelService(wrap)
 	mux.Handle(path, h)
 
 	var protocols http.Protocols
@@ -222,38 +209,16 @@ func serve(opts Options, wrap func(base kernelv1connect.KernelServiceHandler, s 
 }
 
 func validateOptions(o *Options) error {
-	switch {
-	case o.DataDir == "":
+	if o.DataDir == "" {
 		return errors.New("api: DataDir 不能为空")
-	case o.Halt == nil:
-		return errors.New("api: Halt 不能为空")
-	case o.Plugins == nil:
-		return errors.New("api: Plugins 不能为空")
-	case o.Tasks == nil:
-		return errors.New("api: Tasks 不能为空")
-	case o.Audit == nil:
-		return errors.New("api: Audit 不能为空")
-	case o.PluginCtl == nil:
-		return errors.New("api: PluginCtl 不能为空")
-	case o.Disabled == nil:
-		return errors.New("api: Disabled 不能为空")
-	case o.Recorder == nil:
-		return errors.New("api: Recorder 不能为空")
-	case o.HaltCtl == nil:
-		return errors.New("api: HaltCtl 不能为空")
-	case o.Events == nil:
-		return errors.New("api: Events 不能为空")
-	case o.Gateways == nil:
-		return errors.New("api: Gateways 不能为空")
 	}
+	ho := o.handlerOptions()
+	if err := ho.validate(); err != nil {
+		return err
+	}
+	o.Clock, o.Logger = ho.Clock, ho.Logger
 	if o.ListenAddr == "" {
 		o.ListenAddr = DefaultListenAddr
-	}
-	if o.Clock == nil {
-		o.Clock = SystemClock
-	}
-	if o.Logger == nil {
-		o.Logger = slog.New(slog.DiscardHandler)
 	}
 	return nil
 }

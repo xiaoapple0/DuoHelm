@@ -228,7 +228,7 @@ func (c *Controller) transition(ctx context.Context, halted bool, actor, client,
 			return fmt.Errorf("halt: 写入 halt_state: %w", err)
 		}
 		if _, err := c.log.AppendTx(ctx, tx, audit.Entry{
-			Actor: actor, Action: action, Payload: map[string]any{"client": client, "reason": reason},
+			Actor: actor, Action: action, Payload: auditPayload(ctx, client, reason),
 		}); err != nil {
 			return fmt.Errorf("halt: 写审计: %w", err)
 		}

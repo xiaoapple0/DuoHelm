@@ -32,6 +32,10 @@
 | 服务端契约（范围、依赖方向、安全模型、停机顺序、已知限制） | [`kernel/internal/api/doc.go`](../../kernel/internal/api/doc.go) 的包注释 |
 | `Serve`、`Options`、`Server`、`Shutdown`、`StreamContext`、Token 生成、监听地址校验 | [`kernel/internal/api/server.go`](../../kernel/internal/api/server.go) |
 | Host / Origin / Bearer 校验中间件与客户端类型解析 | [`kernel/internal/api/middleware.go`](../../kernel/internal/api/middleware.go) |
+| 无鉴权服务 handler `NewServiceHandler` / `HandlerOptions`（Issue #86 R0，`Serve` 复用同一份服务实现） | [`kernel/internal/api/handler.go`](../../kernel/internal/api/handler.go) |
+| 审计元数据与客户端标注 `WithAuditMeta` / `AuditMetaFrom` / `WithClient`、合并规则 `mergeAuditMeta`（Issue #86 R0） | [`kernel/internal/api/auditmeta.go`](../../kernel/internal/api/auditmeta.go) |
+| 急停审计的附加字段 `halt.WithAuditExtra`（由 `haltAdapter` 把 `api.AuditMetaFrom` 转交，Issue #86 R0） | [`kernel/internal/halt/auditextra.go`](../../kernel/internal/halt/auditextra.go)、[`kernel/cmd/duohelm/controlapi.go`](../../kernel/cmd/duohelm/controlapi.go) |
+| 无鉴权 handler 与审计元数据的测试 | [`kernel/internal/api/service_test.go`](../../kernel/internal/api/service_test.go)、[`kernel/internal/halt/auditextra_test.go`](../../kernel/internal/halt/auditextra_test.go)、[`kernel/cmd/duohelm/controlapi_test.go`](../../kernel/cmd/duohelm/controlapi_test.go) |
 | `GetStatus` 与 `kernelHandler`（各 RPC 实现分布在 `handler.go`、`query.go`、`write.go`、`events.go`） | [`kernel/internal/api/handler.go`](../../kernel/internal/api/handler.go) |
 | 事件流 `WatchEvents`、事件源接口 `EventSource` / `EventSubscription`、值类型 `SourceEvent` / `PluginStateEvent` / `TaskRunEvent`、前缀校验 `validTopicPrefix` 与过滤 `topicMatches`、`EventBufferSize` / `HeartbeatInterval`、Topic 常量 | [`kernel/internal/api/events.go`](../../kernel/internal/api/events.go) |
 | 写 RPC（`StartPlugin`、`StopPlugin`、`PausePlugin`、`Halt`、`Resume`）、执行方接口 `PluginController` / `DisabledStore` / `AuditWriter` / `HaltController`、`ErrAlreadyRunning` / `ErrNotRunning` / `ErrNotStarted`、`MaxHaltReasonBytes`、`ActorUser` | [`kernel/internal/api/write.go`](../../kernel/internal/api/write.go) |
@@ -291,6 +295,21 @@
 
 测试：`kernel/internal/api/gateway_test.go`（假 `GatewayController`：排序与映射、错误映射、配对码在错误 / 日志 / 警告 / 格式化中被抹掉、与客户端取消脱钩与随 `Shutdown` 取消、事件映射与不认识的状态）与 `kernel/cmd/duohelm/gateway_test.go`（真实 daemon + 真实 mTLS gRPC 假网关：配对到上线、急停 / 解除下发、停机时网关连接已断开、解除配对、无密钥库 Fail-Closed 且不联系网关、重启带急停状态对账、行不合法拒绝启动、适配器错误映射与 actor 口径）。
 
+## 无鉴权服务 handler 与审计元数据（Issue #86 R0）
+
+远程网页管理（Issue #86，`kernel/internal/remote`）要在自己的 HTTPS 服务里提供同一个 `KernelService`，但 R17 禁止 `remote` 导入 `api`，而 `Serve` 把回环监听、状态文件与最外层 guard（Host 回环白名单 → 带 `Origin` 一律 403 → Bearer）打包在一起，浏览器同源 `POST` 必带 `Origin`，不能直接复用。本包因此导出：
+
+- **`NewServiceHandler(HandlerOptions) (path, http.Handler)`**：只有服务实现，**没有**监听、不写状态文件、**不含**任何 Host / Origin / Bearer 校验。`Serve` 内部用同一份实现（`newService` + `kernelService`）再套 guard，所以本机控制 API 的行为与测试不变，两条路径的 RPC 语义一致（`TestServiceHandlerMatchesGuardedServer` 对同样的请求逐字段比较响应与副作用）。调用方必须在它前面自行完成全部认证与请求防护，不得把它直接暴露到任何监听上。`HandlerOptions` 的字段与 `Options` 中同名字段一致（数据来源与执行方全部必填，缺失时 `NewServiceHandler` panic，`HandlerOptions.Validate()` 可先取得错误）。
+- **`HandlerOptions.StreamContext`**：被取消时经该 handler 打开的 `WatchEvents` 流与网关写操作随之结束；调用方关闭自己的 `http.Server` 之前必须先取消它（`nil` 表示永不取消，`Shutdown` 会一直等到长流自己断开）。
+- **`PluginLock`**（`Options` 与 `HandlerOptions` 都有）：串行化 `StartPlugin` / `StopPlugin` 的停用列表读改写。本机 `Serve` 与远程 handler 共用同一份 `plugins.disabled` 时，daemon 必须给两边传**同一把**锁；`nil` 为各自独立的互斥锁。
+- **`WithClient(ctx, client)`**：前置层鉴权后固定客户端类型（远程固定 `web`），经 `ParseClient` 规整。context 里没有标注时，handler 回退到 `DuoHelm-Client` 头（与 guard 同一口径，缺失或不认识为 `unknown`），客户端自报的头不得覆盖前置层固定的值。
+- **`WithAuditMeta(ctx, meta)` / `AuditMetaFrom(ctx)`**：前置层把 `device_id`、`role`、`remote_addr` 等字段放进 context。规则：多次注入合并、同名键以后注入的为准；`meta` 被浅拷贝，`AuditMetaFrom` 返回副本；**合并进 payload 时服务端字段优先**（元数据里与 `name`、`plugin_id`、`client` 同名的键被丢弃，调用方不能借元数据改写服务端字段）；没有元数据时 payload 与改动前逐字节一致。元数据不是认证凭据，不得放入口令、Token、Cookie 等敏感值。
+
+元数据的流向：
+- 插件操作（`plugin.start` / `plugin.stop` / `plugin.pause`）：`api` 在调用 `AuditWriter.Record` 前把元数据并入 payload；
+- 急停 / 解除：`kernel.halt` / `kernel.resume` 审计由 `halt.Controller` 在自己的写事务里写，`api` 把带元数据的 ctx 原样交给 `HaltController`，`haltAdapter` 用 `halt.WithAuditExtra(ctx, api.AuditMetaFrom(ctx))` 转交（`halt` 不能导入 `api`，R17），`client` 与 `reason` 仍以控制器给出的为准；
+- 跨机网关：写操作的 context 经 `context.WithoutCancel` 派生，保留元数据，`GatewayController` 适配器可经 `AuditMetaFrom` 读取；`gateway.pair` / `gateway.unpair` 审计由网关客户端在持久化事务里写，**目前没有消费元数据**（登记留给 Issue #86 R3a-1）。
+
 ## 停机
 
 `http.Server.Shutdown` 会等所有进行中的 handler 返回，包括长期不结束的服务端流，所以服务持有一个**流级 context**，所有流 handler 必须经 `Server.StreamContext(ctx)` 从它派生。`Server.Shutdown(ctx)` 的顺序固定为：
@@ -318,6 +337,7 @@
 - **读取失败是未知，不是空**：所有只读 RPC 在数据来源返回错误时都报错（`CodeInternal` / `CodeCanceled`），不返回空列表或 `valid = true`；链校验失败不属于读取失败，是 `valid = false` 的正常响应。
 - **没有客户端专属后门**：所有客户端走同一个 `KernelService`；客户端类型只用于审计与展示。
 - **单包**：`kernel/internal/api` 不建子包（R16）。
+- **`NewServiceHandler` 绝不自带鉴权**：它的使用者必须自己在前面做 Host / Origin / 会话认证；元数据合并时服务端字段不可被覆盖。
 
 ## 失败与兼容行为
 

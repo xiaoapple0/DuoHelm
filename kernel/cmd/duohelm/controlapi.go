@@ -365,14 +365,20 @@ func (a *haltAdapter) HaltState() api.HaltState { return toHaltState(a.ctl.State
 
 // Halt 实现 [api.HaltController]。
 func (a *haltAdapter) Halt(ctx context.Context, actor, client, reason string) (api.HaltState, error) {
-	s, err := a.ctl.Halt(ctx, actor, client, reason)
+	s, err := a.ctl.Halt(withHaltAuditExtra(ctx), actor, client, reason)
 	return toHaltState(s), mapHaltErr(err)
 }
 
 // Resume 实现 [api.HaltController]。
 func (a *haltAdapter) Resume(ctx context.Context, actor, client, reason string) (api.HaltState, error) {
-	s, err := a.ctl.Resume(ctx, actor, client, reason)
+	s, err := a.ctl.Resume(withHaltAuditExtra(ctx), actor, client, reason)
 	return toHaltState(s), mapHaltErr(err)
+}
+
+// withHaltAuditExtra 把 api 层注入的审计元数据（api.WithAuditMeta，如远程网页管理的 device_id）转交给 halt 控制器，
+// 让 kernel.halt / kernel.resume 审计带上同样的字段。halt 不能导入 api（R17），所以由本适配器在二者之间转换。
+func withHaltAuditExtra(ctx context.Context) context.Context {
+	return halt.WithAuditExtra(ctx, api.AuditMetaFrom(ctx))
 }
 
 func mapHaltErr(err error) error {

@@ -120,11 +120,11 @@ func pluginToProto(h *kernelHandler, p PluginInfo) *kernelv1.PluginInfo {
 	}
 }
 
-// recordPluginAudit 写一条“实际生效的插件操作”的审计（actor = user，payload 含 name、plugin_id、client）。
+// recordPluginAudit 写一条“实际生效的插件操作”的审计（actor = user，payload 含 name、plugin_id、client，再并入 [WithAuditMeta] 注入的元数据，同名键以这三个服务端字段为准）。
 func (h *kernelHandler) recordPluginAudit(ctx context.Context, action string, info PluginInfo) error {
-	return h.s.opts.Recorder.Record(ctx, ActorUser, action, map[string]any{
+	return h.s.opts.Recorder.Record(ctx, ActorUser, action, mergeAuditMeta(ctx, map[string]any{
 		"name": info.Name, "plugin_id": info.PluginID, "client": ClientFrom(ctx),
-	})
+	}))
 }
 
 // StartPlugin 启动插件，成功后把它移出停用列表。ErrNotStarted 时不移出（插件仍被视为用户想停用或尚未成功启动）。

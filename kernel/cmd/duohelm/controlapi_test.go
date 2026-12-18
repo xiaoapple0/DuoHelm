@@ -231,6 +231,41 @@ func TestHaltAdapterMapsInvalidArgument(t *testing.T) {
 	}
 }
 
+// api.WithAuditMeta 注入的元数据经 haltAdapter 进入 kernel.halt / kernel.resume 审计（halt 不能导入 api，由适配器转换）；
+// 与控制器自己给出的 client、reason 同名的键被丢弃；没有元数据时 payload 仍只有 client 与 reason。
+func TestHaltAdapterForwardsAuditMeta(t *testing.T) {
+	testsandbox.New(t)
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir()+"/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	log := audit.New(st, nil)
+	ctl, err := halt.Open(ctx, st, log, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &haltAdapter{ctl: ctl}
+	mctx := api.WithAuditMeta(ctx, map[string]any{"device_id": "dev-1", "role": "readonly", "client": "伪造", "reason": "伪造"})
+	if _, err := a.Halt(mctx, "user", "web", "手机急停"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Resume(ctx, "user", "cli", ""); err != nil { // 没有元数据
+		t.Fatal(err)
+	}
+	recs, err := log.List(ctx, 0, 10, false)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("List = %v, %v", recs, err)
+	}
+	if got, want := string(recs[0].Payload), `{"client":"web","device_id":"dev-1","reason":"手机急停","role":"readonly"}`; got != want {
+		t.Errorf("kernel.halt payload = %s，期望 %s", got, want)
+	}
+	if got, want := string(recs[1].Payload), `{"client":"cli","reason":""}`; got != want {
+		t.Errorf("kernel.resume payload = %s，期望 %s", got, want)
+	}
+}
+
 func TestPluginAdapterNotFoundAndMapping(t *testing.T) {
 	a := &pluginAdapter{mgr: supervisor.NewManager(), disabled: newDisabledList(nil, []string{"x"})}
 	ctx := context.Background()

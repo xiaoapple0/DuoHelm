@@ -11,7 +11,7 @@
 //
 // 状态存放在迁移 0040_halt.sql 创建的 halt_state 表（至多一行，没有这一行视为从未急停），该行始终记录最近一次状态变化
 // （急停或解除）。[Controller.Halt] / [Controller.Resume] 在**同一个** store.WithWriteTx 写事务里更新 halt_state 并经
-// audit.AppendTx 写一条明文审计（action 为 kernel.halt / kernel.resume，payload 为 {"client":…, "reason":…}），
+// audit.AppendTx 写一条明文审计（action 为 kernel.halt / kernel.resume，payload 为 {"client":…, "reason":…}，另可经 [WithAuditExtra] 并入附加字段，同名的 client 与 reason 以控制器给出的为准），
 // 所以不会出现“状态变了没有审计，或有审计状态没变”。事务提交成功之后才更新内存状态并向事件总线发布 [TopicHalt]
 // （Payload 是按值的 [State]）；事务失败时内存状态与事件都不变。已处于目标状态的 Halt / Resume 是幂等空操作：
 // 不写库、不写审计、不发事件，直接返回当前状态。
