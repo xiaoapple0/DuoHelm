@@ -127,9 +127,9 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 
 | 命令 | 行为 |
 | --- | --- |
-| `duohelm remote enable [--addr host:port] [--tls-cert 文件 --tls-key 文件] [--allowed-host 主机]...` | 启用并让监听器**立即生效**（无需重启 daemon）；已启用时再次执行即修改监听地址 / 证书。默认监听 `127.0.0.1:8443`；不给证书由内核生成自签 CA；给用户自有证书时两个参数必须同时给，**路径在 CLI 里转成绝对路径**（内核进程的工作目录不同）。非回环地址打印安全风险提示（stderr）。没有“允许明文 HTTP”的选项 |
+| `duohelm remote enable [--addr host:port] [--tls-cert 文件 --tls-key 文件] [--allowed-host 主机]...` | 启用并让监听器**立即生效**（无需重启 daemon）；已启用时再次执行即修改监听地址 / 证书。默认监听 `127.0.0.1:8443`；不给证书由内核生成自签 CA；给用户自有证书时两个参数必须同时给（按 flag 是否出现判断：显式传入空串 `--tls-cert ""` 是用法错误、退出码 2，不会回退为自签证书），**路径在 CLI 里转成绝对路径**（内核进程的工作目录不同）。非回环地址打印安全风险提示（stderr）。没有“允许明文 HTTP”的选项 |
 | `duohelm remote disable` | 关闭并立即停止监听、断开全部活跃连接；设备记录保留 |
-| `duohelm remote status [--ca]` | 配置与运行状态（启用 / 运行中 / 监听地址 / TLS 模式 / 设备数 / `last_error`）；`--ca` **只**把自签 CA 公钥证书 PEM 写到 stdout（没有时退出码 1 且 stdout 为空），便于重定向成文件在设备上信任 |
+| `duohelm remote status [--ca]` | 配置与运行状态（启用 / 运行中 / 监听地址 / TLS 模式 / 设备数 / `last_error`）；`--ca` **只**把自签 CA 公钥证书 PEM 写到 stdout（没有时退出码 1 且 stdout 为空），便于重定向成文件在设备上信任；`--ca` 与 `--json` 互斥（用法错误，退出码 2） |
 | `duohelm remote pair --role readonly\|ops\|admin --name <设备名> [--ttl 5m]` | 生成**一次性**配对链接（stdout：设备名、角色、到期时间与链接；风险提示在 stderr）；`--ttl` 须为整秒、1s–1h，默认 5 分钟 |
 | `duohelm remote devices list [--all]` | 设备表格（`ID` / `NAME` / `ROLE` / `CREATED AT` / `LAST SEEN` / `REVOKED AT`），`--all` 含已吊销的；未知角色显示 `unknown` |
 | `duohelm remote devices revoke <device-id>` | 立即吊销（Cookie 下一次请求即 401，Passkey 同事务失效）；重复吊销幂等，输出“此前已吊销” |

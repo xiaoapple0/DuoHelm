@@ -9,7 +9,7 @@
 //   - 每个请求（一元与流）经 Connect 拦截器注入 Authorization: Bearer <Token> 与 DuoHelm-Client: <客户端类型>；
 //   - http.Client.Timeout 固定为 0，否则服务端流会被整体超时切断；一元调用的超时由调用方经 context.WithTimeout 控制。
 //
-// [Client] 还嵌入了独立的 RemoteAdmin（kernelv1connect.RemoteAdminServiceClient，Issue #86 R3b）：本机管理远程网页管理的 RPC，
+// [Client] 还持有独立的 RemoteAdmin 字段（kernelv1connect.RemoteAdminServiceClient，Issue #86 R3b）：本机管理远程网页管理的 RPC，
 // 与 KernelService 客户端共用同一个 HTTP 客户端与拦截器（同样带 Token 与客户端类型）；远程 HTTPS 端口没有这个服务。
 //
 // Dial 只读状态文件、不发网络请求：内核是否真的在监听，要到第一次调用才知道。

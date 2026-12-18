@@ -310,6 +310,10 @@ func TestPairURL(t *testing.T) {
 		{"通配取 allowed_hosts 并补端口", "0.0.0.0:8443", []string{"h.example"}, "https://h.example:8443/pair/T", 0},
 		{"通配 allowed_hosts 自带端口", "[::]:8443", []string{"h.example:9443"}, "https://h.example:9443/pair/T", 0},
 		{"通配无 allowed_hosts 时提示", "0.0.0.0:8443", nil, "https://0.0.0.0:8443/pair/T", 1},
+		// middleware.go 的 splitHost 只接受方括号形式的无端口 IPv6：补端口前必须先剥掉外层方括号，否则会拼出 [[...]]。
+		{"通配 allowed_hosts 无端口方括号 IPv6", "[::]:8443", []string{"[2001:db8::1]"}, "https://[2001:db8::1]:8443/pair/T", 0},
+		{"通配 allowed_hosts 带端口方括号 IPv6", "0.0.0.0:8443", []string{"[2001:db8::1]:9443"}, "https://[2001:db8::1]:9443/pair/T", 0},
+		{"通配 allowed_hosts 无端口 IPv4", "0.0.0.0:8443", []string{"192.0.2.7"}, "https://192.0.2.7:8443/pair/T", 0},
 	}
 	for _, c := range cases {
 		got, warns := pairURL(c.addr, c.allowed, "T")

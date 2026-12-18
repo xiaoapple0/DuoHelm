@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/xiaoapple0/duohelm/kernel/internal/api"
@@ -185,6 +186,10 @@ func pairURL(actualAddr string, allowedHosts []string, token string) (link strin
 			if len(allowedHosts) > 0 {
 				authority = allowedHosts[0]
 				if _, _, serr := net.SplitHostPort(authority); serr != nil {
+					// 无端口的方括号 IPv6（如 [2001:db8::1]）是 remote 中间件接受的写法：先剥掉外层方括号，JoinHostPort 会重新加上。
+					if strings.HasPrefix(authority, "[") && strings.HasSuffix(authority, "]") {
+						authority = authority[1 : len(authority)-1]
+					}
 					authority = net.JoinHostPort(authority, port)
 				}
 			} else {

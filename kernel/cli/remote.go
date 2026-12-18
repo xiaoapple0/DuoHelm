@@ -64,11 +64,13 @@ func newRemoteEnableCmd(g *globals, env *Env) *cobra.Command {
 			if err := requireName("--addr", addr); err != nil {
 				return err
 			}
-			if (cert == "") != (key == "") {
+			// 用 Changed 而不是 == "" 判断是否给出：显式传入空串（如脚本变量未设置）不得静默回退为自签证书（Fail-Closed）。
+			certGiven, keyGiven := cmd.Flags().Changed("tls-cert"), cmd.Flags().Changed("tls-key")
+			if certGiven != keyGiven {
 				return Usagef("--tls-cert 与 --tls-key 必须同时给出（用户自有证书），或都不给（由内核生成自签证书）")
 			}
-			for _, f := range []struct{ flag, v string }{{"--tls-cert", cert}, {"--tls-key", key}} {
-				if f.v != "" {
+			if certGiven {
+				for _, f := range []struct{ flag, v string }{{"--tls-cert", cert}, {"--tls-key", key}} {
 					if err := requireName(f.flag, f.v); err != nil {
 						return err
 					}
@@ -77,7 +79,7 @@ func newRemoteEnableCmd(g *globals, env *Env) *cobra.Command {
 			req := &kernelv1.EnableRequest{ListenAddr: addr, AllowedHosts: hosts}
 			// 内核进程的工作目录与本命令不同：证书路径必须在这里转成绝对路径，否则会被解释到 daemon 的目录下。
 			var err error
-			if cert != "" {
+			if certGiven {
 				if req.TlsCertPath, err = filepath.Abs(cert); err != nil {
 					return Usagef("--tls-cert 路径无法转为绝对路径: %v", err)
 				}
@@ -138,6 +140,9 @@ func newRemoteStatusCmd(g *globals, env *Env) *cobra.Command {
 		Short: "显示远程网页管理的配置与运行状态（--json 输出结构化结果；--ca 只输出自签 CA 公钥证书 PEM）",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if ca && g.json {
+				return Usagef("--ca 只输出 PEM 文本，不能与 --json 同用")
+			}
 			return g.withClient(cmd, env, rpcTimeout, func(ctx context.Context, c *client.Client) error {
 				resp, err := c.RemoteAdmin.GetRemoteStatus(ctx, connect.NewRequest(&kernelv1.GetRemoteStatusRequest{}))
 				if err != nil {
