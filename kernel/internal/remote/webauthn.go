@@ -15,7 +15,7 @@ import (
 )
 
 // WebAuthn 数据解析与验签原语（Issue #86 R2b-2a）。本文件全是纯函数：不读时钟、不访问存储、不写日志与审计，
-// 挑战签发与过期、sign_count 规则、审计与授权令牌属 R2b-2b。自研最小实现（门禁 WEBAUTHN_LIB 取推荐方案），只支持：
+// 挑战签发与过期、sign_count 规则、审计与授权令牌由 [Passkeys]（R2b-2b）负责。自研最小实现（门禁 WEBAUTHN_LIB 取推荐方案），只支持：
 //
 //   - attestation fmt = "none"（其他格式返回 [ErrWebAuthnUnsupported]；不验证 attestation 证书链）；
 //   - 公钥算法 ES256（COSE alg -7，ECDSA P-256 + SHA-256，见 [ParseCOSEKeyES256]）；
@@ -356,7 +356,7 @@ type AssertionInput struct {
 
 // VerifyAssertion 依次校验 clientDataJSON（type = webauthn.get、challenge、origin）、authenticatorData（可解析、不含 attested
 // credential data、rpIdHash、UP / UV）、签名，全部通过才返回解析后的 authenticatorData（调用方据其 SignCount 执行 sign_count 规则）。
-// 本函数不判断挑战是否过期或被重放，也不处理 sign_count（R2b-2b）。
+// 本函数不判断挑战是否过期或被重放，也不处理 sign_count（由 [Passkeys] 负责）。
 func VerifyAssertion(in AssertionInput) (AuthData, error) {
 	if err := VerifyClientData(in.ClientDataJSON, ClientDataTypeGet, in.Challenge, in.Origin); err != nil {
 		return AuthData{}, err

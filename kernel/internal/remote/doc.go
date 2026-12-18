@@ -1,5 +1,5 @@
 // Package remote 是 DuoHelm 内核的远程网页管理（Issue #86）。本包目前含 R1a：远程管理配置与已配对设备、设备 Passkey 的
-// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]），以及 R2b-2a：WebAuthn 数据解析与验签纯函数（[VerifyRegistration]、[VerifyAssertion]；Passkey 二次验证流程与 HTTPS 服务由后续子任务在本包内增加）。
+// 持久化存储 [Store]，以及 R1b：强制 TLS 层（[CheckListen]、[NewTLS]），以及 R1c：一次性配对、会话 Cookie、防暴力限速与角色权限矩阵（[Auth]、[Limiter]、[Authorize]），以及 R2a：请求安全中间件与远程审计上下文（[Security]、[AuditInfo]），以及 R2b-1：高危操作授权令牌与本机一次性确认码（[Reauth]），以及 R2b-2a：WebAuthn 数据解析与验签纯函数（[VerifyRegistration]、[VerifyAssertion]），以及 R2b-2b：Passkey 注册与断言流程（[Passkeys]、[CheckPasskeyOrigin]、[SignCountOK]；HTTPS 服务由后续子任务在本包内增加）。
 //
 // # 表与单一写入口
 //
@@ -89,13 +89,26 @@
 //     ED（扩展数据）与非 none 的 attestation 返回 [ErrWebAuthnUnsupported]；[AuthData.CheckRPID]、[AuthData.CheckFlags] 核对 rpIdHash 与 UP / UV。
 //   - [VerifyClientData]：type / challenge / origin 逐字节核对，键不得重复且区分大小写，challenge 必须是规范的 base64url，拒绝 crossOrigin 与 topOrigin。
 //   - [VerifyAssertionSignature]：对 authenticatorData || SHA-256(clientDataJSON) 做 DER 编码的 ECDSA P-256 验签；
-//     [VerifyAssertion] 与 [VerifyRegistration] 把上述步骤按固定顺序串起来，供 R2b-2b 的注册 / 断言流程直接调用。
+//     [VerifyAssertion] 与 [VerifyRegistration] 把上述步骤按固定顺序串起来，供 [Passkeys] 的注册 / 断言流程直接调用。
 //
 // 所有拒绝都带哨兵：[ErrWebAuthnMalformed]、[ErrWebAuthnUnsupported]、[ErrWebAuthnMismatch]、[ErrWebAuthnFlags]、[ErrWebAuthnSignature]；
-// 调用方参数不合规（空 RP ID / origin、挑战不足 16 字节）返回 [ErrInvalid]。挑战签发与过期、sign_count 规则、审计与授权令牌属 R2b-2b。
+// 调用方参数不合规（空 RP ID / origin、挑战不足 16 字节）返回 [ErrInvalid]。挑战签发与过期、sign_count 规则、审计与授权令牌由 [Passkeys] 负责（R2b-2b）。
+//
+// # Passkey 注册与断言流程（R2b-2b）
+//
+// [Passkeys] 把上面的纯函数接成路径 A（二次验证用 Passkey），自己不接 HTTP，由 R3a-1 解码请求后调用：
+//
+//   - 来源：[CheckPasskeyOrigin] 要求 HTTPS + 非 IP 域名；纯 IP（含 Tailscale / 局域网 IP）与明文 HTTP 返回 [*PasskeyUnavailableError]（[ErrPasskeyUnavailable]），
+//     其 Hint 引导改用本机确认码（duohelm remote confirm-code）。
+//   - 挑战：32 字节、按 (设备, 种类, 动作) 唯一、默认 2 分钟、时间经 [Clock]；完成请求不论成败都消耗挑战，所以过期与重放一律 [ErrPasskeyChallengeInvalid]。
+//   - 注册：[Passkeys.BeginRegistration] / [Passkeys.FinishRegistration]，仅 admin 为自身设备绑定，只存公钥与 cred_id。
+//   - 断言：[Passkeys.BeginAssertion] / [Passkeys.FinishAssertion]，凭据必须属于本设备与当前 RP ID，通过后经 [Reauth.IssueToken] 签发授权令牌。
+//   - sign_count（[SignCountOK]、[Store.AdvancePasskeySignCount]）：存储值与收到值都为 0 放行（同步型 Passkey），否则收到值必须严格大于存储值；
+//     回退同事务写 remote.security 审计并返回 [ErrSignCountRegression]。
+//   - 失败计入 [Limiter] 并写 remote.security 审计（[Store.RecordSecurity]，不含挑战、签名与公钥）；设备吊销时 [Store.Revoke] 已同事务使其 Passkey 失效。
 //
 // # 边界
 //
-// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。角色裁决 [Authorize] 与 [Reauth] 接到 /api、Passkey 注册 / 断言流程（R2b-2b）与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
+// 本包的存储层只做存储与校验，不判断监听地址（由 [CheckListen] 判断）。角色裁决 [Authorize]、[Reauth] 与 [Passkeys] 接到 /api 与 HTTPS 服务属后续子任务。写入不加进程内锁：所有写都经 WithWriteTx 串行，存在性与唯一性检查在写事务内完成。
 // 时间只经可注入的 [Clock] 读取（guard_test.go 机械检查本包不直接使用系统时间）。
 package remote

@@ -72,6 +72,8 @@ var (
 	ErrPasskeyExists = errors.New("remote: 该 Passkey 凭据已登记")
 	// ErrPasskeyNotFound 表示没有该凭据 ID 的 Passkey。
 	ErrPasskeyNotFound = errors.New("remote: 没有该 Passkey")
+	// ErrPasskeyRevoked 表示该 Passkey 已失效（所属设备被吊销时一并失效）。
+	ErrPasskeyRevoked = errors.New("remote: Passkey 已失效")
 )
 
 // Role 是设备角色。
