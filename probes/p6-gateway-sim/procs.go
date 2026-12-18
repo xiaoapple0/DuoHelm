@@ -107,11 +107,12 @@ func isolatedEnv(root string) []string {
 		"XDG_CACHE_HOME": filepath.Join(root, "xdg", "cache"), "XDG_STATE_HOME": filepath.Join(root, "xdg", "state"),
 		"APPDATA": filepath.Join(root, "appdata", "roaming"), "LOCALAPPDATA": filepath.Join(root, "appdata", "local"),
 		"TMPDIR": filepath.Join(root, "t"), "TMP": filepath.Join(root, "t"), "TEMP": filepath.Join(root, "t"),
-		"PYTHONDONTWRITEBYTECODE": "1", // editable 安装让插件包目录就在仓库里：不往工作区写 __pycache__
 	}
+	// 只有上面这些取值是目录；标量变量必须在建目录之后再加入，否则 "1" 会被当目录建在当前工作目录。
 	for _, d := range over {
 		_ = os.MkdirAll(d, 0o755)
 	}
+	over["PYTHONDONTWRITEBYTECODE"] = "1" // editable 安装让插件包目录就在仓库里：不往工作区写 __pycache__
 	var out []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")

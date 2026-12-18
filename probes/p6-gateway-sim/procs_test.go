@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +77,17 @@ func TestIsolatedEnvRedirectsAndScrubs(t *testing.T) {
 	t.Setenv("GIT_DIR", "x")
 	t.Setenv("HOME", "/real/home")
 	root := t.TempDir()
+	// 在空的临时工作目录里调用：isolatedEnv 只能在 root 之下建目录，不得往当前工作目录写任何东西
+	// （曾把 PYTHONDONTWRITEBYTECODE 的取值 "1" 当目录创建，在工作目录留下 ./1/）。
+	cwd := t.TempDir()
+	t.Chdir(cwd)
 	env := isolatedEnv(root)
+	if entries, err := os.ReadDir(cwd); err != nil || len(entries) != 0 {
+		t.Errorf("isolatedEnv 污染了当前工作目录: entries=%v err=%v", entries, err)
+	}
+	if !slices.Contains(env, "PYTHONDONTWRITEBYTECODE=1") {
+		t.Errorf("环境应含 PYTHONDONTWRITEBYTECODE=1: %v", env)
+	}
 	joined := "\n" + strings.Join(env, "\n") + "\n"
 	for _, bad := range []string{"\nHTTP_PROXY=", "\nDUOHELM_SECRET=", "\nGIT_DIR=", "/real/home"} {
 		if strings.Contains(joined, bad) {

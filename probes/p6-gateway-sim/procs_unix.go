@@ -17,7 +17,8 @@ func terminate(p *os.Process) error { return p.Signal(syscall.SIGTERM) }
 func takeSnapshot() ([]procInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,ppid=,args=").Output()
+	// -ww：非 TTY 下 BSD ps（macOS）与部分 procps 配置按 80 列截断，命令行尾部的 “-m duohelm_sim_echo” 会丢。
+	out, err := exec.CommandContext(ctx, "ps", "-A", "-ww", "-o", "pid=,ppid=,args=").Output()
 	if err != nil {
 		return nil, err
 	}

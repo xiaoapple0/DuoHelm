@@ -38,13 +38,13 @@ func (p *probe) scenario1() error {
 	}
 
 	// 2.1 真实 duohelm 给出被篡改的服务端指纹：配对前的本地校验就拒绝（不联网、不消耗配对码）。
-	_, stderr, c, err := p.kernel.cli("gateway", "pair", "--name", "tampered", "--addr", p.proxyA.Addr(), "--code", code, "--fingerprint", flipHex(fp))
+	out21, stderr, c, err := p.kernel.cli("gateway", "pair", "--name", "tampered", "--addr", p.proxyA.Addr(), "--code", code, "--fingerprint", flipHex(fp))
 	if err != nil {
 		return err
 	}
 	st, serr := p.gwA.status()
 	p.rep.check(2, "2.1", "真实 duohelm 拿被篡改的服务端指纹配对被拒，配对码未被消耗",
-		c != 0 && !strings.Contains(stderr, code) && serr == nil && !st.Paired && st.PairingCodePending,
+		c != 0 && !strings.Contains(stderr, code) && !strings.Contains(out21, code) && serr == nil && !st.Paired && st.PairingCodePending,
 		fmt.Sprintf("exit=%d paired=%v pairing_code_pending=%v stderr=%s", c, st.Paired, st.PairingCodePending, errText(errors.New(redact(stderr, code)))))
 
 	// 1.1 正确指纹与配对码：配对成功，响应里的网关标识与网关自己报告的一致。
@@ -81,13 +81,13 @@ func (p *probe) scenario1() error {
 	p.rep.check(1, "1.2", "配对后内核 online，网关已配对且已解除失联保护", ok, fmt.Sprintf("%s 内达成（%s）", ms(el), last))
 
 	// 1.3 同一配对码再配对一次：被拒（退出码 1），错误里没有配对码，网关仍是原来的配对。
-	_, stderr, c, err = p.kernel.cli("gateway", "pair", "--name", "dup", "--addr", p.proxyA.Addr(), "--code", code)
+	out13, stderr, c, err := p.kernel.cli("gateway", "pair", "--name", "dup", "--addr", p.proxyA.Addr(), "--code", code)
 	if err != nil {
 		return err
 	}
 	st, serr = p.gwA.status()
 	p.rep.check(1, "1.3", "重用同一配对码被拒（退出码 1，错误不含配对码），网关配对不变",
-		c == 1 && !strings.Contains(stderr, code) && serr == nil && st.Paired && st.PairedKernelFingerprint == kernelFP && kernelFP != "",
+		c == 1 && !strings.Contains(stderr, code) && !strings.Contains(out13, code) && serr == nil && st.Paired && st.PairedKernelFingerprint == kernelFP && kernelFP != "",
 		fmt.Sprintf("exit=%d 原配对保持=%v", c, serr == nil && st.PairedKernelFingerprint == kernelFP))
 
 	// ---- 探针假内核 ↔ gwB：区分“配对码已被消耗”与“网关已配对”两种拒绝 ----
