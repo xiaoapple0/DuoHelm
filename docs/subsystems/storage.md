@@ -308,7 +308,7 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 - **出站**：所有拨号只经 `internal/egress`，白名单 = 已启用的 `gateway_peers.addr` ∪ 正在进行的 `Pair` 目标，每次拨号重新求值（解除配对 / 禁用立即生效，读表失败只保留 `Pair` 目标）；gRPC 用 `passthrough:///` 目标与 `grpc.WithNoProxy()`。
 - **`Manager.Pair`**：本地校验全部先于任何联网与密钥生成（密钥库可用、名称与地址合法、配对码可解析、给定的完整指纹必须匹配配对码内嵌前缀，失败不联网）；握手用 `gwcrypto.NewPairingClientTLSConfig` 强制服务端指纹前缀（冒名服务端收不到配对码）；响应里的 `server_cert_fingerprint` 必须等于握手所见证书、`gateway_id` 必须是该指纹前 16 字节；通过后经 `PeerStore.SavePeer` 持久化（审计 actor 为 `user`，配对码与私钥不进审计、日志与错误）。网关已消耗配对码但内核持久化失败时返回 `ErrPairingPersist`，须在网关本机 `unpair` 后重配。非回环且非私网（`100.64.0.0/10`、`fc00::/7` 视为虚拟内网）地址在结果里附跨公网风险提示。
 - **已配对网关建连**：服务端叶证书指纹固定为配对时记录的值；建连后用受保护的 `GetGatewayStatus` 确认网关接受了内核证书且 `gateway_id` 一致。
-- **锁定态**：`NewManager` 不带密钥库时所有网关为 `locked`；`Manager.Unlock` / `WatchUnlock` 接收解锁通知后转为 `offline` 并自动启动连接（#86 的解锁事件尚未合入，这是它的适配入口）。
+- **锁定态**：`NewManager` 不带密钥库时所有网关为 `locked`；`Manager.Unlock` / `WatchUnlock` 接收解锁通知后转为 `offline` 并自动启动连接；daemon 以 `--secrets-deferred-unlock` 启动时，订阅 `secrets.lock_state` 事件并在解锁时调用 `Manager.Unlock`（Issue #86 R2c，见 [密钥库](secrets.md)；重新锁回不会断开已在线的连接）。
 - 真相源：[`manager.go`](../../kernel/internal/gatewayclient/manager.go)、[`pair.go`](../../kernel/internal/gatewayclient/pair.go)、[`dial.go`](../../kernel/internal/gatewayclient/dial.go)、[`state.go`](../../kernel/internal/gatewayclient/state.go)；测试 [`manager_test.go`](../../kernel/internal/gatewayclient/manager_test.go) 与 [`fakegw_test.go`](../../kernel/internal/gatewayclient/fakegw_test.go)（内核测试不能导入 `gateway/internal/...`，用基于 `gwcrypto` 与生成契约的最小假网关）。
 
 ### 常驻心跳、Fail-Closed 与重连对账（Issue #85 G3a-2）

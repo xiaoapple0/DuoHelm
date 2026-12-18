@@ -57,6 +57,7 @@
 | `plugin.state` | `duohelm daemon`（M2.8b，`kernel/cmd/duohelm/pluginstate.go`） | `main.PluginStateEvent`（按值：`PluginID`、`PluginDir`、`From`、`To`、`Reason`） | 某个插件的 Supervisor 发生一次状态变化，在对应的 `plugin.state` 审计提交之后发布；`PluginID` 在清单读不出时为空串，`PluginDir` 是插件目录名。事件不保证送达（见上文丢弃语义），需要可靠记录请读审计 |
 | `kernel.halt` | `halt.Controller`（M3.1，`kernel/internal/halt`） | `halt.State`（按值：`Halted`、`SinceNs`、`Reason`、`ByClient`） | 全局急停或解除成功后、在对应审计与 `halt_state` 的事务提交之后发布（急停与解除共用，由 `Halted` 区分）；已处于目标状态的幂等调用不发布。已由 `duohelm daemon` 装配（M3.3），并经控制 API 的 `WatchEvents` 转发给客户端。契约见 [halt.md](halt.md) |
 | `gateway.state` | `gatewayclient.Manager`（Issue #85 G3a-2，`kernel/internal/gatewayclient`） | `gatewayclient.StateEvent`（按值：`GatewayID`、`State`、`Previous`、`Reason`） | 某个已配对网关的连接状态（`locked` / `offline` / `reconciling` / `online`）每次变化后在同一临界区内发布，顺序与状态变化一致；状态未变不发布。daemon 已装配该 Manager（Issue #85 G3b-1），`eventAdapter` 把它转成控制 API 的 `Event.gateway_state_changed`；同一个 Manager 也订阅 `kernel.halt`（经 daemon 的 `haltForwarder`）以向网关同步急停。契约见 [本地存储](storage.md) “常驻心跳、Fail-Closed 与重连对账” |
+| `secrets.lock_state` | `duohelm daemon`（Issue #86 R2c，`kernel/cmd/duohelm/secretslock.go`，在 `secrets.LockedStore` 的 `OnStateChange` 回调里发布） | `secrets.LockStateEvent`（按值：`Locked`） | 仅在以 `--secrets-deferred-unlock` 启动时存在：密钥库解锁成功（`Locked=false`）或从解锁态锁回（`Locked=true`）后发布，顺序与锁态变化一致；失败的解锁、重复锁回、`Close` 不发布。daemon 内部订阅它以通知 `gatewayclient.Manager.Unlock`；尚未经控制 API 转发给客户端。同一变化另写一条 `secrets.lock_state` 审计。契约见 [密钥库](secrets.md) |
 
 ## 失败与兼容行为
 

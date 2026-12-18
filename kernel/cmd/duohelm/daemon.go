@@ -32,7 +32,7 @@ import (
 )
 
 // daemonUsage 是 daemon 子命令的用法，出现在参数错误里。
-const daemonUsage = "用法: duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>] [--api=false]"
+const daemonUsage = "用法: duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径> | --secrets-deferred-unlock] [--api=false]"
 
 // 密钥库后端的命令行取值。none 表示不打开密钥库（M2 没有任何消费者，默认不触碰系统密钥库）。
 const (
@@ -58,6 +58,9 @@ type daemonConfig struct {
 	SecretsBackend string
 	// SecretsPassphraseFile 是口令文件路径：SecretsBackend 为 file 时必填，其他后端不得给出。
 	SecretsPassphraseFile string
+	// SecretsDeferredUnlock 为 true（命令行 --secrets-deferred-unlock）时，file 后端以锁定态启动：不读口令文件，
+	// 启动后由 [secrets.LockedStore.Unlock] 在内存中解锁（Issue #86）。只在 SecretsBackend 为 file 且没有口令文件时允许。
+	SecretsDeferredUnlock bool
 	// DisableAPI 为 true（命令行 --api=false）时不启动控制 API、不写状态文件；默认（零值）启动，监听 127.0.0.1 的随机端口。
 	DisableAPI bool
 
@@ -90,19 +93,32 @@ type daemonReady struct {
 	Engine *scheduler.Engine
 	// Gateways 是跨机网关客户端管理器（Issue #85 G3b-1）；测试用它观察网关状态。
 	Gateways *gatewayclient.Manager
+	// LockedSecrets 是以 --secrets-deferred-unlock 启动时的锁定态密钥库（供测试驱动 Unlock / Lock）；其他情况为 nil。
+	LockedSecrets *secrets.LockedStore
+	// Bus 是 daemon 的事件总线（测试用它订阅 secrets.lock_state 等事件）。
+	Bus *eventbus.Bus
 }
 
-// validateSecretsFlags 校验密钥库后端与口令文件的组合：未知后端、file 缺口令文件、其他后端多给口令文件都是用法错误，
-// 不静默忽略（给了口令文件却没有用上，会让人误以为密钥文件受它保护）。
-func validateSecretsFlags(backend, passphraseFile string, passphraseSet bool) error {
+// validateSecretsFlags 校验密钥库后端、口令文件与延迟解锁的组合：未知后端、file 既没有口令文件也没有 --secrets-deferred-unlock、
+// 其他后端多给口令文件或延迟解锁、口令文件与延迟解锁同时给出都是用法错误，不静默忽略
+// （给了口令文件却没有用上，会让人误以为密钥文件受它保护；同时给出两者则不知道该信哪个）。
+func validateSecretsFlags(backend, passphraseFile string, passphraseSet, deferredUnlock bool) error {
 	switch backend {
 	case secretsBackendNone, secretsBackendKeyring:
 		if passphraseSet || passphraseFile != "" {
 			return usagef("--secrets-passphrase-file 只在 --secrets-backend file 时使用（当前后端 %q）\n%s", backend, daemonUsage)
 		}
+		if deferredUnlock {
+			return usagef("--secrets-deferred-unlock 只在 --secrets-backend file 时使用（当前后端 %q）\n%s", backend, daemonUsage)
+		}
 	case secretsBackendFile:
-		if strings.TrimSpace(passphraseFile) == "" {
-			return usagef("--secrets-backend file 必须同时指定非空白的 --secrets-passphrase-file\n%s", daemonUsage)
+		hasFile := passphraseSet || passphraseFile != ""
+		switch {
+		case deferredUnlock && hasFile:
+			return usagef("--secrets-deferred-unlock 与 --secrets-passphrase-file 不能同时使用（延迟解锁不读口令文件）\n%s", daemonUsage)
+		case deferredUnlock:
+		case strings.TrimSpace(passphraseFile) == "":
+			return usagef("--secrets-backend file 必须同时指定非空白的 --secrets-passphrase-file，或使用 --secrets-deferred-unlock 以锁定态启动\n%s", daemonUsage)
 		}
 	default:
 		return usagef("--secrets-backend 只能是 none、keyring 或 file，实际 %q\n%s", backend, daemonUsage)
@@ -121,6 +137,7 @@ func parseDaemonArgs(args []string) (daemonConfig, error) {
 	fs.StringVar(&cfg.DataDir, "data-dir", "", "数据目录（可选，默认 <用户配置目录>/duohelm）")
 	fs.StringVar(&cfg.SecretsBackend, "secrets-backend", secretsBackendNone, "密钥库后端 none|keyring|file（默认 none）")
 	fs.StringVar(&cfg.SecretsPassphraseFile, "secrets-passphrase-file", "", "口令文件路径（--secrets-backend file 时必填）")
+	fs.BoolVar(&cfg.SecretsDeferredUnlock, "secrets-deferred-unlock", false, "密钥库以锁定态启动，稍后在内存中解锁（仅 --secrets-backend file 且不给 --secrets-passphrase-file）")
 	enableAPI := fs.Bool("api", true, "是否启动控制 API（默认开启；--api=false 关闭，不写状态文件）")
 	if err := fs.Parse(args); err != nil {
 		return daemonConfig{}, usagef("daemon 参数错误: %v\n%s", err, daemonUsage)
@@ -140,7 +157,7 @@ func parseDaemonArgs(args []string) (daemonConfig, error) {
 	if set["data-dir"] && strings.TrimSpace(cfg.DataDir) == "" {
 		return daemonConfig{}, usagef("--data-dir 不能为空白\n%s", daemonUsage)
 	}
-	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, set["secrets-passphrase-file"]); err != nil {
+	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, set["secrets-passphrase-file"], cfg.SecretsDeferredUnlock); err != nil {
 		return daemonConfig{}, err
 	}
 	cfg.DisableAPI = !*enableAPI
@@ -256,9 +273,18 @@ func calendarFor(now time.Time) (scheduler.WeekdayCalendar, error) {
 }
 
 // openSecretsFor 按参数打开密钥库；none 时不打开任何东西，返回 (nil, nil)。后端名由调用方（cfg.SecretsBackend）写入 kernel.start 审计与日志。
-func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string) (secrets.Store, error) {
+//
+// 延迟解锁（--secrets-deferred-unlock）时返回锁定态的 [secrets.LockedStore]：不读口令文件、不碰 secrets.enc，onChange 是锁态变化回调。
+func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onChange func(locked bool)) (secrets.Store, error) {
 	if cfg.SecretsBackend == secretsBackendNone {
 		return nil, nil
+	}
+	if cfg.SecretsDeferredUnlock {
+		ls, err := secrets.OpenLocked(secrets.LockedOptions{DataDir: dataDir, OnStateChange: onChange})
+		if err != nil {
+			return nil, err // 不返回带类型的 nil *LockedStore
+		}
+		return ls, nil
 	}
 	opts := secrets.Options{Backend: secrets.Backend(cfg.SecretsBackend), DataDir: dataDir}
 	if cfg.SecretsBackend == secretsBackendFile {
@@ -280,7 +306,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string) (secr
 // 启动：
 //  1. store.Open（数据目录、单实例锁、迁移）；
 //  2. audit.Verify：链校验失败即拒绝启动（Fail-Closed），错误里带第一个出错的 seq；
-//  3. 按 --secrets-backend 打开密钥库（none 跳过）：口令错误、文件损坏、系统密钥库不可用都在这里失败，此时还没有写 kernel.start；
+//  3. 按 --secrets-backend 打开密钥库（none 跳过；--secrets-deferred-unlock 时以锁定态创建、不读口令文件）：口令错误、文件损坏、系统密钥库不可用都在这里失败，此时还没有写 kernel.start；
 //  4. 写审计 kernel.start（version、schema_version、keyring_backend）；
 //  5. 创建事件总线，halt.Open 读出全局急停状态（行不合法即拒绝启动，Fail-Closed），读取 config 的 kernel/plugins.disabled
 //     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），启动调度器（WeekdayCalendar 覆盖当年与次年、Gate 为急停控制器、不注册任何任务）；
@@ -305,7 +331,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	if cfg.SecretsBackend == "" {
 		cfg.SecretsBackend = secretsBackendNone
 	}
-	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, cfg.SecretsPassphraseFile != ""); err != nil {
+	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, cfg.SecretsPassphraseFile != "", cfg.SecretsDeferredUnlock); err != nil {
 		return err
 	}
 	pluginsDir, err := resolveDir("plugins-dir", cfg.PluginsDir)
@@ -343,7 +369,8 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	logger.Info("审计链校验通过", "records", vr.Records, "head_seq", vr.HeadSeq)
 
 	// 3. 密钥库
-	sec, err := openSecretsFor(ctx, cfg, dataDir)
+	var lockHook lockStateHook // 回调在事件总线与审计就绪后才接上（见 secrets 延迟解锁的装配）
+	sec, err := openSecretsFor(ctx, cfg, dataDir, lockHook.fire)
 	if err != nil {
 		return fmt.Errorf("打开密钥库（后端 %s）: %w", cfg.SecretsBackend, err)
 	}
@@ -355,19 +382,30 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	}
 	defer func() { _ = closeSecrets() }() // 失败路径兜底；Close 幂等
 
+	lockedSec, _ := sec.(*secrets.LockedStore) // 延迟解锁时非 nil：锁定态启动，口令稍后在内存中提供
+
 	// 4. kernel.start
 	schemaVer, err := schemaVersion(ctx, st)
 	if err != nil {
 		return err
 	}
-	if _, err := alog.Append(ctx, audit.Entry{Actor: kernelActor, Action: "kernel.start", Payload: map[string]any{
+	startPayload := map[string]any{
 		"version":         version,
 		"schema_version":  schemaVer,
 		"keyring_backend": cfg.SecretsBackend,
-	}}); err != nil {
+	}
+	if lockedSec != nil {
+		// 键名不得含 secret / passphrase 等子串（audit 会按键名脱敏）。
+		startPayload["keyring_locked"] = true
+		startPayload["keyring_deferred_unlock"] = true
+	}
+	if _, err := alog.Append(ctx, audit.Entry{Actor: kernelActor, Action: "kernel.start", Payload: startPayload}); err != nil {
 		return fmt.Errorf("写入 kernel.start 审计: %w", err)
 	}
 	logger.Info("内核已启动", "version", version, "data_dir", dataDir, "schema_version", schemaVer, "keyring_backend", cfg.SecretsBackend)
+	if lockedSec != nil {
+		logger.Warn("密钥库以锁定态启动（--secrets-deferred-unlock）：访问密钥库返回 ErrLocked，已配对网关保持 locked，直到在内存中解锁")
+	}
 
 	// 从这里起 kernel.start 已落库：任何返回路径都必须经 teardown 写 kernel.stop。
 	var (
@@ -379,6 +417,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 
 		gwMgr *gatewayclient.Manager
 		fwd   *haltForwarder
+		ufwd  *secretsUnlockForwarder
 	)
 	// 收尾预算：停机阶段脱离已取消的 ctx 做的动作（控制 API 关闭、scheduler.Stop、kernel.stop）各自的上限。
 	shutdownBudget := shutdownTimeout
@@ -400,6 +439,9 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		if fwd != nil {
 			fwd.close()
 		}
+		if ufwd != nil {
+			ufwd.close()
+		}
 		if gwMgr != nil {
 			gwMgr.Close()
 		}
@@ -420,6 +462,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 			}
 		}
 		bus.Close()
+		lockHook.set(nil) // 等进行中的锁态回调写完审计；此后 kernel.stop 之后不会再有 secrets.lock_state 审计
 		if _, e := alog.Append(sctx, audit.Entry{Actor: kernelActor, Action: "kernel.stop", Payload: map[string]any{"reason": reason}}); e != nil {
 			errs = append(errs, fmt.Errorf("写入 kernel.stop 审计: %w", e))
 		}
@@ -446,8 +489,15 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	if hs := haltCtl.State(); hs.Halted {
 		logger.Warn("全局急停处于生效状态：调度器触发将被拦截，直到解除", "since_ns", hs.SinceNs, "reason", hs.Reason, "by_client", hs.ByClient)
 	}
+	// 锁定态时网关客户端不得拿到密钥库：Secrets 为 nil 才会让所有网关处于 locked 且不连接；解锁后经 secretsUnlockForwarder 换上。
+	gwSecrets := sec
+	if lockedSec != nil {
+		if _, locked := lockedSec.Status(); locked {
+			gwSecrets = nil
+		}
+	}
 	gwCfg := gatewayclient.ManagerConfig{
-		Store: st, Audit: alog, Secrets: sec, Bus: bus, Logger: logger,
+		Store: st, Audit: alog, Secrets: gwSecrets, Bus: bus, Logger: logger,
 		HaltState: func() bool { return haltCtl.State().Halted },
 	}
 	if cfg.gatewayTune != nil {
@@ -458,6 +508,10 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 		return fail(fmt.Errorf("创建网关客户端: %w", err))
 	}
 	fwd = startHaltForwarder(bus, gwMgr)
+	if lockedSec != nil {
+		ufwd = startSecretsUnlockForwarder(ctx, bus, gwMgr, lockedSec, logger)
+		lockHook.set(lockStateRecorder(ctx, alog, bus, logger))
+	}
 	if err := gwMgr.Start(ctx); err != nil {
 		return fail(fmt.Errorf("读取已配对网关，拒绝启动: %w", err))
 	}
@@ -559,7 +613,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	}
 	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs), "api_addr", apiState.Addr)
 	if cfg.ready != nil {
-		cfg.ready(daemonReady{Manager: mgr, APIState: apiState, DataDir: dataDir, Tasks: taskStore, Engine: eng, Gateways: gwMgr})
+		cfg.ready(daemonReady{Manager: mgr, APIState: apiState, DataDir: dataDir, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus})
 	}
 
 	<-ctx.Done()

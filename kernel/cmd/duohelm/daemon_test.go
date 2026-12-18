@@ -77,6 +77,13 @@ func TestParseDaemonArgs(t *testing.T) {
 	if err != nil || cfg.DataDir != "d" || cfg.SecretsBackend != "file" || cfg.SecretsPassphraseFile != "pw" {
 		t.Errorf("新参数解析结果 = %+v err=%v", cfg, err)
 	}
+	cfg, err = parseDaemonArgs([]string{"--plugins-dir", "p", "--secrets-backend", "file", "--secrets-deferred-unlock"})
+	if err != nil || !cfg.SecretsDeferredUnlock || cfg.SecretsPassphraseFile != "" || cfg.SecretsBackend != "file" {
+		t.Errorf("file + --secrets-deferred-unlock 应被接受: cfg=%+v err=%v", cfg, err)
+	}
+	if cfg, err = parseDaemonArgs([]string{"--plugins-dir", "p", "--secrets-backend", "file", "--secrets-passphrase-file", "pw"}); err != nil || cfg.SecretsDeferredUnlock {
+		t.Errorf("延迟解锁默认关闭: cfg=%+v err=%v", cfg, err)
+	}
 	if cfg, err = parseDaemonArgs([]string{"--plugins-dir", "p", "--secrets-backend", "keyring"}); err != nil || cfg.SecretsBackend != "keyring" {
 		t.Errorf("keyring 后端不需要口令文件: cfg=%+v err=%v", cfg, err)
 	}
@@ -99,6 +106,11 @@ func TestParseDaemonArgs(t *testing.T) {
 		"none 不得给口令文件":           {"--plugins-dir", "p", "--secrets-passphrase-file", "pw"},
 		"keyring 不得给口令文件":        {"--plugins-dir", "p", "--secrets-backend", "keyring", "--secrets-passphrase-file", "pw"},
 		"none 给了空的口令文件":          {"--plugins-dir", "p", "--secrets-passphrase-file", ""},
+		"延迟解锁不能用于 none":          {"--plugins-dir", "p", "--secrets-deferred-unlock"},
+		"延迟解锁不能用于 keyring":       {"--plugins-dir", "p", "--secrets-backend", "keyring", "--secrets-deferred-unlock"},
+		"延迟解锁与口令文件互斥":            {"--plugins-dir", "p", "--secrets-backend", "file", "--secrets-deferred-unlock", "--secrets-passphrase-file", "pw"},
+		"延迟解锁与空口令文件也互斥":          {"--plugins-dir", "p", "--secrets-backend", "file", "--secrets-deferred-unlock", "--secrets-passphrase-file", ""},
+		"显式关闭延迟解锁仍缺口令文件":         {"--plugins-dir", "p", "--secrets-backend", "file", "--secrets-deferred-unlock=false"},
 	}
 	for name, args := range bad {
 		t.Run(name, func(t *testing.T) {

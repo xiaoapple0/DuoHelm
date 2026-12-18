@@ -16,6 +16,13 @@
 // 一律返回 [ErrUnavailable]，而不是挂起；调用方自己的 ctx 取消 / 超时则返回 ctx 的错误。超时后这次写入或删除是否已生效是未知的。
 // 后端不会静默退回文件。条目不存在返回 [ErrNotFound]。
 //
+// # 锁定态启动与内存解锁
+//
+// [OpenLocked] 返回以锁定态启动的 [LockedStore]（只支持文件后端）：不读口令文件、不碰 secrets.enc，Get / Set / Delete 返回 [ErrLocked]，
+// 直到 [LockedStore.Unlock] 用内存中的口令解锁（口令不落盘，Unlock 返回前尽力清零；错口令返回 [ErrBadPassphrase] 并保持锁定），
+// [LockedStore.Lock] 可重新锁回，锁态变化经 [LockedOptions.OnStateChange] 回调通知（daemon 转发为 [TopicLockState] 事件）。
+// 远程入口应用 [ReadPassphrase] 把口令流式读进 []byte、不经 string。
+//
 // # 约束
 //
 //   - id：先经 manifest.ValidateIdentifier 校验（与清单 permissions.secrets 同一口径），再限定为小写

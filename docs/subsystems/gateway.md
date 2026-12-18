@@ -84,7 +84,7 @@
 
 | 状态 | 含义 | 转入 | 转出 |
 | --- | --- | --- | --- |
-| `locked` | 密钥库不可用（`--secrets-backend none` 或锁定态），读不到私钥：不连接，配对与连接均 Fail-Closed | 启动 / 密钥库锁定 | 密钥库解锁（`Manager.Unlock` / `WatchUnlock`）后自动尝试连接 |
+| `locked` | 密钥库不可用（`--secrets-backend none` 或锁定态），读不到私钥：不连接，配对与连接均 Fail-Closed | 启动 / 密钥库锁定 | 密钥库解锁（`Manager.Unlock` / `WatchUnlock`；daemon 以 `--secrets-deferred-unlock` 启动时由 `secrets.lock_state` 事件触发 `Manager.Unlock`）后自动尝试连接 |
 | `offline` | 未连接或已 Fail-Closed：拒绝一切转发，返回 `ErrGatewayOffline` | 心跳超时、流断开、同步失败、被停用 | 退避重连建连成功 → `reconciling` |
 | `reconciling` | 已建连、未完成对账与急停同步：仍拒绝转发 | 建连成功 | 同步确认且最新 → `online`；任何失败 → `offline` |
 | `online` | 已对账，转发放行 | 同步确认 | 任何失联条件 → `offline` |
