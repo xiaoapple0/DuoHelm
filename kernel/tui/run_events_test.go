@@ -88,10 +88,15 @@ func (p *program) quit() {
 }
 
 // TestRunHaltAndResumeEndToEnd 真实程序循环 + 真实 kernel/client + 假内核：H 立即急停（状态栏出现固定文字），
-// R 弹出确认、再按 y 才解除；内核的 HaltChanged 事件驱动界面更新，全程没有定时轮询。
+// R 弹出确认、再按 y 才解除，全程没有定时轮询。
+// 假内核不发布 HaltChanged 事件、并推迟 RPC 响应：界面只能经响应得知结果，所以“状态栏出现 HALTED”一定发生在 haltBusy 清除之后。
+// 否则事件与快照刷新可能先于响应把状态栏刷成 HALTED，此时按 R 会被正确地拒绝（“急停请求尚未完成”），测试在 CI 上就会随调度时序间歇性超时。
+// 事件驱动的界面更新由 TestRunEventsDriveRefreshWithoutPolling 覆盖。
 func TestRunHaltAndResumeEndToEnd(t *testing.T) {
 	testsandbox.New(t)
 	fk, dir := startKernel(t)
+	fk.noHaltEvents = true
+	fk.haltDelay = 300 * time.Millisecond // 注入延迟，把“响应晚到”固定为确定性时序而不是碰运气
 	p := startProgram(t, client.Options{DataDir: dir}, noRetry)
 	p.waitCh(fk.listed, "启动快照")
 	p.waitCh(fk.watchEntered, "订阅事件流")

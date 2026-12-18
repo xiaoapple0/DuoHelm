@@ -300,7 +300,7 @@ CGO_ENABLED=1 go test -race ./kernel/internal/config/   # Linux / macOS
 - **`ListPeers` / `GetPeer` / `LoadClientCert`**：读取按动态类型严格校验整行（指纹规范、证书与指纹一致、`secret_key_id` 恰为 `gw.key.<gateway_id>`），不合法返回 `ErrCorruptPeer`，不当作“没有”；`LoadClientCert` 用表里的证书与密钥库里的私钥组装 `tls.Certificate`，二者不匹配同样是 `ErrCorruptPeer`。
 - **Fail-Closed**：密钥库不可用（`NewPeerStore` 收到 nil，对应 `--secrets-backend none`）时，`SavePeer`、`DeletePeer`、`LoadClientCert` 返回 `ErrSecretsUnavailable`，不写表、不写审计、不读私钥；`ListPeers` / `GetPeer` 只读公开信息，不受影响。
 - **审计**：`gateway.pair` payload 含 `gateway_id`、`name`、`addr`、`server_fingerprint`、`client_fingerprint`；`gateway.unpair` 含前四项；都不含私钥与私钥条目 id。
-- 真相源：[`kernel/internal/gatewayclient/store.go`](../../kernel/internal/gatewayclient/store.go)、[`doc.go`](../../kernel/internal/gatewayclient/doc.go)、[`0050_gateway.sql`](../../kernel/internal/store/migrations/0050_gateway.sql)；测试 [`store_test.go`](../../kernel/internal/gatewayclient/store_test.go) 与 `guard_test.go`（非测试代码不得直接读取系统时间）。`archtest` 对该包的依赖方向规则随后续网关架构守卫子任务（G4b）补充（当前只有 R24 限定谁能导入 `internal/egress`）。
+- 真相源：[`kernel/internal/gatewayclient/store.go`](../../kernel/internal/gatewayclient/store.go)、[`doc.go`](../../kernel/internal/gatewayclient/doc.go)、[`0050_gateway.sql`](../../kernel/internal/store/migrations/0050_gateway.sql)；测试 [`store_test.go`](../../kernel/internal/gatewayclient/store_test.go) 与 `guard_test.go`（非测试代码不得直接读取系统时间）。`archtest` 对该包的依赖方向规则：R24 限定谁能导入 `internal/egress`，R26 固定它的依赖面，R27 限定只有 `kernel/cmd/duohelm` 可以直接导入它，R28 禁止内核任何包依赖 `gateway`（见 [跨机网关](gateway.md)）。
 
 ### 网关客户端骨架与配对流程（Issue #85 G3a-1）
 

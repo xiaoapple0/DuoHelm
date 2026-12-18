@@ -1,8 +1,8 @@
 # p6-gateway-sim
 
-探针 P6 模拟版（[Issue #85](https://github.com/xiaoapple0/duohelm/issues/85) 的 G4a）：**跨机网关协议层**在三平台上是否按设计工作——真实编译的 `duohelm`（内核 daemon + CLI）、`duohelm-gateway` 与由网关**真实托管**的 `plugins/sim-echo`，经一个进程内 TCP 代理（模拟 50ms 往返延迟、网络彻底断开与恢复）通信时，配对、mTLS 指纹固定、双向心跳、断线 Fail-Closed、失联保护、重连对账与急停同步是否都成立。结论用来决定 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 里“跨机网关协议”一行能否从“暂定，待 P6 验证（模拟版）”转为“已定”。
+探针 P6 模拟版（[Issue #85](https://github.com/xiaoapple0/duohelm/issues/85) 的 G4a）：**跨机网关协议层**在三平台上是否按设计工作——真实编译的 `duohelm`（内核 daemon + CLI）、`duohelm-gateway` 与由网关**真实托管**的 `plugins/sim-echo`，经一个进程内 TCP 代理（模拟 50ms 往返延迟、网络彻底断开与恢复）通信时，配对、mTLS 指纹固定、双向心跳、断线 Fail-Closed、失联保护、重连对账与急停同步是否都成立。结论用来决定 [docs/decisions/platform-tech-stack.md](../../docs/decisions/platform-tech-stack.md) 里“跨机网关协议”一行能否从“暂定，待 P6 验证（模拟版）”转为“已定”；三平台实测全部通过、经 Maintainer 确认后，该行已转为“已定（模拟版已落地）”（见下文“实测结论”）。
 
-本探针与探针 PR 自身不修改该决策行：实测结论经 Maintainer 确认后，由 G4b 回写。探针是手动运行的一次性程序：不进入默认 CI 与发布物，不访问外网（只有准备 `sim-echo` 的 `.venv` 时 `uv sync` 会联网下载锁定的依赖），不使用任何凭证；子进程的用户目录与临时目录都重定向到探针的工作目录，不读写宿主的真实配置与密钥库。
+探针 PR 自身没有修改该决策行：实测结论经 Maintainer 确认后，由后续 PR（G4b）回写，决策行现已更新。探针是手动运行的一次性程序：不进入默认 CI 与发布物，不访问外网（只有准备 `sim-echo` 的 `.venv` 时 `uv sync` 会联网下载锁定的依赖），不使用任何凭证；子进程的用户目录与临时目录都重定向到探针的工作目录，不读写宿主的真实配置与密钥库。
 
 **GW_HOSTING 选了方案 (a)**：网关通过 `duohelm-gateway serve --plugin-dir plugins/sim-echo` 真实托管 Python 的 `sim-echo` 子进程（不是网关进程内的模拟回声后端）。探针在拉起网关时核对托管插件的 `plugin_id` 必须是 `cn.duohelm.sim.echo` 且 `ACTIVE`，进程内后端（`cn.duohelm.sim.echo.inproc`）不能顶替。
 
@@ -90,6 +90,27 @@ go run . -duohelm /tmp/duohelm -gateway /tmp/duohelm-gateway -latency 50ms -keep
 
 ## 实测结论
 
-**尚未经三平台工作流实测**（工作流文件合入默认分支后手动触发，由人工把三平台的结果与数值回写到这里，再经 Maintainer 确认）。
+**三平台实测全部通过，Maintainer 已确认（门禁 `P6` 已放行）。** 2026-12-18，手动触发 [probe-p6.yml](../../.github/workflows/probe-p6.yml)（[工作流运行 50194361254](https://github.com/xiaoapple0/DuoHelm/actions/runs/50194361254)，提交 `7c1251f`，`-latency 50ms`，Go 1.26.0，uv 0.13.9，`CGO_ENABLED=0`，网关真实托管 `sim-echo`，即方案 (a)）：`ubuntu-latest`（linux/amd64）、`macos-latest`（darwin/arm64）与 `windows-latest`（windows/amd64）三个任务全部成功，七个场景各自总判定均为 PASS、没有任何 FAIL；探针自身的 `gofmt` / `go vet` / `go test` 与固定版本 `golangci-lint` 在三个任务里同样通过。
 
-开发机预跑记录（不替代三平台实测）：2026-12-18，Windows 11 专业版（10.0.26300），Go 1.26.7，uv 0.13.9，`-latency 50ms`，真实编译的 `duohelm`、`duohelm-gateway`（`CGO_ENABLED=0`）与真实托管的 `sim-echo`：七个场景共 38 项 PASS、0 项 FAIL，总判定 PASS，探针运行约 23 秒（二进制已编译时）。几项实测数值：一元 `Echo` 往返中位数经 50ms 代理 55ms、直连 1ms；双向流每条消息中位数 53ms；断网后真实内核报 `offline` 与 gwA 进入失联保护约 25ms，假内核发现心跳流断开约 1ms；恢复网络后真实内核 1.8s 内自动重连并对账（断网期间的急停随之下发）；6 个积压请求全部被 gwB 以 `Unavailable` 拒收（`rejections.isolated` 5 → 11）；Windows 上强杀 `duohelm` 与网关后约 0.4s 内所有 `sim-echo` 进程（含 Python 启动器与真实解释器两层）都已消失。Linux 与 macOS 没有预跑，POSIX 上 `SIGTERM` 有序停机（7.2）只有三平台工作流能给出结果。
+各平台的实测数值（摘自工作流日志里的结果表，单位 ms 的数值是单次运行的读数，不是统计量）：
+
+| 项 | linux/amd64 | darwin/arm64 | windows/amd64 |
+| --- | --- | --- | --- |
+| 判定（场景 1–7） | 全部 PASS | 全部 PASS | 全部 PASS（7.2 为 INFO，见下） |
+| 配对后内核 `online` 且网关解除失联保护（1.2，经 50ms 代理） | 434ms | 492ms | 291ms |
+| 一元 `Echo` 往返中位数：经 50ms 代理 / 直连基线（3.3） | 52ms / 1ms | 53ms / 1ms | 52ms / 1ms |
+| 双向流每条消息往返中位数 / 最大（3.6） | 51ms / 52ms | 53ms / 79ms | 52ms / 52ms |
+| 断网后真实内核报 `offline`（4.1）/ 网关进入失联保护（4.2） | 7ms / 6ms | 20ms / 12ms | 29ms / 29ms |
+| 断网期间 5 个新请求与 6 个积压请求被网关拒收（4.5、4.8；`rejections.isolated` 0 → 5 → 11） | 全部 `Unavailable` | 全部 `Unavailable` | 全部 `Unavailable` |
+| 恢复网络后真实内核自动重连、对账并收到断网期间的急停（5.2） | 1913ms | 1906ms | 1762ms |
+| `SIGTERM` 后 `duohelm` 与三个 `duohelm-gateway` 有序退出（7.2） | PASS | PASS | INFO：Windows 没有可发给控制台进程的优雅信号，探针直接强杀 |
+| 停机后残留进程检查（7.3） | 9ms 内无残留 | 23ms 内无残留 | 491ms 内无残留（`sim-echo` 的 Python 启动器与真实解释器两层都已消失） |
+
+结论：
+
+- 配对、一次性配对码重用被拒、篡改的客户端 / 服务端证书与错误指纹被 mTLS 拒绝（配对码在被拒时不被消耗）、经网关调用真实 `sim-echo`（一元与双向流）在三平台上都按设计工作，模拟的 50ms 延迟确实作用在路径上（代理比直连多约 51 到 53ms）。
+- 断网（代理关闭全部连接但不杀进程）后，内核侧 Fail-Closed 与网关侧失联保护都在毫秒级触发，远小于 15s 上限；失联保护期间的新请求与网络恢复瞬间到达的积压请求全部被网关拒收；恢复网络后内核自动 mTLS 重连、完成状态同步，断网期间下达的急停随之下发到网关，对账完成前网关仍拒绝转发。
+- 本地 `disable-execution`、兜底频次限额与内核 `duohelm halt` 同步都能阻断网关转发；结束时三平台都没有残留的 `duohelm`、`duohelm-gateway` 与 `sim-echo` 进程（POSIX 上 `SIGTERM` 有序停机无需强杀）。
+- 不覆盖的内容见上文“局限”：断网用关闭连接模拟（没有静默丢包 / 黑洞）、所有连接都经 `127.0.0.1`（非回环出站由 `internal/egress` 的单测覆盖）、真实 QMT 等业务插件装入网关属后续业务阶段。
+
+开发机预跑记录（早于三平台实测，仅作留档）：2026-12-18，Windows 11 专业版（10.0.26300），Go 1.26.7，uv 0.13.9，`-latency 50ms`：七个场景共 38 项 PASS、0 项 FAIL，探针运行约 23 秒（二进制已编译时）。

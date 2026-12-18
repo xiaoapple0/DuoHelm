@@ -69,6 +69,16 @@ const (
 // 显式非回环出站入口的规则 ID（Issue #85 G0a，接在 R23 之后；设计见 internal/egress 的包注释）。
 const ruleEgressScope = "R24"
 
+// 跨机网关的架构守卫规则 ID（Issue #85 G4b，接在 R24 之后；设计见 docs/subsystems/gateway.md）。
+const (
+	ruleGwcryptoPure       = "R25"
+	ruleGatewayclientScope = "R26"
+	ruleGatewayclientOnly  = "R27"
+	ruleKernelNoGateway    = "R28"
+	ruleGatewayHostConfine = "R29"
+	ruleGatewayLayers      = "R30"
+)
+
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
 	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
@@ -135,7 +145,7 @@ var importRules = []importRule{
 		importClause: importClause{
 			// proctree 下沉到根 internal 后（Issue #85 G0b），根 internal 的其他包也要纳入来源，否则它们能直接依赖 proctree
 			// 而不被抓到（下沉前根 internal 因 R3 不可能依赖 kernel/internal/proctree）。gateway 不在来源里：网关托管真实插件
-			// 进程（gateway/internal/host，G2e）需要直接使用它，网关侧的约束由 G4b 的网关架构守卫另行给出。
+			// 进程（gateway/internal/host，G2e）需要直接使用它，网关侧的约束由 R29 另行给出（只有 gateway/internal/host 可以直接导入）。
 			From:      []string{"kernel/internal/...", "internal/..."},
 			Except:    []string{"kernel/internal/supervisor/...", "internal/proctree/..."},
 			Forbidden: []string{"internal/proctree/..."},
@@ -305,6 +315,99 @@ var importRules = []importRule{
 			Direct:    true,
 		},
 	},
+	// Issue #85 G4b：跨机网关的架构守卫（设计见 docs/subsystems/gateway.md）。
+	{
+		// gwcrypto 是内核与网关共用的纯密码学原语：只用标准库（crypto/ecdsa、crypto/x509、crypto/tls、crypto/sha256、crypto/subtle），
+		// 不引入任何第三方密码库、不使用 CGO，也不依赖生成契约（它不认识 gateway.proto，两端各自把契约字段交给它的原语）。
+		// 项目内包只有测试辅助（internal/netguard、internal/testsandbox）会出现在测试文件里；对它们不做限制，所以目标不是 nonStdlibPattern 而是 nonInternalPattern：
+		// 白名单口径是“标准库 + 根模块 internal/...”，其余一律禁止（Fail-Closed）——包括根模块的 web、独立模块 desktop/...、probes、gen 与将来新增的任何非 internal 顶层包，
+		// 所以 gen/... 不必再单独列出。导入 kernel、gateway 的违规会被 R3 与本规则同时报告（两条规则各自成立，反例按 "R25+R3" 断言）。
+		// 只检查直接 import（含测试文件）：项目内的测试辅助包自己的依赖由它们各自的规则与评审把关。
+		ID:   ruleGwcryptoPure,
+		Desc: "internal/gwcrypto 只能依赖标准库与根 internal 的其他包（目前仅 netguard、testsandbox），不得依赖第三方库、import \"C\"（CGO）、生成契约 gen 或 internal 之外的任何项目内包（web、desktop、kernel、gateway、probes 等；纯 Go 密码学原语，两端各自把契约字段交给它）",
+		importClause: importClause{
+			From:      []string{"internal/gwcrypto/..."},
+			Forbidden: []string{nonInternalPattern},
+			Direct:    true,
+		},
+	},
+	{
+		// gatewayclient 的依赖面固定为 store、audit、secrets、eventbus（持久化、审计、私钥、事件）加 egress、gwcrypto 与生成契约。
+		// 只检查直接 import（含测试文件）：secrets 自己依赖 manifest 是合法的传递依赖，展开传递依赖会把它误报成违规。
+		// kernel/cli、kernel/tui、kernel/client 在这里列出：内核内部包不得反向依赖客户端层（客户端经控制 API 与内核交互，daemon 不经过它们）。
+		// gateway 由 R28（kernel 整体不得依赖 gateway）禁止，这里不重复列出。
+		ID:   ruleGatewayclientScope,
+		Desc: "gatewayclient 只依赖 store、audit、secrets、eventbus 与 internal/egress、internal/gwcrypto，不得依赖 config、scheduler、halt、api、manifest、supervisor、proctree、pluginipc 与 kernel 的客户端层 cli、tui、client",
+		importClause: importClause{
+			From: []string{"kernel/internal/gatewayclient/..."},
+			Forbidden: []string{
+				"kernel/internal/config/...", "kernel/internal/scheduler/...", "kernel/internal/halt/...", "kernel/internal/api/...",
+				"kernel/internal/manifest/...", "kernel/internal/supervisor/...", "internal/proctree/...", "internal/pluginipc/...",
+				"kernel/cli/...", "kernel/tui/...", "kernel/client/...",
+			},
+			Direct: true,
+		},
+	},
+	{
+		// 与 R17 同型的收口：网关客户端只在 daemon（kernel/cmd/duohelm）里汇合——急停下发、事件映射与控制 API 适配都在 daemon 完成。
+		// Except 里 gatewayclient 带 "/..."（包自身与子包不受约束），kernel/cmd/duohelm 是精确匹配（它的子包不在豁免范围）。
+		// 目录本身消失由 TestGatewayclientRuleTargetExists 判失败，避免规则静默失效。
+		ID:   ruleGatewayclientOnly,
+		Desc: "除 kernel/cmd/duohelm 与包自身外，任何包（含测试文件）不得直接依赖 kernel/internal/gatewayclient（它只在 daemon 里汇合）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"kernel/cmd/duohelm", "kernel/internal/gatewayclient/..."},
+			Forbidden: []string{"kernel/internal/gatewayclient/..."},
+			Direct:    true,
+		},
+	},
+	{
+		// R2 的反方向：内核与网关是两个独立部署的进程，共用代码只能放在根 internal、生成契约 gen/go 与 kernel/apistate（状态文件格式）里。
+		// 内核任何包依赖 gateway/... 都意味着内核进程链接了网关实现，网关的兜底防线与失联保护就不再独立。检查传递依赖：经任何中间包也不行。
+		ID:   ruleKernelNoGateway,
+		Desc: "kernel 不得依赖 gateway（内核与网关是独立部署的进程，共用代码只放根 internal、生成契约 gen/go 与 kernel/apistate；与 R2 方向相反）",
+		importClause: importClause{
+			From:      []string{"kernel/..."},
+			Forbidden: []string{"gateway/..."},
+		},
+	},
+	{
+		// 与 R8 对应的网关侧收口：网关托管真实插件进程只在 gateway/internal/host，其余网关包（含 cmd）不得直接触碰进程树与插件 IPC 原语。
+		// 只检查直接 import：host 的上游（serve 装配）经 host 间接使用它们是合法的。
+		ID:   ruleGatewayHostConfine,
+		Desc: "网关内只有 gateway/internal/host（含子包）可以直接依赖 internal/proctree 与 internal/pluginipc（网关托管真实插件进程统一收口在 host）",
+		importClause: importClause{
+			From:      []string{"gateway/..."},
+			Except:    []string{"gateway/internal/host/..."},
+			Forbidden: []string{"internal/proctree/...", "internal/pluginipc/..."},
+			Direct:    true,
+		},
+	},
+	{
+		// 网关内部分层（自底向上）：state（私有目录与持久化）← auth、guard（认证与兜底限额）← server（gRPC 服务端与安全状态机）← admin（本机管理服务）；
+		// host（托管插件宿主）是叶子：它只经 server.Backend 的结构化接口与服务端对接，由 duohelm-gateway 的 serve 装配，所以既不依赖也不被其余包依赖。
+		// 每一组来源与目标分开列出：把它们放进同一组会让每个包被禁止依赖自己的子包（与 R7 注释里的陷阱同理）。
+		// 检查传递依赖：低层经任何中间包反向依赖高层都是违规。
+		ID:   ruleGatewayLayers,
+		Desc: "网关内部分层：state 不得依赖 auth、guard、server、admin、host；auth、guard 不得依赖 server、admin、host；server 不得依赖 admin、host；admin 不得依赖 host；host 是叶子，不得依赖 state、auth、guard、server、admin",
+		importClause: importClause{
+			From:      []string{"gateway/internal/state/..."},
+			Forbidden: []string{"gateway/internal/auth/...", "gateway/internal/guard/...", "gateway/internal/server/...", "gateway/internal/admin/...", "gateway/internal/host/..."},
+		},
+		Also: []importClause{{
+			From:      []string{"gateway/internal/auth/...", "gateway/internal/guard/..."},
+			Forbidden: []string{"gateway/internal/server/...", "gateway/internal/admin/...", "gateway/internal/host/..."},
+		}, {
+			From:      []string{"gateway/internal/server/..."},
+			Forbidden: []string{"gateway/internal/admin/...", "gateway/internal/host/..."},
+		}, {
+			From:      []string{"gateway/internal/admin/..."},
+			Forbidden: []string{"gateway/internal/host/..."},
+		}, {
+			From:      []string{"gateway/internal/host/..."},
+			Forbidden: []string{"gateway/internal/state/...", "gateway/internal/auth/...", "gateway/internal/guard/...", "gateway/internal/server/...", "gateway/internal/admin/..."},
+		}},
+	},
 	{
 		// Wails 需要 CGO 与系统 WebView，只能出现在独立模块 desktop/（它不属于根模块，扫描不进入）；根 go.mod 的 require 由 checkGoMod 检查。
 		// 与 R15、R19、R20 同型：来源是整个根模块，目标是外部模块，只检查直接 import。
@@ -334,6 +437,11 @@ const extPrefix = "ext:"
 // 只用作 Forbidden，用来表达“只能依赖标准库”的白名单规则（R21）。
 const nonStdlibPattern = "nonstdlib"
 
+// nonInternalPattern 是特殊的目标模式：匹配任何既不是标准库、也不在根模块 internal/... 之内的 import 路径
+// （第三方库、根模块 internal 之外的项目内包与根模块自身、名字与根模块相近的路径、cgo 的伪包 "C"、相对路径与空路径）。
+// 只用作 Forbidden，用来表达“只能依赖标准库与根 internal 的其他包”的白名单规则（R25）。
+const nonInternalPattern = "noninternal"
+
 // isStdlibPath 判断 import 路径是否属于标准库：第一个路径段不含 "."（标准库路径不带域名，项目内包与第三方包都以域名开头）。
 // 空路径、cgo 的伪包 "C"（不是标准库，会引入 CGO）与以 "." / ".." 开头的相对路径都算非标准库（Fail-Closed）。
 func isStdlibPath(importPath string) bool {
@@ -350,6 +458,9 @@ func isStdlibPath(importPath string) bool {
 func matchPattern(module, pattern, importPath string) bool {
 	if pattern == nonStdlibPattern {
 		return !isStdlibPath(importPath)
+	}
+	if pattern == nonInternalPattern {
+		return !isStdlibPath(importPath) && !matchFull(module+"/internal/...", importPath)
 	}
 	if abs, ok := strings.CutPrefix(pattern, extPrefix); ok {
 		return matchFull(abs, importPath)
