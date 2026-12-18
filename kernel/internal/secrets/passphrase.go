@@ -64,7 +64,7 @@ func readPassphraseFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: 口令文件超过 %d 字节", ErrInvalidArgument, maxPassphraseFileSize)
 	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
 	default:
-		zero(buf[:n])
+		zero(buf)
 		return nil, fmt.Errorf("secrets: 读取口令文件: %w", err)
 	}
 	pass := trimOneNewline(buf[:n])
@@ -93,7 +93,7 @@ func ReadPassphrase(r io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("%w: 口令超过 %d 字节", ErrInvalidArgument, MaxPassphraseSize)
 	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
 	default:
-		zero(buf[:n])
+		zero(buf) // 整块清零：非标准 Reader 可能在返回错误前写入了超过 n 字节
 		return nil, fmt.Errorf("secrets: 读取口令: %w", err)
 	}
 	if n == 0 {

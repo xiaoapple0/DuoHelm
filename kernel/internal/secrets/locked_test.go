@@ -482,6 +482,12 @@ func TestCallbackMayCallStatus(t *testing.T) {
 // 读写只会得到成功、ErrLocked 之一，绝不是 ErrClosed 或损坏。
 func TestConcurrentUnlockLockAndUse(t *testing.T) {
 	e := newEnv(t)
+	// 先用正确口令创建 secrets.enc：openFileWithPass 在库不存在时会以首个提交的口令建库，
+	// 不预建的话抢先的错口令 goroutine 会把错口令建成库口令，正确口令反而收到 ErrBadPassphrase。
+	seed := e.mustOpen()
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
 	deps := e.deps
 	deps.derive = deriveKey // 不用带共享记录字段的包装（并发写会触发竞争）
 	var lg stateLog
@@ -512,11 +518,17 @@ func TestConcurrentUnlockLockAndUse(t *testing.T) {
 			for range rounds {
 				p := []byte(goodPass)
 				want := []error{ErrAlreadyUnlocked}
-				if i%2 == 1 {
+				wrong := i%2 == 1
+				if wrong {
 					p = []byte(sentinelPass)
 					want = []error{ErrBadPassphrase, ErrAlreadyUnlocked}
 				}
-				if err := s.Unlock(ctx, p); !okErr(err, want...) {
+				err := s.Unlock(ctx, p)
+				if wrong && err == nil {
+					t.Errorf("Unlock(%d): 错口令不得解锁成功", i)
+					return
+				}
+				if !okErr(err, want...) {
 					t.Errorf("Unlock(%d): %v", i, err)
 					return
 				}
@@ -620,6 +632,35 @@ func TestReadPassphrase(t *testing.T) {
 	if _, err := ReadPassphrase(errReader{boom}); !errors.Is(err, boom) {
 		t.Errorf("读取失败应带原因：%v", err)
 	}
+}
+
+// 非标准 Reader 可能在报错前往缓冲区 n 之后写入数据；失败路径必须整块清零，而不只是 buf[:n]。
+func TestReadPassphraseZeroesWholeBufferOnError(t *testing.T) {
+	r := &overwriteReader{err: errors.New("boom")}
+	if _, err := ReadPassphrase(r); !errors.Is(err, r.err) {
+		t.Fatalf("读取失败应带原因：%v", err)
+	}
+	if r.buf == nil {
+		t.Fatal("读取器没有收到缓冲区")
+	}
+	for i, b := range r.buf {
+		if b != 0 {
+			t.Fatalf("失败后缓冲区下标 %d 仍残留 %#x", i, b)
+		}
+	}
+}
+
+// overwriteReader 保留收到的缓冲区，往 n 之外写入数据后只报告读了 3 字节并返回错误。
+type overwriteReader struct {
+	err error
+	buf []byte
+}
+
+func (r *overwriteReader) Read(p []byte) (int, error) {
+	r.buf = p
+	copy(p, "abc")
+	copy(p[10:], "TAILSECRET")
+	return 3, r.err
 }
 
 type errReader struct{ err error }
