@@ -14,7 +14,7 @@ import (
 
 // 本文件是密钥库延迟解锁的 daemon 装配（Issue #86 R2c）：--secrets-deferred-unlock 时密钥库以锁定态启动，
 // 锁态变化经 [lockStateHook] 写 secrets.lock_state 审计并发布 secrets.lock_state 事件，解锁后经 [secretsUnlockForwarder]
-// 通知网关客户端自动连接。口令本身从不进入本文件：Unlock 由后续的远程解锁接口（R3a-1）调用。
+// 通知网关客户端自动连接。口令本身从不进入本文件：Unlock 由远程解锁接口（remote.Server 的 UnlockSecrets，R3a-1；daemon 装配属 R3a-2）调用。
 
 const (
 	// actionLockState 是锁态变化的审计 action。payload 只有 {"locked": bool}：键名不得含 secret / passphrase /

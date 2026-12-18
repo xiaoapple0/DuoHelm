@@ -140,6 +140,18 @@ func (s *Security) WithReauthCredID(ctx context.Context, credID string) context.
 	return s.withAudit(ctx, info)
 }
 
+// WithReauthGrant 返回把二次验证结果（所用路径与路径 A 的 Passkey cred_id）记入审计上下文的 context：二次验证层在经 [Reauth.Consume] 校验授权令牌通过后调用，
+// 之后写出的高危操作审计就带上 reauth_method 与（路径 A 的）reauth_cred_id。ctx 没有经过 [Security.Authenticate]（没有 [AuditInfo]）或 grant 没有路径时原样返回。
+func (s *Security) WithReauthGrant(ctx context.Context, grant ReauthGrant) context.Context {
+	info, ok := AuditInfoFrom(ctx)
+	if !ok || grant.Method == "" {
+		return ctx
+	}
+	info.ReauthMethod = string(grant.Method)
+	info.ReauthCredID = grant.CredID
+	return s.withAudit(ctx, info)
+}
+
 func (s *Security) withAudit(ctx context.Context, info AuditInfo) context.Context {
 	ctx = context.WithValue(ctx, auditCtxKey{}, info)
 	if s.inject != nil {

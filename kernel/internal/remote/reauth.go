@@ -292,7 +292,7 @@ func (r *Reauth) issueLocked(now time.Time, deviceID, action string, method Reau
 // Consume 核验并消费授权令牌：令牌必须格式合法、存在、未过期，且绑定的 device_id 与 action 与参数完全相等。
 // 通过则令牌立即作废（同一令牌并发消费至多一个成功）并返回 [ReauthGrant]；任何失败都返回 [ErrReauthInvalid]，且这些情况对外不可区分。
 // 令牌存在但绑定的设备或动作不符时，令牌同样被作废（不能拿同一枚令牌依次试探别的动作）。
-// 调用方（R3a-1）只在 [Authorize] 返回 requireReauth 时调用，令牌来自请求头，deviceID 来自 [Auth.Authenticate] 认证出的设备，action 是请求的完整方法名。
+// 调用方（[Server]，R3a-1）只在 [Authorize] 返回 requireReauth 时调用，令牌来自请求头，deviceID 来自 [Auth.Authenticate] 认证出的设备，action 是请求的完整方法名。
 func (r *Reauth) Consume(token, deviceID, action string) (ReauthGrant, error) {
 	if !validBase64URLToken(token, ReauthTokenLen) {
 		return ReauthGrant{}, ErrReauthInvalid

@@ -194,7 +194,7 @@ type pendingChallenge struct {
 }
 
 // Passkeys 是 Passkey 二次验证流程的服务。不落盘（挑战只在内存，重启即失效），可被多个 goroutine 并发使用。
-// 它自己不接 HTTP：R3a-1 把请求体解码后调用这些方法。
+// 它自己不接 HTTP：[Server]（R3a-1）把请求体解码后调用这些方法。
 type Passkeys struct {
 	store   *Store
 	reauth  *Reauth

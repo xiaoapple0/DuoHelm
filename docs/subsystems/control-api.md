@@ -308,7 +308,7 @@
 元数据的流向：
 - 插件操作（`plugin.start` / `plugin.stop` / `plugin.pause`）：`api` 在调用 `AuditWriter.Record` 前把元数据并入 payload；
 - 急停 / 解除：`kernel.halt` / `kernel.resume` 审计由 `halt.Controller` 在自己的写事务里写，`api` 把带元数据的 ctx 原样交给 `HaltController`，`haltAdapter` 用 `halt.WithAuditExtra(ctx, api.AuditMetaFrom(ctx))` 转交（`halt` 不能导入 `api`，R17），`client` 与 `reason` 仍以控制器给出的为准；
-- 跨机网关：写操作的 context 经 `context.WithoutCancel` 派生，保留元数据，`GatewayController` 适配器可经 `AuditMetaFrom` 读取；`gateway.pair` / `gateway.unpair` 审计由网关客户端在持久化事务里写，**目前没有消费元数据**（登记留给 Issue #86 R3a-1）。
+- 跨机网关：写操作的 context 经 `context.WithoutCancel` 派生，保留元数据，`GatewayController` 适配器可经 `AuditMetaFrom` 读取；`gateway.pair` / `gateway.unpair` 审计由网关客户端在持久化事务里写，**目前没有消费元数据**（R3a-1 只封装 HTTPS 服务、不改网关客户端；远程来源的 `gateway.pair` / `gateway.unpair` 审计要不要带 `device_id` 留待 daemon 装配的 R3a-2 评估）。
 
 ## 停机
 
