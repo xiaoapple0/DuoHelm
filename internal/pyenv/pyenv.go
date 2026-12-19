@@ -1,0 +1,487 @@
+// Package pyenv 为 Python 插件在数据目录里准备独立的 .venv（Issue #87 P8.1a）：定位 uv、严格校验插件目录里的
+// 三个文件、按 uv.lock 的 SHA-256 判定幂等并调用 uv sync --frozen --no-dev 建环境。
+// 纯 Go、无 CGO，只依赖标准库与 go-toml，不依赖 kernel、gateway（archtest R3），也不依赖 internal/proctree（R8），
+// 所以 CLI、daemon 与网关宿主都可以直接复用。
+//
+// # 环境目录与插件目录分离
+//
+// 插件目录（打包后位于只读安装目录）不写入任何文件；环境放在
+// <数据目录>/venvs/<plugin_id>-<uv.lock SHA-256 前 12 位十六进制>，经 UV_PROJECT_ENVIRONMENT 交给 uv。
+// uv.lock 变化即得到新的目录名，旧目录不会被复用或自动清理（清理旧环境属后续里程碑）。
+//
+// # 完成标记
+//
+// 环境目录内的标记文件 [MarkerName] 记录已同步的完整 uv.lock SHA-256，在 uv 成功退出、解释器存在且 uv.lock 在同步期间
+// 未变化之后才以“临时文件 + fsync + 重命名”原子写入。判定“环境已就绪”必须同时满足：标记是普通文件且内容与当前 uv.lock
+// 哈希一致、解释器是普通文件。任何读取或解析异常都当作“未就绪”并重新同步（unknown 不等于 ready）。
+// 同步失败（非零退出、超时、取消、校验失败）一律删除整个环境目录，不留下半成品。
+//
+// # 隔离
+//
+// 传给 uv 的环境先剔除继承来的 UV_* 、PIP_*、PYTHON* 与 VIRTUAL_ENV（宿主机的 uv 配置、索引与解释器选择不得影响结果），
+// 再显式设置 UV_PROJECT_ENVIRONMENT、UV_PYTHON_INSTALL_DIR、UV_CACHE_DIR（默认都在数据目录下，绝不写宿主机全局目录）。
+//
+// # 已知边界
+//
+//   - 同一进程内对同一环境目录的并发 EnsureEnv 由互斥锁串行化；跨进程（daemon 与 CLI 同时准备同一插件）没有文件锁，
+//     依赖 uv 自身对环境与缓存的加锁，本包不额外保证。
+//   - 超时或取消时只强杀 uv 进程本身，不做进程树回收（R8 把 proctree 收口在 supervisor）；uv 为构建 sdist 临时派生的 Python
+//     子进程可能短暂残留；若它们仍占用环境目录里的文件（Windows 上会阻止删除），失败清理的 RemoveAll 可能不完整，
+//     这时没有完成标记，下次 EnsureEnv 一律重新同步，不会把半成品当作就绪。
+//   - 离线组合 --frozen + --offline + --no-index + --find-links 能否按锁文件哈希装上本地 wheel 由 P8.4a 实测给出结论；
+//     本包只固定参数拼装，并有“已有本地 uv 缓存”时的真实 uv 测试。
+package pyenv
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+const (
+	// ManifestName、PyprojectName、LockName 是插件目录里必须存在的三个文件。
+	ManifestName  = "duohelm.toml"
+	PyprojectName = "pyproject.toml"
+	LockName      = "uv.lock"
+
+	// MarkerName 是环境目录内记录已同步 uv.lock SHA-256 的标记文件名。
+	MarkerName = ".duohelm-lock.sha256"
+
+	// HashPrefixLen 是环境目录名里 uv.lock 哈希的十六进制长度。
+	HashPrefixLen = 12
+
+	// DefaultTimeout 是 uv sync 的默认总时限（含首次联网下载与构建）。
+	DefaultTimeout = 10 * time.Minute
+
+	maxManifestSize  = 1 << 20
+	maxPyprojectSize = 4 << 20
+	maxLockSize      = 64 << 20
+	maxIDLen         = 128
+	outputTail       = 4096
+	killGrace        = 2 * time.Second
+)
+
+var (
+	// ErrInvalidPlugin 表示插件目录不满足环境准备的前置条件（缺文件、符号链接、非法内容）。
+	ErrInvalidPlugin = errors.New("pyenv: 插件目录不合法")
+	// ErrSync 表示 uv sync 没有成功（非零退出、超时、启动失败或同步后校验失败）。
+	ErrSync = errors.New("pyenv: 同步插件环境失败")
+
+	// 与 kernel/internal/manifest.ValidateIdentifier 同一口径（根 internal 受 R3 约束不能导入它，所以在此复述）。
+	idRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+
+	envLocks sync.Map // 环境目录 → *sync.Mutex
+)
+
+// Options 是 [EnsureEnv] 的入参。
+type Options struct {
+	PluginDir string // 插件目录（可只读）；必填
+	DataDir   string // 数据目录，环境放在其 venvs 子目录；必填
+	UVBin     string // uv 可执行文件路径（通常来自 [ResolveUV]）；必填
+	Offline   bool   // 追加 --offline --no-index，并设 UV_PYTHON_DOWNLOADS=never
+	// WheelDir 非空时追加 --find-links <WheelDir>（离线与在线都生效）；必须是已存在的目录。
+	WheelDir  string
+	PythonDir string        // UV_PYTHON_INSTALL_DIR，默认 <DataDir>/python
+	CacheDir  string        // UV_CACHE_DIR，默认 <DataDir>/uv-cache
+	Timeout   time.Duration // uv sync 总时限，<= 0 取 [DefaultTimeout]
+}
+
+// Result 是 [EnsureEnv] 的结果。
+type Result struct {
+	PluginID   string
+	EnvDir     string // 即交给 supervisor 的 VenvDir
+	Python     string // 环境内解释器的绝对路径
+	LockSHA256 string // uv.lock 的完整 SHA-256（小写十六进制）
+	Synced     bool   // 本次是否真的调用了 uv sync（幂等跳过时为 false）
+}
+
+// EnvDirName 返回环境目录名 <plugin_id>-<lockSHA256 前 12 位>。
+func EnvDirName(pluginID, lockSHA256 string) string {
+	return pluginID + "-" + lockSHA256[:HashPrefixLen]
+}
+
+// PythonPath 返回环境目录内的解释器路径：Windows 是 Scripts\python.exe，其他系统是 bin/python。
+func PythonPath(envDir string) string {
+	return pythonPath(envDir, runtime.GOOS)
+}
+
+func pythonPath(envDir, goos string) string {
+	if goos == "windows" {
+		return filepath.Join(envDir, "Scripts", "python.exe")
+	}
+	return filepath.Join(envDir, "bin", "python")
+}
+
+// EnsureEnv 确保插件的环境已按当前 uv.lock 同步好：已就绪则直接返回（Synced=false），否则调用 uv sync。
+// 任何前置校验失败返回满足 errors.Is(err, ErrInvalidPlugin) 的错误且不会启动 uv；同步失败返回满足
+// errors.Is(err, ErrSync) 的错误（或 ctx 的取消错误），并已删除环境目录。
+func EnsureEnv(ctx context.Context, opts Options) (Result, error) {
+	if ctx == nil {
+		return Result{}, errors.New("pyenv: ctx 不能为 nil")
+	}
+	o, err := normalize(opts)
+	if err != nil {
+		return Result{}, err
+	}
+	pl, err := loadPlugin(o.PluginDir)
+	if err != nil {
+		return Result{}, err
+	}
+	res := Result{PluginID: pl.id, LockSHA256: pl.lockSHA}
+	venvs := filepath.Join(o.DataDir, "venvs")
+	res.EnvDir = filepath.Join(venvs, EnvDirName(pl.id, pl.lockSHA))
+	res.Python = PythonPath(res.EnvDir)
+
+	mu, _ := envLocks.LoadOrStore(res.EnvDir, new(sync.Mutex))
+	lock := mu.(*sync.Mutex)
+	lock.Lock()
+	defer lock.Unlock()
+
+	if envReady(res.EnvDir, pl.lockSHA) {
+		return res, nil
+	}
+	if err := ensureDir(venvs); err != nil {
+		return Result{}, fmt.Errorf("%w: 准备环境根目录: %w", ErrSync, err)
+	}
+	for _, d := range []string{o.PythonDir, o.CacheDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return Result{}, fmt.Errorf("%w: 创建目录 %s: %w", ErrSync, d, err)
+		}
+	}
+	// 先删标记：同步中途崩溃或失败后，旧标记不能让半成品被当作就绪。
+	if err := os.Remove(filepath.Join(res.EnvDir, MarkerName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Result{}, fmt.Errorf("%w: 删除旧标记: %w", ErrSync, err)
+	}
+
+	if err := runSync(ctx, o, res.EnvDir); err != nil {
+		_ = os.RemoveAll(res.EnvDir)
+		return Result{}, err
+	}
+	if err := verifySynced(o.PluginDir, res); err != nil {
+		_ = os.RemoveAll(res.EnvDir)
+		return Result{}, err
+	}
+	if err := writeMarker(res.EnvDir, pl.lockSHA); err != nil {
+		_ = os.RemoveAll(res.EnvDir)
+		return Result{}, fmt.Errorf("%w: 写入完成标记: %w", ErrSync, err)
+	}
+	res.Synced = true
+	return res, nil
+}
+
+func normalize(opts Options) (Options, error) {
+	o := opts
+	abs := func(name, p string) (string, error) {
+		if strings.TrimSpace(p) == "" {
+			return "", fmt.Errorf("pyenv: %s 不能为空", name)
+		}
+		a, err := filepath.Abs(p)
+		if err != nil {
+			return "", fmt.Errorf("pyenv: 解析 %s: %w", name, err)
+		}
+		return a, nil
+	}
+	var err error
+	if o.PluginDir, err = abs("PluginDir", o.PluginDir); err != nil {
+		return o, err
+	}
+	if o.DataDir, err = abs("DataDir", o.DataDir); err != nil {
+		return o, err
+	}
+	if o.UVBin, err = abs("UVBin", o.UVBin); err != nil {
+		return o, err
+	}
+	if o.PythonDir == "" {
+		o.PythonDir = filepath.Join(o.DataDir, "python")
+	}
+	if o.CacheDir == "" {
+		o.CacheDir = filepath.Join(o.DataDir, "uv-cache")
+	}
+	if o.PythonDir, err = abs("PythonDir", o.PythonDir); err != nil {
+		return o, err
+	}
+	if o.CacheDir, err = abs("CacheDir", o.CacheDir); err != nil {
+		return o, err
+	}
+	if o.WheelDir != "" {
+		if o.WheelDir, err = abs("WheelDir", o.WheelDir); err != nil {
+			return o, err
+		}
+		fi, err := os.Stat(o.WheelDir)
+		if err != nil {
+			return o, fmt.Errorf("pyenv: WheelDir 不可用: %w", err)
+		}
+		if !fi.IsDir() {
+			return o, fmt.Errorf("pyenv: WheelDir %s 不是目录", o.WheelDir)
+		}
+	}
+	if o.Timeout <= 0 {
+		o.Timeout = DefaultTimeout
+	}
+	return o, nil
+}
+
+// ensureDir 创建 dir（0700）并确认它是真正的目录而不是符号链接。
+func ensureDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s 不是普通目录（%v）", dir, fi.Mode().Type())
+	}
+	return nil
+}
+
+// syncArgs 拼装 uv 参数。--directory 指向插件目录；离线追加 --offline --no-index；WheelDir 非空追加 --find-links。
+func syncArgs(o Options) []string {
+	args := []string{"sync", "--frozen", "--no-dev", "--directory", o.PluginDir}
+	if o.Offline {
+		args = append(args, "--offline", "--no-index")
+	}
+	if o.WheelDir != "" {
+		args = append(args, "--find-links", o.WheelDir)
+	}
+	return args
+}
+
+// syncEnv 构造 uv 的环境：剔除继承来的 UV_* 等会改变结果的变量，再设置隔离目录。
+func syncEnv(base []string, o Options, envDir string) []string {
+	out := make([]string, 0, len(base)+8)
+	for _, kv := range base {
+		name, _, _ := strings.Cut(kv, "=")
+		if name == "" { // Windows 的 "=C:=C:\dir" 之类内部变量原样保留
+			out = append(out, kv)
+			continue
+		}
+		upper := strings.ToUpper(name)
+		if strings.HasPrefix(upper, "UV_") || strings.HasPrefix(upper, "PIP_") || strings.HasPrefix(upper, "PYTHON") ||
+			upper == "VIRTUAL_ENV" || upper == "NO_COLOR" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out,
+		"UV_PROJECT_ENVIRONMENT="+envDir,
+		"UV_PYTHON_INSTALL_DIR="+o.PythonDir,
+		"UV_CACHE_DIR="+o.CacheDir,
+		"UV_NO_PROGRESS=1",
+		"NO_COLOR=1",
+	)
+	if o.Offline {
+		out = append(out, "UV_PYTHON_DOWNLOADS=never")
+	}
+	return out
+}
+
+func runSync(ctx context.Context, o Options, envDir string) error {
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+
+	var tail tailBuffer
+	cmd := exec.CommandContext(ctx, o.UVBin, syncArgs(o)...)
+	cmd.Dir = o.PluginDir
+	cmd.Env = syncEnv(os.Environ(), o, envDir)
+	cmd.Stdout = &tail
+	cmd.Stderr = &tail
+	// ctx 结束时 CommandContext 强杀 uv；若 uv 的子孙进程仍握着输出管道，WaitDelay 保证 Wait 在宽限期后照样返回。
+	cmd.WaitDelay = killGrace
+	werr := cmd.Run()
+	if ctx.Err() != nil {
+		return syncCtxErr(ctx, o.Timeout)
+	}
+	if werr != nil {
+		if cmd.ProcessState == nil { // 进程根本没起来（路径不存在、无执行权限等）
+			return fmt.Errorf("%w: 启动 uv: %w", ErrSync, werr)
+		}
+		return fmt.Errorf("%w: uv sync 失败（%v）：%s", ErrSync, werr, tail.String())
+	}
+	return nil
+}
+
+func syncCtxErr(ctx context.Context, timeout time.Duration) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: uv sync 超过 %v 仍未完成", ErrSync, timeout)
+	}
+	return fmt.Errorf("pyenv: 同步被取消: %w", ctx.Err())
+}
+
+// verifySynced 在 uv 成功退出后确认解释器存在，且 uv.lock 在同步期间没有变化。
+func verifySynced(pluginDir string, res Result) error {
+	if !isRegular(res.Python) {
+		return fmt.Errorf("%w: uv 成功退出但解释器 %s 不存在或不是普通文件", ErrSync, res.Python)
+	}
+	pl, err := loadPlugin(pluginDir)
+	if err != nil {
+		return fmt.Errorf("%w: 同步后重新校验插件目录: %w", ErrSync, err)
+	}
+	if pl.lockSHA != res.LockSHA256 {
+		return fmt.Errorf("%w: uv.lock 在同步期间发生变化", ErrSync)
+	}
+	return nil
+}
+
+// isRegular 跟随符号链接判断 path 是否指向普通文件（POSIX 上 bin/python 通常是指向解释器的链接）。
+func isRegular(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// envReady 判断环境是否已按 lockSHA 同步完成：标记是普通文件且内容一致，解释器存在。任何异常都是“未就绪”。
+func envReady(envDir, lockSHA string) bool {
+	marker := filepath.Join(envDir, MarkerName)
+	fi, err := os.Lstat(marker)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 256 {
+		return false
+	}
+	b, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSpace(string(b)) != lockSHA {
+		return false
+	}
+	return isRegular(pythonPath(envDir, runtime.GOOS))
+}
+
+// writeMarker 以“同目录临时文件 + fsync + 重命名”原子写入标记。
+func writeMarker(envDir, lockSHA string) (err error) {
+	f, err := os.CreateTemp(envDir, ".duohelm-lock-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err = f.WriteString(lockSHA + "\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(envDir, MarkerName))
+}
+
+type plugin struct {
+	id      string
+	lockSHA string
+}
+
+// loadPlugin 校验插件目录的三个文件并返回插件 id 与 uv.lock 哈希。读取、解析或校验失败一律是错误。
+func loadPlugin(dir string) (plugin, error) {
+	manifestBytes, err := readPluginFile(dir, ManifestName, maxManifestSize)
+	if err != nil {
+		return plugin{}, err
+	}
+	pyBytes, err := readPluginFile(dir, PyprojectName, maxPyprojectSize)
+	if err != nil {
+		return plugin{}, err
+	}
+	lockBytes, err := readPluginFile(dir, LockName, maxLockSize)
+	if err != nil {
+		return plugin{}, err
+	}
+	var m struct {
+		Plugin struct {
+			ID string `toml:"id"`
+		} `toml:"plugin"`
+	}
+	if err := toml.Unmarshal(manifestBytes, &m); err != nil {
+		return plugin{}, fmt.Errorf("%w: 解析 %s: %w", ErrInvalidPlugin, ManifestName, err)
+	}
+	if len(m.Plugin.ID) > maxIDLen || !idRe.MatchString(m.Plugin.ID) {
+		return plugin{}, fmt.Errorf("%w: %s 的 plugin.id %q 不是合法标识符（%s，最长 %d）", ErrInvalidPlugin, ManifestName, m.Plugin.ID, idRe, maxIDLen)
+	}
+	var py map[string]any
+	if err := toml.Unmarshal(pyBytes, &py); err != nil {
+		return plugin{}, fmt.Errorf("%w: 解析 %s: %w", ErrInvalidPlugin, PyprojectName, err)
+	}
+	sum := sha256.Sum256(lockBytes)
+	return plugin{id: m.Plugin.ID, lockSHA: hex.EncodeToString(sum[:])}, nil
+}
+
+// readPluginFile 读取 dir 下的普通文件 name：不跟随符号链接（含 Windows 的符号链接与联接点）、非空、不超过 limit，
+// 并确认打开的句柄就是 Lstat 看到的那个文件（防 Lstat 与 Open 之间被换成链接）。
+func readPluginFile(dir, name string, limit int64) ([]byte, error) {
+	path := filepath.Join(dir, name)
+	bad := func(format string, args ...any) error {
+		return fmt.Errorf("%w: %s %s", ErrInvalidPlugin, path, fmt.Sprintf(format, args...))
+	}
+	li, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, bad("不存在")
+	case err != nil:
+		return nil, bad("无法检查: %v", err)
+	case !li.Mode().IsRegular():
+		return nil, bad("不是普通文件（%v；符号链接一律拒绝）", li.Mode().Type())
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, bad("无法打开: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, bad("无法检查: %v", err)
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(li, fi) {
+		return nil, bad("在检查与打开之间发生变化")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, bad("读取失败: %v", err)
+	}
+	if int64(len(b)) > limit {
+		return nil, bad("超过 %d 字节上限", limit)
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil, bad("内容为空")
+	}
+	return b, nil
+}
+
+// tailBuffer 只保留写入内容的最后 outputTail 字节，用于在 uv 失败时给出有界的错误说明。
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > outputTail {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-outputTail:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(strings.ToValidUTF8(string(t.buf), "?"))
+}
