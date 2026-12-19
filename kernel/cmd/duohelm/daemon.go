@@ -27,6 +27,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/halt"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/remote"
+	"github.com/xiaoapple0/duohelm/kernel/internal/runver"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler/civil"
 	"github.com/xiaoapple0/duohelm/kernel/internal/secrets"
@@ -316,7 +317,8 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //  1. store.Open（数据目录、单实例锁、迁移）；
 //  2. audit.Verify：链校验失败即拒绝启动（Fail-Closed），错误里带第一个出错的 seq；
 //  3. 按 --secrets-backend 打开密钥库（none 跳过；--secrets-deferred-unlock 时以锁定态创建、不读口令文件）：口令错误、文件损坏、系统密钥库不可用都在这里失败，此时还没有写 kernel.start；
-//  4. 写审计 kernel.start（version、schema_version、keyring_backend）；
+//  4. runver.Record 比较上次启动的版本，版本变化就在同一个写事务里更新记录并写审计 kernel.updated（from_version、to_version，Issue #87 P8.2c，记录行不合法即拒绝启动）；
+//     再写审计 kernel.start（version、schema_version、keyring_backend）；
 //  5. 创建事件总线，halt.Open 读出全局急停状态（行不合法即拒绝启动，Fail-Closed），读取 config 的 kernel/plugins.disabled
 //     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），启动调度器（WeekdayCalendar 覆盖当年与次年、Gate 为急停控制器、不注册任何任务）；
 //  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
@@ -399,10 +401,18 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 
 	lockedSec, _ := sec.(*secrets.LockedStore) // 延迟解锁时非 nil：锁定态启动，口令稍后在内存中提供
 
-	// 4. kernel.start
+	// 4. kernel.updated（版本与上次启动不同时补写）与 kernel.start。updated 先于 start：它失败时内核尚未宣告启动，
+	// 不会留下没有对应 kernel.stop 的 kernel.start；记录与审计在同一个写事务里，失败整体回滚，下次启动重试。
 	schemaVer, err := schemaVersion(ctx, st)
 	if err != nil {
 		return err
+	}
+	rv, err := runver.Record(ctx, st, alog, kernelActor, version)
+	if err != nil {
+		return fmt.Errorf("记录运行版本: %w", err)
+	}
+	if rv.Changed {
+		logger.Info("内核版本已变化，已写 kernel.updated 审计", "from_version", rv.Previous, "to_version", version)
 	}
 	startPayload := map[string]any{
 		"version":         version,

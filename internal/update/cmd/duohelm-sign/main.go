@@ -17,8 +17,6 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -272,38 +270,9 @@ func readPrivateKey(path string) (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
-// parsePublicKeys 解析公钥文件：每个非空、非注释行是 "<key_id> <Base64 公钥>"，key_id 不得重复。
+// parsePublicKeys 解析公钥文件，口径与客户端的 --pubkey-file 完全一致（同一实现：[update.ParsePublicKeys]）。
 func parsePublicKeys(data []byte) (map[string]ed25519.PublicKey, error) {
-	keys := map[string]ed25519.PublicKey{}
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			return nil, fmt.Errorf("第 %d 行应为 \"<key_id> <Base64 公钥>\"", n)
-		}
-		if !update.ValidKeyID(f[0]) {
-			return nil, fmt.Errorf("第 %d 行的 key_id %q 不合法", n, f[0])
-		}
-		if _, dup := keys[f[0]]; dup {
-			return nil, fmt.Errorf("第 %d 行的 key_id %q 重复", n, f[0])
-		}
-		pub, err := update.ParsePublicKey(f[1])
-		if err != nil {
-			return nil, fmt.Errorf("第 %d 行: %w", n, err)
-		}
-		keys[f[0]] = pub
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if len(keys) == 0 {
-		return nil, errors.New("没有任何公钥")
-	}
-	return keys, nil
+	return update.ParsePublicKeys(data)
 }
 
 // writeNew 创建并写入文件。force 为 false 时用 O_EXCL，已存在即失败（密钥与签名都不应被静默覆盖）。

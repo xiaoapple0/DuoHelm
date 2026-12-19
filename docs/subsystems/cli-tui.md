@@ -31,6 +31,7 @@
 | TUI 的状态机、渲染、I/O 接口与入口 | [`kernel/tui/model.go`](../../kernel/tui/model.go)（`Model`、`Update`、连接代数与重连状态机、急停 / 解除确认）、[`view.go`](../../kernel/tui/view.go)（`View`、状态栏、卡片墙、提示行）、[`panel.go`](../../kernel/tui/panel.go)（任务面板）、[`watch.go`](../../kernel/tui/watch.go)（事件流泵 `pump` 与 goroutine 跟踪器）、[`io.go`](../../kernel/tui/io.go)（`API`、`NewAPI`、`Redial`）、[`run.go`](../../kernel/tui/run.go)（`Run`）、[`clean.go`](../../kernel/tui/clean.go)（服务端文本转义） |
 | `remote` 子命令（Issue #86 R3b） | [`kernel/cli/remote.go`](../../kernel/cli/remote.go)（`newRemoteCmd`）；真实 daemon 的端到端测试在 [`kernel/cmd/duohelm/remoteadmin_test.go`](../../kernel/cmd/duohelm/remoteadmin_test.go) |
 | `gateway` 子命令与配对码脱敏 | [`kernel/cli/gateway.go`](../../kernel/cli/gateway.go)（`newGatewayCmd`、`redactCode`、`redactError`）；真实 daemon + 真实 `duohelm-gateway` 的端到端测试在 [`kernel/cmd/duohelm/e2e_gateway_test.go`](../../kernel/cmd/duohelm/e2e_gateway_test.go) |
+| `update` 子命令（Issue #87 P8.2c） | [`kernel/cli/update.go`](../../kernel/cli/update.go)（`newUpdateCmd`、`stopKernelForUpdate`）；check / apply 的共用逻辑在 [`internal/updatecli`](../../internal/updatecli/updatecli.go)；进程内端到端测试在 [`kernel/cli/update_test.go`](../../kernel/cli/update_test.go) 与 [`update_helpers_test.go`](../../kernel/cli/update_helpers_test.go) |
 | 二进制入口与 daemon 接线 | [`kernel/cmd/duohelm/main.go`](../../kernel/cmd/duohelm/main.go) |
 | 默认数据目录 | [`kernel/apistate/datadir.go`](../../kernel/apistate/datadir.go) |
 
@@ -47,6 +48,8 @@
 | `duohelm task list` | 任务表，列 `ID`、`HANDLER`、`ENABLED`、`NEXT RUN`、`TRIGGER`（没有下一次触发时 `NEXT RUN` 为 `-`） | M3.4b |
 | `duohelm task runs <任务ID> [--limit N]` | 任务最近的运行记录（内核顺序：最新在前），列 `RUN ID`、`STATUS`、`SCHEDULED`、`STARTED`、`FINISHED`、`REASON`（未设置的时刻为 `-`） | M3.4b |
 | `duohelm audit tail [--limit N]` | 审计链最新的若干条记录，**按 seq 升序**（最新在最后），列 `SEQ`、`TIME`、`ACTOR`、`ACTION`、`PAYLOAD` | M3.4b |
+| `duohelm update check [--manifest-url URL\|--offline-dir 目录] [--pubkey-file 文件] [--json]` | 检查是否有可用更新（见“更新命令（Issue #87 P8.2c）”），只读，不改任何文件 | P8.2c |
+| `duohelm update apply [同 check 的参数] [--yes]` | 验签、下载校验、停内核、替换二进制、冒烟，失败回滚；标准输入不是终端且没有 `--yes` 时用法错误 | P8.2c |
 | `duohelm audit verify` | 校验审计链；通过时输出记录数、链尾 seq 与哈希，不通过时退出码 1 并输出首个出错 seq 与原因 | M3.4b |
 | `duohelm halt [--reason <文本>]` | 全局急停，立即执行不需要确认；输出已急停状态 | M3.4c |
 | `duohelm resume [--reason <文本>] [--yes]` | 解除急停；没有 `--yes` 时终端内要输入 `resume` 确认，非终端以用法错误拒绝 | M3.4c |
@@ -115,10 +118,19 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 
 ## 停机命令（Issue #87 P8.0）
 
-- **`duohelm shutdown`**：经 `kernel/client` 的 `RequestShutdown` 调用内核，再用 `WaitStopped` 等待退出（`--wait` 默认 30 秒，必须是非负时长，负数是用法错误；`--wait 0` 不等待、不创建定时器）。内核受理后没在时限内确认退出是运行期错误（退出码 1，stdout 不输出成功文档）。CLI 不提供 `--update-to-version` / `--artifact-sha256`：更新字段只由更新器（P8.2）经 `client.ShutdownOptions` 传入。
+- **`duohelm shutdown`**：经 `kernel/client` 的 `RequestShutdown` 调用内核，再用 `WaitStopped` 等待退出（`--wait` 默认 30 秒，必须是非负时长，负数是用法错误；`--wait 0` 不等待、不创建定时器）。内核受理后没在时限内确认退出是运行期错误（退出码 1，stdout 不输出成功文档）。`shutdown` 命令本身不提供 `--update-to-version` / `--artifact-sha256`：更新字段只由 `duohelm update apply`（P8.2c，见“更新命令”一节）经 `client.ShutdownOptions` 传入。
 - **`--json` 例外**：输出 `{"accepted": true, "already_in_progress": false, "stopped": true}`（不是 protojson：`stopped` 是客户端观察到的事实，不在 `ShutdownResponse` 里）；`--wait 0` 时 `stopped` 恒为 `false`。
 - **审计**：由 daemon 写 `kernel.shutdown`（`actor = user`，payload 的 `client` 为 `cli`），CLI 不持有数据库（受 R1 约束）。
 - **测试**：`kernel/cli/shutdown_test.go`（假内核，含等待退出、超时、`--wait 0`、内核拒绝、未运行、用法错误）与 `kernel/client/shutdown_test.go`（`WaitStopped` 三阶段、状态文件被新实例替换、状态文件无效 Fail-Closed）；真实二进制端到端见 [控制 API](control-api.md) 的“有序停机”。
+
+## 更新命令（Issue #87 P8.2c）
+
+- **`duohelm update check`**：读清单与签名（`--manifest-url`，或离线的 `--offline-dir`，二者互斥且必须给一个），用 `--pubkey-file`（duohelm-sign 生成的公钥文件，给出时只信任其中的公钥）或内置公钥验签，再判定防冻结（`ErrManifestExpired`）、防降级（`ErrDowngrade`）、最低可升级版本（`ErrBelowMinFrom`）；`dev` 构建恒返回 `ErrDevVersion`，已是最新不是错误。人类输出给出当前 / 最新版本、渠道与制品摘要，`--json` 输出结构化文档。渠道判不出时只报告版本信息与 `channel_error`，不给制品。
+- **`duohelm update apply`**：先检查 `--yes` 或“标准输入是终端并输入 `update`”，不满足在**任何网络请求之前**返回用法错误（退出码 2）；然后按 `update.Updater.Apply` 的固定顺序“验签清单 → 下载校验 → 安全门禁 → 停内核 → 替换 → 失败回滚”执行。停内核的步骤：先 `checkDataDir`，经 `kernel/client` 拨号——内核未运行（`ErrNotRunning`，含过期状态文件）视为没有可停的 daemon；内核在运行就发 `RequestShutdown`，**`update_to_version` 为目标版本、`artifact_sha256` 为制品摘要**，再 `WaitStopped` 等它退出；内核拒绝停机或没在时限内退出则中止，旧二进制保持不动。`--api=false` 的 daemon 没有状态文件，CLI 无法发现也无法停它：更新照常替换磁盘上的二进制，那个旧进程继续运行旧版本，直到用户手动重启（已知边界）。
+- **审计**：CLI 不导入 `audit`、不持有数据库（R1）。内核在运行时由 daemon 写 `kernel.shutdown`（payload 含 `client`、`reason`、`update_to_version`、`artifact_sha256`），新版本启动后由 `runver` 写 `kernel.updated`（`from_version`、`to_version`，见 [本地存储](storage.md) 的“内核版本记录”）。
+- **来源与信任**：更新源白名单（`Env.Sources`）与内置公钥（`Env.TrustKeys`）是 `kernel/cmd/duohelm` 注入的编译期常量，绝不取自命令行 / 环境变量 / 清单；官方发布基础设施就绪前两者为空，所以目前生产环境只有 `--offline-dir` + `--pubkey-file` 可用，`--manifest-url` 会被白名单拒绝且不发出请求。`--offline-dir` 里的制品文件名取清单 URL 路径的最后一段，只放行目录内的普通文件（不跟随符号链接），验证口径与网络下载一致。
+- **退出码**：用法错误 2；验签失败、被降级、已过期、下载校验失败、替换失败等运行期错误 1；内核没有运行不是错误（没有东西可停，也不写审计）。apply 在停掉内核之后失败时，stderr 额外提示“更新失败，但更新前运行中的 daemon 已停止，请检查后重新启动它”。
+- **测试**：`kernel/cli/update_test.go`（进程内 `httptest` TLS 签名镜像站 + 假内核 + archive 渠道的真实 `DetectChannel` 与安装器：发现更新、篡改清单 / 签名 / 包体被拒、降级 / 过期 / 低于最低版本 / dev、白名单外镜像不拨号、非终端无 `--yes`、交互确认、停机请求带版本与摘要且先于替换、内核拒绝停机时中止、冒烟失败回滚、离线目录成功与篡改、POSIX 真实二进制 `--version` 生效）。
 
 ## 网关命令（Issue #85 G3b-2）
 
@@ -216,6 +228,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - `events` 不自动重连，断开后需用户重新运行；它也不补发断线期间错过的事件（`EventsDropped` 之后同理，需重新查询快照）。
 - TUI（M3.5b）的事件流没有“从某序号续传”：重连靠“快照 + 重新订阅”，取到快照与订阅建立之间发生的变化可能漏掉，直到下一个事件或下一次重连才补上；断线期间界面显示的是旧数据，旧数据里的急停状态可能已过时（状态栏同时显示“正在重连”）。内核挂起而连接不断时，最长要等 90 秒（看门狗，服务端每 30 秒发一次心跳）才会进入“正在重连”。卡片按显示宽度截断，但终端对少数 Unicode 字符宽度的判定不一致时边框可能错位。
 - TUI 的颜色仅是辅助：无色终端（如 `TERM=dumb`）下状态靠文字、选中靠 `> ` 标记；无桌面 Linux 的 SSH + tmux 下的实际渲染（含 `TERM=xterm-256color`、`vt100`、`dumb`）由探针 P9（[probes/p9-cli-tui](../../probes/p9-cli-tui/README.md)，手动工作流 `probe-p9.yml`）验证，2026-12-13 的实测在三种 `TERM` 下全部通过（结果与数值见该探针 README 的“实测结论”，结论已经 Maintainer 确认）；Windows 与 macOS 终端下的渲染目前没有探针覆盖。
+- `update apply` 在内核停止之后、新版本启动之前没有任何守护：它不负责重启 daemon，需要用户手动运行 `duohelm daemon`；macOS `.app` 与 NSIS 安装包的真实替换不在 CI 里覆盖（探针 P8.4a）。
 - `resume` 的终端检测只看标准输入：标准输入是终端而 stdout 被重定向时仍会提示并等待输入（提示写在 stderr）。
 - 表格按字符个数而不是显示宽度对齐，含中文的列在终端里可能略有错位（文本列都放在最后一列以减小影响）；人类输出不保证稳定，脚本请用 `--json`。
 - Windows 上读取状态文件时校验其 NTFS DACL 仅本人（含 `SYSTEM`、`Administrators`）可访问，过宽即按“状态文件无效”处理且不连接（见 [控制 API](control-api.md) 的 `Read` 与已知限制）；不会自动修改权限，错误信息带 `icacls` 修复指引。

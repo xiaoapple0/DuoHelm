@@ -14,6 +14,7 @@ import (
 
 	"github.com/xiaoapple0/duohelm/gateway/internal/server"
 	"github.com/xiaoapple0/duohelm/internal/gwcrypto"
+	"github.com/xiaoapple0/duohelm/internal/updatecli"
 )
 
 // DefaultDataDirName 是网关默认数据目录在用户配置目录下的目录名；与内核的 duohelm 目录分开，网关与内核各管各的状态。
@@ -44,6 +45,15 @@ type Env struct {
 	DefaultDataDir func() (string, error)
 	// NewBackend 按 --plugin-dir 创建转发后端；nil 为 [defaultBackend]（省略 --plugin-dir 用进程内回声后端，指定时真实托管插件子进程）。
 	NewBackend func(pluginDir string) (Backend, error)
+
+	// Update 是 update 命令的装配：内置更新源与信任公钥、默认清单地址，以及测试里可注入的渠道判定与外部命令。
+	// Component 与 CurrentVersion 由命令按 Version 补全，不必设置。零值没有内置更新源与公钥：
+	// --manifest-url 一律被拒绝，--pubkey-file 必须给出（见 internal/updatecli）。
+	Update updatecli.Env
+	// Stdin 与 IsTerminal 只有 update apply 的交互确认使用：没有 --yes 时标准输入是终端才提示并要求输入 update，
+	// 不是终端（或任一为 nil，Fail-Closed）以用法错误拒绝。
+	Stdin      io.Reader
+	IsTerminal func(io.Reader) bool
 }
 
 // usageError 表示命令行用法错误（退出码 2），区别于运行期失败。
@@ -126,7 +136,7 @@ func newRootCmd(g *globals, env *Env) *cobra.Command {
 	root.Flags().BoolVar(&showVersion, "version", false, "显示版本并退出")
 	root.PersistentFlags().StringVar(&g.dataDir, "data-dir", "", "网关私有数据目录（默认 <用户配置目录>/duohelm-gateway）；管理命令据此找到 gateway-api.json")
 	root.AddCommand(newServeCmd(g, env), newPairCmd(g, env), newUnpairCmd(g, env), newStatusCmd(g, env),
-		newGuardCmd(g, env), newExecutionCmd(g, env, true), newExecutionCmd(g, env, false))
+		newGuardCmd(g, env), newExecutionCmd(g, env, true), newExecutionCmd(g, env, false), newUpdateCmd(g, env))
 	return root
 }
 

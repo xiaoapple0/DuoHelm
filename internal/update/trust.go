@@ -1,6 +1,8 @@
 package update
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -8,6 +10,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 )
 
 var keyIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -142,4 +145,40 @@ func (t *TrustSet) Verify(manifestRaw, sigRaw []byte) (string, error) {
 		return "", fmt.Errorf("%w: key_id %q", ErrBadSignature, sig.KeyID)
 	}
 	return sig.KeyID, nil
+}
+
+// ParsePublicKeys 解析公钥文件（duohelm-sign genkey 生成的 <key_id>.pub，可多个文件拼接以便密钥轮换）：
+// 每个非空、非 # 注释的行是 "<key_id> <标准 Base64 的 32 字节公钥>"，key_id 合法且不得重复，至少要有一个公钥。
+// 任何一行不合规整份文件拒绝，不做部分接受。
+func ParsePublicKeys(data []byte) (map[string]ed25519.PublicKey, error) {
+	keys := map[string]ed25519.PublicKey{}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for n := 1; sc.Scan(); n++ {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			return nil, fmt.Errorf("第 %d 行应为 \"<key_id> <Base64 公钥>\"", n)
+		}
+		if !ValidKeyID(f[0]) {
+			return nil, fmt.Errorf("第 %d 行的 key_id %q 不合法", n, f[0])
+		}
+		if _, dup := keys[f[0]]; dup {
+			return nil, fmt.Errorf("第 %d 行的 key_id %q 重复", n, f[0])
+		}
+		pub, err := ParsePublicKey(f[1])
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 行: %w", n, err)
+		}
+		keys[f[0]] = pub
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("没有任何公钥")
+	}
+	return keys, nil
 }

@@ -3,7 +3,7 @@
 // 除标准库外只依赖根 internal 的 egress（受控出站，R24 只允许本包与 gatewayclient 导入）与 winacl（Windows 私有暂存目录）。
 // 目前交付三块：“清单是否可信、是否应当更新”的判定（P8.2a-1），把已校验的更新包安全解到全新目录的解压器（P8.2a-2，见 [Extract]），
 // 以及经 egress 的流式下载校验 [Downloader]、安全门禁 [PreApplyGuard]、停机钩子 [StopDaemonFunc] 与固定顺序的编排 [Updater.Apply]（P8.2b-1，见 apply.go 与 download.go 顶部说明）；
-// 安装渠道判定 [DetectChannel] 与四个真实 [Installer]（archive / macos-app / nsis / deb，P8.2b-2，见 installer.go 顶部说明）已经就绪，目前没有生产调用方接入（P8.2c 的 CLI 才会装配）。发布方的离线签名工具在子目录 cmd/duohelm-sign，不随客户端分发。
+// 安装渠道判定 [DetectChannel] 与四个真实 [Installer]（archive / macos-app / nsis / deb，P8.2b-2，见 installer.go 顶部说明）已经就绪；生产调用方是 internal/updatecli（P8.2c，duohelm update 与 duohelm-gateway update 共用，另有离线目录模式 [Downloader.LocalDir]、小文件下载 [Downloader.FetchBytes] 与公钥文件解析 [ParsePublicKeys]）。发布方的离线签名工具在子目录 cmd/duohelm-sign，不随客户端分发。
 //
 // # 清单与签名
 //

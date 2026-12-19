@@ -15,6 +15,7 @@ import (
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/internal/audit"
 	"github.com/xiaoapple0/duohelm/kernel/internal/eventbus"
+	"github.com/xiaoapple0/duohelm/kernel/internal/runver"
 	"github.com/xiaoapple0/duohelm/kernel/internal/secrets"
 	"github.com/xiaoapple0/duohelm/kernel/internal/store"
 	"github.com/xiaoapple0/duohelm/kernel/internal/supervisor"
@@ -605,5 +606,66 @@ func TestDaemonShutdownBudgetStartsAfterPluginsStopped(t *testing.T) {
 	}
 	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
 		t.Errorf("审计 = %s，期望 kernel.start,kernel.stop", got)
+	}
+}
+
+// 更新后新版本 daemon 启动：版本与上次不同，补写 kernel.updated（from_version、to_version），且在 kernel.start 之前；
+// 同版本重启不再写；第一次启动（没有上次版本）也不写。内核没有运行时 duohelm update 不写任何审计，这条是唯一的更新审计。
+func TestDaemonWritesKernelUpdatedWhenVersionChanges(t *testing.T) {
+	testsandbox.New(t)
+	old := version
+	t.Cleanup(func() { version = old })
+	dataDir := filepath.Join(t.TempDir(), "data")
+	run := func(v string) {
+		t.Helper()
+		version = v
+		if err := runOnce(t, daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir}); err != nil {
+			t.Fatalf("版本 %s 的 daemon 停机失败: %v", v, err)
+		}
+	}
+	run("1.0.0")
+	run("1.0.0")
+	if rows := readAudit(t, dataDir); countAction(rows, "kernel.updated") != 0 {
+		t.Fatalf("第一次启动与同版本重启都不应写 kernel.updated: %v", actions(rows))
+	}
+	run("1.1.0")
+	rows := readAudit(t, dataDir)
+	if got := strings.Join(actions(rows), ","); got != "kernel.start,kernel.stop,kernel.start,kernel.stop,kernel.updated,kernel.start,kernel.stop" {
+		t.Fatalf("审计序列 = %s", got)
+	}
+	up := rows[4]
+	if up.Actor != "kernel" || up.Payload["from_version"] != "1.0.0" || up.Payload["to_version"] != "1.1.0" {
+		t.Fatalf("kernel.updated 不符合预期: %+v", up)
+	}
+	if rows[5].Payload["version"] != "1.1.0" {
+		t.Errorf("kernel.start 应记录新版本: %+v", rows[5].Payload)
+	}
+}
+
+// 上次版本的记录行损坏：未知不等于“没有记录”，拒绝启动，且此时还没有写 kernel.start。
+func TestDaemonRefusesToStartOnCorruptRunVersion(t *testing.T) {
+	testsandbox.New(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := runOnce(t, daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(context.Background(), dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = st.WithWriteTx(context.Background(), func(tx *store.WriteTx) error {
+		_, err := tx.ExecContext(context.Background(), `UPDATE kernel_run_version SET version = X'31'`)
+		return err
+	})
+	_ = st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = runRefused(t, daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir})
+	if !errors.Is(err, runver.ErrCorrupt) {
+		t.Fatalf("损坏的运行版本记录应拒绝启动: %v", err)
+	}
+	if rows := readAudit(t, dataDir); countAction(rows, "kernel.start") != 1 || countAction(rows, "kernel.stop") != 1 {
+		t.Fatalf("拒绝启动不得写 kernel.start / kernel.stop: %v", actions(rows))
 	}
 }

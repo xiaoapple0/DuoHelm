@@ -9,6 +9,7 @@
 //	duohelm plugin list|start|stop|pause <插件名> | task list|runs <任务ID> | audit tail|verify   （M3.4b，见 kernel/cli）
 //	duohelm halt [--reason 文本] | resume [--reason 文本] [--yes] | events [--topic 前缀]...         （M3.4c，见 kernel/cli）
 //	duohelm gateway list | pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>] | unpair <网关ID>   （G3b-2，见 kernel/cli）
+//	duohelm update check|apply [--manifest-url <URL>|--offline-dir <目录>] [--pubkey-file <文件>] [--yes]   （Issue #87 P8.2c，见 kernel/cli）
 //	duohelm tui [--data-dir <目录>]                                                              （M3.5a / M3.5b，见 kernel/tui）
 //
 // daemon 的参数仍由 [parseDaemonArgs] 解析（cobra 子命令设置了 DisableFlagParsing，原始参数原样交给它），
@@ -29,6 +30,7 @@ import (
 	"log/slog"
 	"os"
 
+	"github.com/xiaoapple0/duohelm/internal/updatecli"
 	"github.com/xiaoapple0/duohelm/kernel/cli"
 	"github.com/xiaoapple0/duohelm/kernel/tui"
 )
@@ -45,6 +47,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Version:   version,
 		RunDaemon: runDaemonArgs,
 		RunTUI:    tui.Run,
+		// duohelm update 的内置更新源与信任公钥：官方发布基础设施（更新源域名与发布公钥）就绪前保持为空，
+		// 此时 --manifest-url 一律被拒绝（没有白名单项），只能用 --offline-dir 配合 --pubkey-file 更新；见 internal/updatecli。
+		Update: updatecli.Env{},
 		// resume 的交互确认读真实标准输入；run 的调用方（测试）不关心它，没有终端时 resume 必须 --yes。
 		Stdin:      os.Stdin,
 		IsTerminal: isTerminal,
