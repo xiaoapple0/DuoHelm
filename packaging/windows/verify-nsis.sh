@@ -26,7 +26,12 @@ esac
 # 防御性：不依赖各平台正则库对结尾换行的处理（本机 bash 5.3 的正则本来就拒绝），换行与回车单独拒绝。
 case "$version" in *$'\n'* | *$'\r'*) echo "版本号含换行或回车" >&2; exit 2 ;; esac
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "版本号不是 SemVer: $version" >&2; exit 2; }
-if [ -e "$inst" ] && [ -n "$(ls -A "$inst" 2>/dev/null)" ]; then echo "安装目录必须不存在或为空: $inst" >&2; exit 2; fi
+# NSIS 要求 /D= 与 _?= 的路径不带引号；Git Bash 把含空白的参数传给 Windows 程序时会自动补双引号，NSIS 会静默忽略 /D=
+# 而装进宿主机默认的 Program Files 目录（污染真实目录、后续校验与卸载全部失真），因此含空白或引号的安装目录一律拒绝。
+case "$inst" in
+  *[[:space:]]* | *'"'*) echo "安装目录不得含空白或引号（NSIS 的 /D= 与 _?= 不接受带引号的路径）: $inst" >&2; exit 2 ;;
+esac
+if [ -e "$inst" ] &&[ -n "$(ls -A "$inst" 2>/dev/null)" ]; then echo "安装目录必须不存在或为空: $inst" >&2; exit 2; fi
 
 # Git Bash 会改写形如 /S、/D= 的参数；整个脚本里对传给 Windows 程序的参数一律关闭路径转换。
 export MSYS2_ARG_CONV_EXCL='*'

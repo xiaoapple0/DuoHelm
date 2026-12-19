@@ -20,7 +20,7 @@ node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis>
 
 - **版本号**必须是严格 SemVer（口径与 `internal/update/semver.go` 相同：无前导 0、无 `+build`、无 `v` 前缀）。`dev` 等未注入的版本无法被更新器识别为可更新，所以拒绝打包。版本经 `-ldflags "-s -w -X main.version=<版本>"` 注入；桌面外壳在 Windows 上另加 `-H windowsgui`。
 - **只编译白名单里的三个包**（`./kernel/cmd/duohelm`、`./gateway/cmd/duohelm-gateway`、`desktop` 模块的 `./cmd/duohelm-desktop`），从不使用 `./...`；`GOFLAGS` 显式清空，不受宿主环境影响。`probes/` 是独立模块，不可能被编进来；暂存完成后对整棵树、写入压缩包的条目名再各断言一次“没有 `probes` 路径段”（大小写不敏感）。P8.3b 的发布验包复用同一判定（`packaging/lib/validate.mjs` 的 `assertNoForbidden`）。
-- **完整构建要在目标平台的原生 runner 上进行**：内置 Python 与 wheel 需要运行目标平台的 `uv` 与 `pip`。`--uv-bin` 的版本必须等于 `Taskfile.yml` 的 `UV_VERSION`（目标平台不是宿主时无法运行它，只能由发布流水线保证）。`--skip-runtime` 只用于开发与测试（可交叉构建），产物没有内置 Python 与 wheel，**不能离线建环境，不得发布**。
+- **完整构建要在目标平台的原生 runner 上进行**：内置 Python 与 wheel 需要运行目标平台的 `uv` 与 `pip`。`--uv-bin` 跟随符号链接后必须是普通文件（Homebrew 等的链接形式可用，暂存为普通文件；悬空或指向目录拒绝），其版本必须等于 `Taskfile.yml` 的 `UV_VERSION`（目标平台不是宿主时无法运行它，只能由发布流水线保证）。`--skip-runtime` 只用于开发与测试（可交叉构建），产物没有内置 Python 与 wheel，**不能离线建环境，不得发布**。
 - 压缩包用自研的确定性写入器：固定修改时间（2020-01-01，或 `SOURCE_DATE_EPOCH`）、条目排序、uid / gid 为 0、权限只有 0755 / 0644、不含符号链接，同输入产出同字节。包内只有一个顶层目录 `<产物名去掉扩展名>/`，满足更新器 `internal/update` 对“压缩包根或唯一顶层目录里找到新二进制”的约定，并能通过它的安全解压器（拒绝链接、PAX 头、反斜杠、冒号、以点或空格结尾的名字）。
 
 ## 统一产物布局
@@ -51,7 +51,7 @@ LICENSE、README.txt
 
 ### Python 运行时（门禁 PY_RUNTIME）
 
-内置 python-build-standalone，版本固定为 `lib/stage.mjs` 的 `PYTHON_VERSION`，经固定版本的 `uv python install` 取得，只复制真实的 `cpython-<版本>-…` 目录（跳过 uv 建立的小版本别名链接）。运行时 `duohelm daemon --auto-setup-venv --offline-venv --wheel-dir wheels --python-dir python` 让 `pyenv` 以 `UV_PYTHON_DOWNLOADS=never`、`UV_PYTHON_PREFERENCE=only-managed`、`UV_PYTHON_INSTALL_DIR=<包>/python` 运行 uv（`--python-dir` 与 `pyenv.Options.ManagedPythonOnly`，见 [插件进程托管引擎](../docs/subsystems/plugin-supervisor.md)）。环境放在用户数据目录，安装目录保持只读。
+内置 python-build-standalone，版本固定为 `lib/stage.mjs` 的 `PYTHON_VERSION`，经固定版本的 `uv python install` 取得，只复制真实的 `cpython-<版本>-…` 目录（跳过 uv 建立的小版本别名链接）。Linux / macOS 的发行版内部带相对符号链接（`bin/python`、`lib/libpython3.12.so` 等），暂存时受限解引用成普通文件（`copyTree` 的 `dereferenceInside`）：链接经 realpath 解析后必须严格落在该 `cpython-…` 目录内且是普通文件，越界、悬空、指向目录一律拒绝，保留可执行位；`copyTree` 默认（插件源码暂存等）仍拒绝任何符号链接。运行时 `duohelm daemon --auto-setup-venv --offline-venv --wheel-dir wheels --python-dir python` 让 `pyenv` 以 `UV_PYTHON_DOWNLOADS=never`、`UV_PYTHON_PREFERENCE=only-managed`、`UV_PYTHON_INSTALL_DIR=<包>/python` 运行 uv（`--python-dir` 与 `pyenv.Options.ManagedPythonOnly`，见 [插件进程托管引擎](../docs/subsystems/plugin-supervisor.md)）。环境放在用户数据目录，安装目录保持只读。
 
 网关宿主没有内置环境准备（`--plugin-dir` 要求插件目录里已有 `.venv`），所以网关包带 `setup-plugin.cmd`，用同样的离线设置建 `plugins/sim-echo/.venv`；NSIS 安装程序在安装时自动运行它，压缩包需手工运行一次。
 
@@ -62,7 +62,7 @@ LICENSE、README.txt
 - 与更新器的约定：`<安装包> /S /D=<目录>`（`/D=` 必须是最后一个参数）静默安装；安装目录里有内容为 `nsis` 的渠道标记。更新后更新器用 `<安装后的主程序> --version` 校验。
 - **卸载只删自己放进去的东西**：根目录文件逐个 `Delete`，`plugins`、`wheels`、`python` 三个自有子目录整体 `RMDir /r`，**绝不** `RMDir /r $INSTDIR`（用户可能把安装目录选在别人的目录上）。升级时把仍可能被占用的 exe 改名为 `*.old` 再覆盖，并先让旧内核 `duohelm.exe shutdown --wait 30s`。
 - 桌面版开始菜单快捷方式带 `--plugins-dir "$INSTDIR\plugins" --daemon-arg=--auto-setup-venv --daemon-arg=--offline-venv --daemon-arg=--wheel-dir=… --daemon-arg=--python-dir=…`，所以首次启动时内核在用户数据目录离线建插件环境。
-- `verify-nsis.sh <desktop|gateway> <安装包> <安装目录> <SemVer>`（Git Bash，需要管理员权限）：静默安装 → 校验文件、渠道标记、64 位视图里的卸载项与 `--version`（网关另校验 `.venv`）→ 在安装目录放一个“别人的文件” → `uninstall.exe /S _?=<目录>` 静默卸载 → 校验自有文件与注册表项都已清理、“别人的文件”还在。由 P8.3b 的发布流水线调用。
+- `verify-nsis.sh <desktop|gateway> <安装包> <安装目录> <SemVer>`（Git Bash，需要管理员权限）：静默安装 → 校验文件、渠道标记、64 位视图里的卸载项与 `--version`（网关另校验 `.venv`）→ 在安装目录放一个“别人的文件” → `uninstall.exe /S _?=<目录>` 静默卸载 → 校验自有文件与注册表项都已清理、“别人的文件”还在。安装目录含空白或引号时以退出码 2 拒绝（Git Bash 会给这类参数自动补引号，NSIS 的 `/D=` 与 `_?=` 遇到引号会静默忽略而装进默认的 Program Files 目录）。由 P8.3b 的发布流水线调用。
 
 ### 代码签名（可选）
 

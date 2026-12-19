@@ -136,8 +136,13 @@ export function listTree(root) {
   return fs.readdirSync(root, { recursive: true }).map((p) => String(p).split(path.sep).join('/')).sort();
 }
 
-/** 把完整 python-build-standalone 目录树（<install-dir> 下的 cpython-X.Y.Z-… 真实目录，跳过 uv 建立的小版本符号链接 / 联接点）复制到 dest。 */
-export function copyPythonRuntime(installDir, dest, pythonVersion = PYTHON_VERSION) {
+/**
+ * 把完整 python-build-standalone 目录树（<install-dir> 下的 cpython-X.Y.Z-… 真实目录，跳过 uv 建立的小版本符号链接 / 联接点）复制到 dest。
+ * Linux / macOS 的发行版内部带相对符号链接（bin/python → python3.12、lib/libpython3.12.so → …so.1.0 等）：它们被安全解引用成普通文件
+ * （目标必须在该 cpython 目录之内，越界 / 悬空 / 指向目录一律拒绝），因为归档写入器与更新器的解压器都不允许归档内有符号链接。
+ * fsApi 仅供测试注入。
+ */
+export function copyPythonRuntime(installDir, dest, pythonVersion = PYTHON_VERSION, fsApi = fs) {
   const re = new RegExp(`^cpython-${pythonVersion.replaceAll('.', '\\.')}-[A-Za-z0-9_]+-[A-Za-z0-9_]+-[A-Za-z0-9_]+$`);
   const picked = [];
   for (const name of fs.readdirSync(installDir).sort()) {
@@ -149,8 +154,19 @@ export function copyPythonRuntime(installDir, dest, pythonVersion = PYTHON_VERSI
     picked.push(name);
   }
   if (picked.length !== 1) throw new Error(`${installDir} 里应恰好有一个 cpython-${pythonVersion}-… 目录，实际 ${JSON.stringify(picked)}`);
-  copyTree(path.join(installDir, picked[0]), path.join(dest, picked[0]));
+  const srcRoot = path.join(installDir, picked[0]);
+  copyTree(srcRoot, path.join(dest, picked[0]), () => false, { dereferenceInside: srcRoot, fs: fsApi });
   return picked[0];
+}
+
+/**
+ * --uv-bin 跟随符号链接后必须是普通文件（macOS Homebrew、Linux 包管理器里的 uv 常是指向真实二进制的链接）；悬空、指向目录、不存在都拒绝。
+ * 随后的 copyFileSync 会解引用，暂存目录里落下的是普通文件。fsApi 仅供测试注入。
+ */
+export function assertUvBin(uvBin, fsApi = fs) {
+  let ok = false;
+  try { ok = fsApi.statSync(uvBin).isFile(); } catch { ok = false; }
+  if (!ok) throw new Error(`--uv-bin 不是普通文件（或是悬空链接）: ${uvBin}`);
 }
 
 /** 目标平台是否就是当前宿主（完整构建要运行目标平台的 uv 与 pip，必须在原生 runner 上进行）。 */
@@ -179,7 +195,7 @@ export function stageProduct(o) {
   }
 
   // 2. 随附 uv。
-  if (!fs.existsSync(uvBin) || !fs.lstatSync(uvBin).isFile()) throw new Error(`--uv-bin 不是普通文件: ${uvBin}`);
+  assertUvBin(uvBin);
   fs.copyFileSync(uvBin, path.join(stageDir, `uv${req.exe}`));
 
   // 3. 内置 Python 与插件（源码、wheels、uv.lock）。

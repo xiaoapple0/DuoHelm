@@ -22,19 +22,49 @@ import path from 'node:path';
 
 import { assertNoForbidden } from './validate.mjs';
 
-/** 把 dir 的每个条目都复制到 dst（只复制普通文件与目录；符号链接与其他类型直接报错）。skip 返回 true 的名字被略过。 */
-export function copyTree(src, dst, skip = () => false) {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const name of fs.readdirSync(src).sort()) {
+/**
+ * 把 dir 的每个条目都复制到 dst（只复制普通文件与目录；符号链接与其他类型直接报错）。skip 返回 true 的名字被略过。
+ *
+ * 默认对符号链接 Fail-Closed。仅当调用方显式传入 `opts.dereferenceInside`（一个根目录）时，才对符号链接做受限解引用：
+ * 链接经 realpath 解析后必须严格落在该根目录之内、且最终是普通文件（越界、悬空、指向目录或根目录自身一律抛错），
+ * 然后把目标文件内容复制成 dst 里的普通文件并保留权限位（归档写入器与更新器的解压器都不允许归档内出现符号链接）。
+ * `opts.fs` 仅供测试注入（在没有符号链接权限的宿主上用桩构造链接）。
+ * @param {{dereferenceInside?:string, fs?:object}} [opts]
+ */
+export function copyTree(src, dst, skip = () => false, opts = {}) {
+  const f = opts.fs ?? fs;
+  f.mkdirSync(dst, { recursive: true });
+  for (const name of f.readdirSync(src).sort()) {
     if (skip(name)) continue;
     const s = path.join(src, name);
     const d = path.join(dst, name);
-    const st = fs.lstatSync(s);
-    if (st.isSymbolicLink()) throw new Error(`拒绝复制符号链接: ${s}`);
-    if (st.isDirectory()) copyTree(s, d, skip);
-    else if (st.isFile()) fs.copyFileSync(s, d, fs.constants.COPYFILE_EXCL);
+    const st = f.lstatSync(s);
+    if (st.isSymbolicLink()) {
+      if (opts.dereferenceInside === undefined) throw new Error(`拒绝复制符号链接: ${s}`);
+      const target = resolveLinkInside(f, s, opts.dereferenceInside);
+      f.copyFileSync(target.real, d, f.constants.COPYFILE_EXCL);
+      f.chmodSync(d, target.mode & 0o777);
+    } else if (st.isDirectory()) copyTree(s, d, skip, opts);
+    else if (st.isFile()) f.copyFileSync(s, d, f.constants.COPYFILE_EXCL);
     else throw new Error(`拒绝复制非普通文件: ${s}`);
   }
+}
+
+/** 解析符号链接 link：目标必须严格位于 root 之内且是普通文件；返回 { real, mode }。否则抛错（含“符号链接”字样）。 */
+function resolveLinkInside(f, link, root) {
+  let real;
+  let rootReal;
+  try {
+    real = f.realpathSync(link);
+    rootReal = f.realpathSync(root);
+  } catch (e) {
+    throw new Error(`拒绝复制悬空或无法解析的符号链接: ${link}（${e.code ?? e.message}）`);
+  }
+  const rel = path.relative(rootReal, real);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error(`拒绝复制指向 ${root} 之外的符号链接: ${link} -> ${real}`);
+  const st = f.statSync(real);
+  if (!st.isFile()) throw new Error(`拒绝复制指向非普通文件（如目录）的符号链接: ${link} -> ${real}`);
+  return { real, mode: st.mode };
 }
 
 /** 从 TOML 文本里取 [section] 下的一个简单字符串键；找不到返回 undefined。只做发布暂存需要的最小解析。 */
@@ -112,7 +142,8 @@ export function rewritePyproject(text, versionOf) {
   for (const name of sources.keys()) {
     if (!items.includes(name)) throw new Error(`[tool.uv.sources] 声明了 ${name}，但它不在 dependencies 里`);
   }
-  body = body.replace(dep[0], `${dep[1]}${rewritten.map((s) => JSON.stringify(s)).join(', ')}${dep[3]}`);
+  // 函数式替换：依赖条目里若含 $& / $` / $' 等字符，字符串替换串会把它们展开成别的文本。
+  body = body.replace(dep[0], () => `${dep[1]}${rewritten.map((s) => JSON.stringify(s)).join(', ')}${dep[3]}`);
   return `${body}\n\n[tool.uv]\npackage = false\n`;
 }
 
@@ -194,6 +225,7 @@ export function uvEnv({ cacheDir, pythonDir, extra = {} }) {
  */
 export function buildWheelsAndLock(o) {
   const env = uvEnv({ cacheDir: o.cacheDir, pythonDir: o.pythonDir });
+  fs.mkdirSync(o.cacheDir, { recursive: true }); // 导出的依赖清单写在这里；不依赖前一步 uv 顺带创建它
   fs.mkdirSync(o.wheelsDir, { recursive: true });
   for (const s of o.sources) {
     runOrThrow(o.run, o.uvBin, ['build', '--wheel', '--out-dir', o.wheelsDir, '--python', o.pythonVersion, s.dir], { env, cwd: o.repoRoot }, `构建 ${s.name} wheel`);
@@ -225,12 +257,16 @@ export function buildWheelsAndLock(o) {
 
 /** 锁文件必须只引用相对 wheels 目录，不得含 PyPI 来源、绝对路径或 file:// URL，否则离线同步或换机安装会失败。 */
 export function assertLockRelocatable(lock, relWheels) {
-  for (const m of lock.matchAll(/source = \{ ([^}]*) \}/g)) {
-    const body = m[1];
+  let registryHits = 0;
+  for (const m of lock.matchAll(/source\s*=\s*\{\s*([^}]*?)\s*\}/g)) {
+    const body = m[1].replace(/\s*=\s*/g, ' = ');
     if (/^virtual = "\."$/.test(body)) continue; // 项目自身
     if (body !== `registry = ${JSON.stringify(relWheels)}`) {
       throw new Error(`uv.lock 含不可迁移的来源 { ${body} }（只允许 registry = ${JSON.stringify(relWheels)}）`);
     }
+    registryHits++;
   }
+  // 空锁文件或格式变化导致一条来源都没匹配到时不能静默放行（读取 / 解析失败是 unknown，不是 ok）。
+  if (registryHits === 0) throw new Error(`uv.lock 里没有任何指向 ${JSON.stringify(relWheels)} 的 registry 来源，无法确认锁文件可迁移`);
   if (/file:\/\/|[A-Za-z]:[\\/]|\\\\/.test(lock)) throw new Error('uv.lock 含绝对路径或 file:// URL，不可迁移');
 }

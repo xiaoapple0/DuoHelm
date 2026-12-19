@@ -17,7 +17,7 @@ import { main, parseCli } from '../packaging/build.mjs';
 import { assertLockRelocatable, copyTree, entryPackage, rewritePyproject, stagePluginSources } from '../packaging/lib/pyplugin.mjs';
 import { resolveSignHook, signFiles } from '../packaging/lib/sign.mjs';
 import {
-  GO_PACKAGES, copyPythonRuntime, goBuildCommand, isExecutablePath, ldflags, listTree, readUvVersion, renderMarker, renderReadme,
+  GO_PACKAGES, assertUvBin, copyPythonRuntime, goBuildCommand, isExecutablePath, ldflags, listTree, readUvVersion, renderMarker, renderReadme,
   renderSetupPluginCmd, stageProduct,
 } from '../packaging/lib/stage.mjs';
 import { validateRequest } from '../packaging/lib/validate.mjs';
@@ -102,6 +102,18 @@ test('assertLockRelocatable：只允许相对 wheels 来源；PyPI、绝对路�
     good + '# file:///x\n',
     good + '[[package]]\nsource = { editable = "../../sdk/python" }\n',
   ]) assert.throws(() => assertLockRelocatable(bad, '../../wheels'), /不可迁移|绝对路径/);
+  // 空锁文件、没有任何 registry 来源（或格式变化导致一条都没匹配到）不得静默放行。
+  for (const empty of ['', 'version = 1\n', 'version = 1\n[[package]]\nname = "x"\nsource = { virtual = "." }\n']) {
+    assert.throws(() => assertLockRelocatable(empty, '../../wheels'), /没有任何/, JSON.stringify(empty));
+  }
+  assert.doesNotThrow(() => assertLockRelocatable('[[package]]\nsource={registry="../../wheels"}\n', '../../wheels'));
+});
+
+test('rewritePyproject：依赖条目里的 $& 等替换串特殊字符原样保留（不被 String.replace 展开）', () => {
+  const text = '[project]\nname = "x"\nversion = "1"\ndependencies = ["a>=1; sys_platform != \'$&$`$\'\'\'\'\'"]\n';
+  const out = rewritePyproject(text, () => '1.0.0');
+  // 必须整行精确相等：被展开的 $& 会把原匹配文本再插入一份，includes 判断不出来。
+  assert.equal(out.split('\n').find((l) => l.startsWith('dependencies')), 'dependencies = ["a>=1; sys_platform != \'$&$`$\'\'\'\'\'"]', out);
 });
 
 test('copyTree 拒绝符号链接', (t) => {
@@ -155,7 +167,7 @@ test('stageProduct（cli 压缩包，--skip-runtime）：统一布局、渠道�
   assert.ok(files.every((f) => !f.split('/').includes('probes')));
   const builds = calls.filter((c) => c.cmd === 'go');
   assert.equal(builds.length, 1);
-  assert.ok(builds[0].args.includes('-X main.version=1.2.3'.length ? '-s -w -X main.version=1.2.3' : ''));
+  assert.ok(builds[0].args.includes('-s -w -X main.version=1.2.3'));
   assert.throws(() => stageProduct({ req: r, repoRoot: REPO, stageDir: stage, workDir: d, uvBin: fakeUv(d), run: fakeRun([]), skipRuntime: true, native: true }), /已存在/);
 });
 
@@ -193,6 +205,117 @@ test('copyPythonRuntime：只取唯一的真实 cpython 目录，跳过小版本
   assert.throws(() => copyPythonRuntime(inst, path.join(d, 'dest2'), '3.11.0'), /恰好有一个/);
   fs.mkdirSync(path.join(inst, 'cpython-3.12.16-macos-aarch64-none'));
   assert.throws(() => copyPythonRuntime(inst, path.join(d, 'dest3')), /恰好有一个/);
+});
+
+/**
+ * 符号链接夹具。mode='real' 用真实符号链接（Windows 无权限时返回 undefined，调用方带原因跳过，由 POSIX CI 覆盖）；
+ * mode='stub' 在任何平台都能跑：链接位置放一个占位普通文件，再用可注入的 fs 把它“伪装”成符号链接（lstat 报符号链接，realpath / stat 跟随到目标）。
+ */
+function linkFixture(t, d, mode) {
+  const inst = path.join(d, 'inst');
+  const real = 'cpython-3.12.16-linux-x86_64-gnu';
+  const root = path.join(inst, real);
+  fs.mkdirSync(path.join(root, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'lib'));
+  fs.writeFileSync(path.join(root, 'bin', 'python3.12'), 'py-binary');
+  fs.chmodSync(path.join(root, 'bin', 'python3.12'), 0o755);
+  fs.writeFileSync(path.join(root, 'lib', 'libpython3.12.so.1.0'), 'so-binary');
+  const links = new Map();
+  const follow = (p) => { let cur = path.resolve(p); for (let i = 0; i < 40 && links.has(cur); i++) cur = links.get(cur); return cur; };
+  const fsApi = {
+    constants: fs.constants,
+    readdirSync: (...a) => fs.readdirSync(...a),
+    mkdirSync: (...a) => fs.mkdirSync(...a),
+    copyFileSync: (s, ...a) => fs.copyFileSync(follow(s), ...a),
+    chmodSync: (...a) => fs.chmodSync(...a),
+    lstatSync: (p) => (links.has(path.resolve(p)) ? { isSymbolicLink: () => true, isFile: () => false, isDirectory: () => false } : fs.lstatSync(p)),
+    statSync: (p) => fs.statSync(follow(p)),
+    realpathSync: (p) => fs.realpathSync(follow(p)),
+  };
+  const addLink = (linkPath, target) => {
+    if (mode === 'real') { fs.symlinkSync(target, linkPath); return; }
+    fs.writeFileSync(linkPath, 'PLACEHOLDER-not-the-target');
+    links.set(path.resolve(linkPath), path.resolve(path.dirname(linkPath), target));
+  };
+  const rmLink = (linkPath) => { links.delete(path.resolve(linkPath)); fs.unlinkSync(linkPath); };
+  try {
+    addLink(path.join(root, 'bin', 'python3'), 'python3.12');
+    addLink(path.join(root, 'bin', 'python'), 'python3'); // 链的链
+    addLink(path.join(root, 'lib', 'libpython3.12.so'), 'libpython3.12.so.1.0');
+  } catch (e) {
+    t.diagnostic(`无法创建符号链接（${e.code}），跳过`);
+    return undefined;
+  }
+  return { inst, real, root, addLink, rmLink, fsApi: mode === 'real' ? fs : fsApi };
+}
+
+for (const mode of ['real', 'stub']) {
+  test(`copyPythonRuntime（${mode} 符号链接）：把目录内部的文件符号链接解引用为普通文件（Linux / macOS 的 python-build-standalone 必有这类链接）`, (t) => {
+    const d = tmp(t);
+    const rt = linkFixture(t, d, mode);
+    if (!rt) return;
+    assert.equal(copyPythonRuntime(rt.inst, path.join(d, 'dest'), undefined, rt.fsApi), rt.real);
+    for (const [rel, content] of [['bin/python3.12', 'py-binary'], ['bin/python3', 'py-binary'], ['bin/python', 'py-binary'], ['lib/libpython3.12.so', 'so-binary']]) {
+      const p = path.join(d, 'dest', rt.real, rel);
+      assert.ok(fs.lstatSync(p).isFile() && !fs.lstatSync(p).isSymbolicLink(), `${rel} 应是普通文件`);
+      assert.equal(fs.readFileSync(p, 'utf8'), content, rel);
+    }
+    if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(d, 'dest', rt.real, 'bin', 'python3')).mode & 0o111, 0o111, '可执行位应保留');
+  });
+
+  test(`copyPythonRuntime（${mode} 符号链接）：越界、悬空、指向目录的符号链接一律拒绝（Fail-Closed）`, (t) => {
+    const d = tmp(t);
+    const rt = linkFixture(t, d, mode);
+    if (!rt) return;
+    fs.writeFileSync(path.join(d, 'outside'), 'secret');
+    const evil = path.join(rt.root, 'bin', 'evil');
+    const cases = {
+      越界: path.join(d, 'outside'),
+      相对越界: '../../../outside',
+      悬空: 'no-such-file',
+      指向目录: '../lib',
+      指向根目录自身: '..',
+    };
+    for (const [name, target] of Object.entries(cases)) {
+      rt.addLink(evil, target);
+      assert.throws(() => copyPythonRuntime(rt.inst, path.join(d, `dest-${name}`), undefined, rt.fsApi), /符号链接/, name);
+      rt.rmLink(evil);
+    }
+  });
+
+  test(`copyTree（${mode} 符号链接）：不带 dereferenceInside 时仍拒绝全部符号链接，即使目标就在树内`, (t) => {
+    const d = tmp(t);
+    const rt = linkFixture(t, d, mode);
+    if (!rt) return;
+    assert.throws(() => copyTree(rt.root, path.join(d, 'plain'), () => false, { fs: rt.fsApi }), /拒绝复制符号链接/);
+  });
+
+  test(`assertUvBin（${mode} 符号链接）：指向真实文件的符号链接（Homebrew 式安装）被接受，悬空或指向目录的仍拒绝`, (t) => {
+    const d = tmp(t);
+    const rt = linkFixture(t, d, mode);
+    if (!rt) return;
+    const real = fakeUv(d);
+    const link = path.join(d, 'uv-link');
+    rt.addLink(link, real);
+    assert.doesNotThrow(() => assertUvBin(link, rt.fsApi));
+    rt.addLink(path.join(d, 'dir-link'), path.join(rt.root, 'lib'));
+    assert.throws(() => assertUvBin(path.join(d, 'dir-link'), rt.fsApi), /uv-bin/);
+    rt.addLink(path.join(d, 'dangling'), path.join(d, 'gone'));
+    assert.throws(() => assertUvBin(path.join(d, 'dangling'), rt.fsApi), /uv-bin/);
+    assert.throws(() => assertUvBin(path.join(d, 'nope'), rt.fsApi), /uv-bin/);
+  });
+}
+
+test('stageProduct：--uv-bin 是符号链接时暂存为普通文件而不是链接（真实符号链接，Windows 无权限时跳过）', (t) => {
+  const d = tmp(t);
+  const real = fakeUv(d);
+  const link = path.join(d, 'uv-link');
+  try { fs.symlinkSync(real, link); } catch (e) { t.diagnostic(`无法创建符号链接（${e.code}），跳过`); return; }
+  const stage = path.join(d, 'stage');
+  stageProduct({ req: req(), repoRoot: REPO, stageDir: stage, workDir: path.join(d, 'work'), uvBin: link, run: fakeRun([]), skipRuntime: true, native: true });
+  const staged = path.join(stage, 'uv');
+  assert.ok(fs.lstatSync(staged).isFile() && !fs.lstatSync(staged).isSymbolicLink());
+  assert.equal(fs.readFileSync(staged, 'utf8'), fs.readFileSync(real, 'utf8'));
 });
 
 test('文本产物：渠道标记、网关建环境脚本（离线 / 仅受管 Python）、README', () => {
@@ -423,6 +546,14 @@ test('verify-nsis.sh：语法正确，参数不合法时以 2 退出（不会因
   fs.mkdirSync(path.join(d, 'busy'));
   fs.writeFileSync(path.join(d, 'busy', 'x'), 'x');
   assert.equal(spawnSync('bash', [script, 'desktop', setup, path.join(d, 'busy'), '1.0.0'], { encoding: 'utf8', env: isolatedEnv() }).status, 2);
+  // 安装目录含空白或引号一律拒绝：Git Bash 会给这类参数自动补引号，NSIS 的 /D= 与 _?= 遇到引号会静默忽略，
+  // 安装包就会装进宿主机默认的 Program Files 目录。
+  for (const bad of ['with space', 'tab\there', 'quo"te']) {
+    if (process.platform === 'win32' && bad.includes('"')) continue; // Windows 文件名不能含双引号，脚本里仍显式拒绝
+    const r = spawnSync('bash', [script, 'desktop', setup, path.join(d, bad), '1.0.0'], { encoding: 'utf8', env: isolatedEnv() });
+    assert.equal(r.status, 2, `安装目录 ${JSON.stringify(bad)} 应以 2 退出: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /空白或引号/);
+  }
   // 脚本检查的文件名必须覆盖安装脚本里每个 File 的根文件（防止两处清单漂移）。
   const sh = fs.readFileSync(script, 'utf8');
   for (const product of ['desktop', 'gateway']) {
