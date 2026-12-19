@@ -1,7 +1,9 @@
-// Package update 是 DuoHelm 的自研更新模块（Issue #87 P8.2a-1 起）：更新清单契约、Ed25519 验签与更新包安全解压。
-// 纯 Go、无 CGO，只依赖标准库，不依赖 kernel、gateway（archtest R3），所以 duohelm、duohelm-desktop 与 duohelm-gateway 都可以共用。
-// 目前交付两块：“清单是否可信、是否应当更新”的判定（P8.2a-1），与把已校验的更新包安全解到全新目录的解压器（P8.2a-2，见 [Extract]）；
-// 下载、安全门禁与分渠道替换属后续子任务（P8.2b-1 / P8.2b-2）。发布方的离线签名工具在子目录 cmd/duohelm-sign，不随客户端分发。
+// Package update 是 DuoHelm 的自研更新模块（Issue #87 P8.2a-1 起）：更新清单契约、Ed25519 验签、更新包安全解压、受控下载与更新编排骨架。
+// 纯 Go、无 CGO，不依赖 kernel、gateway（archtest R3），所以 duohelm、duohelm-desktop 与 duohelm-gateway 都可以共用；
+// 除标准库外只依赖根 internal 的 egress（受控出站，R24 只允许本包与 gatewayclient 导入）与 winacl（Windows 私有暂存目录）。
+// 目前交付三块：“清单是否可信、是否应当更新”的判定（P8.2a-1），把已校验的更新包安全解到全新目录的解压器（P8.2a-2，见 [Extract]），
+// 以及经 egress 的流式下载校验 [Downloader]、安全门禁 [PreApplyGuard]、停机钩子 [StopDaemonFunc] 与固定顺序的编排 [Updater.Apply]（P8.2b-1，见 apply.go 与 download.go 顶部说明）；
+// 安装渠道判定与分渠道替换 / 回滚的真实 [Installer] 实现属 P8.2b-2，目前没有生产调用方接入（P8.2c 的 CLI 才会装配）。发布方的离线签名工具在子目录 cmd/duohelm-sign，不随客户端分发。
 //
 // # 清单与签名
 //
@@ -24,6 +26,13 @@
 // 符号链接、硬链接、设备等一律拒绝（[ErrUnsafeArchive]），路径必须是不含 ".."、反斜杠、盘符、冒号与 Windows 保留名的相对路径，
 // 大小写折叠后重名也拒绝；条目数、单文件字节数与总解压字节数受 [Limits] 约束，按实际读出的字节计、不信任头里声明的大小
 // （[ErrArchiveTooLarge]，防 Zip Bomb）。任何一项不合规整包拒绝，并清理已写出的内容。细则与已知边界见 extract.go 顶部注释。
+//
+// # 下载与编排
+//
+// [Downloader.Download] 只经 egress 下载：白名单 [Downloader.Sources] 必须是调用方内置的更新源常量（不得取自清单、环境变量或命令行），强制 HTTPS 且不读代理环境变量，
+// 流式写入同分区暂存文件并边下边算 SHA-256，字节上限取清单 size 与 [Downloader.MaxBytes] 的较小者；摘要不符返回 [ErrChecksumMismatch]、超限返回 [ErrDownloadTooLarge]，失败一律删除临时文件。
+// [Updater.Apply] 固定顺序执行“验签清单 → 下载校验 → 安全门禁 → 停 daemon → Installer.Install → 失败时 Installer.Rollback”，前一步失败绝不进入后一步；
+// 任何依赖缺失都拒绝运行（nil 门禁不是放行，nil 停机钩子不是跳过）。
 //
 // # 已知边界
 //
