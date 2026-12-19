@@ -305,6 +305,7 @@ daemon 此前只响应 `os.Interrupt` / `SIGTERM`。桌面外壳在 Windows 上�
 | 项 | 行为 |
 | --- | --- |
 | 请求 | `ShutdownRequest`：`reason`（最长 256 字节、无控制字符，与 `Halt` 同一校验 `checkReason`）、更新场景可选的 `update_to_version`（最长 64 字节、无控制字符）与 `artifact_sha256`（64 位小写十六进制；给出时必须同时给出 `update_to_version`）；不合法返回 `InvalidArgument`，此时既不写审计也不停机 |
+| 调用方 | `duohelm update apply`（Issue #87 P8.2c，见 [CLI 与 TUI](cli-tui.md) 的“更新命令”）在内核运行时发送 `update_to_version`（目标版本）与 `artifact_sha256`（制品摘要）；`duohelm shutdown` 不带这两个字段。新版本 daemon 启动后另写 `kernel.updated`（与本审计不共享事务，见 [本地存储](storage.md) 的“内核版本记录”） |
 | 顺序 | **先写 `kernel.shutdown` 审计（actor `user`，payload 含 `client` 与出现的 `reason` / `update_to_version` / `artifact_sha256`，再并入 `WithAuditMeta` 元数据），审计落库后才触发停机**；审计写入失败返回 `Internal` 且**不停机**（受理标记不置位，修复后可重试；调用方仍可用信号停机），错误文本不回显底层原因 |
 | 触发 | `ShutdownController.RequestShutdown` 只登记并立即返回；daemon 的实现取消 `runDaemon` 的上下文（`context.WithCancelCause`，cause 为 `errShutdownRequested`），之后与收到 `SIGTERM` **完全相同的 `teardown("shutdown")` 路径**（先关远程服务与控制 API，再停用全部插件并清理进程树、排空 `plugin.state`、停调度器、写 `kernel.stop`）。响应在 `http.Server.Shutdown` 之前送达（它等进行中的请求结束） |
 | 幂等 | 停机受理后再次调用返回 OK 且 `already_in_progress = true`，不重复写审计、不重复触发；“写审计 → 置标记 → 触发”在同一把互斥锁内，并发调用只有一次生效 |

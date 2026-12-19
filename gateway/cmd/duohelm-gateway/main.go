@@ -10,6 +10,8 @@
 //	duohelm-gateway status [--json]
 //	duohelm-gateway guard [--max-per-minute N] [--json]
 //	duohelm-gateway disable-execution | enable-execution
+//	duohelm-gateway update check [--manifest-url <URL>|--offline-dir <目录>] [--pubkey-file <文件>] [--json]
+//	duohelm-gateway update apply [同 check 的参数] [--yes]   （Issue #87 P8.2c；网关没有停机接口，运行中拒绝更新）
 //
 // 除 serve 外的子命令都是本机管理命令：读取 <数据目录>/gateway-api.json 连接同机网关的回环管理服务
 // （gateway/internal/admin），没有任何跨机入口。
@@ -21,6 +23,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/xiaoapple0/duohelm/internal/updatecli"
 )
 
 // version 由 M4 打包阶段用 -ldflags -X 注入真实版本，此前固定为 dev。
@@ -28,7 +32,13 @@ var version = "dev"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := execute(ctx, os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Version: version})
+	err := execute(ctx, os.Args[1:], Env{
+		Stdout: os.Stdout, Stderr: os.Stderr, Version: version,
+		// 内置更新源与信任公钥：官方发布基础设施（更新源域名与发布公钥）就绪前保持为空，
+		// 此时 --manifest-url 一律被拒绝，只能用 --offline-dir 配合 --pubkey-file 更新；见 internal/updatecli。
+		Update: updatecli.Env{},
+		Stdin:  os.Stdin, IsTerminal: isTerminal,
+	})
 	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "duohelm-gateway:", err)

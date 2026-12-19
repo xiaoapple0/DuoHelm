@@ -20,6 +20,7 @@
 | `0040` | `0040_halt.sql`（已落地） | `halt`（M3.1） |
 | `0050` | `0050_gateway.sql`（已落地） | `gatewayclient`（Issue #85 G1c） |
 | `0060` | `0060_remote.sql`（已落地） | `remote`（Issue #86 R1a） |
+| `0070` | `0070_run_version.sql`（已落地） | `runver`（Issue #87 P8.2c） |
 
 ## 规则
 

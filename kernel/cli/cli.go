@@ -23,6 +23,11 @@
 //	                                解除急停；没有 --yes 时标准输入是终端才提示并要求输入 resume，不是终端以用法错误（退出码 2）拒绝
 //	duohelm shutdown [--reason 文本] [--wait 30s]
 //	                                请求本机内核有序停机（先写 kernel.shutdown 审计，与 SIGTERM 同一停机路径）；默认等待 api.json 消失且端口关闭，--wait 0 只确认已受理；--json 输出 {accepted, already_in_progress, stopped}
+//	duohelm update check [--manifest-url URL|--offline-dir 目录] [--pubkey-file 文件]
+//	                                验签更新清单并报告有没有可用更新（只读）；已是最新退出码 0；--json 输出 {current_version, latest_version, update_available, channel, artifact…}
+//	duohelm update apply [同 check 的参数] [--yes]
+//	                                下载校验并应用更新；没有 --yes 时标准输入是终端才提示并要求输入 update，不是终端以用法错误（退出码 2）拒绝；
+//	                                本机内核运行中时先经控制 API 请求有序停机（带目标版本与制品摘要，由内核写 kernel.shutdown 审计），替换后需自行重启 daemon
 //	duohelm events [--topic 前缀]...  持续打印内核事件直到 Ctrl+C（退出码 0）；断连或 90 秒无任何消息退出码 1；--json 为 JSON Lines
 //	duohelm gateway list            列出已配对的跨机网关（ID、NAME、ADDR、STATE、ENABLED、PAIRED AT）
 //	duohelm gateway pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>]
@@ -66,6 +71,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/xiaoapple0/duohelm/internal/updatecli"
 	"github.com/xiaoapple0/duohelm/kernel/client"
 )
 
@@ -79,11 +85,16 @@ type Env struct {
 
 	// RunDaemon 运行 daemon 子命令；args 是 daemon 之后的原始参数（未经 cobra 解析），stderr 供它写日志。
 	// 它返回的 *UsageError 映射为退出码 2，其他错误为 1。nil 表示未接入：daemon 命令返回运行期错误。
-	// Stdin 是标准输入，只有 resume 的交互确认读它；nil 视为非终端（Fail-Closed）。
+	// Stdin 是标准输入，resume 与 update apply 的交互确认读它；nil 视为非终端（Fail-Closed）。
 	Stdin io.Reader
-	// IsTerminal 判断 Stdin 是否是交互终端（resume 在没有 --yes 时据此决定提示确认还是以用法错误拒绝）；
+	// IsTerminal 判断 Stdin 是否是交互终端（resume 与 update apply 在没有 --yes 时据此决定提示确认还是以用法错误拒绝）；
 	// 可注入以便测试三种确认路径，nil 视为非终端（Fail-Closed，即必须 --yes）。
 	IsTerminal func(io.Reader) bool
+
+	// Update 是 update 命令的装配：内置更新源与信任公钥、默认清单地址，以及测试里可注入的渠道判定与外部命令。
+	// Component 与 CurrentVersion 由命令按 Version 补全，不必设置。零值没有内置更新源与公钥：
+	// --manifest-url 一律被拒绝，--pubkey-file 必须给出（见 internal/updatecli）。
+	Update updatecli.Env
 
 	RunDaemon func(ctx context.Context, args []string, stderr io.Writer) error
 	// RunTUI 运行 tui 子命令；nil 表示未接入：tui 命令返回运行期错误。
@@ -171,7 +182,7 @@ func newRootCmd(g *globals, env *Env, rawArgs []string) *cobra.Command {
 	root.PersistentFlags().StringVar(&g.dataDir, "data-dir", "", "数据目录，客户端命令据此找到内核状态文件（默认 <用户配置目录>/duohelm，与 daemon 相同）")
 	root.PersistentFlags().BoolVar(&g.json, "json", false, "输出 JSON（protojson，一条命令一个文档）")
 	root.AddCommand(newDaemonCmd(env, rawArgs), newStatusCmd(g, env), newPluginCmd(g, env), newTaskCmd(g, env), newAuditCmd(g, env),
-		newHaltCmd(g, env), newResumeCmd(g, env), newShutdownCmd(g, env), newEventsCmd(g, env), newGatewayCmd(g, env), newRemoteCmd(g, env), newTUICmd(g, env))
+		newHaltCmd(g, env), newResumeCmd(g, env), newShutdownCmd(g, env), newUpdateCmd(g, env), newEventsCmd(g, env), newGatewayCmd(g, env), newRemoteCmd(g, env), newTUICmd(g, env))
 	return root
 }
 

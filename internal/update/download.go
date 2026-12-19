@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/xiaoapple0/duohelm/internal/egress"
@@ -64,6 +68,15 @@ type Downloader struct {
 	// MaxBytes 是单个制品的绝对字节上限，0 表示使用 [MaxArtifactSize]；实际上限还会取制品声明的 size 的较小者。
 	MaxBytes int64
 
+	// RootCAs 非 nil 时，下载与 [Downloader.FetchBytes] 用它校验服务端证书，而不是系统根证书。
+	// 只用于自建镜像或测试里的自签证书；内置的正式更新源应保持 nil（使用系统根证书与默认校验）。
+	// 它只换“信任哪些证书”，不放宽白名单与强制 HTTPS。
+	RootCAs *x509.CertPool
+	// LocalDir 非空表示离线模式（duohelm update --offline-dir）：制品从该目录里读取，不经网络，也不使用 Sources。
+	// 文件名取自制品 URL 路径的最后一段，必须是该目录里的普通文件（不跟随符号链接）；
+	// 字节上限、size、SHA-256 与失败清理的口径与网络下载完全一致。
+	LocalDir string
+
 	// tlsConfig 只供测试注入模拟镜像的自签证书，生产路径恒为 nil（使用系统根证书与默认校验）。
 	tlsConfig *tls.Config
 }
@@ -93,8 +106,11 @@ func (d *Downloader) client() *http.Client {
 	tr := egress.NewTransport(egress.Policy{Allow: d.Sources}, true)
 	tr.DisableCompression = true
 	tr.ResponseHeaderTimeout = responseHeaderWait
-	if d.tlsConfig != nil {
+	switch {
+	case d.tlsConfig != nil:
 		tr.TLSClientConfig = d.tlsConfig.Clone()
+	case d.RootCAs != nil:
+		tr.TLSClientConfig = &tls.Config{RootCAs: d.RootCAs, MinVersion: tls.VersionTLS12}
 	}
 	return &http.Client{
 		Transport: tr,
@@ -120,21 +136,11 @@ func (d *Downloader) Download(ctx context.Context, art Artifact, stagingDir stri
 	if err := checkStagingDir(stagingDir); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, art.URL, nil)
+	body, err := d.open(ctx, art, limit)
 	if err != nil {
-		return nil, fmt.Errorf("%w: url 无法构造请求", ErrInvalidArtifact)
+		return nil, err
 	}
-	resp, err := d.client().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("下载制品失败: %w", redactURLError(err))
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: %s", ErrDownloadStatus, resp.Status)
-	}
-	if resp.ContentLength > limit {
-		return nil, fmt.Errorf("%w: Content-Length %d，上限 %d", ErrDownloadTooLarge, resp.ContentLength, limit)
-	}
+	defer func() { _ = body.Close() }()
 
 	f, err := os.CreateTemp(stagingDir, downloadFilePattern)
 	if err != nil {
@@ -156,7 +162,7 @@ func (d *Downloader) Download(ctx context.Context, art Artifact, stagingDir stri
 
 	h := sha256.New()
 	// 最多多读 1 字节：读到 limit+1 字节就证明超限，不会把无限流读完。
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, limit+1))
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(body, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("读取制品正文: %w", redactURLError(err))
 	}
@@ -177,6 +183,108 @@ func (d *Downloader) Download(ctx context.Context, art Artifact, stagingDir stri
 		return nil, fmt.Errorf("关闭暂存文件: %w", err)
 	}
 	return &Downloaded{Path: path, SHA256: art.SHA256, Size: n}, nil
+}
+
+// open 打开制品内容：离线模式读 [Downloader.LocalDir] 里的文件，否则经 egress 发出 GET 并检查状态码与 Content-Length。
+func (d *Downloader) open(ctx context.Context, art Artifact, limit int64) (io.ReadCloser, error) {
+	if d.LocalDir != "" {
+		return openLocalArtifact(d.LocalDir, art.URL)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, art.URL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: url 无法构造请求", ErrInvalidArtifact)
+	}
+	resp, err := d.client().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("下载制品失败: %w", redactURLError(err))
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: %s", ErrDownloadStatus, resp.Status)
+	}
+	if resp.ContentLength > limit {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: Content-Length %d，上限 %d", ErrDownloadTooLarge, resp.ContentLength, limit)
+	}
+	return resp.Body, nil
+}
+
+// ErrOfflineArtifact 表示离线目录里找不到制品文件，或它不是目录内的普通文件。
+var ErrOfflineArtifact = errors.New("离线目录里的制品文件不可用")
+
+// OfflineFileName 返回制品 URL 在离线目录里对应的文件名：URL 路径的最后一段。
+// 路径为空或以 "/" 结尾（指向目录）、"."、".."、含路径分隔符或反斜杠、盘符冒号、控制字符的名字一律拒绝，保证结果只能是 dir 下的直接子项。
+func OfflineFileName(rawURL string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("%w: url 非法", ErrOfflineArtifact)
+	}
+	name := path.Base(u.Path)
+	if u.Path == "" || strings.HasSuffix(u.Path, "/") || name == "." || name == ".." || name == "/" || strings.ContainsAny(name, "/\\:") {
+		return "", fmt.Errorf("%w: 无法从 url 得到文件名", ErrOfflineArtifact)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: 文件名含控制字符", ErrOfflineArtifact)
+		}
+	}
+	return name, nil
+}
+
+// openLocalArtifact 打开离线目录里与 rawURL 对应的普通文件。目录本身必须是真目录；文件用 Lstat 判定，符号链接与非普通文件一律拒绝。
+func openLocalArtifact(dir, rawURL string) (io.ReadCloser, error) {
+	if err := checkStagingDir(dir); err != nil {
+		return nil, fmt.Errorf("%w: 离线目录: %v", ErrOfflineArtifact, err)
+	}
+	name, err := OfflineFileName(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	p := filepath.Join(dir, name)
+	st, err := os.Lstat(p)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrOfflineArtifact, name, err)
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s 不是普通文件", ErrOfflineArtifact, name)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrOfflineArtifact, name, err)
+	}
+	return f, nil
+}
+
+// FetchBytes 经 egress 取一个小文件（更新清单与签名）并读入内存，正文最多 maxBytes 字节，多一个字节即 [ErrDownloadTooLarge]。
+// 与 [Downloader.Download] 同一套白名单与 HTTPS 约束；响应必须是 200。离线模式（[Downloader.LocalDir]）不使用本方法。
+// 返回的错误不含 URL 的路径与查询。
+func (d *Downloader) FetchBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("%w: maxBytes 必须为正", ErrInvalidArtifact)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: url 无法构造请求", ErrInvalidArtifact)
+	}
+	resp, err := d.client().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("下载失败: %w", redactURLError(err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: %s", ErrDownloadStatus, resp.Status)
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("%w: Content-Length %d，上限 %d", ErrDownloadTooLarge, resp.ContentLength, maxBytes)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取正文: %w", redactURLError(err))
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("%w: 实际读出超过 %d 字节", ErrDownloadTooLarge, maxBytes)
+	}
+	return b, nil
 }
 
 // checkStagingDir 要求暂存目录是已存在的真目录（Lstat，不跟随符号链接）。
