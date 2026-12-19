@@ -124,16 +124,23 @@ func TestParseConfigDefaults(t *testing.T) {
 func TestParseConfigExplicit(t *testing.T) {
 	dir := t.TempDir()
 	data, bin, plugins := filepath.Join(dir, "data"), filepath.Join(dir, "x", "duohelm-custom"), filepath.Join(dir, "plugins")
-	cfg, err := parse(t, "linux", "--data-dir", data, "--daemon-bin="+bin, "--plugins-dir", plugins, "--proxy-mode", "loopback", "--close-mode", "hide")
+	cfg, err := parse(t, "linux", "--data-dir", data, "--daemon-bin="+bin, "--plugins-dir", plugins, "--proxy-mode", "loopback", "--close-mode", "hide",
+		"--daemon-arg=--auto-setup-venv", "--daemon-arg", "--wheel-dir=/opt/duo helm/wheels")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := config{DataDir: data, DaemonBin: bin, PluginsDir: plugins, ProxyMode: proxyLoopback, CloseMode: closeHide}
-	if cfg != want {
+	extra := []string{"--auto-setup-venv", "--wheel-dir=/opt/duo helm/wheels"}
+	want := config{DataDir: data, DaemonBin: bin, PluginsDir: plugins, DaemonExtra: extra, ProxyMode: proxyLoopback, CloseMode: closeHide}
+	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("cfg = %+v，want %+v", cfg, want)
 	}
-	if got := cfg.daemonArgs(); !reflect.DeepEqual(got, []string{"--plugins-dir", plugins}) {
+	if got := cfg.daemonArgs(); !reflect.DeepEqual(got, append([]string{"--plugins-dir", plugins}, extra...)) {
 		t.Errorf("daemonArgs = %v", got)
+	}
+	// 没有 --plugins-dir 时 --daemon-arg 仍然透传。
+	only, err := parse(t, "linux", "--daemon-arg=--offline-venv")
+	if err != nil || !reflect.DeepEqual(only.daemonArgs(), []string{"--offline-venv"}) {
+		t.Errorf("仅 --daemon-arg: %v %v", only.daemonArgs(), err)
 	}
 	// 相对路径变成绝对路径：daemon 以不同的工作目录被拉起。
 	rel, err := parse(t, "linux", "--data-dir", "rel-data", "--plugins-dir", "rel-plugins")
@@ -152,6 +159,10 @@ func TestParseConfigRejects(t *testing.T) {
 		{"--daemon-bin", ""},  // 同上：不回退到默认二进制
 		{"--plugins-dir", ""}, // 同上
 		{"--plugins-dir", "\t"},
+		{"--daemon-arg", ""}, // 空串是笔误
+		{"--daemon-arg", "  "},
+		{"--daemon-arg=--data-dir=x"}, // 数据目录只由外壳的 --data-dir 决定
+		{"--daemon-arg", "-data-dir"},
 		{"--proxy-mode", "x"},
 		{"--proxy-mode", ""},
 		{"--close-mode", "minimize"},

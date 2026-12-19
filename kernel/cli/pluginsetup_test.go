@@ -35,7 +35,9 @@ func TestMain(m *testing.M) {
 
 type uvCall struct {
 	Args []string `json:"args"`
-	Env  string   `json:"env"`
+	Env  string   `json:"env"` // UV_PROJECT_ENVIRONMENT
+	// PythonDir、PyPref、PyDownloads 是 UV_PYTHON_INSTALL_DIR、UV_PYTHON_PREFERENCE、UV_PYTHON_DOWNLOADS。
+	PythonDir, PyPref, PyDownloads string
 }
 
 func fakeUV(args []string) int {
@@ -55,7 +57,7 @@ func fakeUV(args []string) int {
 	}
 	envDir := os.Getenv("UV_PROJECT_ENVIRONMENT")
 	if path := os.Getenv(fakeUVRecord); path != "" {
-		line, _ := json.Marshal(uvCall{Args: args, Env: envDir})
+		line, _ := json.Marshal(uvCall{Args: args, Env: envDir, PythonDir: os.Getenv("UV_PYTHON_INSTALL_DIR"), PyPref: os.Getenv("UV_PYTHON_PREFERENCE"), PyDownloads: os.Getenv("UV_PYTHON_DOWNLOADS")})
 		if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 			_, _ = f.Write(append(line, '\n'))
 			_ = f.Close()
@@ -192,6 +194,7 @@ func TestPluginSetupUsageErrors(t *testing.T) {
 		"空白 --plugins-dir": {"plugin", "setup", "a", "--plugins-dir", " "},
 		"空 --uv-bin":       append(slices.Clone(base[:len(base)-2]), "--uv-bin", "", "a"),
 		"空白 --wheel-dir":   append(slices.Clone(base), "--wheel-dir", "  ", "a"),
+		"空白 --python-dir":  append(slices.Clone(base), "--python-dir", "  ", "a"),
 		"空 --data-dir":     {"plugin", "setup", "a", "--plugins-dir", f.pluginsDir, "--data-dir", ""},
 		"名称含 ..":           append(slices.Clone(base), "../a"),
 		"名称含斜杠":            append(slices.Clone(base), "x/a"),
@@ -383,11 +386,34 @@ func TestPluginSetupOfflineAndWheelDirArgs(t *testing.T) {
 	}
 }
 
+// 随包内置的 Python：uv 只用 --python-dir 里的受管 Python，不用系统 Python、不下载；不给时保持原行为。
+func TestPluginSetupBundledPython(t *testing.T) {
+	f := newSetupFixture(t)
+	f.plugin("a", "cn.test.a", "version = 1\n")
+	pythonDir := t.TempDir()
+	if r := exec(t, Env{}, f.args("a", "--python-dir", pythonDir)...); r.code != 0 {
+		t.Fatalf("退出码 %d err=%v", r.code, r.err)
+	}
+	if c := f.calls(); len(c) != 1 || c[0].PythonDir != pythonDir || c[0].PyPref != "only-managed" || c[0].PyDownloads != "never" {
+		t.Errorf("uv 应只使用内置的受管 Python: %+v（期望目录 %s）", c, pythonDir)
+	}
+
+	f2 := newSetupFixture(t)
+	f2.plugin("a", "cn.test.a", "version = 1\n")
+	if r := exec(t, Env{}, f2.args("a")...); r.code != 0 {
+		t.Fatalf("退出码 %d err=%v", r.code, r.err)
+	}
+	if c := f2.calls(); len(c) != 1 || c[0].PyPref != "" {
+		t.Errorf("未给 --python-dir 时不得设置 UV_PYTHON_PREFERENCE: %+v", c)
+	}
+}
+
 func TestPluginSetupRejectsBadDirsBeforeUV(t *testing.T) {
 	f := newSetupFixture(t)
 	f.plugin("a", "cn.test.a", "version = 1\n")
 	for name, args := range map[string][]string{
 		"wheel-dir 不存在":   f.args("a", "--wheel-dir", filepath.Join(t.TempDir(), "none")),
+		"python-dir 不存在":  f.args("a", "--python-dir", filepath.Join(t.TempDir(), "none")),
 		"plugins-dir 不存在": {"plugin", "setup", "a", "--plugins-dir", filepath.Join(t.TempDir(), "none"), "--uv-bin", f.uvBin, "--data-dir", f.dataDir},
 	} {
 		r := exec(t, Env{}, args...)

@@ -36,6 +36,8 @@ const (
 type uvCall struct {
 	Args []string `json:"args"`
 	Env  string   `json:"env"` // UV_PROJECT_ENVIRONMENT
+	// PythonDir、PyPref、PyDownloads 是 UV_PYTHON_INSTALL_DIR、UV_PYTHON_PREFERENCE、UV_PYTHON_DOWNLOADS。
+	PythonDir, PyPref, PyDownloads string
 }
 
 func fakeUVMain(args []string) int {
@@ -55,7 +57,7 @@ func fakeUVMain(args []string) int {
 	}
 	envDir := os.Getenv("UV_PROJECT_ENVIRONMENT")
 	if path := os.Getenv(fakeUVRecord); path != "" {
-		line, _ := json.Marshal(uvCall{Args: args, Env: envDir})
+		line, _ := json.Marshal(uvCall{Args: args, Env: envDir, PythonDir: os.Getenv("UV_PYTHON_INSTALL_DIR"), PyPref: os.Getenv("UV_PYTHON_PREFERENCE"), PyDownloads: os.Getenv("UV_PYTHON_DOWNLOADS")})
 		if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 			_, _ = f.Write(append(line, '\n'))
 			_ = f.Close()
@@ -166,8 +168,8 @@ func TestParseDaemonArgsVenvFlags(t *testing.T) {
 	if err != nil || cfg.AutoSetupVenv || cfg.UVBin != "" || cfg.WheelDir != "" || cfg.OfflineVenv {
 		t.Fatalf("默认必须全部关闭（保持 M1–M3 行为）: cfg=%+v err=%v", cfg, err)
 	}
-	cfg, err = parseDaemonArgs([]string{"--plugins-dir", "p", "--auto-setup-venv", "--uv-bin", "/x/uv", "--wheel-dir", "/w", "--offline-venv"})
-	if err != nil || !cfg.AutoSetupVenv || cfg.UVBin != "/x/uv" || cfg.WheelDir != "/w" || !cfg.OfflineVenv {
+	cfg, err = parseDaemonArgs([]string{"--plugins-dir", "p", "--auto-setup-venv", "--uv-bin", "/x/uv", "--wheel-dir", "/w", "--python-dir", "/py", "--offline-venv"})
+	if err != nil || !cfg.AutoSetupVenv || cfg.UVBin != "/x/uv" || cfg.WheelDir != "/w" || cfg.PythonDir != "/py" || !cfg.OfflineVenv {
 		t.Errorf("完整参数解析结果 = %+v err=%v", cfg, err)
 	}
 	if cfg, err = parseDaemonArgs([]string{"--plugins-dir", "p", "--auto-setup-venv"}); err != nil || !cfg.AutoSetupVenv || cfg.OfflineVenv {
@@ -176,6 +178,10 @@ func TestParseDaemonArgsVenvFlags(t *testing.T) {
 	bad := map[string][]string{
 		"--uv-bin 缺少 --auto-setup-venv":       {"--plugins-dir", "p", "--uv-bin", "/x/uv"},
 		"--wheel-dir 缺少 --auto-setup-venv":    {"--plugins-dir", "p", "--wheel-dir", "/w"},
+		"--python-dir 缺少 --auto-setup-venv":   {"--plugins-dir", "p", "--python-dir", "/py"},
+		"显式空的 --python-dir 缺少 --auto":         {"--plugins-dir", "p", "--python-dir", ""},
+		"显式空的 --python-dir":                   {"--plugins-dir", "p", "--auto-setup-venv", "--python-dir", ""},
+		"空白的 --python-dir":                    {"--plugins-dir", "p", "--auto-setup-venv", "--python-dir", " "},
 		"--offline-venv 缺少 --auto-setup-venv": {"--plugins-dir", "p", "--offline-venv"},
 		"显式空的 --uv-bin 缺少 --auto-setup-venv":  {"--plugins-dir", "p", "--uv-bin", ""},
 		"--auto-setup-venv=false 时给 --uv-bin": {"--plugins-dir", "p", "--auto-setup-venv=false", "--uv-bin", "/x/uv"},
@@ -202,6 +208,7 @@ func TestRunDaemonValidatesVenvConfig(t *testing.T) {
 		"uv-bin 无 auto":  {UVBin: "/x/uv"},
 		"wheel 无 auto":   {WheelDir: "/w"},
 		"offline 无 auto": {OfflineVenv: true},
+		"python 无 auto":  {PythonDir: "/py"},
 		"空白 uv-bin":      {AutoSetupVenv: true, UVBin: " "},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -426,6 +433,49 @@ func TestDaemonAutoSetupVenvBundledUV(t *testing.T) {
 	}
 	if err := h.stop(t); err != nil {
 		t.Error(err)
+	}
+}
+
+// 随包内置的 Python（--python-dir）：uv 只用其中的受管 Python（UV_PYTHON_INSTALL_DIR 指向它，only-managed，永不下载）；
+// 不给 --python-dir 时保持原行为（不设 only-managed）；目录不存在在启动前即被拒绝。
+func TestDaemonAutoSetupVenvBundledPython(t *testing.T) {
+	f := newVenvFixture(t)
+	f.addPlugin(t, "a", "cn.test.a", "version = 1\n# a\n")
+	pythonDir := t.TempDir()
+	rb := &reachedBuilder{venvDirs: make(chan string, 4)}
+	h := startDaemon(t, daemonConfig{PluginsDir: f.root, RuntimeDir: t.TempDir(), AutoSetupVenv: true, UVBin: f.uvBin, PythonDir: pythonDir, tune: tuneBuilder(rb.build)})
+	waitReason(t, h.mgr, "a", reachedMarker)
+	calls := readUVCalls(t, f.record)
+	if len(calls) != 1 {
+		t.Fatalf("uv 应被调用 1 次，实际 %d", len(calls))
+	}
+	if c := calls[0]; c.PythonDir != pythonDir || c.PyPref != "only-managed" || c.PyDownloads != "never" {
+		t.Errorf("uv 应只使用内置的受管 Python: %+v（期望目录 %s）", c, pythonDir)
+	}
+	if err := h.stop(t); err != nil {
+		t.Error(err)
+	}
+
+	f2 := newVenvFixture(t)
+	f2.addPlugin(t, "a", "cn.test.a", "version = 1\n# a\n")
+	rb2 := &reachedBuilder{venvDirs: make(chan string, 4)}
+	h2 := startDaemon(t, daemonConfig{PluginsDir: f2.root, RuntimeDir: t.TempDir(), AutoSetupVenv: true, UVBin: f2.uvBin, tune: tuneBuilder(rb2.build)})
+	waitReason(t, h2.mgr, "a", reachedMarker)
+	if c := readUVCalls(t, f2.record)[0]; c.PyPref != "" {
+		t.Errorf("未给 --python-dir 时不得设置 UV_PYTHON_PREFERENCE: %+v", c)
+	}
+	if err := h2.stop(t); err != nil {
+		t.Error(err)
+	}
+
+	f3 := newVenvFixture(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	err := runRefused(t, daemonConfig{PluginsDir: f3.root, DataDir: dataDir, AutoSetupVenv: true, UVBin: f3.uvBin, PythonDir: filepath.Join(t.TempDir(), "no-such-python")})
+	if !strings.Contains(err.Error(), "python-dir") {
+		t.Errorf("错误应指明 --python-dir: %v", err)
+	}
+	if _, e := os.Stat(dataDir); !errors.Is(e, os.ErrNotExist) {
+		t.Errorf("拒绝启动不应创建数据目录: %v", e)
 	}
 }
 

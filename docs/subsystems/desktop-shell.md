@@ -22,7 +22,7 @@
   - 任何业务功能（行情、交易、通知、日报、配置表单、网关配对、iframe UI 插件宿主——主壳只在插件页预留插槽的占位注释）；
   - 服务端、鉴权与状态文件写入（[控制 API](control-api.md)）；
   - 网页远程管理的服务端（HTTPS、设备配对、角色授权、二次验证，属 `kernel/internal/remote`，见 [本地存储](storage.md)）：本文档只描述 `web/` 里的前端部分；桌面外壳的反向代理不转发 `RemoteAdminService` 与 `duohelm.remote.v1`，桌面里的页面按本机模式运行；
-  - 开机自启、安装包、代码签名与自动更新（平台后续阶段）；
+  - 开机自启、DMG / deb / AppImage 安装包、公证与自动更新（平台后续阶段）；Windows NSIS 安装包与可选的 Authenticode 签名钩子由 `packaging/`（Issue #87 P8.3a-1）构建，见 [packaging/README.md](../../packaging/README.md)，本子系统只提供外壳参数（`--daemon-arg`）；
   - 删除 `probes/p7-desktop-shell/`。
 
 ## 单一真相源（Source of Truth）
@@ -79,6 +79,7 @@
 - **脱离外壳拉起**：
   - POSIX：`SysProcAttr{Setsid: true}`，内核是新会话的首进程，外壳进程组收到 `SIGHUP` 不会波及内核；
   - Windows：先试 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`；被作业对象拒绝（`ERROR_ACCESS_DENIED`）时回退为不带 `CREATE_BREAKAWAY_FROM_JOB` 并记警告日志。回退后内核仍留在外层作业对象内，若外层作业设置了“关闭即终止”，内核会随它回收——这是 Windows 作业对象的限制，不是外壳能解决的。
+- **`--daemon-arg=<参数>`（Issue #87 P8.3a-1）**：可重复，原样追加到外壳拉起 `duohelm daemon` 的参数里（排在 `--plugins-dir` 之后）。外壳自己不解释这些参数，只拒绝空白值与会改变数据目录的 `--data-dir` 形式（数据目录只由外壳的 `--data-dir` 决定，否则外壳与 daemon 会看到不同的状态文件）。真相源是 [`config.go`](../../desktop/cmd/duohelm-desktop/config.go) 的 `checkDaemonArgs`。
 - **关窗不退出**：默认 `--close-mode destroy`——关窗销毁 WebView 窗口（`DisableQuitOnLastWindowClosed: true`），外壳驻留托盘，点托盘“显示窗口”或第二实例转交时重建窗口；`hide` 只隐藏。真正退出前先置退出标志放行 `WindowClosing` 钩子。托盘“退出外壳”**不停止**后台 daemon。
 - **单实例与启动顺序**：Wails `UniqueID` 固定为 `cn.duohelm.desktop`（Linux 上被用作 D-Bus 名称，每段须以字母或下划线开头，单测锁定）；“复用或拉起内核”放在 `ApplicationStarted` 之后，防止第二实例先拉起内核。
 - **托盘急停**：由 Go 侧经根模块 `kernel/client` 直接调用 `Halt`，不经 WebView、前端或同源代理，因此窗口已销毁时也可用。
@@ -191,5 +192,5 @@ go build ./cmd/duohelm-desktop
 - Linux 只支持 GTK3 / WebKitGTK 4.1 路径（`-tags gtk3`），官方说明 GTK3 的保留期只到 Wails v3.1；真实桌面（GNOME / KDE 等）的托盘行为没有实测。
 - 复用的已有内核退出后外壳不会自动拉起（设计如此），但前端目前没有“启动内核”按钮，只能重启外壳或自行启动 daemon。
 - 回环承载层只在 Windows 上默认启用；Cookie 按主机而不是按端口隔离（见上）。
-- 打包（NSIS / DMG / deb / AppImage）、代码签名、公证、WebView2 运行时分发与自动更新**不在**本子系统范围内，属于后续打包更新阶段。
+- 打包（NSIS / DMG / deb / AppImage）、代码签名、公证、WebView2 运行时分发与自动更新**不在**本子系统范围内，属于打包更新阶段：Windows NSIS 安装包（Issue #87 P8.3a-1）由 `packaging/` 构建并带 WebView2 检测提示（不内置引导程序、不联网下载），其开始菜单快捷方式用 `--daemon-arg` 让拉起的 daemon 带 `--auto-setup-venv --offline-venv --wheel-dir --python-dir`（首次启动在用户数据目录离线建插件环境）；DMG / deb / AppImage、公证与签名流水线仍属后续子任务。
 - 托盘交互与窗口激活等需要真实桌面的手动项，探针与 CI 都没有覆盖。

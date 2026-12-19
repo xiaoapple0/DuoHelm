@@ -25,12 +25,13 @@ import (
 //     其他插件互不影响；人修好后再 start 会重新准备；
 //   - 已就绪的环境由 pyenv 的完成标记幂等跳过，崩溃退避重启不会反复同步。
 type venvSetup struct {
-	dataDir  string
-	uvBin    string // --uv-bin；空则按“随附 → PATH”定位
-	exeDir   string // 可执行文件所在目录（随附 uv 的位置）；空表示不查随附
-	wheelDir string // 已解析为绝对路径的本地 wheel 目录，空表示不用
-	offline  bool
-	logger   *slog.Logger
+	dataDir   string
+	uvBin     string // --uv-bin；空则按“随附 → PATH”定位
+	exeDir    string // 可执行文件所在目录（随附 uv 的位置）；空表示不查随附
+	wheelDir  string // 已解析为绝对路径的本地 wheel 目录，空表示不用
+	pythonDir string // 已解析为绝对路径的随包内置受管 Python 目录；空表示沿用 pyenv 默认（数据目录下的 python，可联网下载）
+	offline   bool
+	logger    *slog.Logger
 
 	mu sync.Mutex
 	uv string // 定位成功后缓存：失败不缓存，下次拉起重新定位
@@ -76,6 +77,7 @@ func (v *venvSetup) wrap(base supervisor.CommandBuilder) supervisor.CommandBuild
 		}
 		res, err := pyenv.EnsureEnv(ctx, pyenv.Options{
 			PluginDir: spec.PluginDir, DataDir: v.dataDir, UVBin: uv, Offline: v.offline, WheelDir: v.wheelDir,
+			PythonDir: v.pythonDir, ManagedPythonOnly: v.pythonDir != "",
 		})
 		if err != nil {
 			return nil, fmt.Errorf("自动准备插件环境失败: %w", err)
@@ -90,13 +92,15 @@ func (v *venvSetup) wrap(base supervisor.CommandBuilder) supervisor.CommandBuild
 
 // validateVenvFlags 校验自动建环境相关参数的组合：uv / wheel 目录 / 离线只在 --auto-setup-venv 时有意义，
 // 单独给出会被静默忽略，是用法错误；显式给出的空白路径是笔误而不是“用默认值”。
-func validateVenvFlags(auto bool, uvBin, wheelDir string, uvSet, wheelSet, offline bool) error {
+func validateVenvFlags(auto bool, uvBin, wheelDir, pythonDir string, uvSet, wheelSet, pythonSet, offline bool) error {
 	if !auto {
 		switch {
 		case uvSet || uvBin != "":
 			return usagef("--uv-bin 只在 --auto-setup-venv 时使用\n%s", daemonUsage)
 		case wheelSet || wheelDir != "":
 			return usagef("--wheel-dir 只在 --auto-setup-venv 时使用\n%s", daemonUsage)
+		case pythonSet || pythonDir != "":
+			return usagef("--python-dir 只在 --auto-setup-venv 时使用\n%s", daemonUsage)
 		case offline:
 			return usagef("--offline-venv 只在 --auto-setup-venv 时使用\n%s", daemonUsage)
 		}
@@ -107,6 +111,9 @@ func validateVenvFlags(auto bool, uvBin, wheelDir string, uvSet, wheelSet, offli
 	}
 	if (wheelSet || wheelDir != "") && strings.TrimSpace(wheelDir) == "" {
 		return usagef("--wheel-dir 不能为空白\n%s", daemonUsage)
+	}
+	if (pythonSet || pythonDir != "") && strings.TrimSpace(pythonDir) == "" {
+		return usagef("--python-dir 不能为空白\n%s", daemonUsage)
 	}
 	return nil
 }

@@ -24,6 +24,7 @@ type setupFlags struct {
 	pluginsDir string
 	uvBin      string
 	wheelDir   string
+	pythonDir  string
 	offline    bool
 }
 
@@ -65,6 +66,7 @@ func newPluginSetupCmd(g *globals, env *Env) *cobra.Command {
 	cmd.Flags().StringVar(&f.pluginsDir, "plugins-dir", "", "插件根目录（必填，与 daemon 的 --plugins-dir 相同）")
 	cmd.Flags().StringVar(&f.uvBin, "uv-bin", "", "uv 可执行文件路径（默认先找 duohelm 同目录随附的 uv，再查 PATH）")
 	cmd.Flags().StringVar(&f.wheelDir, "wheel-dir", "", "本地 wheel 目录，经 uv --find-links 使用，必须是已存在的目录")
+	cmd.Flags().StringVar(&f.pythonDir, "python-dir", "", "随包内置的受管 Python 目录，必须是已存在的目录；给出后 uv 只使用其中的 Python，不用系统 Python、不下载")
 	cmd.Flags().BoolVar(&f.offline, "offline", false, "离线模式：uv 以 --offline --no-index 运行，不访问网络")
 	return cmd
 }
@@ -85,6 +87,9 @@ func checkSetupArgs(cmd *cobra.Command, args []string, f setupFlags) (name strin
 	}
 	if cmd.Flags().Changed("wheel-dir") && strings.TrimSpace(f.wheelDir) == "" {
 		return "", Usagef("--wheel-dir 不能为空白")
+	}
+	if cmd.Flags().Changed("python-dir") && strings.TrimSpace(f.pythonDir) == "" {
+		return "", Usagef("--python-dir 不能为空白")
 	}
 	if f.all {
 		return "", nil
@@ -126,6 +131,12 @@ func runPluginSetup(g *globals, env *Env, cmd *cobra.Command, args []string, f s
 			return err
 		}
 	}
+	pythonDir := ""
+	if f.pythonDir != "" {
+		if pythonDir, err = absDir("python-dir", f.pythonDir); err != nil {
+			return err
+		}
+	}
 	dataDir, err := setupDataDir(g.dataDir)
 	if err != nil {
 		return err
@@ -144,6 +155,7 @@ func runPluginSetup(g *globals, env *Env, cmd *cobra.Command, args []string, f s
 		ent := setupEntry{Name: n}
 		res, err := pyenv.EnsureEnv(cmd.Context(), pyenv.Options{
 			PluginDir: filepath.Join(pluginsDir, n), DataDir: dataDir, UVBin: uv.Path, Offline: f.offline, WheelDir: wheelDir,
+			PythonDir: pythonDir, ManagedPythonOnly: pythonDir != "",
 		})
 		ent.PluginID = res.PluginID
 		if err != nil {

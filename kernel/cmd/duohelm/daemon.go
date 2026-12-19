@@ -36,7 +36,7 @@ import (
 )
 
 // daemonUsage 是 daemon 子命令的用法，出现在参数错误里。
-const daemonUsage = "用法: duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径> | --secrets-deferred-unlock] [--api=false] [--auto-setup-venv [--uv-bin <路径>] [--wheel-dir <目录>] [--offline-venv]]"
+const daemonUsage = "用法: duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径> | --secrets-deferred-unlock] [--api=false] [--auto-setup-venv [--uv-bin <路径>] [--wheel-dir <目录>] [--python-dir <目录>] [--offline-venv]]"
 
 // 密钥库后端的命令行取值。none 表示不打开密钥库（M2 没有任何消费者，默认不触碰系统密钥库）。
 const (
@@ -76,6 +76,9 @@ type daemonConfig struct {
 	UVBin string
 	// WheelDir 是本地 wheel 目录（--wheel-dir，仅 AutoSetupVenv 时有效），经 uv --find-links 使用，必须是已存在的目录。
 	WheelDir string
+	// PythonDir 是随包内置的受管 Python 目录（--python-dir，仅 AutoSetupVenv 时有效，必须是已存在的目录）：给出后 uv 只使用其中的
+	// python-build-standalone，不用系统 Python、不下载（UV_PYTHON_PREFERENCE=only-managed、UV_PYTHON_DOWNLOADS=never）。
+	PythonDir string
 	// OfflineVenv 为 true（--offline-venv，仅 AutoSetupVenv 时有效）时 uv 以离线模式同步（--offline --no-index）。
 	OfflineVenv bool
 
@@ -164,6 +167,7 @@ func parseDaemonArgs(args []string) (daemonConfig, error) {
 	fs.BoolVar(&cfg.AutoSetupVenv, "auto-setup-venv", false, "拉起每个插件前自动准备其独立 Python 环境（默认 false；环境放 <数据目录>/venvs）")
 	fs.StringVar(&cfg.UVBin, "uv-bin", "", "uv 可执行文件路径（仅 --auto-setup-venv；默认先找可执行文件同目录随附的 uv，再查 PATH）")
 	fs.StringVar(&cfg.WheelDir, "wheel-dir", "", "本地 wheel 目录（仅 --auto-setup-venv；经 uv --find-links 使用）")
+	fs.StringVar(&cfg.PythonDir, "python-dir", "", "随包内置的受管 Python 目录（仅 --auto-setup-venv；uv 只用其中的 Python，不用系统 Python、不下载）")
 	fs.BoolVar(&cfg.OfflineVenv, "offline-venv", false, "自动准备环境时以离线模式运行 uv（仅 --auto-setup-venv）")
 	enableAPI := fs.Bool("api", true, "是否启动控制 API（默认开启；--api=false 关闭，不写状态文件）")
 	if err := fs.Parse(args); err != nil {
@@ -187,7 +191,7 @@ func parseDaemonArgs(args []string) (daemonConfig, error) {
 	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, set["secrets-passphrase-file"], cfg.SecretsDeferredUnlock); err != nil {
 		return daemonConfig{}, err
 	}
-	if err := validateVenvFlags(cfg.AutoSetupVenv, cfg.UVBin, cfg.WheelDir, set["uv-bin"], set["wheel-dir"], cfg.OfflineVenv); err != nil {
+	if err := validateVenvFlags(cfg.AutoSetupVenv, cfg.UVBin, cfg.WheelDir, cfg.PythonDir, set["uv-bin"], set["wheel-dir"], set["python-dir"], cfg.OfflineVenv); err != nil {
 		return daemonConfig{}, err
 	}
 	cfg.DisableAPI = !*enableAPI
@@ -371,7 +375,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, cfg.SecretsPassphraseFile != "", cfg.SecretsDeferredUnlock); err != nil {
 		return err
 	}
-	if err := validateVenvFlags(cfg.AutoSetupVenv, cfg.UVBin, cfg.WheelDir, cfg.UVBin != "", cfg.WheelDir != "", cfg.OfflineVenv); err != nil {
+	if err := validateVenvFlags(cfg.AutoSetupVenv, cfg.UVBin, cfg.WheelDir, cfg.PythonDir, cfg.UVBin != "", cfg.WheelDir != "", cfg.PythonDir != "", cfg.OfflineVenv); err != nil {
 		return err
 	}
 	pluginsDir, err := resolveDir("plugins-dir", cfg.PluginsDir)
@@ -381,6 +385,12 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	wheelDir := ""
 	if cfg.AutoSetupVenv && cfg.WheelDir != "" {
 		if wheelDir, err = resolveDir("wheel-dir", cfg.WheelDir); err != nil {
+			return err
+		}
+	}
+	pythonDir := ""
+	if cfg.AutoSetupVenv && cfg.PythonDir != "" {
+		if pythonDir, err = resolveDir("python-dir", cfg.PythonDir); err != nil {
 			return err
 		}
 	}
@@ -627,7 +637,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		if exeDir == "" {
 			exeDir = executableDir()
 		}
-		venv = &venvSetup{dataDir: dataDir, uvBin: cfg.UVBin, exeDir: exeDir, wheelDir: wheelDir, offline: cfg.OfflineVenv, logger: logger}
+		venv = &venvSetup{dataDir: dataDir, uvBin: cfg.UVBin, exeDir: exeDir, wheelDir: wheelDir, pythonDir: pythonDir, offline: cfg.OfflineVenv, logger: logger}
 		logger.Info("已开启插件环境自动准备", "env_root", filepath.Join(dataDir, "venvs"), "offline", cfg.OfflineVenv)
 	}
 	for _, dir := range dirs {

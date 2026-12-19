@@ -622,3 +622,57 @@ func TestEnvDirNameShortHashDoesNotPanic(t *testing.T) {
 		t.Errorf("完整哈希应取前 %d 位: %q", HashPrefixLen, got)
 	}
 }
+
+// 随包内置的受管 Python（Issue #87 门禁 PY_RUNTIME）：PythonDir 里的受管 Python 是唯一来源——不用系统 Python、不下载，
+// 即使在线模式也一样；未启用时在线模式不设这两个变量（保持原行为）。
+func TestSyncEnvManagedPythonOnly(t *testing.T) {
+	env := func(o Options) map[string]string {
+		m := map[string]string{}
+		for _, kv := range syncEnv([]string{"UV_PYTHON_PREFERENCE=system", "UV_PYTHON_DOWNLOADS=automatic"}, o, "/env") {
+			k, v, _ := strings.Cut(kv, "=")
+			m[k] = v
+		}
+		return m
+	}
+	got := env(Options{PythonDir: "/bundled", CacheDir: "/c", ManagedPythonOnly: true}) // 在线 + 内置
+	if got["UV_PYTHON_PREFERENCE"] != "only-managed" || got["UV_PYTHON_DOWNLOADS"] != "never" || got["UV_PYTHON_INSTALL_DIR"] != "/bundled" {
+		t.Errorf("内置 Python 必须只用受管版本且不下载: %v", got)
+	}
+	plain := env(Options{PythonDir: "/py", CacheDir: "/c"})
+	if v, ok := plain["UV_PYTHON_PREFERENCE"]; ok {
+		t.Errorf("未启用内置 Python 时不得设置 UV_PYTHON_PREFERENCE（继承来的值也必须被剔除）: %q", v)
+	}
+	if v, ok := plain["UV_PYTHON_DOWNLOADS"]; ok {
+		t.Errorf("在线且未启用内置 Python 时不得设置 UV_PYTHON_DOWNLOADS: %q", v)
+	}
+}
+
+func TestEnsureEnvManagedPythonRequiresExistingPythonDir(t *testing.T) {
+	testsandbox.New(t)
+	uv, record := useFakeUV(t, "ok")
+	o := baseOpts(t, uv)
+	o.ManagedPythonOnly = true
+	if _, err := EnsureEnv(context.Background(), o); err == nil || !strings.Contains(err.Error(), "PythonDir") {
+		t.Fatalf("ManagedPythonOnly 缺 PythonDir 应失败并指明 PythonDir: %v", err)
+	}
+	o.PythonDir = filepath.Join(t.TempDir(), "missing")
+	if _, err := EnsureEnv(context.Background(), o); err == nil || !strings.Contains(err.Error(), "PythonDir") {
+		t.Fatalf("PythonDir 不存在应失败: %v", err)
+	}
+	f := filepath.Join(t.TempDir(), "file")
+	writeFile(t, f, "x")
+	o.PythonDir = f
+	if _, err := EnsureEnv(context.Background(), o); err == nil {
+		t.Fatal("PythonDir 是文件应失败")
+	}
+	if n := len(readRecords(t, record)); n != 0 {
+		t.Errorf("参数无效时不得启动 uv，实际 %d 次", n)
+	}
+	o.PythonDir = t.TempDir()
+	if _, err := EnsureEnv(context.Background(), o); err != nil {
+		t.Fatalf("PythonDir 存在时应成功: %v", err)
+	}
+	if e := readRecords(t, record)[0].Env; e["UV_PYTHON_PREFERENCE"] != "only-managed" || e["UV_PYTHON_INSTALL_DIR"] != o.PythonDir {
+		t.Errorf("uv 收到的环境不符: %v", e)
+	}
+}

@@ -34,18 +34,41 @@ var version = "dev"
 type config struct {
 	DataDir     string
 	DaemonBin   string
-	PluginsDir  string // 空表示不传给 daemon（复用已有内核时用不到；需要拉起时 daemon 会因缺少它而退出）
-	ProxyMode   string // 已解析：proxyWails 或 proxyLoopback
+	PluginsDir  string   // 空表示不传给 daemon（复用已有内核时用不到；需要拉起时 daemon 会因缺少它而退出）
+	DaemonExtra []string // --daemon-arg（可重复）：原样追加在 daemon 子命令之后，例如安装包的快捷方式用它开启 --auto-setup-venv
+	ProxyMode   string   // 已解析：proxyWails 或 proxyLoopback
 	CloseMode   string
 	ShowVersion bool
 }
 
 // daemonArgs 返回拉起 daemon 时追加的参数（不含 --data-dir，它由 daemonctl 按 DataDir 传入）。
 func (c config) daemonArgs() []string {
-	if c.PluginsDir == "" {
-		return nil
+	var args []string
+	if c.PluginsDir != "" {
+		args = append(args, "--plugins-dir", c.PluginsDir)
 	}
-	return []string{"--plugins-dir", c.PluginsDir}
+	return append(args, c.DaemonExtra...)
+}
+
+// stringList 是可重复的字符串参数（flag.Value）。
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, " ") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
+
+// checkDaemonArgs 校验 --daemon-arg：不得为空白（笔误不当作“没给”），也不得改写数据目录（数据目录只由 --data-dir 决定，
+// 否则外壳与它拉起的内核会各看各的目录）。daemonctl.Ensure 对 --data-dir 另有同口径的兜底拒绝。
+func checkDaemonArgs(args []string) error {
+	for _, a := range args {
+		if strings.TrimSpace(a) == "" {
+			return fmt.Errorf("--daemon-arg 不能为空白")
+		}
+		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if strings.HasPrefix(a, "-") && name == "data-dir" {
+			return fmt.Errorf("--daemon-arg 不得包含 --data-dir，请改用外壳自己的 --data-dir")
+		}
+	}
+	return nil
 }
 
 // resolveProxyMode 把 --proxy-mode 解析成具体的承载方式：auto 在 Windows 选回环服务，其余平台选 Wails 资源处理器。
@@ -83,8 +106,10 @@ func parseConfig(args []string, goos, exeDir string, out io.Writer) (config, err
 		pluginsDir = fs.String("plugins-dir", "", "插件根目录，拉起 daemon 时传给它的 --plugins-dir")
 		proxyMode  = fs.String("proxy-mode", proxyAuto, "页面与 /api/ 的承载方式：auto（Windows 用 loopback，其余用 wails）、wails、loopback")
 		closeMode  = fs.String("close-mode", closeDestroy, "关窗驻留托盘的做法：destroy（销毁窗口与 WebView）或 hide")
+		daemonArgs stringList
 		showVer    = fs.Bool("version", false, "打印版本并退出")
 	)
+	fs.Var(&daemonArgs, "daemon-arg", "追加给 daemon 子命令的一个参数（可重复，例如 --daemon-arg=--auto-setup-venv）；不得是 --data-dir")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -133,6 +158,10 @@ func parseConfig(args []string, goos, exeDir string, out io.Writer) (config, err
 			return config{}, err
 		}
 	}
+	if err := checkDaemonArgs(daemonArgs); err != nil {
+		return config{}, err
+	}
+	cfg.DaemonExtra = daemonArgs
 	if cfg.ProxyMode, err = resolveProxyMode(*proxyMode, goos); err != nil {
 		return config{}, err
 	}
