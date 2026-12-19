@@ -1,6 +1,6 @@
 # 密钥库（Secrets）
 
-本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，并已由 daemon 装配（Issue #85 G3b-1：配对 / 解除配对经控制 API 触发），其余没有调用方。`file` 后端另可经 `--secrets-deferred-unlock` 以**锁定态**启动并稍后在内存中解锁（Issue #86 R2c，`LockedStore`，见“锁定态启动与内存解锁”一节）；远程解锁 HTTP 接口已由 `remote.Server` 落地（R3a-1，口令请求体经 `ReadPassphrase` 读入），daemon 已装配（R3a-2），界面尚未实现（R3c）。本文只记录当前已落地的实现。
+本参考文档描述内核的密钥库 `kernel/internal/secrets`（M2.6a / M2.6b）：统一的 `Store` 接口、可判别的错误类型、显式选择后端的 `Open`，以及两个后端——**口令加密文件后端**（`file`，M2.6a）与**系统密钥库后端**（`keyring`，M2.6b：Windows 凭据管理器 / Linux Secret Service / macOS 钥匙串）。`duohelm daemon` 按 `--secrets-backend` 打开它（M2.8b），但 daemon 自身不读写条目；目前仅 `kernel/internal/gatewayclient` 的 `PeerStore`（Issue #85 G1c）读写 `gw.key.<gateway_id>` 条目，并已由 daemon 装配（Issue #85 G3b-1：配对 / 解除配对经控制 API 触发），其余没有调用方。`file` 后端另可经 `--secrets-deferred-unlock` 以**锁定态**启动并稍后在内存中解锁（Issue #86 R2c，`LockedStore`，见“锁定态启动与内存解锁”一节）；远程解锁 HTTP 接口已由 `remote.Server` 落地（R3a-1，口令请求体经 `ReadPassphrase` 读入），daemon 已装配（R3a-2），前端解锁表单已由 R3c 落地。无桌面 Linux 的解锁方案已由探针 P10 实测并经 Maintainer 定案（见“无桌面 Linux 的解锁方案（P10 定案）”一小节）。本文只记录当前已落地的实现。
 
 ## 职责与边界
 
@@ -13,7 +13,7 @@
 - **不负责**：
   - 数据目录的创建与私有权限（POSIX 为 `0700`，Windows 为受保护的私有 DACL）、单实例锁（属 [本地存储](storage.md)；调用方须在持有数据目录锁之后才 `Open`）；
   - 把密钥按清单注入插件进程、`permissions.secrets` 的运行期执行（Issue #36 非目标）；
-  - 远程 / 交互式解锁入口与界面（远程解锁 HTTP 接口已由 Issue #86 R3a-1 的 `remote.Server` 落地，界面由 Issue #86 R3c 的 `web/` 远程模式前端落地（锁定提示与 admin 解锁表单，口令以原始字节上送并清零），daemon 装配由 Issue #86 R3a-2 的 `remoteController` 落地；本包只提供 `LockedStore.Unlock` 原语与 `ReadPassphrase` 流式读口令辅助，目前 `--secrets-backend file` 要么经 `--secrets-passphrase-file` 启动即解锁，要么经 `--secrets-deferred-unlock` 锁定启动、远程服务只在 `remote_settings.enabled = 1` 时由 daemon 监听，此时远程解锁接口（admin + 二次验证）是锁定态下提交口令的调用方；默认关闭时仍没有调用方）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
+  - 远程 / 交互式解锁入口与界面（远程解锁 HTTP 接口已由 Issue #86 R3a-1 的 `remote.Server` 落地，界面由 Issue #86 R3c 的 `web/` 远程模式前端落地（锁定提示与 admin 解锁表单，口令以原始字节上送并清零），daemon 装配由 Issue #86 R3a-2 的 `remoteController` 落地；本包只提供 `LockedStore.Unlock` 原语与 `ReadPassphrase` 流式读口令辅助，目前 `--secrets-backend file` 要么经 `--secrets-passphrase-file` 启动即解锁，要么经 `--secrets-deferred-unlock` 锁定启动、远程服务只在 `remote_settings.enabled = 1` 时由 daemon 监听，此时远程解锁接口（admin + 二次验证）是锁定态下提交口令的调用方；远程服务默认关闭，此时锁定态下没有任何提交口令的入口，daemon 保持锁定直到本机开启远程管理并由 admin 设备解锁，或重启后改用口令文件）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
   - 配置存储：配置**不得**存放密钥，密钥走本包。
 - 依赖方向：只依赖 `kernel/internal/manifest`（复用 `ValidateIdentifier`）、`golang.org/x/crypto`（`argon2`、`chacha20poly1305`），以及系统密钥库后端的平台依赖：Windows 的 `golang.org/x/sys/windows`、Linux 的 `github.com/godbus/dbus/v5`（M2.6b 新增，纯 Go，无 CGO）；macOS 只用标准库 `os/exec`。其 `archtest` 依赖方向规则是 R9（不依赖 `supervisor`、`proctree`、`pluginipc`）、R11（运行时层与清单层不得反向依赖它）与 R14（不得依赖 `audit`、`config`、`scheduler`），见 [本地存储](storage.md) 的“包依赖方向”一节。
 
@@ -95,6 +95,18 @@
   - **重新锁回不会断开已建立的网关连接**：`gatewayclient.Manager` 没有“重新锁定”入口，锁回后新的私钥读取返回 `ErrLocked`，重连 Fail-Closed，但已在线的会话保持（R3a-2 的热生效控制器只管远程服务的启停，不处理网关连接，评估后保持不变）。
   - `Unlock` 的 Argon2 不可中途取消，`ctx` 只在开始前检查。
   - `secrets.lock_state` 事件目前只在内核事件总线上，尚未经控制 API 转发给客户端。
+
+### 无桌面 Linux 的解锁方案（P10 定案）
+
+无桌面 Linux 重启后，密钥库口令从哪里来，已由探针 [P10](../../probes/p10-remote-web/README.md) 在同一个内核上实测对比，并经 Maintainer 确认（门禁 `P10`），决策记录见 [平台技术选型决策记录](../decisions/platform-tech-stack.md) 的“密钥存储”一行：
+
+- **默认推荐：网页远程高危解锁**（`--secrets-backend file --secrets-deferred-unlock`，不给口令文件）。锁定态启动：口令不落盘，锁定期间只读查看与一键急停仍可用，依赖密钥库的操作（如网关配对）被拒、已配对网关保持 `locked`；解锁需要“`admin` 设备 + 二次验证（Passkey 或本机确认码）+ 口令”，`readonly` / `ops`、不带授权令牌、错误口令都不能解锁。代价是每次重启都要有人在场（手机即可）。
+- **必须断电后自动恢复、且接受“主机被攻陷即暴露口令”的主机**：用 `systemd-creds` 交付口令文件，配合 `--secrets-passphrase-file` 无人值守解锁。信任放在主机与 systemd 上：能读到凭据文件的 root 或服务用户即可取得口令，部署文档须明说这个代价。探针只模拟了它的运行期产物（0600 的口令文件），**没有**实测 `systemd-creds` 的加密 / 解密、TPM2 绑定与 `LoadCredentialEncrypted=` 交付。
+- **不做运行时自动回退**：不实现“口令文件存在就自动解锁，否则退回锁定态”。口令文件缺失时内核拒绝启动是 Fail-Closed，自动回退会把“凭据没交付”从显式失败变成静默降级。`--secrets-deferred-unlock` 与 `--secrets-passphrase-file` 在同一进程里同时给被拒；“并存”只能是运维显式选择的两种部署。
+
+实测（2026-12-19，GitHub Actions `debian:12-slim` 容器，普通用户，[运行 50441525403](https://github.com/xiaoapple0/DuoHelm/actions/runs/50441525403)，47 项必需检查全部 PASS）覆盖：凭据式启动无人值守即解锁、重启后远程服务与已配对设备恢复、锁定态启动的只读与急停、未授权解锁被拒、确认码 + 错误口令保持锁定、Passkey 令牌 + 正确口令解锁且令牌单次有效、解锁后网关配对预检越过“密钥库不可用”（**不是**实际的密钥读写，读写由本包的测试覆盖）、口令（含错误口令）不出现在 daemon 日志与审计里。耗时（INFO，单次运行）：凭据式启动就绪约 250 ms、锁定态启动就绪约 60 ms、远程解锁含 Argon2id 约 180 ms。
+
+**口令只在内存中，且清零是尽力而为**：本包清零自己持有的 `[]byte` 口令与派生密钥；远程入口用 `ReadPassphrase` 流式读入 `[]byte`、不经 `string`，但 Go 运行时、HTTP 栈与 JSON 解码仍可能留下无法清零的副本，所以**不承诺**“内存中无残留”。**锁定态的含义**：锁定只表示本进程内存里没有派生密钥，不表示磁盘上的 `secrets.enc` 被保护得更好（它始终是 Argon2id + XChaCha20-Poly1305 加密文件）；`Lock()` 重新锁回后新的密钥读取返回 `ErrLocked`，但不会断开已建立的网关连接（见上文已知限制）。
 
 ## 状态转换
 

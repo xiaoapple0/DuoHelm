@@ -84,6 +84,15 @@
 //   - R29：网关内只有 gateway/internal/host（含子包）可以直接导入 internal/proctree 与 internal/pluginipc（R8 在内核侧的对应收口）。
 //   - R30：网关内部分层 state ← auth、guard ← server ← admin，host 是叶子（不依赖也不被 state、auth、guard、server、admin 依赖）；检查传递依赖。
 //
+// 远程网页管理的依赖边界追加 2 条规则（Issue #86 R4b，编号接在 R30 之后；设计见 docs/subsystems/remote-web.md）：
+//   - R31：只有 kernel/cmd/duohelm（精确匹配，不含子包）与 remote 自身（含子包）可以直接导入 kernel/internal/remote；
+//     任何其他包（含测试文件、客户端 kernel/cli、kernel/tui、kernel/client 与 gateway）都不得导入。与 R17、R27 同型：远程服务只在 daemon 里汇合，
+//     开关与设备管理只经本机回环控制 API 的 RemoteAdminService 到达 daemon。导入 remote 的客户端、网关与根 internal 会与 R1、R2、R3 同时报告，
+//     反例按 "R1+R31" 形式断言。规则表的禁止目标若不存在（目录被改名或搬走），由 TestRemoteRuleTargetExists 判失败。只检查直接 import。
+//   - R32：kernel/internal/remote（含子包与测试文件）只依赖 store、audit、secrets、web、生成契约与根 internal 的辅助包（winacl、testsandbox），
+//     不得直接依赖 api、halt（R17 同时禁止）、gatewayclient（R27 同时禁止）、config、scheduler、eventbus、manifest、supervisor、proctree、pluginipc
+//     与客户端层 kernel/cli、kernel/tui、kernel/client。只检查直接 import（secrets 自己依赖 manifest 是合法的传递依赖）；黑名单不含将来新增的包，由评审把关（与 R18 同型）。
+//
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，
 // 这些基础设施包也会经它间接依赖运行时层，同时触发 R9。

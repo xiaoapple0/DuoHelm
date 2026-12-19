@@ -90,6 +90,18 @@ func TestGatewayclientRuleTargetExists(t *testing.T) {
 	}
 }
 
+// R31 的禁止目标 kernel/internal/remote 同理必须真实存在（R32 的来源模式在目录消失时会自行报“没有匹配到任何包”，R31 的目标不会）。
+func TestRemoteRuleTargetExists(t *testing.T) {
+	root := repoRoot(t)
+	g, err := loadGraph(root, realModule)
+	if err != nil {
+		t.Fatalf("扫描仓库失败（未知状态）: %v", err)
+	}
+	if _, ok := g.Pkgs[realModule+"/kernel/internal/remote"]; !ok {
+		t.Fatal("R31 的禁止目标 kernel/internal/remote 不存在，规则已形同虚设；包被改名或搬走时必须同步更新规则")
+	}
+}
+
 // cleanFiles 是一个满足全部规则的最小模块，每条规则的来源范围都至少有一个包。
 func cleanFiles() map[string]string {
 	return map[string]string{
@@ -134,6 +146,9 @@ func cleanFiles() map[string]string {
 		"kernel/internal/eventbus/e.go":        "package eventbus\n",
 		"kernel/internal/scheduler/s.go":       importsOf("scheduler", "kernel/internal/scheduler/civil", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/manifest"),
 		"kernel/internal/scheduler/civil/c.go": "package civil\n",
+		// Issue #86 R4b（R31、R32）：remote 的依赖恰好是 R32 允许的范围（经 secrets 间接依赖 manifest 不被误报），只被 daemon 导入（R31 允许的方向）。
+		// 它对 web 的依赖放在 TestAllowedRuntimeEdgesAreNotFlagged 里：放进干净模块会让 R21 里“web 依赖 probes / gateway”的反例经它同时触发 R4、R28。
+		"kernel/internal/remote/r.go": importsOf("remote", "gen/go/duohelm/v1", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/secrets"),
 		// M3 控制 API 服务端（R16）：只依赖生成契约与 kernel/apistate，不依赖任何其他 kernel/internal 包。
 		"kernel/apistate/a.go":     "package apistate\n",
 		"kernel/internal/api/a.go": importsOf("api", "gen/go/duohelm/v1", "kernel/apistate"),
@@ -142,7 +157,7 @@ func cleanFiles() map[string]string {
 		"kernel/internal/halt/h.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler"),
 		// duohelm（daemon 与客户端同一个二进制）是 supervisor、基础设施层、api 与 halt 唯一的汇合点，不受 R9–R11、R17 约束。
 		"kernel/cmd/duohelm/main.go": "package main\n\nimport (\n" + importLines("kernel/internal/supervisor", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/config",
-			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/api", "kernel/internal/halt", "kernel/internal/gatewayclient") + ")\n\nfunc main() {}\n",
+			"kernel/internal/secrets", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/api", "kernel/internal/halt", "kernel/internal/gatewayclient", "kernel/internal/remote") + ")\n\nfunc main() {}\n",
 		"kernel/cmd/app/main.go": "package main\n\nimport _ \"" + realModule + "/kernel/internal/core\"\n\nfunc main() {}\n",
 		"gateway/cmd/gw/main.go": "package main\n\nimport _ \"" + realModule + "/internal/lib\"\n\nfunc main() {}\n",
 		// Issue #84 D3：零构建前端嵌入包只依赖标准库（R21）；桌面外壳是独立模块 desktop/（R22），可以依赖根模块的 web、internal、
@@ -703,6 +718,41 @@ var violationCases = []struct {
 		"gateway/internal/mid/m.go":   impAs("mid", "gateway/internal/server"),
 	}, "gateway/internal/state → gateway/internal/mid → gateway/internal/server"},
 	{"R30 server 仅 windows 才编译的文件依赖 host", "R30", map[string]string{"gateway/internal/server/x_windows.go": impAs("server", "gateway/internal/host")}, "gateway/internal/server → gateway/internal/host"},
+
+	// R31：remote 只在 daemon 里汇合。
+	{"R31 其他 kernel 内部包导入 remote", "R31", map[string]string{"kernel/internal/core/x.go": impAs("core", "kernel/internal/remote")}, "kernel/internal/core → kernel/internal/remote"},
+	{"R31 daemon 的子包导入 remote", "R31", map[string]string{"kernel/cmd/duohelm/sub/s.go": impAs("sub", "kernel/internal/remote")}, "kernel/cmd/duohelm/sub → kernel/internal/remote"},
+	{"R31 其他命令导入 remote", "R31", map[string]string{"kernel/cmd/app/r.go": impExt("main", realModule+"/kernel/internal/remote")}, "kernel/cmd/app → kernel/internal/remote"},
+	{"R31 其他 kernel 内部包的测试文件导入 remote", "R31", map[string]string{"kernel/internal/core/x_test.go": impAs("core", "kernel/internal/remote")}, "kernel/internal/core → kernel/internal/remote"},
+	{"R31 外部测试包导入 remote", "R31", map[string]string{"kernel/internal/core/x_x_test.go": "package core_test\n\nimport _ \"" + realModule + "/kernel/internal/remote\"\n"}, "kernel/internal/core → kernel/internal/remote"},
+	{"R31 名字相近的 remotex 不在豁免范围", "R31", map[string]string{"kernel/internal/remotex/r.go": impAs("remotex", "kernel/internal/remote")}, "kernel/internal/remotex → kernel/internal/remote"},
+	{"R31 控制 API 导入 remote（同时违反 R16）", "R16+R31", map[string]string{"kernel/internal/api/x.go": impAs("api", "kernel/internal/remote")}, "kernel/internal/api → kernel/internal/remote"},
+	{"R31 客户端 cli 导入 remote（同时违反 R1）", "R1+R31", map[string]string{"kernel/cli/r.go": impAs("cli", "kernel/internal/remote")}, "kernel/cli → kernel/internal/remote"},
+	{"R31 客户端 client 导入 remote（同时违反 R1）", "R1+R31", map[string]string{"kernel/client/r.go": impAs("client", "kernel/internal/remote")}, "kernel/client → kernel/internal/remote"},
+	{"R31 客户端 tui 导入 remote（同时违反 R1）", "R1+R31", map[string]string{"kernel/tui/r.go": impAs("tui", "kernel/internal/remote")}, "kernel/tui → kernel/internal/remote"},
+	{"R31 gateway 导入 remote（同时违反 R2）", "R2+R31", map[string]string{"gateway/bad/bad.go": imp("kernel/internal/remote")}, "gateway/bad → kernel/internal/remote"},
+	{"R31 gatewayclient 导入 remote", "R31", map[string]string{"kernel/internal/gatewayclient/r.go": impAs("gatewayclient", "kernel/internal/remote")}, "kernel/internal/gatewayclient → kernel/internal/remote"},
+	{"R31 根 internal 导入 remote（同时违反 R3）", "R3+R31", map[string]string{"internal/bad/bad.go": imp("kernel/internal/remote")}, "internal/bad → kernel/internal/remote"},
+	{"R31 仅 windows 才编译的文件导入 remote", "R31", map[string]string{"kernel/internal/core/x_windows.go": impAs("core", "kernel/internal/remote")}, "kernel/internal/core → kernel/internal/remote"},
+
+	// R32：remote 的依赖面固定（直接 import，含测试文件）。
+	{"R32 remote 依赖 api（同时违反 R17）", "R17+R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/internal/api")}, "kernel/internal/remote → kernel/internal/api"},
+	{"R32 remote 依赖 halt（同时违反 R17）", "R17+R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/internal/halt")}, "kernel/internal/remote → kernel/internal/halt"},
+	{"R32 remote 依赖 gatewayclient（同时违反 R27）", "R27+R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/internal/gatewayclient")}, "kernel/internal/remote → kernel/internal/gatewayclient"},
+	{"R32 remote 依赖 config", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/internal/config")}, "kernel/internal/remote → kernel/internal/config"},
+	{"R32 remote 依赖 scheduler", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/internal/scheduler")}, "kernel/internal/remote → kernel/internal/scheduler"},
+	{"R32 remote 依赖 eventbus", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/internal/eventbus")}, "kernel/internal/remote → kernel/internal/eventbus"},
+	{"R32 remote 依赖 manifest", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/internal/manifest")}, "kernel/internal/remote → kernel/internal/manifest"},
+	{"R32 remote 依赖 supervisor", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/internal/supervisor")}, "kernel/internal/remote → kernel/internal/supervisor"},
+	{"R32 remote 依赖 pluginipc", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "internal/pluginipc")}, "kernel/internal/remote → internal/pluginipc"},
+	{"R32 remote 依赖 proctree（同时违反 R8）", "R32+R8", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "internal/proctree")}, "kernel/internal/remote → internal/proctree"},
+	{"R32 remote 依赖 kernel/client", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/client")}, "kernel/internal/remote → kernel/client"},
+	{"R32 remote 依赖 kernel/cli", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/cli")}, "kernel/internal/remote → kernel/cli"},
+	{"R32 remote 依赖 kernel/tui", "R32", map[string]string{"kernel/internal/remote/x.go": impAs("remote", "kernel/tui")}, "kernel/internal/remote → kernel/tui"},
+	{"R32 remote 的测试文件依赖 config", "R32", map[string]string{"kernel/internal/remote/x_test.go": impAs("remote", "kernel/internal/config")}, "kernel/internal/remote → kernel/internal/config"},
+	{"R32 remote 的外部测试包依赖 scheduler", "R32", map[string]string{"kernel/internal/remote/x_x_test.go": "package remote_test\n\nimport _ \"" + realModule + "/kernel/internal/scheduler\"\n"}, "kernel/internal/remote → kernel/internal/scheduler"},
+	{"R32 remote 的子包依赖 config", "R32", map[string]string{"kernel/internal/remote/sub/x.go": impAs("sub", "kernel/internal/config")}, "kernel/internal/remote/sub → kernel/internal/config"},
+	{"R32 remote 仅 windows 才编译的文件依赖 config", "R32", map[string]string{"kernel/internal/remote/x_windows.go": impAs("remote", "kernel/internal/config")}, "kernel/internal/remote → kernel/internal/config"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
@@ -835,6 +885,13 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 			"gateway/internal/statex/s.go": importsOf("statex", "gateway/internal/server", "gateway/internal/admin", "gateway/internal/host"),
 			"gateway/internal/hostx/h.go":  importsOf("hostx", "gateway/internal/state", "gateway/internal/server"),
 		}},
+		// R31、R32 的正向对照：remote 的允许依赖、daemon 及其测试文件导入 remote、子包与名字相近的路径不能被误报。
+		{"remote 的测试文件与子包依赖 store、audit、secrets、web、生成契约与根 internal 辅助包", map[string]string{
+			"kernel/internal/remote/x_test.go": importsOf("remote", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/secrets", "web", "gen/go/duohelm/v1", "internal/lib"),
+			"kernel/internal/remote/sub/s.go":  importsOf("sub", "kernel/internal/remote", "kernel/internal/store"),
+		}},
+		{"daemon 及其测试文件直接依赖 remote", map[string]string{"kernel/cmd/duohelm/remote_test.go": impAs("main", "kernel/internal/remote")}},
+		{"名字相近的 remotex 不受 R32 约束", map[string]string{"kernel/internal/remotex/r.go": importsOf("remotex", "kernel/internal/config", "kernel/internal/scheduler")}},
 		{"halt 的测试文件依赖 store、audit、eventbus、scheduler、manifest", map[string]string{"kernel/internal/halt/x_test.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/manifest")}},
 	}
 	for _, tc := range cases {
