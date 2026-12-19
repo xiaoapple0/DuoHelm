@@ -57,9 +57,14 @@ func TestRequestShutdownErrors(t *testing.T) {
 }
 
 // waitStoppedAsync 在 goroutine 里运行 WaitStopped，结果经通道返回。
-func waitStoppedAsync(ctx context.Context, c *Client) <-chan error {
+func waitStoppedAsync(t *testing.T, ctx context.Context, c *Client) <-chan error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
 	ch := make(chan error, 1)
-	go func() { ch <- c.WaitStopped(ctx) }()
+	done := make(chan struct{})
+	go func() { defer close(done); ch <- c.WaitStopped(ctx) }()
+	// 前置断言提前 Fatalf 时也要让 goroutine 在测试结束前退出：先取消 ctx 再等它返回。
+	t.Cleanup(func() { cancel(); <-done })
 	return ch
 }
 
@@ -88,7 +93,7 @@ func TestWaitStoppedRequiresFileGoneAndPortClosed(t *testing.T) {
 	clk := newFakeClock()
 	c, fk := dialFake(t, false, Options{Clock: clk})
 	dir := filepath.Dir(c.StatePath())
-	ch := waitStoppedAsync(context.Background(), c)
+	ch := waitStoppedAsync(t, context.Background(), c)
 
 	clk.waitTimers(t, 1, 1)
 	mustPending(t, ch, "状态文件仍在")
@@ -118,7 +123,7 @@ func TestWaitStoppedAcceptsReplacedInstance(t *testing.T) {
 	if err := apistate.Write(filepath.Dir(c.StatePath()), other); err != nil {
 		t.Fatal(err)
 	}
-	if err := mustReturn(t, waitStoppedAsync(context.Background(), c), "状态文件已换成新实例"); err != nil {
+	if err := mustReturn(t, waitStoppedAsync(t, context.Background(), c), "状态文件已换成新实例"); err != nil {
 		t.Fatalf("WaitStopped = %v", err)
 	}
 }
@@ -131,7 +136,7 @@ func TestWaitStoppedInvalidStateFileIsNotStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := waitStoppedAsync(ctx, c)
+	ch := waitStoppedAsync(t, ctx, c)
 	clk.waitTimers(t, 1, 1)
 	cancel()
 	err := mustReturn(t, ch, "状态文件无效")
@@ -145,11 +150,19 @@ func TestWaitStoppedTimeoutReportsLastObservation(t *testing.T) {
 	clk := newFakeClock()
 	c, _ := dialFake(t, false, Options{Clock: clk})
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := waitStoppedAsync(ctx, c)
+	ch := waitStoppedAsync(t, ctx, c)
 	clk.waitTimers(t, 1, 1)
 	cancel()
 	err := mustReturn(t, ch, "取消")
 	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "仍然存在") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Windows 对已关闭回环端口的 SYN 重试约 2 秒才返回“拒绝连接”：单次拨号上限短于它，
+// WaitStopped 会因 DeadlineExceeded 把“已关闭”误判为“尚未确认”。口径与 desktop 的 DefaultProbeTimeout（5 秒）一致。
+func TestStopDialTimeoutCoversWindowsRefusalDelay(t *testing.T) {
+	if stopDialTimeout < 5*time.Second {
+		t.Fatalf("stopDialTimeout = %v，不得短于 5s", stopDialTimeout)
 	}
 }

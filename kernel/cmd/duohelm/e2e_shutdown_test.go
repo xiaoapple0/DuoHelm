@@ -282,4 +282,10 @@ func TestDaemonShutdownRPCSameAsSignal(t *testing.T) {
 	if stop.Payload["reason"] != "shutdown" {
 		t.Errorf("kernel.stop 的 reason = %v，期望与信号停机相同的 shutdown", stop.Payload["reason"])
 	}
+	// daemon 已停：再次调用得到“无法连接”（Unavailable），而不是挂起。
+	again, cancelAgain := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelAgain()
+	if _, err := c.Shutdown(again, connect.NewRequest(&kernelv1.ShutdownRequest{})); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Errorf("daemon 停机后再次 Shutdown 应得到 Unavailable，实际 %v", err)
+	}
 }

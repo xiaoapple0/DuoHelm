@@ -42,20 +42,17 @@ func (timerClock) NewTimer(at time.Time) client.Timer {
 }
 
 // stopSoon 让假内核在响应送出后“退出”：删除状态文件并关闭监听，与真实 daemon 的停机结果一致。
-func stopSoon(fk *fakeKernel, dir string) {
+// 删除走生产路径 apistate.Remove（Windows 上与 WaitStopped 并发读取的共享冲突由它负责重试）；
+// 后台 goroutine 经 t.Cleanup 等待退出，不会活过测试与 t.TempDir 的清理。
+func stopSoon(t *testing.T, fk *fakeKernel, dir string) {
+	t.Helper()
+	done := make(chan struct{})
+	t.Cleanup(func() { <-done })
 	go func() {
+		defer close(done)
 		time.Sleep(150 * time.Millisecond)
-		// Windows 上并发读取状态文件的 WaitStopped 会让删除短暂因共享冲突失败，必须重试并确认文件真的消失，
-		// 否则状态文件残留，WaitStopped 会一直等到超时。
-		for i := 0; i < 200; i++ {
-			st, err := apistate.Read(dir)
-			if errors.Is(err, apistate.ErrNotRunning) {
-				break
-			}
-			if err == nil {
-				_ = apistate.Remove(dir, st)
-			}
-			time.Sleep(5 * time.Millisecond)
+		if st, err := apistate.Read(dir); err == nil {
+			_ = apistate.Remove(dir, st)
 		}
 		fk.srv.CloseClientConnections()
 		fk.srv.Close()
@@ -67,7 +64,7 @@ func shutdownEnv() Env { return Env{Clock: timerClock{fixedClock{testNow}}} }
 func TestShutdownWaitsForExitHuman(t *testing.T) {
 	dir, fk := stateDir(t)
 	fk.onShutdown = func(*kernelv1.ShutdownRequest) (*kernelv1.ShutdownResponse, error) {
-		stopSoon(fk, dir)
+		stopSoon(t, fk, dir)
 		return &kernelv1.ShutdownResponse{}, nil
 	}
 	r := exec(t, shutdownEnv(), "--data-dir", dir, "shutdown", "--reason", "维护", "--wait", "20s")
@@ -90,7 +87,7 @@ func TestShutdownWaitsForExitHuman(t *testing.T) {
 func TestShutdownJSON(t *testing.T) {
 	dir, fk := stateDir(t)
 	fk.onShutdown = func(*kernelv1.ShutdownRequest) (*kernelv1.ShutdownResponse, error) {
-		stopSoon(fk, dir)
+		stopSoon(t, fk, dir)
 		return &kernelv1.ShutdownResponse{AlreadyInProgress: true}, nil
 	}
 	r := exec(t, shutdownEnv(), "--data-dir", dir, "--json", "shutdown")

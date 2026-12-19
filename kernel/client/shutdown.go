@@ -17,8 +17,10 @@ import (
 const (
 	// stopPollInterval 是 [Client.WaitStopped] 两次检查之间的间隔（经注入的 Clock 计时）。
 	stopPollInterval = 100 * time.Millisecond
-	// stopDialTimeout 是 [Client.WaitStopped] 探测端口是否已关闭时单次拨号的上限。
-	stopDialTimeout = time.Second
+	// stopDialTimeout 是 [Client.WaitStopped] 探测端口是否已关闭时单次拨号的上限。Windows 对已关闭回环端口的 SYN 重试约 2 秒才返回
+	// “拒绝连接”，上限短于它会先超时而被判为“尚未确认”，一直等到 --wait 耗尽；与 desktop 的 DefaultProbeTimeout（5 秒）取同一口径。
+	// 拨号的 ctx 派生自调用方，更短的 --wait 仍会立即生效。
+	stopDialTimeout = 5 * time.Second
 )
 
 // ShutdownOptions 是 [Client.RequestShutdown] 的参数；全部可选，含义与 ShutdownRequest 一致，由内核校验。

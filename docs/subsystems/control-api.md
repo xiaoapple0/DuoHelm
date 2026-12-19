@@ -12,7 +12,7 @@
   - 会话 Token 的生成与鉴权、`Host` / `Origin` 校验、`DuoHelm-Client` 客户端类型解析（`kernel/internal/api`）；
   - 流级 context 与有序停机；
   - `GetStatus` 与六个只读查询 RPC 的参数校验、排序、枚举映射与错误映射（M3.2b）；
-  - 五个写 RPC（M3.2c）：插件启停暂停的错误映射、停用列表 `plugins.disabled` 的串行化读改写与持久化失败提示、`StopPlugin` 幂等、插件操作审计；`Halt` / `Resume` 的参数校验与转发；
+  - 五个写 RPC（M3.2c；Issue #87 P8.0 另增本机专用的 `Shutdown`，见“有序停机”一节）：插件启停暂停的错误映射、停用列表 `plugins.disabled` 的串行化读改写与持久化失败提示、`StopPlugin` 幂等、插件操作审计；`Halt` / `Resume` 的参数校验与转发；
   - 事件流 `WatchEvents`（M3.2d）：订阅前缀的严格校验与流内过滤、总线事件到契约事件的映射、流内 `seq`、丢弃通知与心跳；
   - 跨机网关三个 RPC 与 `gateway.state` 事件映射（Issue #85 G3b-1）：错误映射、配对码脱敏、与客户端取消脱钩的操作 context；
   - 本机 `RemoteAdminService`（Issue #86 R3b）：独立于 `KernelService` 的远程管理本机管理面，只挂在回环控制 API 的 guard 之后，远程 HTTPS 端口不挂载（见下文“本机 RemoteAdminService（Issue #86 R3b）”）。
@@ -294,7 +294,7 @@
 
 **急停同步**：急停 / 解除后，转发器通知 `Manager`，它重读当前急停状态并向每个在线网关推送 `SyncSafetyState`（上线 / 重连对账时同样带上当时的状态）。事件总线至多一次且缓冲满会丢弃：`Manager` 每次推送都重读急停状态，通知被合并也不会推旧值；即使通知被丢，会话在下一次心跳的 Pong 里发现网关回报的 `halted` 与内核不一致时同样重新同步，最长延迟一个心跳间隔（5 秒）。
 
-**远程角色表**（`Shutdown` 例外：本机专用，登记在 `localOnly`，见上节“有序停机”）：#86 R1c 已在 `kernel/internal/remote/authz.go` 登记：`PairGateway` / `UnpairGateway` 为 `admin` 且需二次验证（`requireReauth`），`ListGateways` 为只读（`readonly` 起）；`remote` 的全方法遍历测试会在 `KernelService` 新增方法而未登记时失败。**客户端**：`kernel/client` 嵌入生成的 `KernelServiceClient`，三个方法随契约自动可用并同样带 Token 与客户端类型；CLI 子命令 `duohelm gateway list|pair|unpair` 由 G3b-2 落地（见 [CLI 与 TUI](cli-tui.md) 的“网关命令”一节）；TUI 没有网关界面。
+**远程角色表**（`Shutdown` 例外：本机专用，登记在 `localOnly`，见下节“有序停机”）：#86 R1c 已在 `kernel/internal/remote/authz.go` 登记：`PairGateway` / `UnpairGateway` 为 `admin` 且需二次验证（`requireReauth`），`ListGateways` 为只读（`readonly` 起）；`remote` 的全方法遍历测试会在 `KernelService` 新增方法而未登记时失败。**客户端**：`kernel/client` 嵌入生成的 `KernelServiceClient`，三个方法随契约自动可用并同样带 Token 与客户端类型；CLI 子命令 `duohelm gateway list|pair|unpair` 由 G3b-2 落地（见 [CLI 与 TUI](cli-tui.md) 的“网关命令”一节）；TUI 没有网关界面。
 
 测试：`kernel/internal/api/gateway_test.go`（假 `GatewayController`：排序与映射、错误映射、配对码在错误 / 日志 / 警告 / 格式化中被抹掉、与客户端取消脱钩与随 `Shutdown` 取消、事件映射与不认识的状态）与 `kernel/cmd/duohelm/gateway_test.go`（真实 daemon + 真实 mTLS gRPC 假网关：配对到上线、急停 / 解除下发、停机时网关连接已断开、解除配对、无密钥库 Fail-Closed 且不联系网关、重启带急停状态对账、行不合法拒绝启动、适配器错误映射与 actor 口径）。
 
@@ -309,7 +309,7 @@ daemon 此前只响应 `os.Interrupt` / `SIGTERM`。桌面外壳在 Windows 上�
 | 触发 | `ShutdownController.RequestShutdown` 只登记并立即返回；daemon 的实现取消 `runDaemon` 的上下文（`context.WithCancelCause`，cause 为 `errShutdownRequested`），之后与收到 `SIGTERM` **完全相同的 `teardown("shutdown")` 路径**（先关远程服务与控制 API，再停用全部插件并清理进程树、排空 `plugin.state`、停调度器、写 `kernel.stop`）。响应在 `http.Server.Shutdown` 之前送达（它等进行中的请求结束） |
 | 幂等 | 停机受理后再次调用返回 OK 且 `already_in_progress = true`，不重复写审计、不重复触发；“写审计 → 置标记 → 触发”在同一把互斥锁内，并发调用只有一次生效 |
 | 仅限本机 | `Options.Shutdown` 只有 `Serve`（回环控制 API）接受；`HandlerOptions`（远程端口复用的 `NewServiceHandler`）**没有**这个字段，该 handler 上 `Shutdown` 恒返回 `PermissionDenied`、不写审计、不停机；`remote` 角色表另有 `localOnly` 集合明确登记它（`Authorize` 对任何角色恒 `(false, false)`，远程 HTTP 为 403，详见 [远程网页管理](remote-web.md)）。两道门独立，任一失效另一道仍拒绝 |
-| 客户端 | `kernel/client`：`Client.RequestShutdown(ctx, ShutdownOptions)` 与 `Client.WaitStopped(ctx)`（轮询到状态文件 `api.json` 已消失**且**状态文件记录的端口不再接受连接，或状态文件已被另一个内核实例替换；状态文件不可信、端口探测非“拒绝连接”都视为尚未确认，超时错误写明最后一次观察）。CLI 见 [CLI 与 TUI](cli-tui.md) 的 `duohelm shutdown` |
+| 客户端 | `kernel/client`：`Client.RequestShutdown(ctx, ShutdownOptions)` 与 `Client.WaitStopped(ctx)`（轮询到状态文件 `api.json` 已消失**且**状态文件记录的端口不再接受连接，或状态文件已被另一个内核实例替换；状态文件不可信、端口探测非“拒绝连接”都视为尚未确认，超时错误写明最后一次观察；单次端口拨号上限 5 秒，Windows 对已关闭回环端口约 2 秒才返回“拒绝连接”）。**语义边界**：`teardown` 先关控制 API 并删除 `api.json`，之后才停用全部插件（最长约 30 秒）并关闭存储，所以 `WaitStopped` 返回只表示控制 API 已下线，daemon 进程可能仍在收尾、可执行文件与数据目录单实例锁尚未释放；替换二进制的更新器（P8.2b）须另行确认进程退出或锁释放。`apistate.Remove` 在 Windows 上对与 `WaitStopped` 并发读取状态文件造成的共享冲突做有界重试（5 秒），避免状态文件残留。CLI 见 [CLI 与 TUI](cli-tui.md) 的 `duohelm shutdown` |
 
 测试：`kernel/internal/api/shutdown_test.go`（审计先于触发、字段与幂等、并发只写一次、审计失败不停机、参数校验含 `$` 末尾换行陷阱、`NewServiceHandler` 拒绝、`HandlerOptions` 无停机字段）；`kernel/internal/remote` 的全方法矩阵与 HTTP 矩阵（`localOnly` 对所有角色 403）；`kernel/cmd/duohelm/e2e_remote_test.go`（真实 daemon + 真实 HTTPS：三个角色远程调用 `Shutdown` 均为 `PermissionDenied` / 403，daemon 不停机、无 `kernel.shutdown` 审计）；`kernel/cmd/duohelm/e2e_shutdown_test.go`（`TestShutdownCLIEndToEnd`：真实二进制，用 `detachDaemon` 以与外壳相同的方式脱离拉起——Windows 为 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，其他平台为新会话——带真实的 sim-echo 插件，经 `duohelm shutdown` 有序停机，断言 daemon 退出码 0、`api.json` 消失、插件后代进程无残留、`kernel.shutdown` 先于 `kernel.stop`；`TestDaemonShutdownRPCSameAsSignal`：进程内，停机结果与信号停机一致）。
 
