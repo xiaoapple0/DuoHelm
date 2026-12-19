@@ -14,7 +14,7 @@
 //	duohelm status                  内核版本、已运行时长、急停状态、插件按状态计数、任务数
 //	duohelm plugin list             列出插件（NAME、PLUGIN ID、STATE、DISABLED、REASON）
 //	duohelm plugin start|stop|pause <插件名>
-//	duohelm plugin setup <插件目录名>|--all --plugins-dir <目录> [--uv-bin 路径] [--wheel-dir 目录] [--offline]
+//	duohelm plugin setup <插件目录名>|--all --plugins-dir <目录> [--uv-bin 路径] [--wheel-dir 目录] [--python-dir 目录] [--offline]
 //	                                直接调用 uv 为插件在 <数据目录>/venvs 准备独立 Python 环境（幂等；不连接内核、不写审计，环境目录与 daemon --auto-setup-venv 一致）；
 //	                                某个插件失败不影响其余，有失败退出码 1；--json 先输出完整 {ok, data_dir, uv, offline, plugins[]} 再退出
 //	duohelm task list               列出调度任务

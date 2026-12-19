@@ -101,9 +101,13 @@ type Options struct {
 	Offline   bool   // 追加 --offline --no-index，并设 UV_PYTHON_DOWNLOADS=never
 	// WheelDir 非空时追加 --find-links <WheelDir>（离线与在线都生效）；必须是已存在的目录。
 	WheelDir  string
-	PythonDir string        // UV_PYTHON_INSTALL_DIR，默认 <DataDir>/python
-	CacheDir  string        // UV_CACHE_DIR，默认 <DataDir>/uv-cache
-	Timeout   time.Duration // uv sync 总时限，<= 0 取 [DefaultTimeout]
+	PythonDir string // UV_PYTHON_INSTALL_DIR，默认 <DataDir>/python
+	// ManagedPythonOnly 为 true 时，PythonDir 是随包内置的运行时（python-build-standalone，Issue #87 门禁 PY_RUNTIME）：
+	// 额外设 UV_PYTHON_PREFERENCE=only-managed 与 UV_PYTHON_DOWNLOADS=never——只用 PythonDir 里的受管 Python，
+	// 不使用宿主机上的系统 Python，也绝不联网下载。要求 PythonDir 显式给出且是已存在的目录（否则返回参数错误、不启动 uv）。
+	ManagedPythonOnly bool
+	CacheDir          string        // UV_CACHE_DIR，默认 <DataDir>/uv-cache
+	Timeout           time.Duration // uv sync 总时限，<= 0 取 [DefaultTimeout]
 }
 
 // Result 是 [EnsureEnv] 的结果。
@@ -212,6 +216,9 @@ func normalize(opts Options) (Options, error) {
 	if o.UVBin, err = abs("UVBin", o.UVBin); err != nil {
 		return o, err
 	}
+	if o.ManagedPythonOnly && o.PythonDir == "" {
+		return o, errors.New("pyenv: ManagedPythonOnly 必须同时给出 PythonDir")
+	}
 	if o.PythonDir == "" {
 		o.PythonDir = filepath.Join(o.DataDir, "python")
 	}
@@ -223,6 +230,15 @@ func normalize(opts Options) (Options, error) {
 	}
 	if o.CacheDir, err = abs("CacheDir", o.CacheDir); err != nil {
 		return o, err
+	}
+	if o.ManagedPythonOnly {
+		fi, err := os.Stat(o.PythonDir)
+		if err != nil {
+			return o, fmt.Errorf("pyenv: 内置 Python 目录 PythonDir 不可用: %w", err)
+		}
+		if !fi.IsDir() {
+			return o, fmt.Errorf("pyenv: PythonDir %s 不是目录", o.PythonDir)
+		}
 	}
 	if o.WheelDir != "" {
 		if o.WheelDir, err = abs("WheelDir", o.WheelDir); err != nil {
@@ -293,8 +309,11 @@ func syncEnv(base []string, o Options, envDir string) []string {
 		"UV_NO_CONFIG=1", // 不读宿主机用户级与系统级 uv.toml（镜像源、Python 下载、缓存配置）
 		"NO_COLOR=1",
 	)
-	if o.Offline {
+	if o.Offline || o.ManagedPythonOnly {
 		out = append(out, "UV_PYTHON_DOWNLOADS=never")
+	}
+	if o.ManagedPythonOnly {
+		out = append(out, "UV_PYTHON_PREFERENCE=only-managed")
 	}
 	return out
 }
