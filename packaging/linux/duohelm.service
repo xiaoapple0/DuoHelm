@@ -1,0 +1,33 @@
+# DuoHelm 内核的 systemd --user 单元模板（Issue #87 P8.3a-2）。
+#
+# @LIBDIR@ 在打包时替换为安装目录（deb：/usr/lib/duohelm；见 packaging/linux/build-deb.mjs 的 renderUnit，只接受绝对路径且不含空白与 %）。
+# deb 把它装到 /usr/lib/systemd/user/duohelm.service，用户启用：
+#   systemctl --user enable --now duohelm
+#   journalctl --user -u duohelm -f        # 日志：daemon 的 slog 写 stderr，由 journald 收集
+# 无人登录时也要常驻：loginctl enable-linger <用户>
+#
+# 重启策略：只在异常退出时重启（Restart=on-failure）。有序停机（duohelm shutdown、更新器、systemctl stop）退出码为 0，不会被拉回来，
+# 否则更新器停掉旧内核后 systemd 会立刻重新拉起旧版本。5 分钟内最多重启 5 次，持续崩溃时停下来而不是空转。
+# 优雅停机：KillMode=mixed 只向主进程发 SIGTERM（daemon 按相反顺序有序停掉插件并清理进程树），超过 TimeoutStopSec 才对整个控制组 SIGKILL；
+# 默认的 control-group 会同时向插件进程发 SIGTERM，打乱 daemon 自己的停机顺序。
+[Unit]
+Description=DuoHelm 内核（duohelm daemon）
+Documentation=https://github.com/xiaoapple0/duohelm
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=@LIBDIR@/duohelm daemon --plugins-dir @LIBDIR@/plugins --auto-setup-venv --offline-venv --wheel-dir @LIBDIR@/wheels --python-dir @LIBDIR@/python
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=40s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=duohelm
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

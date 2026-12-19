@@ -1,5 +1,9 @@
 * text=auto
 *.sh text eol=lf
+packaging/linux/AppRun text eol=lf
+*.service text eol=lf
+*.plist text eol=lf
+*.desktop text eol=lf
 gen/** text eol=lf linguist-generated=true
 *.go text eol=lf
 probes/ export-ignore

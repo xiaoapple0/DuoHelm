@@ -1,20 +1,25 @@
 # 打包（packaging）
 
 Issue #87 P8.3a-1：三平台共用的构建入口、无桌面包（CLI / 网关）的 `.tar.gz` / `.zip`，以及 Windows NSIS 安装包。
+Issue #87 P8.3a-2：macOS `.app` / DMG（`macos/`）与 Linux deb / AppImage / systemd 单元（`linux/`），复用同一个构建入口与暂存布局。
 本目录只有 Node.js（≥ 22）脚本与一个 NSIS 脚本，不引入任何第三方依赖。
 
 ## 构建入口
 
 ```sh
-node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis> --version <SemVer> \
-     --out <输出目录> --uv-bin <uv 可执行文件> [--goos <os> --goarch <arch>] [--makensis <路径>] [--skip-runtime]
+node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis|dmg|deb|appimage> --version <SemVer> \
+     --out <输出目录> --uv-bin <uv 可执行文件> [--goos <os> --goarch <arch>] [--makensis <路径>] [--appimagetool <路径>] [--skip-runtime]
 ```
 
 | 产品 | 格式 | 平台 | 产物 |
 | --- | --- | --- | --- |
 | `cli`（`duohelm`：内核 / CLI / TUI） | `archive` | windows/amd64、linux/amd64、linux/arm64、darwin/amd64、darwin/arm64 | `duohelm-<版本>-<os>-<arch>.tar.gz`（Windows 为 `.zip`） |
 | `gateway`（`duohelm-gateway`） | `archive`、`nsis` | windows/amd64 | `duohelm-gateway-<版本>-windows-amd64.zip` / `…-setup.exe` |
+| `cli` | `deb` | linux/amd64、linux/arm64 | `duohelm-<版本>-linux-<arch>.deb`（包名 `duohelm`，无桌面服务端版，带 `systemd --user` 单元） |
 | `desktop`（`duohelm-desktop.exe` + `duohelm.exe`） | `nsis` | windows/amd64 | `duohelm-desktop-<版本>-windows-amd64-setup.exe` |
+| `desktop` | `dmg` | darwin/amd64、darwin/arm64 | `duohelm-desktop-<版本>-darwin-<arch>.dmg`（内含 `DuoHelm.app`，只能在 macOS 上构建） |
+| `desktop` | `deb` | linux/amd64、linux/arm64 | `duohelm-desktop-<版本>-linux-<arch>.deb`（包名 `duohelm-desktop`，与 `duohelm` 互相 Conflicts） |
+| `desktop` | `appimage` | linux/amd64 | `duohelm-desktop-<版本>-linux-amd64.AppImage`（仅 x86_64） |
 
 其他组合一律拒绝。每个产物旁写一个 `<产物>.sha256`。输出已存在时拒绝覆盖。
 
@@ -25,14 +30,14 @@ node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis>
 
 ## 统一产物布局
 
-三平台、压缩包与 NSIS 共用同一套暂存布局（单一真相源是 `packaging/lib/stage.mjs` 的文件头注释）：
+三平台、压缩包、NSIS、DMG、deb 与 AppImage 共用同一套暂存布局（单一真相源是 `packaging/lib/stage.mjs` 的文件头注释）：
 
 ```text
 duohelm[.exe]                  内核 / CLI（cli、desktop）
 duohelm-desktop.exe            桌面外壳（desktop）
 duohelm-gateway[.exe]          网关宿主（gateway）
 uv[.exe]                       随附 uv，与二进制同目录（pyenv.ResolveUV 据此定位）
-.duohelm-install-channel       安装渠道标记：archive 或 nsis（internal/update.DetectChannel 据此选替换策略）
+.duohelm-install-channel       安装渠道标记：archive / nsis / macos-app / deb（internal/update.DetectChannel 据此选替换策略）
 setup-plugin.cmd               仅网关：离线建插件 .venv
 plugins/sim-echo/              插件源码 + 脱离相对路径的 pyproject.toml 与 uv.lock
 wheels/                        duohelm-sdk、duohelm-proto 与第三方运行期依赖的 wheel
@@ -70,8 +75,26 @@ LICENSE、README.txt
 
 已知边界：NSIS 内嵌的 `uninstall.exe` 不在签名范围内（需要 `!uninstfinalize` 两遍构建，留给有证书的发布环境）。
 
+## macOS DMG（`macos/`）
+
+- `assemble-app.sh` 把暂存目录重排成 `DuoHelm.app`：`Contents/MacOS` 放 `duohelm-desktop`、`duohelm`、`uv` 与 launcher `DuoHelmLauncher`（`CFBundleExecutable`），`Contents/Resources` 放渠道标记（`macos-app`，更新器据此整体替换 `.app`）、`plugins`、`wheels`、`python`。launcher 不能叫 `DuoHelm`：APFS / HFS+ 默认大小写不敏感，它会与随附的 `duohelm` 是同一个文件（`scripts/packaging-macos.test.mjs` 守卫了这点）。双击 `.app` 不会传参数，所以由 launcher（`launcher.sh`）补齐 `--daemon-bin`、`--plugins-dir` 与 `--daemon-arg=--auto-setup-venv --offline-venv --wheel-dir --python-dir` 后 exec 外壳。
+- `make-dmg.sh` 用 `ditto` + `hdiutil create -format UDZO` 封装（带 `/Applications` 链接）。脚本遵守 macOS 自带的 bash 3.2 与 BSD `install`（没有 `-D`）约束，由离线测试静态守卫；`assemble-app.sh` 在任何 POSIX 宿主上都可运行并被测试真实执行。
+- `Info.plist` 由 `macos/app.mjs` 渲染：`CFBundleVersion` 取 SemVer 的 X.Y.Z，完整版本在 `DuoHelmFullVersion`；`CFBundleIdentifier` 与外壳的 Wails `UniqueID` 相同；最低系统版本 12.0，Go 构建带 `MACOSX_DEPLOYMENT_TARGET`。
+- **签名与公证（环境变量门控，`macos/sign.mjs`）**：`DUOHELM_MACOS_SIGN_IDENTITY`（设置即签名）、`DUOHELM_MACOS_NOTARY_PROFILE`（notarytool 钥匙串配置名，设置即公证并 staple，必须同时有签名身份）、`DUOHELM_MACOS_KEYCHAIN`（可选，绝对路径）。全部不设置产出未签名产物；已设置但为空、含控制字符、ad-hoc（`-`）或组合不合法都直接失败。顺序固定：.app 内每个 Mach-O 由内向外各签一次（含内置 Python 的 `.so` / `.dylib`；用文件头判定 Mach-O，区分同为 `CAFEBABE` 的 Java class）→ 签 .app → 验签 →（公证 .app 的 zip → staple）→ 封 DMG → 签 DMG →（公证并 staple DMG）。全部启用 hardened runtime、安全时间戳与 `entitlements.plist`（只有 `network.client`、`network.server` 与 `disable-library-validation` 三项，各有理由，不含 JIT）；只有 notarytool 返回的 `status` 严格等于 `Accepted` 才 staple。凭证不经命令行传递。
+- `verify-dmg.sh <dmg> <安装目录> <SemVer> <signed|unsigned>`（macOS）：挂载 → 拷出 .app → 校验布局、渠道标记、`Info.plist` 键、`--version`（signed 模式另校验 codesign、stapler 与 spctl）。由 P8.3b 调用。
+
+## Linux deb / AppImage / systemd（`linux/`）
+
+- **基线构建**：`baseline-build.sh --repo --out --version --goroot --node --uv-bin` 在 `ubuntu:22.04` 容器里构建（glibc 2.35 是目标发行版里最老的，产物才能在 Ubuntu 22.04 / 24.04 与 Debian 12 上运行；桌面外壳要装 `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev` 并带 `-tags gtk3`）。参数值经 `-e` 环境变量传入容器，不拼进脚本文本；`--print-only` 只打印 docker 命令。
+- **deb**（`build-deb.mjs`）：安装到 `/usr/lib/duohelm`（root 只读，渠道标记 `deb`，更新器只提示、不替换），`/usr/bin` 放符号链接，LICENSE 放 `/usr/share/doc/<包>/copyright`；`Depends` 桌面版 `libwebkit2gtk-4.1-0, libgtk-3-0 | libgtk-3-0t64, libayatana-appindicator3-1, libc6 (>= 2.35)`，服务端版 `libc6 (>= 2.17)`；两个包互相 `Conflicts` / `Replaces`。预发布版本号在 deb 里用 `~` 连接。`postrm` 只在 remove / purge 时清理 `__pycache__` 与空目录，不对安装目录做递归删除。`dpkg-deb --root-owner-group -Zxz` 打包。
+- **systemd --user**（`duohelm.service`，只在服务端版 deb 里，装到 `/usr/lib/systemd/user/`）：`systemctl --user enable --now duohelm`；`Restart=on-failure`（有序停机退出码为 0，不会被拉回来，否则更新器停掉旧内核后会立刻被重新拉起）、`KillMode=mixed`（只向 daemon 发 SIGTERM，由它有序停插件）、`WantedBy=default.target`。
+- **AppImage**（`build-appimage.mjs` 与 `AppRun`，仅 x86_64）：不捆绑 WebKitGTK / GTK。挂载点随外壳退出卸载，而 daemon 脱离外壳常驻、插件又要用内置 Python，所以 `AppRun` 首次运行（或 AppImage 换了版本）把 `duohelm`、`uv`、插件、wheels、Python 与渠道标记（`archive`，用户可写，更新器可原地替换）复制到 `${XDG_DATA_HOME:-$HOME/.local/share}/duohelm/appimage-runtime`，再用该目录里的内核启动外壳；同版本再次运行不重装（不会把更新器升级过的内核还原），换版本前先请旧内核 `shutdown --wait 30s`，复制到 `.new` 后原子改名，`.lock` 目录串行化并发启动。appimagetool 默认下载固定版本并校验 SHA-256（需联网），也可用 `--appimagetool` 指定。
+- `verify-linux.sh <deb|appimage> <文件> <desktop|cli> <SemVer>`：deb 需 root，校验元数据 → `apt-get install` → `dpkg -V` → 离线建插件环境 → 卸载无残留；AppImage 校验落地目录、渠道标记、不重装与离线建环境。由 P8.3b 在 22.04 / 24.04 / Debian 12 容器里调用。
+
 ## 测试
 
 离线测试放在 `scripts/packaging-*.test.mjs`（被 `node --test "scripts/*.test.mjs"` 与 CI 覆盖）：版本号与矩阵校验、tar.gz / zip 写入器的独立读回与确定性、pyproject 改写与锁文件可迁移断言、构建白名单与版本注入、暂存布局、签名钩子、`installer.nsi` 的静态约束（`SetRegView 64`、不整体递归删除安装目录、`File` 清单与暂存布局一致、卸载覆盖全部根文件、注册表项成对）、`verify-nsis.sh` 的参数校验。外部命令（go、uv、makensis、签名钩子）一律用注入的假执行器，不联网、不读宿主机配置。
 
-`makensis` 编译、静默安装 / 卸载的实跑需要 Windows 原生 runner 与 NSIS，不在这些离线测试里，由 P8.3b 的发布流水线用 `verify-nsis.sh` 覆盖。
+`scripts/packaging-macos.test.mjs` 与 `scripts/packaging-linux.test.mjs`（P8.3a-2）覆盖：`Info.plist`、Mach-O 判定、签名 / 公证环境变量门控与调用顺序（假执行器）、`assemble-app.sh` / `launcher.sh` / `AppRun` 在沙箱里的真实运行、bash 3.2 与 BSD `install` 的静态守卫、deb 的 control / Depends / 版本转换 / 文件树 / `postrm`、systemd 单元与 `.desktop` 渲染、`baseline-build.sh --print-only` 与各验包脚本的参数校验。
+
+`makensis` 编译、静默安装 / 卸载、真实的 hdiutil / codesign / notarytool / stapler、dpkg-deb、appimagetool、docker 基线容器构建与 `apt` 安装的实跑需要对应的原生 runner 与工具链（也不能离线，部分需要苹果证书），不在这些离线测试里，由 P8.3b 的发布流水线用 `verify-nsis.sh`、`verify-dmg.sh` 与 `verify-linux.sh` 覆盖。

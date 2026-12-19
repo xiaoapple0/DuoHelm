@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  DuoHelm.app 的 hardened runtime 权限模板（Issue #87 P8.3a-2）。签名脚本（sign.mjs）把它用于 .app 内全部 Mach-O 与 .app 本身。
+  只列出有明确理由的项：
+    network.client / network.server  外壳经回环访问内核的控制 API、daemon 监听回环端口；WKWebView 加载本机页面。
+                                     这两项只在 App Sandbox 下才有约束力，不开沙箱时无副作用，写上是为了日后启用沙箱时不会漏。
+    cs.disable-library-validation    内置 Python 在用户数据目录的 .venv 里加载 grpcio / protobuf 等第三方 wheel 的 .so；
+                                     它们由各自发布者（或没有）签名，与本应用的签名身份不同，库验证会拒绝加载。
+  没有加 allow-jit / allow-unsigned-executable-memory：当前随包的 Go 二进制与 CPython 不需要，也没有实测需要；
+  真实公证后若发现 ctypes / cffi 类依赖需要，应由持有证书的发布环境实测后再加，并在这里写明依据。
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.network.client</key>
+  <true/>
+  <key>com.apple.security.network.server</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>

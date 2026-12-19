@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 /**
- * DuoHelm 打包的共用构建入口（Issue #87 P8.3a-1）。
+ * DuoHelm 打包的共用构建入口（Issue #87 P8.3a-1，P8.3a-2 增加 dmg / deb / appimage）。
  *
- *   node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis> --version <SemVer> \
- *        --out <输出目录> --uv-bin <目标平台的 uv 可执行文件> [--goos .. --goarch ..] [--makensis <路径>] [--skip-runtime]
+ *   node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis|dmg|deb|appimage> --version <SemVer> \
+ *        --out <输出目录> --uv-bin <目标平台的 uv 可执行文件> [--goos .. --goarch ..] [--makensis <路径>] [--appimagetool <路径>] [--skip-runtime]
  *
  * 做的事（顺序固定）：校验请求 → 只编译白名单里的包（-ldflags "-X main.version=<版本>"，不用 ./...，probes/ 不可能进入）
  * → 组装统一布局的暂存目录（随附 uv、内置 Python、wheels、脱离相对路径的 uv.lock、安装渠道标记）→ 断言整棵树不含 probes/
- * → 写 .tar.gz / .zip（archive 渠道）或调用 makensis 生成安装包（nsis 渠道），并写 SHA-256 旁路文件。
+ * → 写 .tar.gz / .zip（archive 渠道）、调用 makensis（nsis）、把暂存树重排成 .app 封进 DMG（dmg，仅 macOS）、dpkg-deb（deb，仅 Linux）、
+ *   appimagetool（appimage，仅 Linux）生成安装包，并写 SHA-256 旁路文件。
+ * macOS 签名 / 公证由环境变量门控（packaging/macos/sign.mjs），Windows 签名见 lib/sign.mjs；都不设置则产出未签名产物。
  *
  * 版本号必须是严格 SemVer：`dev` 等未注入的版本无法被更新器自动更新，所以拒绝打包。
  * 完整构建（含内置 Python 与 wheels）要运行目标平台的 uv 与 pip，必须在目标平台的原生 runner 上进行；
@@ -25,6 +27,9 @@ import { collectEntries, writeTarGz, writeZip } from './lib/archive.mjs';
 import { resolveSignHook, signFiles } from './lib/sign.mjs';
 import { isExecutablePath, isNativeTarget, readUvVersion, stageProduct } from './lib/stage.mjs';
 import { validateRequest } from './lib/validate.mjs';
+import { buildAppImage } from './linux/build-appimage.mjs';
+import { buildDeb } from './linux/build-deb.mjs';
+import { buildDmg } from './macos/build-dmg.mjs';
 import { buildNsis } from './windows/build-nsis.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -54,6 +59,7 @@ export function parseCli(argv, host = { platform: process.platform, arch: proces
       out: { type: 'string' },
       'uv-bin': { type: 'string' },
       makensis: { type: 'string' },
+      appimagetool: { type: 'string' },
       'skip-runtime': { type: 'boolean', default: false },
     },
   });
@@ -73,6 +79,7 @@ export function parseCli(argv, host = { platform: process.platform, arch: proces
     out: path.resolve(values.out),
     uvBin: path.resolve(values['uv-bin']),
     makensis: values.makensis ?? 'makensis',
+    appimagetool: values.appimagetool === undefined ? undefined : path.resolve(values.appimagetool),
     skipRuntime: values['skip-runtime'],
     native: isNativeTarget(req, host),
   };
@@ -116,8 +123,16 @@ export async function main(argv, { run = defaultRun, log = (m) => console.error(
     const entries = collectEntries(stageDir, req.baseName, { exec });
     if (req.archiveFormat === 'zip') writeZip(artifact, entries);
     else await writeTarGz(artifact, entries);
-  } else {
+  } else if (req.format === 'nsis') {
     buildNsis({ req, stageDir, outDir: opts.out, makensis: opts.makensis, run, signHook, log });
+  } else if (req.format === 'dmg') {
+    buildDmg({ req, stageDir, outDir: opts.out, workDir, run, log });
+  } else if (req.format === 'deb') {
+    buildDeb({ req, stageDir, outDir: opts.out, workDir, run, log });
+  } else if (req.format === 'appimage') {
+    buildAppImage({ req, stageDir, outDir: opts.out, workDir, run, appimagetool: opts.appimagetool, log });
+  } else {
+    throw new Error(`未实现的格式 ${req.format}`);
   }
   const digest = await sha256File(artifact);
   fs.writeFileSync(`${artifact}.sha256`, `${digest}  ${req.artifactName}\n`);
