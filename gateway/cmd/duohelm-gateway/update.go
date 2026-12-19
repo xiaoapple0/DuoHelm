@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
+	"github.com/xiaoapple0/duohelm/gateway/internal/admin"
+	"github.com/xiaoapple0/duohelm/internal/netguard"
 	"github.com/xiaoapple0/duohelm/internal/update"
 	"github.com/xiaoapple0/duohelm/internal/updatecli"
+	"github.com/xiaoapple0/duohelm/kernel/apistate"
 )
 
 // updateComponent 是 duohelm-gateway 在更新清单里的组件名。
@@ -110,11 +114,24 @@ func newUpdateApplyCmd(g *globals, env *Env) *cobra.Command {
 
 // requireGatewayStopped 是网关的“停 daemon”步骤：网关没有远程停机接口（也没有审计链），所以不替它停机，
 // 只确认本机数据目录下没有网关在运行；还在运行就中止更新，不替换任何文件（Fail-Closed）。
-// 判定复用 serve 启动前的 [checkNotRunning]：状态文件不存在或其管理地址已无人监听视为没有运行。
+// 判定与 serve 启动前的 [checkNotRunning] 不同：serve 面对不可信的状态文件可以覆盖它，更新却不能——读取失败意味着“未知”而不是“没有运行”。
+// 只有状态文件不存在（[apistate.ErrNotRunning]）或其管理地址已无人监听（上次异常退出的残留）才视为没有运行；
+// 状态文件损坏、权限过宽、不是普通文件或其他读取错误一律中止更新（Fail-Closed），由用户确认网关已停止并清理该文件后重试。
 // 这是尽力而为的检查，不是锁：它挡不住另一个数据目录下的网关，也挡不住检查之后才启动的网关（Windows 上替换运行中的二进制会失败并回滚）。
 func requireGatewayStopped(dir string) error {
-	if err := checkNotRunning(dir); err != nil {
-		return fmt.Errorf("网关仍在运行，请先停止 duohelm-gateway serve 再更新: %w", err)
+	stt, err := apistate.ReadFile(dir, admin.StateFileName)
+	if errors.Is(err, apistate.ErrNotRunning) {
+		return nil
 	}
-	return nil
+	if err != nil {
+		return fmt.Errorf("无法确认网关是否在运行（读取 %s 失败），请确认网关已停止并删除该状态文件后重试: %w", filepath.Join(dir, admin.StateFileName), err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	conn, err := netguard.DialContext(ctx, "tcp", stt.Addr) // 管理地址必为回环；经 netguard 拨号，任何非回环地址在拨号前就被拒绝
+	if err != nil {
+		return nil
+	}
+	_ = conn.Close()
+	return fmt.Errorf("网关仍在运行（管理地址 %s，pid %d），请先停止 duohelm-gateway serve 再更新", stt.Addr, stt.PID)
 }

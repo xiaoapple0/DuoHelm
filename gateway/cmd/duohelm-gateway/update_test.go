@@ -18,9 +18,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xiaoapple0/duohelm/gateway/internal/admin"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/internal/update"
 	"github.com/xiaoapple0/duohelm/internal/updatecli"
+	"github.com/xiaoapple0/duohelm/kernel/apistate"
 )
 
 // 本文件测 duohelm-gateway update check|apply（Issue #87 P8.2c）：全部离线（--offline-dir），不启动任何假镜像站；
@@ -195,6 +197,56 @@ func TestUpdateApplyRefusedWhileGatewayRunning(t *testing.T) {
 	}
 	if got := u.content(); got != gwFakePrefix+"1.3.0\n" {
 		t.Errorf("可执行文件内容 = %q", got)
+	}
+}
+
+// 状态文件存在但不可信（损坏 / 不是普通文件）是“未知”而不是“没有运行”：更新必须 Fail-Closed 拒绝，不替换任何文件。
+// 状态文件被删除后（真正的未运行）同一条命令才成功。
+func TestUpdateApplyRefusedWhenGatewayStateUnreadable(t *testing.T) {
+	testsandbox.New(t)
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, path string)
+	}{
+		{"损坏的 JSON", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"缺字段的 JSON", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"状态文件位置是目录", func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newGwUpd(t, "1.2.0")
+			u.publish("1.3.0", "duohelm-gateway")
+			dataDir := t.TempDir()
+			path := filepath.Join(dataDir, admin.StateFileName)
+			tc.setup(t, path)
+			r := call(t, u.env(), "update", "apply", "--yes", "--offline-dir", u.off, "--data-dir", dataDir)
+			if r.code != 1 || r.stdout != "" || !errors.Is(r.err, update.ErrStopDaemonFailed) || !errors.Is(r.err, apistate.ErrInvalid) {
+				t.Fatalf("code=%d stdout=%q err=%v，期望拒绝更新且错误含 ErrStopDaemonFailed 与 ErrInvalid", r.code, r.stdout, r.err)
+			}
+			if got := u.content(); got != gwFakePrefix+"1.2.0\n" {
+				t.Errorf("状态文件不可信时可执行文件被改动: %q", got)
+			}
+			// 清除不可信的状态文件（等价于确认网关没有运行）后，同一条命令成功。
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatal(err)
+			}
+			r = call(t, u.env(), "update", "apply", "--yes", "--offline-dir", u.off, "--data-dir", dataDir)
+			if r.code != 0 || u.content() != gwFakePrefix+"1.3.0\n" {
+				t.Fatalf("清除状态文件后更新应成功: code=%d err=%v content=%q", r.code, r.err, u.content())
+			}
+		})
 	}
 }
 

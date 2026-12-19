@@ -85,9 +85,9 @@ type Env struct {
 
 	// RunDaemon 运行 daemon 子命令；args 是 daemon 之后的原始参数（未经 cobra 解析），stderr 供它写日志。
 	// 它返回的 *UsageError 映射为退出码 2，其他错误为 1。nil 表示未接入：daemon 命令返回运行期错误。
-	// Stdin 是标准输入，只有 resume 的交互确认读它；nil 视为非终端（Fail-Closed）。
+	// Stdin 是标准输入，resume 与 update apply 的交互确认读它；nil 视为非终端（Fail-Closed）。
 	Stdin io.Reader
-	// IsTerminal 判断 Stdin 是否是交互终端（resume 在没有 --yes 时据此决定提示确认还是以用法错误拒绝）；
+	// IsTerminal 判断 Stdin 是否是交互终端（resume 与 update apply 在没有 --yes 时据此决定提示确认还是以用法错误拒绝）；
 	// 可注入以便测试三种确认路径，nil 视为非终端（Fail-Closed，即必须 --yes）。
 	IsTerminal func(io.Reader) bool
 

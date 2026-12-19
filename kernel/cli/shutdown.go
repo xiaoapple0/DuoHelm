@@ -16,7 +16,7 @@ import (
 // 且各插件并发停用，所以 30 秒覆盖正常停机；仍然超时说明有插件卡住，由进程树强杀兜底，用户可用 --wait 调大。
 const defaultShutdownWait = 30 * time.Second
 
-// shutdownResult 是 duohelm shutdown --json 的输出文档（这是本 CLI 唯一不是 protojson 的 --json 输出：
+// shutdownResult 是 duohelm shutdown --json 的输出文档（与 update 命令一样，这是本 CLI 里不是 protojson 的 --json 输出：
 // “是否已确认退出”是客户端观察到的事实，不在 ShutdownResponse 里）。字段名固定，只追加不改名。
 type shutdownResult struct {
 	// Accepted 为 true 表示内核已受理停机请求（已写 kernel.shutdown 审计）。
