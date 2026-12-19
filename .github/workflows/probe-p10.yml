@@ -1,0 +1,116 @@
+name: Probe P10 (manual)
+
+# 探针 P10（远程网页管理的安全与可用性）的手动实测。只允许手动触发（workflow_dispatch）：
+# 探针不是产品代码，绝不挂 push / pull_request，不进入默认 CI（约定见 probes/README.md）。
+# 结果打印在日志与 Job Summary 里，由人工回写 probes/p10-remote-web/README.md 的“实测结论”。
+#
+# 运行位置：探针驱动程序（CGO_ENABLED=0）与被测 duohelm 一起拷进最小容器 debian:12-slim，在容器内以普通用户直接运行；
+# 工作流只负责构建、准备容器与拷贝，所以在任意机器上也能不经 Docker 直接复现（见 README 的“运行方法”）。
+# 容器的 eth0 提供非回环 IPv4 地址，探针用它做“非回环监听拒绝明文 HTTP”的检查（-strict：没有该地址记 FAIL）。
+#
+# 探针不访问外网（容器内除拷贝外只用回环与容器自己的网卡地址），不读写真实用户数据目录，不使用任何凭证。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # 容器镜像按 tag 引用；实际使用的摘要写在 Job Summary 里，回写 README 时一并记录。
+  P10_IMAGE: debian:12-slim
+
+jobs:
+  p10:
+    name: P10 remote web access control (debian:12-slim)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 版本取自探针自己的 go.mod，与根模块同为 Go 1.26.0。
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: probes/p10-remote-web/go.mod
+
+      - name: Runner info
+        run: |
+          {
+            echo "### Runner"
+            echo "- $RUNNER_OS $RUNNER_ARCH（image ${ImageOS:-?} ${ImageVersion:-?}）"
+            echo "- $(go version)"
+            echo "- 容器镜像（tag）：$P10_IMAGE"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # 被测二进制：与发布路径一致，纯 Go（CGO_ENABLED=0）。
+      - name: 构建 duohelm（CGO_ENABLED=0）
+        run: |
+          mkdir -p "$RUNNER_TEMP/p10"
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/p10/duohelm" ./kernel/cmd/duohelm
+          ls -l "$RUNNER_TEMP/p10/duohelm"
+
+      # 探针自己的检查：gofmt、vet、单元测试（纯离线；P10_DUOHELM_BIN 打开“真实二进制的完整探针”用例，
+      # 测试里的 daemon 与 CLI 子进程在用例结束前全部退出）、竞态检测。
+      - name: 探针检查（gofmt / vet / test / race）
+        working-directory: probes/p10-remote-web
+        env:
+          P10_DUOHELM_BIN: ${{ runner.temp }}/p10/duohelm
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "gofmt 需要整理:"; echo "$out"; exit 1; fi
+          go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+          CGO_ENABLED=1 go test -race -count=1 ./...
+
+      # 固定版本的 golangci-lint（版本读自 Taskfile.yml，与根 CI 同源）。
+      # setup-go 经 GITHUB_ENV 把 GOTOOLCHAIN 设为 local，会盖过 job 级 env；golangci-lint 要求的 Go 比 1.26.0 新，
+      # 所以在 setup-go 之后写 GITHUB_ENV 改回 auto（只影响下面的 go run 工具）。
+      - name: golangci-lint
+        working-directory: probes/p10-remote-web
+        run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+          export GOTOOLCHAIN=auto
+          v=$(sed -n 's/^  GOLANGCI_LINT_VERSION: *//p' ../../Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 GOLANGCI_LINT_VERSION" >&2; exit 1; }
+          go run "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$v" run --config ../../.golangci.yml ./...
+
+      - name: 构建探针驱动（CGO_ENABLED=0）
+        working-directory: probes/p10-remote-web
+        run: |
+          export GOTOOLCHAIN=local
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/p10/p10" .
+          file "$RUNNER_TEMP/p10/p10"
+
+      # 最小容器：只有 debian:12-slim 自带的包。创建普通用户 probe；--init 让容器里有 init 进程回收僵尸。
+      - name: 准备最小容器与普通用户
+        run: |
+          docker run -d --init --name p10 "$P10_IMAGE" sleep infinity
+          {
+            echo "### 容器"
+            echo "- 镜像：$(docker image inspect --format '{{index .RepoDigests 0}}' "$P10_IMAGE" 2>/dev/null || echo "$P10_IMAGE（无摘要）")"
+            echo "- $(docker exec p10 sh -c '. /etc/os-release && echo "$PRETTY_NAME"')，内核 $(uname -r)（与宿主机共享）"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          docker exec p10 sh -c 'mkdir -p /opt/p10 && useradd -m -s /bin/bash -p "*" probe'
+          docker cp "$RUNNER_TEMP/p10/duohelm" p10:/opt/p10/duohelm
+          docker cp "$RUNNER_TEMP/p10/p10" p10:/opt/p10/p10
+          docker exec p10 chmod 0755 /opt/p10 /opt/p10/duohelm /opt/p10/p10
+
+      # -strict：容器里没有非回环 IPv4 地址记为 FAIL，而不是静默跳过非回环检查。
+      - name: 运行探针（容器内普通用户）
+        run: |
+          rc=0
+          docker exec -u probe -w /home/probe -e HOME=/home/probe -e USER=probe p10 \
+            /opt/p10/p10 -duohelm /opt/p10/duohelm -strict -work-dir /home/probe/p10-work -summary /home/probe/p10.md || rc=$?
+          docker exec p10 cat /home/probe/p10.md >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+
+      # 失败时把 daemon 日志打到日志里，便于区分“daemon 起不来”与“远程服务的问题”。
+      - name: 失败时输出 daemon 日志
+        if: failure()
+        run: |
+          echo "::group::daemon.log"
+          docker exec p10 sh -c "tail -n 60 /home/probe/p10-work/p10/daemon.log" 2>&1 || true
+          echo "::endgroup::"
+
+      - name: 清理容器
+        if: always()
+        run: docker rm -f p10 || true
