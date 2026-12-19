@@ -41,6 +41,15 @@ var rules = map[string]rule{
 	MethodUnlockSecrets: {RoleAdmin, true},
 }
 
+// localOnly 是“只允许本机回环控制 API 调用、远程端口永远不开放”的 KernelService 方法：它们**不得**出现在 rules 里
+// （Authorize 对未登记的方法恒拒绝，任何角色、任何二次验证都不能放行）。登记在这里只是为了让 authz_test.go 的完整性检查
+// 能区分“明确决定对远程拒绝”与“新增方法忘了裁决”：新增 KernelService 方法必须二选一，进 rules 或进 localOnly。
+//
+//   - Shutdown：有序停机（Issue #87 P8.0），只供本机 CLI / 更新器使用；远程设备不能让内核停机，因为停机后没有任何远程手段再把它拉起。
+var localOnly = map[string]bool{
+	kernelv1connect.KernelServiceShutdownProcedure: true,
+}
+
 func roleRank(r Role) int {
 	switch r {
 	case RoleReadonly:
@@ -58,6 +67,9 @@ func roleRank(r Role) int {
 // 允许时 requireReauth 为 true 表示这是高危操作，调用方必须再核验二次验证的授权令牌；被拒绝时 requireReauth 恒为 false。
 // 角色是 admin 也不豁免二次验证：requireReauth 只由方法决定。
 func Authorize(role Role, method string) (allowed bool, requireReauth bool) {
+	if localOnly[method] { // 纵深防御：即使有人误把它也写进 rules，本机专用方法仍恒拒绝
+		return false, false
+	}
 	r, ok := rules[method]
 	if !ok {
 		return false, false

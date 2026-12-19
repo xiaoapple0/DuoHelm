@@ -2249,6 +2249,114 @@ func (*UnpairGatewayResponse) Descriptor() ([]byte, []int) {
 	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{36}
 }
 
+type ShutdownRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 停机原因（可选），最长 256 字节，不得含控制字符；写入 kernel.shutdown 审计。
+	Reason string `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"`
+	// 更新场景：即将更新到的版本（可选，最长 64 字节，不得含控制字符），写入审计供更新追溯；非更新停机留空。
+	UpdateToVersion string `protobuf:"bytes,2,opt,name=update_to_version,json=updateToVersion,proto3" json:"update_to_version,omitempty"`
+	// 更新场景：新版本安装包的 SHA-256（可选，64 位小写十六进制），写入审计；给出时必须同时给出 update_to_version。
+	ArtifactSha256 string `protobuf:"bytes,3,opt,name=artifact_sha256,json=artifactSha256,proto3" json:"artifact_sha256,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ShutdownRequest) Reset() {
+	*x = ShutdownRequest{}
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ShutdownRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ShutdownRequest) ProtoMessage() {}
+
+func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ShutdownRequest.ProtoReflect.Descriptor instead.
+func (*ShutdownRequest) Descriptor() ([]byte, []int) {
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *ShutdownRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *ShutdownRequest) GetUpdateToVersion() string {
+	if x != nil {
+		return x.UpdateToVersion
+	}
+	return ""
+}
+
+func (x *ShutdownRequest) GetArtifactSha256() string {
+	if x != nil {
+		return x.ArtifactSha256
+	}
+	return ""
+}
+
+type ShutdownResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 停机此前已被受理（本次调用没有重复写审计）。
+	AlreadyInProgress bool `protobuf:"varint,1,opt,name=already_in_progress,json=alreadyInProgress,proto3" json:"already_in_progress,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ShutdownResponse) Reset() {
+	*x = ShutdownResponse{}
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ShutdownResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ShutdownResponse) ProtoMessage() {}
+
+func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ShutdownResponse.ProtoReflect.Descriptor instead.
+func (*ShutdownResponse) Descriptor() ([]byte, []int) {
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *ShutdownResponse) GetAlreadyInProgress() bool {
+	if x != nil {
+		return x.AlreadyInProgress
+	}
+	return false
+}
+
 // PluginStateChanged：插件状态发生变化。
 type PluginStateChanged struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2268,7 +2376,7 @@ type PluginStateChanged struct {
 
 func (x *PluginStateChanged) Reset() {
 	*x = PluginStateChanged{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[37]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2280,7 +2388,7 @@ func (x *PluginStateChanged) String() string {
 func (*PluginStateChanged) ProtoMessage() {}
 
 func (x *PluginStateChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[37]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2293,7 +2401,7 @@ func (x *PluginStateChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PluginStateChanged.ProtoReflect.Descriptor instead.
 func (*PluginStateChanged) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{37}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *PluginStateChanged) GetName() string {
@@ -2350,7 +2458,7 @@ type TaskRunEvent struct {
 
 func (x *TaskRunEvent) Reset() {
 	*x = TaskRunEvent{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[38]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2362,7 +2470,7 @@ func (x *TaskRunEvent) String() string {
 func (*TaskRunEvent) ProtoMessage() {}
 
 func (x *TaskRunEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[38]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2375,7 +2483,7 @@ func (x *TaskRunEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskRunEvent.ProtoReflect.Descriptor instead.
 func (*TaskRunEvent) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{38}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *TaskRunEvent) GetTaskId() string {
@@ -2424,7 +2532,7 @@ type HaltChanged struct {
 
 func (x *HaltChanged) Reset() {
 	*x = HaltChanged{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[39]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2436,7 +2544,7 @@ func (x *HaltChanged) String() string {
 func (*HaltChanged) ProtoMessage() {}
 
 func (x *HaltChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[39]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2449,7 +2557,7 @@ func (x *HaltChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HaltChanged.ProtoReflect.Descriptor instead.
 func (*HaltChanged) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{39}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *HaltChanged) GetHalt() *HaltState {
@@ -2476,7 +2584,7 @@ type GatewayStateChanged struct {
 
 func (x *GatewayStateChanged) Reset() {
 	*x = GatewayStateChanged{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[40]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2488,7 +2596,7 @@ func (x *GatewayStateChanged) String() string {
 func (*GatewayStateChanged) ProtoMessage() {}
 
 func (x *GatewayStateChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[40]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2501,7 +2609,7 @@ func (x *GatewayStateChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayStateChanged.ProtoReflect.Descriptor instead.
 func (*GatewayStateChanged) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{40}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *GatewayStateChanged) GetGatewayId() string {
@@ -2543,7 +2651,7 @@ type EventsDropped struct {
 
 func (x *EventsDropped) Reset() {
 	*x = EventsDropped{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[41]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2555,7 +2663,7 @@ func (x *EventsDropped) String() string {
 func (*EventsDropped) ProtoMessage() {}
 
 func (x *EventsDropped) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[41]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2568,7 +2676,7 @@ func (x *EventsDropped) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventsDropped.ProtoReflect.Descriptor instead.
 func (*EventsDropped) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{41}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *EventsDropped) GetDropped() int64 {
@@ -2587,7 +2695,7 @@ type Heartbeat struct {
 
 func (x *Heartbeat) Reset() {
 	*x = Heartbeat{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[42]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2599,7 +2707,7 @@ func (x *Heartbeat) String() string {
 func (*Heartbeat) ProtoMessage() {}
 
 func (x *Heartbeat) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[42]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2612,7 +2720,7 @@ func (x *Heartbeat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Heartbeat.ProtoReflect.Descriptor instead.
 func (*Heartbeat) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{42}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{44}
 }
 
 // Event 是事件流里的一条事件。
@@ -2641,7 +2749,7 @@ type Event struct {
 
 func (x *Event) Reset() {
 	*x = Event{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[43]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2653,7 +2761,7 @@ func (x *Event) String() string {
 func (*Event) ProtoMessage() {}
 
 func (x *Event) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[43]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2666,7 +2774,7 @@ func (x *Event) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Event.ProtoReflect.Descriptor instead.
 func (*Event) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{43}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *Event) GetSeq() int64 {
@@ -2803,7 +2911,7 @@ type WatchEventsRequest struct {
 
 func (x *WatchEventsRequest) Reset() {
 	*x = WatchEventsRequest{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[44]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2815,7 +2923,7 @@ func (x *WatchEventsRequest) String() string {
 func (*WatchEventsRequest) ProtoMessage() {}
 
 func (x *WatchEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[44]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2828,7 +2936,7 @@ func (x *WatchEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchEventsRequest.ProtoReflect.Descriptor instead.
 func (*WatchEventsRequest) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{44}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *WatchEventsRequest) GetTopicPrefixes() []string {
@@ -2848,7 +2956,7 @@ type WatchEventsResponse struct {
 
 func (x *WatchEventsResponse) Reset() {
 	*x = WatchEventsResponse{}
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[45]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2860,7 +2968,7 @@ func (x *WatchEventsResponse) String() string {
 func (*WatchEventsResponse) ProtoMessage() {}
 
 func (x *WatchEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[45]
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2873,7 +2981,7 @@ func (x *WatchEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchEventsResponse.ProtoReflect.Descriptor instead.
 func (*WatchEventsResponse) Descriptor() ([]byte, []int) {
-	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{45}
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *WatchEventsResponse) GetEvent() *Event {
@@ -3021,7 +3129,13 @@ const file_duohelm_kernel_v1_kernel_proto_rawDesc = "" +
 	"\x14UnpairGatewayRequest\x12\x1d\n" +
 	"\n" +
 	"gateway_id\x18\x01 \x01(\tR\tgatewayId\"\x17\n" +
-	"\x15UnpairGatewayResponse\"\xc1\x01\n" +
+	"\x15UnpairGatewayResponse\"~\n" +
+	"\x0fShutdownRequest\x12\x16\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\x12*\n" +
+	"\x11update_to_version\x18\x02 \x01(\tR\x0fupdateToVersion\x12'\n" +
+	"\x0fartifact_sha256\x18\x03 \x01(\tR\x0eartifactSha256\"B\n" +
+	"\x10ShutdownResponse\x12.\n" +
+	"\x13already_in_progress\x18\x01 \x01(\bR\x11alreadyInProgress\"\xc1\x01\n" +
 	"\x12PluginStateChanged\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
 	"\tplugin_id\x18\x02 \x01(\tR\bpluginId\x122\n" +
@@ -3073,7 +3187,7 @@ const file_duohelm_kernel_v1_kernel_proto_rawDesc = "" +
 	"\x14GATEWAY_STATE_LOCKED\x10\x01\x12\x19\n" +
 	"\x15GATEWAY_STATE_OFFLINE\x10\x02\x12\x1d\n" +
 	"\x19GATEWAY_STATE_RECONCILING\x10\x03\x12\x18\n" +
-	"\x14GATEWAY_STATE_ONLINE\x10\x042\xb8\v\n" +
+	"\x14GATEWAY_STATE_ONLINE\x10\x042\x8d\f\n" +
 	"\rKernelService\x12V\n" +
 	"\tGetStatus\x12#.duohelm.kernel.v1.GetStatusRequest\x1a$.duohelm.kernel.v1.GetStatusResponse\x12\\\n" +
 	"\vListPlugins\x12%.duohelm.kernel.v1.ListPluginsRequest\x1a&.duohelm.kernel.v1.ListPluginsResponse\x12\\\n" +
@@ -3091,7 +3205,8 @@ const file_duohelm_kernel_v1_kernel_proto_rawDesc = "" +
 	"\vWatchEvents\x12%.duohelm.kernel.v1.WatchEventsRequest\x1a&.duohelm.kernel.v1.WatchEventsResponse0\x01\x12_\n" +
 	"\fListGateways\x12&.duohelm.kernel.v1.ListGatewaysRequest\x1a'.duohelm.kernel.v1.ListGatewaysResponse\x12\\\n" +
 	"\vPairGateway\x12%.duohelm.kernel.v1.PairGatewayRequest\x1a&.duohelm.kernel.v1.PairGatewayResponse\x12b\n" +
-	"\rUnpairGateway\x12'.duohelm.kernel.v1.UnpairGatewayRequest\x1a(.duohelm.kernel.v1.UnpairGatewayResponseB\xcb\x01\n" +
+	"\rUnpairGateway\x12'.duohelm.kernel.v1.UnpairGatewayRequest\x1a(.duohelm.kernel.v1.UnpairGatewayResponse\x12S\n" +
+	"\bShutdown\x12\".duohelm.kernel.v1.ShutdownRequest\x1a#.duohelm.kernel.v1.ShutdownResponseB\xcb\x01\n" +
 	"\x15com.duohelm.kernel.v1B\vKernelProtoP\x01Z?github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1;kernelv1\xa2\x02\x03DKX\xaa\x02\x11Duohelm.Kernel.V1\xca\x02\x11Duohelm\\Kernel\\V1\xe2\x02\x1dDuohelm\\Kernel\\V1\\GPBMetadata\xea\x02\x13Duohelm::Kernel::V1b\x06proto3"
 
 var (
@@ -3107,7 +3222,7 @@ func file_duohelm_kernel_v1_kernel_proto_rawDescGZIP() []byte {
 }
 
 var file_duohelm_kernel_v1_kernel_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_duohelm_kernel_v1_kernel_proto_msgTypes = make([]protoimpl.MessageInfo, 46)
+var file_duohelm_kernel_v1_kernel_proto_msgTypes = make([]protoimpl.MessageInfo, 48)
 var file_duohelm_kernel_v1_kernel_proto_goTypes = []any{
 	(PluginState)(0),              // 0: duohelm.kernel.v1.PluginState
 	(GatewayState)(0),             // 1: duohelm.kernel.v1.GatewayState
@@ -3148,15 +3263,17 @@ var file_duohelm_kernel_v1_kernel_proto_goTypes = []any{
 	(*PairGatewayResponse)(nil),   // 36: duohelm.kernel.v1.PairGatewayResponse
 	(*UnpairGatewayRequest)(nil),  // 37: duohelm.kernel.v1.UnpairGatewayRequest
 	(*UnpairGatewayResponse)(nil), // 38: duohelm.kernel.v1.UnpairGatewayResponse
-	(*PluginStateChanged)(nil),    // 39: duohelm.kernel.v1.PluginStateChanged
-	(*TaskRunEvent)(nil),          // 40: duohelm.kernel.v1.TaskRunEvent
-	(*HaltChanged)(nil),           // 41: duohelm.kernel.v1.HaltChanged
-	(*GatewayStateChanged)(nil),   // 42: duohelm.kernel.v1.GatewayStateChanged
-	(*EventsDropped)(nil),         // 43: duohelm.kernel.v1.EventsDropped
-	(*Heartbeat)(nil),             // 44: duohelm.kernel.v1.Heartbeat
-	(*Event)(nil),                 // 45: duohelm.kernel.v1.Event
-	(*WatchEventsRequest)(nil),    // 46: duohelm.kernel.v1.WatchEventsRequest
-	(*WatchEventsResponse)(nil),   // 47: duohelm.kernel.v1.WatchEventsResponse
+	(*ShutdownRequest)(nil),       // 39: duohelm.kernel.v1.ShutdownRequest
+	(*ShutdownResponse)(nil),      // 40: duohelm.kernel.v1.ShutdownResponse
+	(*PluginStateChanged)(nil),    // 41: duohelm.kernel.v1.PluginStateChanged
+	(*TaskRunEvent)(nil),          // 42: duohelm.kernel.v1.TaskRunEvent
+	(*HaltChanged)(nil),           // 43: duohelm.kernel.v1.HaltChanged
+	(*GatewayStateChanged)(nil),   // 44: duohelm.kernel.v1.GatewayStateChanged
+	(*EventsDropped)(nil),         // 45: duohelm.kernel.v1.EventsDropped
+	(*Heartbeat)(nil),             // 46: duohelm.kernel.v1.Heartbeat
+	(*Event)(nil),                 // 47: duohelm.kernel.v1.Event
+	(*WatchEventsRequest)(nil),    // 48: duohelm.kernel.v1.WatchEventsRequest
+	(*WatchEventsResponse)(nil),   // 49: duohelm.kernel.v1.WatchEventsResponse
 }
 var file_duohelm_kernel_v1_kernel_proto_depIdxs = []int32{
 	0,  // 0: duohelm.kernel.v1.PluginInfo.state:type_name -> duohelm.kernel.v1.PluginState
@@ -3180,13 +3297,13 @@ var file_duohelm_kernel_v1_kernel_proto_depIdxs = []int32{
 	2,  // 18: duohelm.kernel.v1.HaltChanged.halt:type_name -> duohelm.kernel.v1.HaltState
 	1,  // 19: duohelm.kernel.v1.GatewayStateChanged.from:type_name -> duohelm.kernel.v1.GatewayState
 	1,  // 20: duohelm.kernel.v1.GatewayStateChanged.to:type_name -> duohelm.kernel.v1.GatewayState
-	39, // 21: duohelm.kernel.v1.Event.plugin_state_changed:type_name -> duohelm.kernel.v1.PluginStateChanged
-	40, // 22: duohelm.kernel.v1.Event.task_run:type_name -> duohelm.kernel.v1.TaskRunEvent
-	41, // 23: duohelm.kernel.v1.Event.halt_changed:type_name -> duohelm.kernel.v1.HaltChanged
-	43, // 24: duohelm.kernel.v1.Event.events_dropped:type_name -> duohelm.kernel.v1.EventsDropped
-	44, // 25: duohelm.kernel.v1.Event.heartbeat:type_name -> duohelm.kernel.v1.Heartbeat
-	42, // 26: duohelm.kernel.v1.Event.gateway_state_changed:type_name -> duohelm.kernel.v1.GatewayStateChanged
-	45, // 27: duohelm.kernel.v1.WatchEventsResponse.event:type_name -> duohelm.kernel.v1.Event
+	41, // 21: duohelm.kernel.v1.Event.plugin_state_changed:type_name -> duohelm.kernel.v1.PluginStateChanged
+	42, // 22: duohelm.kernel.v1.Event.task_run:type_name -> duohelm.kernel.v1.TaskRunEvent
+	43, // 23: duohelm.kernel.v1.Event.halt_changed:type_name -> duohelm.kernel.v1.HaltChanged
+	45, // 24: duohelm.kernel.v1.Event.events_dropped:type_name -> duohelm.kernel.v1.EventsDropped
+	46, // 25: duohelm.kernel.v1.Event.heartbeat:type_name -> duohelm.kernel.v1.Heartbeat
+	44, // 26: duohelm.kernel.v1.Event.gateway_state_changed:type_name -> duohelm.kernel.v1.GatewayStateChanged
+	47, // 27: duohelm.kernel.v1.WatchEventsResponse.event:type_name -> duohelm.kernel.v1.Event
 	5,  // 28: duohelm.kernel.v1.KernelService.GetStatus:input_type -> duohelm.kernel.v1.GetStatusRequest
 	7,  // 29: duohelm.kernel.v1.KernelService.ListPlugins:input_type -> duohelm.kernel.v1.ListPluginsRequest
 	9,  // 30: duohelm.kernel.v1.KernelService.StartPlugin:input_type -> duohelm.kernel.v1.StartPluginRequest
@@ -3199,28 +3316,30 @@ var file_duohelm_kernel_v1_kernel_proto_depIdxs = []int32{
 	26, // 37: duohelm.kernel.v1.KernelService.GetHalt:input_type -> duohelm.kernel.v1.GetHaltRequest
 	28, // 38: duohelm.kernel.v1.KernelService.Halt:input_type -> duohelm.kernel.v1.HaltRequest
 	30, // 39: duohelm.kernel.v1.KernelService.Resume:input_type -> duohelm.kernel.v1.ResumeRequest
-	46, // 40: duohelm.kernel.v1.KernelService.WatchEvents:input_type -> duohelm.kernel.v1.WatchEventsRequest
+	48, // 40: duohelm.kernel.v1.KernelService.WatchEvents:input_type -> duohelm.kernel.v1.WatchEventsRequest
 	33, // 41: duohelm.kernel.v1.KernelService.ListGateways:input_type -> duohelm.kernel.v1.ListGatewaysRequest
 	35, // 42: duohelm.kernel.v1.KernelService.PairGateway:input_type -> duohelm.kernel.v1.PairGatewayRequest
 	37, // 43: duohelm.kernel.v1.KernelService.UnpairGateway:input_type -> duohelm.kernel.v1.UnpairGatewayRequest
-	6,  // 44: duohelm.kernel.v1.KernelService.GetStatus:output_type -> duohelm.kernel.v1.GetStatusResponse
-	8,  // 45: duohelm.kernel.v1.KernelService.ListPlugins:output_type -> duohelm.kernel.v1.ListPluginsResponse
-	10, // 46: duohelm.kernel.v1.KernelService.StartPlugin:output_type -> duohelm.kernel.v1.StartPluginResponse
-	12, // 47: duohelm.kernel.v1.KernelService.StopPlugin:output_type -> duohelm.kernel.v1.StopPluginResponse
-	14, // 48: duohelm.kernel.v1.KernelService.PausePlugin:output_type -> duohelm.kernel.v1.PausePluginResponse
-	17, // 49: duohelm.kernel.v1.KernelService.ListTasks:output_type -> duohelm.kernel.v1.ListTasksResponse
-	20, // 50: duohelm.kernel.v1.KernelService.ListTaskRuns:output_type -> duohelm.kernel.v1.ListTaskRunsResponse
-	23, // 51: duohelm.kernel.v1.KernelService.ListAudit:output_type -> duohelm.kernel.v1.ListAuditResponse
-	25, // 52: duohelm.kernel.v1.KernelService.VerifyAudit:output_type -> duohelm.kernel.v1.VerifyAuditResponse
-	27, // 53: duohelm.kernel.v1.KernelService.GetHalt:output_type -> duohelm.kernel.v1.GetHaltResponse
-	29, // 54: duohelm.kernel.v1.KernelService.Halt:output_type -> duohelm.kernel.v1.HaltResponse
-	31, // 55: duohelm.kernel.v1.KernelService.Resume:output_type -> duohelm.kernel.v1.ResumeResponse
-	47, // 56: duohelm.kernel.v1.KernelService.WatchEvents:output_type -> duohelm.kernel.v1.WatchEventsResponse
-	34, // 57: duohelm.kernel.v1.KernelService.ListGateways:output_type -> duohelm.kernel.v1.ListGatewaysResponse
-	36, // 58: duohelm.kernel.v1.KernelService.PairGateway:output_type -> duohelm.kernel.v1.PairGatewayResponse
-	38, // 59: duohelm.kernel.v1.KernelService.UnpairGateway:output_type -> duohelm.kernel.v1.UnpairGatewayResponse
-	44, // [44:60] is the sub-list for method output_type
-	28, // [28:44] is the sub-list for method input_type
+	39, // 44: duohelm.kernel.v1.KernelService.Shutdown:input_type -> duohelm.kernel.v1.ShutdownRequest
+	6,  // 45: duohelm.kernel.v1.KernelService.GetStatus:output_type -> duohelm.kernel.v1.GetStatusResponse
+	8,  // 46: duohelm.kernel.v1.KernelService.ListPlugins:output_type -> duohelm.kernel.v1.ListPluginsResponse
+	10, // 47: duohelm.kernel.v1.KernelService.StartPlugin:output_type -> duohelm.kernel.v1.StartPluginResponse
+	12, // 48: duohelm.kernel.v1.KernelService.StopPlugin:output_type -> duohelm.kernel.v1.StopPluginResponse
+	14, // 49: duohelm.kernel.v1.KernelService.PausePlugin:output_type -> duohelm.kernel.v1.PausePluginResponse
+	17, // 50: duohelm.kernel.v1.KernelService.ListTasks:output_type -> duohelm.kernel.v1.ListTasksResponse
+	20, // 51: duohelm.kernel.v1.KernelService.ListTaskRuns:output_type -> duohelm.kernel.v1.ListTaskRunsResponse
+	23, // 52: duohelm.kernel.v1.KernelService.ListAudit:output_type -> duohelm.kernel.v1.ListAuditResponse
+	25, // 53: duohelm.kernel.v1.KernelService.VerifyAudit:output_type -> duohelm.kernel.v1.VerifyAuditResponse
+	27, // 54: duohelm.kernel.v1.KernelService.GetHalt:output_type -> duohelm.kernel.v1.GetHaltResponse
+	29, // 55: duohelm.kernel.v1.KernelService.Halt:output_type -> duohelm.kernel.v1.HaltResponse
+	31, // 56: duohelm.kernel.v1.KernelService.Resume:output_type -> duohelm.kernel.v1.ResumeResponse
+	49, // 57: duohelm.kernel.v1.KernelService.WatchEvents:output_type -> duohelm.kernel.v1.WatchEventsResponse
+	34, // 58: duohelm.kernel.v1.KernelService.ListGateways:output_type -> duohelm.kernel.v1.ListGatewaysResponse
+	36, // 59: duohelm.kernel.v1.KernelService.PairGateway:output_type -> duohelm.kernel.v1.PairGatewayResponse
+	38, // 60: duohelm.kernel.v1.KernelService.UnpairGateway:output_type -> duohelm.kernel.v1.UnpairGatewayResponse
+	40, // 61: duohelm.kernel.v1.KernelService.Shutdown:output_type -> duohelm.kernel.v1.ShutdownResponse
+	45, // [45:62] is the sub-list for method output_type
+	28, // [28:45] is the sub-list for method input_type
 	28, // [28:28] is the sub-list for extension type_name
 	28, // [28:28] is the sub-list for extension extendee
 	0,  // [0:28] is the sub-list for field type_name
@@ -3233,7 +3352,7 @@ func file_duohelm_kernel_v1_kernel_proto_init() {
 	}
 	file_duohelm_kernel_v1_kernel_proto_msgTypes[13].OneofWrappers = []any{}
 	file_duohelm_kernel_v1_kernel_proto_msgTypes[16].OneofWrappers = []any{}
-	file_duohelm_kernel_v1_kernel_proto_msgTypes[43].OneofWrappers = []any{
+	file_duohelm_kernel_v1_kernel_proto_msgTypes[45].OneofWrappers = []any{
 		(*Event_PluginStateChanged)(nil),
 		(*Event_TaskRun)(nil),
 		(*Event_HaltChanged)(nil),
@@ -3247,7 +3366,7 @@ func file_duohelm_kernel_v1_kernel_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_duohelm_kernel_v1_kernel_proto_rawDesc), len(file_duohelm_kernel_v1_kernel_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   46,
+			NumMessages:   48,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

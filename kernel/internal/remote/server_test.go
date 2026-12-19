@@ -339,7 +339,8 @@ func TestRoleMatrixOverHTTP(t *testing.T) {
 		{kernelv1connect.KernelServicePairGatewayProcedure, 403, 403, 403, true},
 		{kernelv1connect.KernelServiceUnpairGatewayProcedure, 403, 403, 403, true},
 		{MethodUnlockSecrets, 403, 403, 403, true},
-		{kernelSvcPath + "Shutdown", 403, 403, 403, false}, // 未登记的方法对所有角色拒绝
+		{kernelv1connect.KernelServiceShutdownProcedure, 403, 403, 403, false}, // 本机专用（localOnly）：对所有角色拒绝，admin 也没有二次验证提示
+		{kernelSvcPath + "NoSuchMethod2", 403, 403, 403, false},                // 未登记的方法对所有角色拒绝
 		{kernelSvcPath + "NoSuchMethod", 403, 403, 403, false},
 	}
 	for _, rw := range rows {

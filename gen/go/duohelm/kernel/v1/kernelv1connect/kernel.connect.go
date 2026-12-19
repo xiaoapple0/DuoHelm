@@ -89,6 +89,8 @@ const (
 	// KernelServiceUnpairGatewayProcedure is the fully-qualified name of the KernelService's
 	// UnpairGateway RPC.
 	KernelServiceUnpairGatewayProcedure = "/duohelm.kernel.v1.KernelService/UnpairGateway"
+	// KernelServiceShutdownProcedure is the fully-qualified name of the KernelService's Shutdown RPC.
+	KernelServiceShutdownProcedure = "/duohelm.kernel.v1.KernelService/Shutdown"
 )
 
 // KernelServiceClient is a client for the duohelm.kernel.v1.KernelService service.
@@ -157,6 +159,16 @@ type KernelServiceClient interface {
 	// 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
 	// 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
 	UnpairGateway(context.Context, *connect.Request[v1.UnpairGatewayRequest]) (*connect.Response[v1.UnpairGatewayResponse], error)
+	// Shutdown 请求内核有序停机：服务端先写 kernel.shutdown 审计（含 reason 与更新场景的 update_to_version、artifact_sha256），
+	// 审计落库后才触发与收到 SIGTERM 完全相同的有序停机流程（关闭控制 API、停用全部插件并清理进程树、写 kernel.stop），然后返回。
+	// 响应在停机流程关闭控制 API 之前送达；返回 OK 只表示“已受理”，客户端要确认内核真的退出，须等待状态文件 api.json 消失且端口关闭。
+	// 只允许本机回环控制 API 调用：远程网页管理端口不挂载本方法，经远程端口调用一律被拒绝（HTTP 403 / PermissionDenied），
+	// 将来新增的远程角色表也不得登记它。
+	// 幂等：停机已受理后再次调用返回 OK 且 already_in_progress = true，不重复写审计。
+	// reason 超长或含控制字符、update_to_version 超长或含控制字符、artifact_sha256 不是 64 位小写十六进制、
+	// 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
+	// 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
+	Shutdown(context.Context, *connect.Request[v1.ShutdownRequest]) (*connect.Response[v1.ShutdownResponse], error)
 }
 
 // NewKernelServiceClient constructs a client for the duohelm.kernel.v1.KernelService service. By
@@ -266,6 +278,12 @@ func NewKernelServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(kernelServiceMethods.ByName("UnpairGateway")),
 			connect.WithClientOptions(opts...),
 		),
+		shutdown: connect.NewClient[v1.ShutdownRequest, v1.ShutdownResponse](
+			httpClient,
+			baseURL+KernelServiceShutdownProcedure,
+			connect.WithSchema(kernelServiceMethods.ByName("Shutdown")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -287,6 +305,7 @@ type kernelServiceClient struct {
 	listGateways  *connect.Client[v1.ListGatewaysRequest, v1.ListGatewaysResponse]
 	pairGateway   *connect.Client[v1.PairGatewayRequest, v1.PairGatewayResponse]
 	unpairGateway *connect.Client[v1.UnpairGatewayRequest, v1.UnpairGatewayResponse]
+	shutdown      *connect.Client[v1.ShutdownRequest, v1.ShutdownResponse]
 }
 
 // GetStatus calls duohelm.kernel.v1.KernelService.GetStatus.
@@ -369,6 +388,11 @@ func (c *kernelServiceClient) UnpairGateway(ctx context.Context, req *connect.Re
 	return c.unpairGateway.CallUnary(ctx, req)
 }
 
+// Shutdown calls duohelm.kernel.v1.KernelService.Shutdown.
+func (c *kernelServiceClient) Shutdown(ctx context.Context, req *connect.Request[v1.ShutdownRequest]) (*connect.Response[v1.ShutdownResponse], error) {
+	return c.shutdown.CallUnary(ctx, req)
+}
+
 // KernelServiceHandler is an implementation of the duohelm.kernel.v1.KernelService service.
 type KernelServiceHandler interface {
 	// GetStatus 返回内核整体状态摘要：版本、API 契约版本、启动时刻、急停状态、插件按状态的计数与调度任务数量。
@@ -435,6 +459,16 @@ type KernelServiceHandler interface {
 	// 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
 	// 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
 	UnpairGateway(context.Context, *connect.Request[v1.UnpairGatewayRequest]) (*connect.Response[v1.UnpairGatewayResponse], error)
+	// Shutdown 请求内核有序停机：服务端先写 kernel.shutdown 审计（含 reason 与更新场景的 update_to_version、artifact_sha256），
+	// 审计落库后才触发与收到 SIGTERM 完全相同的有序停机流程（关闭控制 API、停用全部插件并清理进程树、写 kernel.stop），然后返回。
+	// 响应在停机流程关闭控制 API 之前送达；返回 OK 只表示“已受理”，客户端要确认内核真的退出，须等待状态文件 api.json 消失且端口关闭。
+	// 只允许本机回环控制 API 调用：远程网页管理端口不挂载本方法，经远程端口调用一律被拒绝（HTTP 403 / PermissionDenied），
+	// 将来新增的远程角色表也不得登记它。
+	// 幂等：停机已受理后再次调用返回 OK 且 already_in_progress = true，不重复写审计。
+	// reason 超长或含控制字符、update_to_version 超长或含控制字符、artifact_sha256 不是 64 位小写十六进制、
+	// 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
+	// 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
+	Shutdown(context.Context, *connect.Request[v1.ShutdownRequest]) (*connect.Response[v1.ShutdownResponse], error)
 }
 
 // NewKernelServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -540,6 +574,12 @@ func NewKernelServiceHandler(svc KernelServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(kernelServiceMethods.ByName("UnpairGateway")),
 		connect.WithHandlerOptions(opts...),
 	)
+	kernelServiceShutdownHandler := connect.NewUnaryHandler(
+		KernelServiceShutdownProcedure,
+		svc.Shutdown,
+		connect.WithSchema(kernelServiceMethods.ByName("Shutdown")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/duohelm.kernel.v1.KernelService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case KernelServiceGetStatusProcedure:
@@ -574,6 +614,8 @@ func NewKernelServiceHandler(svc KernelServiceHandler, opts ...connect.HandlerOp
 			kernelServicePairGatewayHandler.ServeHTTP(w, r)
 		case KernelServiceUnpairGatewayProcedure:
 			kernelServiceUnpairGatewayHandler.ServeHTTP(w, r)
+		case KernelServiceShutdownProcedure:
+			kernelServiceShutdownHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -645,4 +687,8 @@ func (UnimplementedKernelServiceHandler) PairGateway(context.Context, *connect.R
 
 func (UnimplementedKernelServiceHandler) UnpairGateway(context.Context, *connect.Request[v1.UnpairGatewayRequest]) (*connect.Response[v1.UnpairGatewayResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.UnpairGateway is not implemented"))
+}
+
+func (UnimplementedKernelServiceHandler) Shutdown(context.Context, *connect.Request[v1.ShutdownRequest]) (*connect.Response[v1.ShutdownResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.Shutdown is not implemented"))
 }

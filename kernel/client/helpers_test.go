@@ -42,6 +42,10 @@ type fakeKernel struct {
 	statusErr error
 	events    chan *kernelv1.WatchEventsResponse
 	watchErr  error
+
+	// Shutdown（shutdown_test.go）：收到的请求与返回的错误。
+	shutdownReq *kernelv1.ShutdownRequest
+	shutdownErr error
 }
 
 // startFakeKernel 启动假内核。http2 为 true 时服务端同时启用 HTTP/1.1 与明文 HTTP/2，否则只有 HTTP/1.1。

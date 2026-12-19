@@ -7,9 +7,9 @@
 ## 职责与边界
 
 - **负责**：
-  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）；生成的客户端嵌入在 `Client` 里，新增的 RPC 随契约自动可用，包括 Issue #86 R3b 的 `Client.RemoteAdmin`（独立的 `RemoteAdminServiceClient`，与 `KernelServiceClient` 共用同一个 HTTP 客户端与拦截器，同样带 Token 与客户端类型，见 `kernel/client/remoteadmin_test.go`），以及 G3b-1 的 `ListGateways` / `PairGateway` / `UnpairGateway`（经同一拦截器带 Token 与客户端类型，错误码原样保留，见 `kernel/client/gateway_test.go`；CLI 的 `duohelm gateway` 子命令见“网关命令（Issue #85 G3b-2）”一节，TUI 没有网关界面）；
+  - `kernel/client`：读取状态文件（`kernel/apistate`，Fail-Closed）、构造生成的 `KernelServiceClient`（基于 `netguard.NewTransport()`，HTTP/1.1 + 明文 HTTP/2，`http.Client.Timeout == 0`）、经 Connect 拦截器给每个请求注入 `Authorization: Bearer <Token>` 与 `DuoHelm-Client`、事件流 90 秒空闲看门狗（`Client.Watch`，经注入时钟，返回 `ErrStreamIdle`）、错误分类（`ErrNotRunning` / `ErrStateInvalid` / `ErrUnauthenticated` / `ErrStreamIdle`，`errors.Is` 判别）、`RequestShutdown` 与 `WaitStopped`（Issue #87 P8.0，等待 `api.json` 消失且端口关闭）；生成的客户端嵌入在 `Client` 里，新增的 RPC 随契约自动可用，包括 Issue #86 R3b 的 `Client.RemoteAdmin`（独立的 `RemoteAdminServiceClient`，与 `KernelServiceClient` 共用同一个 HTTP 客户端与拦截器，同样带 Token 与客户端类型，见 `kernel/client/remoteadmin_test.go`），以及 G3b-1 的 `ListGateways` / `PairGateway` / `UnpairGateway`（经同一拦截器带 Token 与客户端类型，错误码原样保留，见 `kernel/client/gateway_test.go`；CLI 的 `duohelm gateway` 子命令见“网关命令（Issue #85 G3b-2）”一节，TUI 没有网关界面）；
   - `kernel/tui`：M3.5a–b 的终端界面（见“终端界面（M3.5a / M3.5b）”一节）；`Run` 是 `duohelm tui` 的入口，由 `kernel/cmd/duohelm` 注入 `Env.RunTUI`；
-  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，M3.4b 之外的 `gateway list|pair|unpair`（G3b-2，含配对码脱敏）与 `remote ...`（Issue #86 R3b，见“远程管理命令”一节），以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
+  - `kernel/cli`：cobra 命令树、全局参数、退出码映射 `ExitCode`、`--json`（protojson）输出、`status` 与 M3.4b 各查询 / 插件操作命令的人类输出（表格、服务端文本的转义）、`audit tail` 的反转与 `audit verify` 的失败退出、M3.4c 的 `halt` / `resume`（含确认）与 `events` 的输出和退出码映射，Issue #87 P8.0 的 `shutdown`（见“停机命令”一节），M3.4b 之外的 `gateway list|pair|unpair`（G3b-2，含配对码脱敏）与 `remote ...`（Issue #86 R3b，见“远程管理命令”一节），以及 `daemon` / `tui` 的注入钩子（`Env.RunDaemon`、`Env.RunTUI`）与 `resume` 的终端检测钩子（`Env.Stdin`、`Env.IsTerminal`）；
   - `kernel/apistate.DefaultDataDir()`：默认数据目录 `<os.UserConfigDir()>/duohelm` 的唯一实现，daemon 与客户端共用，避免两份实现漂移。
 - **不负责**：
   - 服务端、鉴权与状态文件的写入（[控制 API](control-api.md)）；
@@ -50,6 +50,7 @@
 | `duohelm audit verify` | 校验审计链；通过时输出记录数、链尾 seq 与哈希，不通过时退出码 1 并输出首个出错 seq 与原因 | M3.4b |
 | `duohelm halt [--reason <文本>]` | 全局急停，立即执行不需要确认；输出已急停状态 | M3.4c |
 | `duohelm resume [--reason <文本>] [--yes]` | 解除急停；没有 `--yes` 时终端内要输入 `resume` 确认，非终端以用法错误拒绝 | M3.4c |
+| `duohelm shutdown [--reason <文本>] [--wait 30s]` | 请求本机内核有序停机（Issue #87 P8.0，`KernelService.Shutdown`）：内核先写 `kernel.shutdown` 审计，再走与 SIGTERM 相同的停机路径；默认等待内核真正退出（`api.json` 消失且端口关闭），`--wait 0` 只确认已受理；内核未运行退出码 3，被拒绝、等待超时退出码 1 | Issue #87 P8.0 |
 | `duohelm events [--topic <前缀>]...` | 持续打印内核事件直到 Ctrl+C；`--json` 为 JSON Lines | M3.4c |
 | `duohelm gateway list` | 已配对网关的表格，列 `ID`、`NAME`、`ADDR`、`STATE`、`ENABLED`、`PAIRED AT`（按网关 ID 升序，即内核返回的顺序）；没有网关时输出“没有已配对的网关” | G3b-2 |
 | `duohelm gateway pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>]` | 用网关本机 `duohelm-gateway pair` 给出的一次性配对码配对；成功后输出新网关的一行表；非私网地址的风险提示（建议改用 WireGuard / Tailscale）写到 stderr | G3b-2 |
@@ -111,6 +112,13 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
   - **没有整体超时**：`events` 经 `globals.dial` 直接拨号（不经 `withClient` 的一元超时），流的生命周期由 ctx 与看门狗决定；退出前先 `Close` 流再关闭连接。输出写入失败（例如 stdout 管道已关闭）立即以运行期错误退出。
 - **审计**：`halt` / `resume` 在内核审计为 `kernel.halt` / `kernel.resume`（`actor = user`，payload 的 `client` 为 `cli`、`reason` 为 `--reason`）；`events` 是只读订阅，不产生审计。
 - **同类点**：`status` 的急停块与 `halt` 共用 `haltDetailLines`，急停原因与发起方是其他客户端写入的文本，因此 `status` 也经 `cell` 转义（M3.4a 起原先直接输出原文，M3.4c 一并修正）。
+
+## 停机命令（Issue #87 P8.0）
+
+- **`duohelm shutdown`**：经 `kernel/client` 的 `RequestShutdown` 调用内核，再用 `WaitStopped` 等待退出（`--wait` 默认 30 秒，必须是非负时长，负数是用法错误；`--wait 0` 不等待、不创建定时器）。内核受理后没在时限内确认退出是运行期错误（退出码 1，stdout 不输出成功文档）。CLI 不提供 `--update-to-version` / `--artifact-sha256`：更新字段只由更新器（P8.2）经 `client.ShutdownOptions` 传入。
+- **`--json` 例外**：输出 `{"accepted": true, "already_in_progress": false, "stopped": true}`（不是 protojson：`stopped` 是客户端观察到的事实，不在 `ShutdownResponse` 里）；`--wait 0` 时 `stopped` 恒为 `false`。
+- **审计**：由 daemon 写 `kernel.shutdown`（`actor = user`，payload 的 `client` 为 `cli`），CLI 不持有数据库（受 R1 约束）。
+- **测试**：`kernel/cli/shutdown_test.go`（假内核，含等待退出、超时、`--wait 0`、内核拒绝、未运行、用法错误）与 `kernel/client/shutdown_test.go`（`WaitStopped` 三阶段、状态文件被新实例替换、状态文件无效 Fail-Closed）；真实二进制端到端见 [控制 API](control-api.md) 的“有序停机”。
 
 ## 网关命令（Issue #85 G3b-2）
 

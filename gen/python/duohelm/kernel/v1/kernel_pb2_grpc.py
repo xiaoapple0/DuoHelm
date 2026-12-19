@@ -116,6 +116,11 @@ class KernelServiceStub:
                 request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayRequest.SerializeToString,
                 response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayResponse.FromString,
                 _registered_method=True)
+        self.Shutdown = channel.unary_unary(
+                '/duohelm.kernel.v1.KernelService/Shutdown',
+                request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownRequest.SerializeToString,
+                response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownResponse.FromString,
+                _registered_method=True)
 
 
 class KernelServiceServicer:
@@ -267,6 +272,21 @@ class KernelServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Shutdown(self, request, context):
+        """Shutdown 请求内核有序停机：服务端先写 kernel.shutdown 审计（含 reason 与更新场景的 update_to_version、artifact_sha256），
+        审计落库后才触发与收到 SIGTERM 完全相同的有序停机流程（关闭控制 API、停用全部插件并清理进程树、写 kernel.stop），然后返回。
+        响应在停机流程关闭控制 API 之前送达；返回 OK 只表示“已受理”，客户端要确认内核真的退出，须等待状态文件 api.json 消失且端口关闭。
+        只允许本机回环控制 API 调用：远程网页管理端口不挂载本方法，经远程端口调用一律被拒绝（HTTP 403 / PermissionDenied），
+        将来新增的远程角色表也不得登记它。
+        幂等：停机已受理后再次调用返回 OK 且 already_in_progress = true，不重复写审计。
+        reason 超长或含控制字符、update_to_version 超长或含控制字符、artifact_sha256 不是 64 位小写十六进制、
+        给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
+        审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_KernelServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -349,6 +369,11 @@ def add_KernelServiceServicer_to_server(servicer, server):
                     servicer.UnpairGateway,
                     request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayRequest.FromString,
                     response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayResponse.SerializeToString,
+            ),
+            'Shutdown': grpc.unary_unary_rpc_method_handler(
+                    servicer.Shutdown,
+                    request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownRequest.FromString,
+                    response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -785,6 +810,33 @@ class KernelService:
             '/duohelm.kernel.v1.KernelService/UnpairGateway',
             duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayRequest.SerializeToString,
             duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UnpairGatewayResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Shutdown(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/duohelm.kernel.v1.KernelService/Shutdown',
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownRequest.SerializeToString,
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownResponse.FromString,
             options,
             channel_credentials,
             insecure,

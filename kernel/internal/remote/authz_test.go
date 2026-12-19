@@ -23,6 +23,9 @@ var expectedMatrix = map[string]struct {
 	"Resume": {RoleAdmin, true}, "PairGateway": {RoleAdmin, true}, "UnpairGateway": {RoleAdmin, true},
 }
 
+// expectedLocalOnly 是独立于 authz.go 手写的期望：只允许本机回环控制 API、远程端口对任何角色都拒绝的 KernelService 方法。
+var expectedLocalOnly = map[string]bool{"Shutdown": true}
+
 func rank(r Role) int {
 	switch r {
 	case RoleReadonly:
@@ -54,6 +57,14 @@ func kernelMethods(t *testing.T) []string {
 // 全方法 × 全角色矩阵：遍历描述符里的每个方法，断言每个角色的结论与手写期望一致。
 func TestAuthorizeMatrixOverEveryKernelServiceMethod(t *testing.T) {
 	for _, m := range kernelMethods(t) {
+		if expectedLocalOnly[m] {
+			for _, role := range []Role{RoleReadonly, RoleOps, RoleAdmin} {
+				if a, r := Authorize(role, kernelSvc+m); a || r {
+					t.Errorf("本机专用方法 %s 对 %s 得到 (%v,%v)，必须恒拒绝", m, role, a, r)
+				}
+			}
+			continue
+		}
 		want, ok := expectedMatrix[m]
 		if !ok {
 			t.Errorf("KernelService.%s 没有在 expectedMatrix 与 authz.go 登记角色结论（新增方法必须显式登记）", m)
@@ -77,8 +88,21 @@ func TestAuthorizeCoversEveryKernelServiceMethod(t *testing.T) {
 	have := map[string]bool{}
 	for _, m := range kernelMethods(t) {
 		have[m] = true
-		if _, ok := rules[kernelSvc+m]; !ok {
-			t.Errorf("rules 没有登记 KernelService.%s：未登记的方法对所有角色拒绝，新增方法须显式裁决", m)
+		_, inRules := rules[kernelSvc+m]
+		inLocal := localOnly[kernelSvc+m]
+		switch {
+		case inRules && inLocal:
+			t.Errorf("KernelService.%s 同时在 rules 与 localOnly 里：本机专用方法不得登记角色", m)
+		case !inRules && !inLocal:
+			t.Errorf("KernelService.%s 既不在 rules 也不在 localOnly：新增方法必须显式裁决（开放给某角色，或明确只允许本机）", m)
+		}
+		if inLocal != expectedLocalOnly[m] {
+			t.Errorf("KernelService.%s 的 localOnly = %v，期望 %v", m, inLocal, expectedLocalOnly[m])
+		}
+	}
+	for full := range localOnly {
+		if name, ok := strings.CutPrefix(full, kernelSvc); !ok || !have[name] {
+			t.Errorf("localOnly 里的 %q 不是 KernelService 的方法（陈旧条目）", full)
 		}
 	}
 	for m := range expectedMatrix {
@@ -95,8 +119,8 @@ func TestAuthorizeCoversEveryKernelServiceMethod(t *testing.T) {
 			t.Errorf("rules 里的 %q 不是 KernelService 的方法（陈旧条目）", full)
 		}
 	}
-	if len(rules) != len(have)+1 {
-		t.Errorf("rules 有 %d 项，期望 KernelService 方法数 %d 加远程解锁 1 项", len(rules), len(have))
+	if len(rules) != len(have)-len(localOnly)+1 {
+		t.Errorf("rules 有 %d 项，期望 KernelService 方法数 %d 减本机专用 %d 项加远程解锁 1 项", len(rules), len(have), len(localOnly))
 	}
 }
 

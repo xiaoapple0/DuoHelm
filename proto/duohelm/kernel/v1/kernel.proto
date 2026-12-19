@@ -98,6 +98,17 @@ service KernelService {
   // 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
   // 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
   rpc UnpairGateway(UnpairGatewayRequest) returns (UnpairGatewayResponse);
+
+  // Shutdown 请求内核有序停机：服务端先写 kernel.shutdown 审计（含 reason 与更新场景的 update_to_version、artifact_sha256），
+  // 审计落库后才触发与收到 SIGTERM 完全相同的有序停机流程（关闭控制 API、停用全部插件并清理进程树、写 kernel.stop），然后返回。
+  // 响应在停机流程关闭控制 API 之前送达；返回 OK 只表示“已受理”，客户端要确认内核真的退出，须等待状态文件 api.json 消失且端口关闭。
+  // 只允许本机回环控制 API 调用：远程网页管理端口不挂载本方法，经远程端口调用一律被拒绝（HTTP 403 / PermissionDenied），
+  // 将来新增的远程角色表也不得登记它。
+  // 幂等：停机已受理后再次调用返回 OK 且 already_in_progress = true，不重复写审计。
+  // reason 超长或含控制字符、update_to_version 超长或含控制字符、artifact_sha256 不是 64 位小写十六进制、
+  // 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
+  // 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
 
 // PluginState 是插件的统一状态，与插件托管的六种状态一一对应。
@@ -417,6 +428,22 @@ message UnpairGatewayRequest {
 }
 
 message UnpairGatewayResponse {}
+
+// ---- 停机 ----
+
+message ShutdownRequest {
+  // 停机原因（可选），最长 256 字节，不得含控制字符；写入 kernel.shutdown 审计。
+  string reason = 1;
+  // 更新场景：即将更新到的版本（可选，最长 64 字节，不得含控制字符），写入审计供更新追溯；非更新停机留空。
+  string update_to_version = 2;
+  // 更新场景：新版本安装包的 SHA-256（可选，64 位小写十六进制），写入审计；给出时必须同时给出 update_to_version。
+  string artifact_sha256 = 3;
+}
+
+message ShutdownResponse {
+  // 停机此前已被受理（本次调用没有重复写审计）。
+  bool already_in_progress = 1;
+}
 
 // ---- 事件流 ----
 

@@ -351,6 +351,22 @@ class UnpairGatewayResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
 
+class ShutdownRequest(_message.Message):
+    __slots__ = ("reason", "update_to_version", "artifact_sha256")
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    UPDATE_TO_VERSION_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_SHA256_FIELD_NUMBER: _ClassVar[int]
+    reason: str
+    update_to_version: str
+    artifact_sha256: str
+    def __init__(self, reason: _Optional[str] = ..., update_to_version: _Optional[str] = ..., artifact_sha256: _Optional[str] = ...) -> None: ...
+
+class ShutdownResponse(_message.Message):
+    __slots__ = ("already_in_progress",)
+    ALREADY_IN_PROGRESS_FIELD_NUMBER: _ClassVar[int]
+    already_in_progress: bool
+    def __init__(self, already_in_progress: _Optional[bool] = ...) -> None: ...
+
 class PluginStateChanged(_message.Message):
     __slots__ = ("name", "plugin_id", "to", "reason")
     NAME_FIELD_NUMBER: _ClassVar[int]

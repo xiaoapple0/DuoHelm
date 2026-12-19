@@ -2,7 +2,7 @@
 
 本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）、Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）与 `duohelm daemon` 里的装配（`kernel/cmd/duohelm`，M3.3）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、五个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`）、三个跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`，Issue #85 G3b-1）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。跨机网关（G3b-1）另装配 `gatewayclient.Manager`，详见下文“跨机网关（Issue #85 G3b-1）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端，M3.4b 起 `plugin` / `task` / `audit` 子命令覆盖全部只读查询与插件写操作，M3.4c 起 `halt` / `resume` / `events` 覆盖急停、解除与事件流；M3.5a 起 `duohelm tui`（`kernel/tui`）提供状态栏与插件卡片墙，M3.5b 起 TUI 另有急停 / 解除、任务面板、`WatchEvents` 事件驱动刷新与断线重连。
+> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、六个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`、Issue #87 P8.0 的本机专用有序停机 `Shutdown`）、三个跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`，Issue #85 G3b-1）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。跨机网关（G3b-1）另装配 `gatewayclient.Manager`，详见下文“跨机网关（Issue #85 G3b-1）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端，M3.4b 起 `plugin` / `task` / `audit` 子命令覆盖全部只读查询与插件写操作，M3.4c 起 `halt` / `resume` / `events` 覆盖急停、解除与事件流；M3.5a 起 `duohelm tui`（`kernel/tui`）提供状态栏与插件卡片墙，M3.5b 起 TUI 另有急停 / 解除、任务面板、`WatchEvents` 事件驱动刷新与断线重连。
 
 ## 职责与边界
 
@@ -48,6 +48,7 @@
 | 守卫（非测试代码不得直接读系统时间、不得导入其他 `kernel/internal` 包） | [`kernel/internal/api/guard_test.go`](../../kernel/internal/api/guard_test.go) |
 | daemon 装配（启动 / 停机顺序、`--api`、`ready` 测试钩子）与适配器（`pluginAdapter`、`disabledList`、`taskAdapter`、`auditAdapter`、`haltAdapter`、`eventAdapter`） | [`kernel/cmd/duohelm/daemon.go`](../../kernel/cmd/duohelm/daemon.go)、[`kernel/cmd/duohelm/controlapi.go`](../../kernel/cmd/duohelm/controlapi.go)；远程网页管理的装配与热生效控制器见 [`remotectl.go`](../../kernel/cmd/duohelm/remotectl.go) |
 | daemon 端到端测试（状态文件与鉴权、停用持久化与重启、急停拦截、事件流、审计与 Token 脱敏、非法 `plugins.disabled`、停机） | [`kernel/cmd/duohelm/daemon_api_test.go`](../../kernel/cmd/duohelm/daemon_api_test.go)、[`controlapi_test.go`](../../kernel/cmd/duohelm/controlapi_test.go) |
+| 有序停机 RPC `Shutdown`（Issue #87 P8.0）：`ShutdownController` 接口、参数校验、`kernel.shutdown` 审计、受理标记；`Options.Shutdown` 只供 `Serve` 注入 | [`kernel/internal/api/shutdown.go`](../../kernel/internal/api/shutdown.go)、[`shutdown_test.go`](../../kernel/internal/api/shutdown_test.go) |
 | 跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`）、`GatewayController` 接口、`GatewayInfo` / `GatewayState` / `PairingCode` 与网关错误哨兵、`gateway.state` 的值类型 `GatewayStateEvent`（`events.go`） | [`kernel/internal/api/gateway.go`](../../kernel/internal/api/gateway.go)、[`events.go`](../../kernel/internal/api/events.go) |
 | 本机 `RemoteAdminService`（Issue #86 R3b）：`RemoteAdminController` 接口与值类型、`RemoteCredential`、参数校验与错误映射、`Options.RemoteAdmin` 挂载；契约 `remote_admin.proto` | [`kernel/internal/api/remoteadmin.go`](../../kernel/internal/api/remoteadmin.go)、[`server.go`](../../kernel/internal/api/server.go)、[`proto/duohelm/kernel/v1/remote_admin.proto`](../../proto/duohelm/kernel/v1/remote_admin.proto)；daemon 适配器 [`kernel/cmd/duohelm/remoteadmin.go`](../../kernel/cmd/duohelm/remoteadmin.go)；测试 `kernel/internal/api/remoteadmin_test.go` 与 `kernel/cmd/duohelm/remoteadmin_test.go` |
 | 网关适配器 `gatewayAdapter`、急停转发 `haltForwarder`、daemon 装配 | [`kernel/cmd/duohelm/gateway.go`](../../kernel/cmd/duohelm/gateway.go)、[`daemon.go`](../../kernel/cmd/duohelm/daemon.go) |
@@ -293,9 +294,26 @@
 
 **急停同步**：急停 / 解除后，转发器通知 `Manager`，它重读当前急停状态并向每个在线网关推送 `SyncSafetyState`（上线 / 重连对账时同样带上当时的状态）。事件总线至多一次且缓冲满会丢弃：`Manager` 每次推送都重读急停状态，通知被合并也不会推旧值；即使通知被丢，会话在下一次心跳的 Pong 里发现网关回报的 `halted` 与内核不一致时同样重新同步，最长延迟一个心跳间隔（5 秒）。
 
-**远程角色表**：#86 R1c 已在 `kernel/internal/remote/authz.go` 登记：`PairGateway` / `UnpairGateway` 为 `admin` 且需二次验证（`requireReauth`），`ListGateways` 为只读（`readonly` 起）；`remote` 的全方法遍历测试会在 `KernelService` 新增方法而未登记时失败。**客户端**：`kernel/client` 嵌入生成的 `KernelServiceClient`，三个方法随契约自动可用并同样带 Token 与客户端类型；CLI 子命令 `duohelm gateway list|pair|unpair` 由 G3b-2 落地（见 [CLI 与 TUI](cli-tui.md) 的“网关命令”一节）；TUI 没有网关界面。
+**远程角色表**（`Shutdown` 例外：本机专用，登记在 `localOnly`，见上节“有序停机”）：#86 R1c 已在 `kernel/internal/remote/authz.go` 登记：`PairGateway` / `UnpairGateway` 为 `admin` 且需二次验证（`requireReauth`），`ListGateways` 为只读（`readonly` 起）；`remote` 的全方法遍历测试会在 `KernelService` 新增方法而未登记时失败。**客户端**：`kernel/client` 嵌入生成的 `KernelServiceClient`，三个方法随契约自动可用并同样带 Token 与客户端类型；CLI 子命令 `duohelm gateway list|pair|unpair` 由 G3b-2 落地（见 [CLI 与 TUI](cli-tui.md) 的“网关命令”一节）；TUI 没有网关界面。
 
 测试：`kernel/internal/api/gateway_test.go`（假 `GatewayController`：排序与映射、错误映射、配对码在错误 / 日志 / 警告 / 格式化中被抹掉、与客户端取消脱钩与随 `Shutdown` 取消、事件映射与不认识的状态）与 `kernel/cmd/duohelm/gateway_test.go`（真实 daemon + 真实 mTLS gRPC 假网关：配对到上线、急停 / 解除下发、停机时网关连接已断开、解除配对、无密钥库 Fail-Closed 且不联系网关、重启带急停状态对账、行不合法拒绝启动、适配器错误映射与 actor 口径）。
+
+## 有序停机 `Shutdown`（Issue #87 P8.0）
+
+daemon 此前只响应 `os.Interrupt` / `SIGTERM`。桌面外壳在 Windows 上以 `DETACHED_PROCESS` 拉起 daemon，它没有控制台，`GenerateConsoleCtrlEvent` 送不到，Go 映射的 `SIGTERM` 也不会触发——更新器与 CLI 无从通知它有序退出。`KernelService.Shutdown` 补上这条通道（只追加 RPC 与两个消息，`buf breaking` 不受影响）。
+
+| 项 | 行为 |
+| --- | --- |
+| 请求 | `ShutdownRequest`：`reason`（最长 256 字节、无控制字符，与 `Halt` 同一校验 `checkReason`）、更新场景可选的 `update_to_version`（最长 64 字节、无控制字符）与 `artifact_sha256`（64 位小写十六进制；给出时必须同时给出 `update_to_version`）；不合法返回 `InvalidArgument`，此时既不写审计也不停机 |
+| 顺序 | **先写 `kernel.shutdown` 审计（actor `user`，payload 含 `client` 与出现的 `reason` / `update_to_version` / `artifact_sha256`，再并入 `WithAuditMeta` 元数据），审计落库后才触发停机**；审计写入失败返回 `Internal` 且**不停机**（受理标记不置位，修复后可重试；调用方仍可用信号停机），错误文本不回显底层原因 |
+| 触发 | `ShutdownController.RequestShutdown` 只登记并立即返回；daemon 的实现取消 `runDaemon` 的上下文（`context.WithCancelCause`，cause 为 `errShutdownRequested`），之后与收到 `SIGTERM` **完全相同的 `teardown("shutdown")` 路径**（先关远程服务与控制 API，再停用全部插件并清理进程树、排空 `plugin.state`、停调度器、写 `kernel.stop`）。响应在 `http.Server.Shutdown` 之前送达（它等进行中的请求结束） |
+| 幂等 | 停机受理后再次调用返回 OK 且 `already_in_progress = true`，不重复写审计、不重复触发；“写审计 → 置标记 → 触发”在同一把互斥锁内，并发调用只有一次生效 |
+| 仅限本机 | `Options.Shutdown` 只有 `Serve`（回环控制 API）接受；`HandlerOptions`（远程端口复用的 `NewServiceHandler`）**没有**这个字段，该 handler 上 `Shutdown` 恒返回 `PermissionDenied`、不写审计、不停机；`remote` 角色表另有 `localOnly` 集合明确登记它（`Authorize` 对任何角色恒 `(false, false)`，远程 HTTP 为 403，详见 [远程网页管理](remote-web.md)）。两道门独立，任一失效另一道仍拒绝 |
+| 客户端 | `kernel/client`：`Client.RequestShutdown(ctx, ShutdownOptions)` 与 `Client.WaitStopped(ctx)`（轮询到状态文件 `api.json` 已消失**且**状态文件记录的端口不再接受连接，或状态文件已被另一个内核实例替换；状态文件不可信、端口探测非“拒绝连接”都视为尚未确认，超时错误写明最后一次观察）。CLI 见 [CLI 与 TUI](cli-tui.md) 的 `duohelm shutdown` |
+
+测试：`kernel/internal/api/shutdown_test.go`（审计先于触发、字段与幂等、并发只写一次、审计失败不停机、参数校验含 `$` 末尾换行陷阱、`NewServiceHandler` 拒绝、`HandlerOptions` 无停机字段）；`kernel/internal/remote` 的全方法矩阵与 HTTP 矩阵（`localOnly` 对所有角色 403）；`kernel/cmd/duohelm/e2e_remote_test.go`（真实 daemon + 真实 HTTPS：三个角色远程调用 `Shutdown` 均为 `PermissionDenied` / 403，daemon 不停机、无 `kernel.shutdown` 审计）；`kernel/cmd/duohelm/e2e_shutdown_test.go`（`TestShutdownCLIEndToEnd`：真实二进制，用 `detachDaemon` 以与外壳相同的方式脱离拉起——Windows 为 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，其他平台为新会话——带真实的 sim-echo 插件，经 `duohelm shutdown` 有序停机，断言 daemon 退出码 0、`api.json` 消失、插件后代进程无残留、`kernel.shutdown` 先于 `kernel.stop`；`TestDaemonShutdownRPCSameAsSignal`：进程内，停机结果与信号停机一致）。
+
+**未覆盖**：Windows 上 daemon 被 `TerminateProcess` 强杀不属于本通道；`Shutdown` 不等待停机完成（返回只表示已受理），确认退出由 `WaitStopped` 负责。
 
 ## 无鉴权服务 handler 与审计元数据（Issue #86 R0）
 

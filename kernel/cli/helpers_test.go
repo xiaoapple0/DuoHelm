@@ -59,6 +59,9 @@ type fakeKernel struct {
 	// 急停（halt_test.go）：Halt / Resume 返回的急停状态；事件流（events_test.go）：WatchEvents 的行为。
 	haltResp *kernelv1.HaltState
 
+	// 停机（shutdown_test.go）：Shutdown 的行为；nil 时返回空响应。
+	onShutdown func(*kernelv1.ShutdownRequest) (*kernelv1.ShutdownResponse, error)
+
 	// 网关（gateway_test.go）：ListGateways 的数据，PairGateway 返回的响应。
 	gateways []*kernelv1.GatewayInfo
 	pairResp *kernelv1.PairGatewayResponse
