@@ -20,7 +20,7 @@ case "${product}" in desktop | cli) ;; *) echo "product 只能是 desktop 或 cl
 if [ "${kind}" = appimage ] && [ "${product}" != desktop ]; then echo "AppImage 只有桌面版" >&2; exit 2; fi
 [ -f "${file}" ] || { echo "文件不存在: ${file}" >&2; exit 2; }
 case "${version}" in *$'\n'* | *$'\r'*) echo "版本号含换行或回车" >&2; exit 2 ;; esac
-[[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "版本号不是 SemVer: ${version}" >&2; exit 2; }
+[[ "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || { echo "版本号不是 SemVer: ${version}" >&2; exit 2; }
 file="$(cd "$(dirname "${file}")" && pwd)/$(basename "${file}")"
 
 rc=0
@@ -35,7 +35,8 @@ setup_plugins() { # setup_plugins <duohelm> <插件根> <wheel 目录> <python �
 if [ "${kind}" = deb ]; then
   [ "$(id -u)" -eq 0 ] || { echo "验证 deb 需要 root（apt-get install / remove）" >&2; exit 2; }
   pkg=duohelm; [ "${product}" = desktop ] && pkg=duohelm-desktop
-  deb_version="${version//-/\~}"
+  # 波浪号经变量传入：替换串里直接写反斜杠加波浪号或裸波浪号，结果随 bash 版本而异（保留反斜杠或展开成 $HOME）。
+  tilde='~'; deb_version="${version//-/${tilde}}"
   [ "$(dpkg-deb -f "${file}" Package)" = "${pkg}" ] || fail "包名应为 ${pkg}，实际 $(dpkg-deb -f "${file}" Package)"
   [ "$(dpkg-deb -f "${file}" Version)" = "${deb_version}" ] || fail "包版本应为 ${deb_version}，实际 $(dpkg-deb -f "${file}" Version)"
   depends="$(dpkg-deb -f "${file}" Depends)"

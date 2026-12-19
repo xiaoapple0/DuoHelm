@@ -64,11 +64,16 @@ tar -C /src --exclude=./.git -cf - . | tar -C /build -xf -
 cd /build
 export PATH="/goroot/bin:/node/bin:${PATH}" GOTOOLCHAIN=local GOCACHE=/tmp/gocache GOPATH=/tmp/gopath HOME=/tmp/home
 mkdir -p "${HOME}"
-for spec in cli:archive cli:deb desktop:deb desktop:appimage; do
+specs="cli:archive cli:deb desktop:deb"
+if [ "$(uname -m)" = x86_64 ]; then specs="${specs} desktop:appimage"; fi
+for spec in ${specs}; do
   node packaging/build.mjs --product "${spec%%:*}" --format "${spec##*:}" --version "${DUOHELM_VERSION}" --out /work --uv-bin "/uvbin/${DUOHELM_UV_NAME}"
 done
-cp /work/*.tar.gz /work/*.deb /work/*.AppImage /work/*.sha256 /out/
-chown "${HOST_UID}:${HOST_GID}" /out/*.tar.gz /out/*.deb /out/*.AppImage /out/*.sha256
+shopt -s nullglob
+for f in /work/*.tar.gz /work/*.deb /work/*.AppImage /work/*.sha256; do
+  cp "${f}" /out/
+  chown "${HOST_UID}:${HOST_GID}" "/out/$(basename "${f}")"
+done
 INNER
 
 cmd=(docker run --rm

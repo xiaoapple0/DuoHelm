@@ -75,7 +75,7 @@ test('Info.plist：版本取 X.Y.Z、完整版本进自定义键、最低系统�
   const uniqueID = /uniqueID\s*=\s*"([^"]+)"/.exec(fs.readFileSync(path.join(REPO, 'desktop', 'cmd', 'duohelm-desktop', 'config.go'), 'utf8'))[1];
   assert.equal(BUNDLE_ID, uniqueID, 'CFBundleIdentifier 必须与桌面外壳的 Wails UniqueID 一致');
   for (const bad of ['dev', '1.2', 'v1.2.3', '1.2.3+x', '']) assert.throws(() => renderInfoPlist(bad), /SemVer|版本号/);
-  // launcher 必须存在且与 CFBundleExecutable 同名安装（assemble-app.sh 里写死 DuoHelm）。
+  // launcher 必须存在且与 CFBundleExecutable 同名安装（assemble-app.sh 里写死 DuoHelmLauncher）。
   assert.match(fs.readFileSync(path.join(MAC, 'assemble-app.sh'), 'utf8'), new RegExp(`Contents/MacOS/${APP_EXECUTABLE}"`));
 });
 
@@ -411,7 +411,7 @@ test('entitlements.plist 模板：是合法的 plist 结构，只含有注释说
   const keys = [...text.matchAll(/<key>([^<]+)<\/key>\s*<true\/>/g)].map((m) => m[1]).sort();
   assert.deepEqual(keys, ['com.apple.security.cs.disable-library-validation', 'com.apple.security.network.client', 'com.apple.security.network.server']);
   assert.doesNotMatch(text.replace(/<!--[\s\S]*?-->/g, ''), /allow-jit|allow-unsigned-executable-memory/);
-  for (const k of keys) assert.ok(text.includes(k.replace('com.apple.security.', '').replace('cs.', '')) || true);
+  for (const k of keys) assert.ok(text.includes(`<key>${k}</key>`), `缺少 ${k}`);
   assert.match(text, /^<\?xml/);
   assert.match(text, /<plist version="1\.0">[\s\S]*<dict>[\s\S]*<\/dict>[\s\S]*<\/plist>/);
 });

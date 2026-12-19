@@ -553,8 +553,47 @@ test('verify-linux.sh：参数不合法时以 2 退出（不会因为缺参数�
   const f = path.join(d, 'x.deb');
   fs.writeFileSync(f, '');
   for (const args of [[], [f], ['rpm', f, 'cli', '1.0.0'], ['deb', f, 'gateway', '1.0.0'], ['appimage', f, 'cli', '1.0.0'], ['deb', path.join(d, 'none.deb'), 'cli', '1.0.0'],
-    ['deb', f, 'cli', 'dev'], ['deb', f, 'cli', '1.0'], ['deb', f, 'cli', '1.0.0\n'], ['deb', f, 'cli', 'v1.0.0'], ['deb', f, 'cli', '1.0.0', 'extra']]) {
-    const r = runScript(tools, 'verify-linux.sh', args.map((a, i) => (i === 1 || i === 2 ? a : a)).map((a) => (a.includes(path.sep) || a.includes('/') ? tools.posix(a) : a)));
+    ['deb', f, 'cli', 'dev'], ['deb', f, 'cli', '1.0'], ['deb', f, 'cli', '1.0.0\n'], ['deb', f, 'cli', 'v1.0.0'], ['deb', f, 'cli', '1.0.0', 'extra'],
+    // 与 validateVersion / baseline-build.sh 同一严格 SemVer 口径：前导零与空预发布段都拒绝（appimage 路径不要求 root，旧的宽松正则会放行并走到后面）。
+    ['appimage', f, 'desktop', '01.0.0'], ['appimage', f, 'desktop', '1.0.0-'], ['appimage', f, 'desktop', '1.0.0-rc..1']]) {
+    const r = runScript(tools, 'verify-linux.sh', args.map((a) => (a.includes(path.sep) || a.includes('/') ? tools.posix(a) : a)));
     assert.equal(r.status, 2, `参数 ${JSON.stringify(args)} 应以 2 退出: ${r.stdout}${r.stderr}`);
   }
+});
+
+test('verify-linux.sh：预发布版本号的 deb 版本转换与 build-deb 的 debVersion 一致（不残留字面反斜杠）', (t) => {
+  const tools = shellTools();
+  if (!tools) { t.skip('没有 bash（或 Windows 上没有 cygpath）'); return; }
+  const text = fs.readFileSync(path.join(LINUX, 'verify-linux.sh'), 'utf8');
+  const line = text.split('\n').find((l) => /^\s*tilde=.*\bdeb_version=/.test(l));
+  assert.ok(line, 'verify-linux.sh 里找不到 deb_version 赋值');
+  // 替换串里的 \~ 与裸 ~ 的结果随 bash 版本而异（5.3 把 \~ 化成 ~、把裸 ~ 展开成 $HOME；较老版本会保留字面反斜杠），所以必须经变量传入波浪号。
+  assert.doesNotMatch(line.replace("tilde='~';", ''), /\\~|\/~/,'deb_version 的替换串不得直接写 \\~ 或 ~，应通过变量传入');
+  for (const version of ['1.2.3', '1.2.3-rc.1', '1.2.3-alpha-2.x']) {
+    const r = spawnSync('bash', ['-c', `version="$1"\n${line}\nprintf '%s' "\${deb_version}"`, 'bash', version], { encoding: 'utf8', env: isolatedEnv(), timeout: 30000 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, debVersion(version), `版本 ${version} 的转换结果与 debVersion 不一致`);
+  }
+});
+
+test('baseline-build.sh：AppImage 只在 x86_64 容器里构建，产物按实际存在的文件复制（arm64 不因缺 AppImage 失败）', (t) => {
+  const tools = shellTools();
+  if (!tools) { t.skip('没有 bash（或 Windows 上没有 cygpath）'); return; }
+  const f = baselineFixture(t, tools);
+  const r = runScript(tools, 'baseline-build.sh', [...f.args(), '--print-only']);
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.split('\n');
+  const inner = lines.slice(lines.indexOf('ubuntu:22.04') + 3).join('\n');
+  const m = /^specs="[^\n]*\n[^\n]*\bfi$/m.exec(inner);
+  assert.ok(m, '容器脚本里找不到 specs 构建清单');
+  const specsOf = (arch) => {
+    const x = spawnSync('bash', ['-c', `uname() { echo ${arch}; }\n${m[0]}\nprintf '%s' "\${specs}"`], { encoding: 'utf8', env: isolatedEnv(), timeout: 30000 });
+    assert.equal(x.status, 0, x.stderr);
+    return x.stdout.split(/\s+/).filter(Boolean);
+  };
+  assert.deepEqual(specsOf('x86_64'), ['cli:archive', 'cli:deb', 'desktop:deb', 'desktop:appimage']);
+  assert.deepEqual(specsOf('aarch64'), ['cli:archive', 'cli:deb', 'desktop:deb']);
+  assert.ok(!/\/out\/\*\.AppImage/.test(inner), '不得对 /out/*.AppImage 通配符硬编码 chown（arm64 没有该产物）');
+  assert.ok(!/^cp .*\*\.AppImage.* \/out\/$/m.test(inner), '不得把 *.AppImage 通配符直接交给一次性 cp（arm64 没有该产物）');
+  assert.ok(inner.includes('nullglob'), '复制产物前必须开启 nullglob');
 });

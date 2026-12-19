@@ -3,7 +3,7 @@
  *
  *   <暂存目录>/
  *     duohelm[.exe]                 内核 / CLI（cli、desktop 产品）
- *     duohelm-desktop.exe           桌面外壳（desktop 产品）
+ *     duohelm-desktop[.exe]         桌面外壳（desktop 产品）
  *     duohelm-gateway[.exe]         独立网关宿主（gateway 产品）
  *     uv[.exe]                      随附 uv（版本与 Taskfile.yml 的 UV_VERSION 一致）；与 duohelm 同目录，pyenv.ResolveUV 据此找到它
  *     .duohelm-install-channel      安装渠道标记（archive / nsis / macos-app / deb），更新器 internal/update.DetectChannel 据此选替换策略

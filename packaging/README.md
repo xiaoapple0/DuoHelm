@@ -2,7 +2,7 @@
 
 Issue #87 P8.3a-1：三平台共用的构建入口、无桌面包（CLI / 网关）的 `.tar.gz` / `.zip`，以及 Windows NSIS 安装包。
 Issue #87 P8.3a-2：macOS `.app` / DMG（`macos/`）与 Linux deb / AppImage / systemd 单元（`linux/`），复用同一个构建入口与暂存布局。
-本目录只有 Node.js（≥ 22）脚本与一个 NSIS 脚本，不引入任何第三方依赖。
+本目录是 Node.js（≥ 22）脚本、一个 NSIS 脚本，以及 macOS / Linux 的 shell 脚本（`.sh`、`AppRun`）与模板（`.plist`、`.service`），不引入任何第三方依赖。
 
 ## 构建入口
 

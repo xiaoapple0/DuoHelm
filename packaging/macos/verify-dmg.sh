@@ -21,7 +21,7 @@ mode="$4"
 [ -f "${dmg}" ] || { echo "DMG 不存在: ${dmg}" >&2; exit 2; }
 case "${mode}" in signed | unsigned) ;; *) echo "mode 只能是 signed 或 unsigned: ${mode}" >&2; exit 2 ;; esac
 case "${version}" in *$'\n'* | *$'\r'*) echo "版本号含换行或回车" >&2; exit 2 ;; esac
-[[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "版本号不是 SemVer: ${version}" >&2; exit 2; }
+[[ "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || { echo "版本号不是 SemVer: ${version}" >&2; exit 2; }
 if [ -e "${dest}" ] && [ -n "$(ls -A "${dest}" 2> /dev/null)" ]; then echo "安装目录必须不存在或为空: ${dest}" >&2; exit 2; fi
 command -v hdiutil > /dev/null 2>&1 || { echo "没有 hdiutil：只能在 macOS 上验证 DMG" >&2; exit 2; }
 
