@@ -38,7 +38,10 @@ type LaunchSpec struct {
 	// 即使构造器忽略它，supervisor 在构造器返回后也会检查取消，不会再拉起进程。
 	Ctx       context.Context
 	PluginDir string
-	Manifest  *manifest.Manifest
+	// VenvDir 是本次拉起使用的 Python 环境目录（取自 [Options.VenvDir]）；空表示 <PluginDir>/.venv。
+	// 自定义构造器可以在把规格交给 [DefaultCommandBuilder] 之前改写它（例如先准备好数据目录里的环境再指向它）。
+	VenvDir  string
+	Manifest *manifest.Manifest
 	// Launch 是该 Supervisor 的第几次拉起（从 1 开始，含失败的尝试），便于测试按次数注入不同的 mock 行为。
 	Launch int
 }
@@ -53,13 +56,18 @@ type CommandBuilder func(spec LaunchSpec) (*exec.Cmd, error)
 
 // Options 是创建 [Supervisor] 的参数。零值字段取默认值，负值是错误（fail closed）。
 type Options struct {
-	// PluginDir 是插件目录（含 duohelm.toml 与 .venv），必填。
+	// PluginDir 是插件目录（含 duohelm.toml；默认环境 .venv 也在其中，见 VenvDir），必填。
 	PluginDir string
 	// RuntimeDir 是会话私有目录（socket / 就绪文件）的父目录，空表示系统临时目录。
 	RuntimeDir string
 	// Transport 是本机传输，零值取 TCP（探针 P1 的三平台结论）。
 	Transport pluginipc.Transport
-	// CommandBuilder 为空时使用 [DefaultCommandBuilder]（.venv 内 python -m <entrypoint>）。
+	// VenvDir 是插件的 Python 环境目录（内含 bin/python 或 Scripts\python.exe），默认构造器据此取解释器；
+	// 空表示 <PluginDir>/.venv（M1 起的原有行为，插件目录可写时由人 uv sync 准备）。环境与插件目录分离时
+	// （插件目录位于只读安装目录，环境放数据目录）由调用方显式给出。本包不创建也不修复这个目录；
+	// 纯空白是错误（fail closed），相对路径在拉起前按内核工作目录转成绝对路径。
+	VenvDir string
+	// CommandBuilder 为空时使用 [DefaultCommandBuilder]（VenvDir 内 python -m <entrypoint>）。
 	CommandBuilder CommandBuilder
 	// Logger 为空时使用 slog.Default()。插件的 stdout / stderr 与状态变化都经它输出，并带 plugin_id 属性。
 	Logger *slog.Logger
@@ -138,6 +146,9 @@ type config struct {
 func newConfig(o Options) (*config, error) {
 	if strings.TrimSpace(o.PluginDir) == "" {
 		return nil, errors.New("supervisor: PluginDir 不能为空")
+	}
+	if o.VenvDir != "" && strings.TrimSpace(o.VenvDir) == "" {
+		return nil, errors.New("supervisor: VenvDir 不能是纯空白（不指定请留空）")
 	}
 	for name, d := range map[string]time.Duration{
 		"HandshakeTimeout": o.HandshakeTimeout, "HealthTimeout": o.HealthTimeout, "ShutdownTimeout": o.ShutdownTimeout,

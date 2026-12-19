@@ -2,7 +2,7 @@
 
 本参考文档描述 `duohelm` 二进制里的客户端侧：客户端基础包 `kernel/client`、命令行 `kernel/cli`（cobra）与二进制入口 `kernel/cmd/duohelm` 的接线。终端界面 `kernel/tui`（`duohelm tui`，Bubble Tea + Lip Gloss）由 M3.5a 起提供骨架、状态栏与插件卡片墙，M3.5b 起提供急停 / 解除、任务面板、事件流驱动的刷新与断线重连。
 
-> **目前实现到 M3.5b，另有 G3b-2 的 `gateway` 子命令**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`；Issue #85 G3b-2 的跨机网关命令：`gateway list|pair|unpair`；Issue #86 R3b 的远程管理命令：`remote enable|disable|status|pair|devices list|devices revoke|confirm-code`；M3.5a 起 `duohelm tui` 可用（状态栏、插件卡片墙、插件启停暂停）；M3.5b 起 TUI 另有急停（`H`）与解除（`R` 加二次确认）、任务面板（`t`）、“初始快照 + `WatchEvents` 事件流”驱动的刷新（不再轮询）以及断线后按 1s–30s 指数退避的自动重连（含重新读取状态文件）。控制 API 的服务端契约见 [控制 API](control-api.md)。
+> **目前实现到 M3.5b，另有 G3b-2 的 `gateway` 子命令**：`kernel/client`（全部）、cobra 迁移（`--version`、`daemon` 行为不变）、全局参数 `--data-dir` / `--json`、统一退出码、`duohelm status`、`duohelm tui` 的注入钩子（未注入时运行期错误），以及 M3.4b 的查询与插件操作命令：`plugin list|start|stop|pause`、`task list|runs`、`audit tail|verify`，Issue #87 P8.1b 的 `plugin setup`（不连接内核），以及 M3.4c 的急停与事件命令：`halt`、`resume`、`events`；Issue #85 G3b-2 的跨机网关命令：`gateway list|pair|unpair`；Issue #86 R3b 的远程管理命令：`remote enable|disable|status|pair|devices list|devices revoke|confirm-code`；M3.5a 起 `duohelm tui` 可用（状态栏、插件卡片墙、插件启停暂停）；M3.5b 起 TUI 另有急停（`H`）与解除（`R` 加二次确认）、任务面板（`t`）、“初始快照 + `WatchEvents` 事件流”驱动的刷新（不再轮询）以及断线后按 1s–30s 指数退避的自动重连（含重新读取状态文件）。控制 API 的服务端契约见 [控制 API](control-api.md)。
 
 ## 职责与边界
 
@@ -27,7 +27,7 @@
 | 流空闲看门狗 | [`kernel/client/watch.go`](../../kernel/client/watch.go)（`Watch`、`EventStream`、`StreamIdleTimeout`）、[`clock.go`](../../kernel/client/clock.go) |
 | 命令树、全局参数、退出码 | [`kernel/cli/cli.go`](../../kernel/cli/cli.go)（`Execute`、`ExitCode`、`UsageError`） |
 | `status` 与 `--json` 输出 | [`kernel/cli/status.go`](../../kernel/cli/status.go)、[`dial.go`](../../kernel/cli/dial.go)（`writeJSON`） |
-| `plugin` / `task` / `audit` 子命令 | [`kernel/cli/plugin.go`](../../kernel/cli/plugin.go)、[`task.go`](../../kernel/cli/task.go)、[`audit.go`](../../kernel/cli/audit.go)；表格输出与转义在 [`render.go`](../../kernel/cli/render.go)（`cell`、`writeTable`）；统一的“拨号 + 超时 + 关闭”在 [`dial.go`](../../kernel/cli/dial.go)（`withClient`） |
+| `plugin` / `task` / `audit` 子命令 | [`kernel/cli/plugin.go`](../../kernel/cli/plugin.go)、[`task.go`](../../kernel/cli/task.go)、[`audit.go`](../../kernel/cli/audit.go)，`plugin setup` 在 [`pluginsetup.go`](../../kernel/cli/pluginsetup.go)；表格输出与转义在 [`render.go`](../../kernel/cli/render.go)（`cell`、`writeTable`）；统一的“拨号 + 超时 + 关闭”在 [`dial.go`](../../kernel/cli/dial.go)（`withClient`） |
 | TUI 的状态机、渲染、I/O 接口与入口 | [`kernel/tui/model.go`](../../kernel/tui/model.go)（`Model`、`Update`、连接代数与重连状态机、急停 / 解除确认）、[`view.go`](../../kernel/tui/view.go)（`View`、状态栏、卡片墙、提示行）、[`panel.go`](../../kernel/tui/panel.go)（任务面板）、[`watch.go`](../../kernel/tui/watch.go)（事件流泵 `pump` 与 goroutine 跟踪器）、[`io.go`](../../kernel/tui/io.go)（`API`、`NewAPI`、`Redial`）、[`run.go`](../../kernel/tui/run.go)（`Run`）、[`clean.go`](../../kernel/tui/clean.go)（服务端文本转义） |
 | `remote` 子命令（Issue #86 R3b） | [`kernel/cli/remote.go`](../../kernel/cli/remote.go)（`newRemoteCmd`）；真实 daemon 的端到端测试在 [`kernel/cmd/duohelm/remoteadmin_test.go`](../../kernel/cmd/duohelm/remoteadmin_test.go) |
 | `gateway` 子命令与配对码脱敏 | [`kernel/cli/gateway.go`](../../kernel/cli/gateway.go)（`newGatewayCmd`、`redactCode`、`redactError`）；真实 daemon + 真实 `duohelm-gateway` 的端到端测试在 [`kernel/cmd/duohelm/e2e_gateway_test.go`](../../kernel/cmd/duohelm/e2e_gateway_test.go) |
@@ -45,6 +45,7 @@
 | `duohelm tui` | 终端界面（见“终端界面（M3.5a / M3.5b）”）；`Env.RunTUI` 未注入时返回运行期错误（退出码 1）；内核未运行等拨号错误按退出码 3；正常退出（`q` / Ctrl+C）退出码 0 | 入口 M3.4a，实现 M3.5a / M3.5b |
 | `duohelm plugin list` | 全部插件的表格，列 `NAME`、`PLUGIN ID`、`STATE`、`DISABLED`、`REASON`（按名称升序，即内核返回的顺序） | M3.4b |
 | `duohelm plugin start\|stop\|pause <插件名>` | 启动（恢复）、停用（持久化“用户停用”）、暂停；成功后输出该插件操作返回时刻的快照（同一张表，仅一行） | M3.4b |
+| `duohelm plugin setup <插件目录名>\|--all --plugins-dir <目录> [--uv-bin <路径>] [--wheel-dir <目录>] [--offline] [--json]` | Issue #87 P8.1b：**不连接内核、不写审计**（不要求 daemon 在运行，直接调用根 `internal/pyenv`，所以不违反 R1），为 `<插件根目录>/<名>`（或 `--all`：按 daemon 的发现规则枚举，只看含 `duohelm.toml` 的直接子目录、跳过 `.` 开头的）在 `<数据目录>/venvs/<plugin_id>-<uv.lock 哈希前 12 位>` 准备独立环境，口径与 `duohelm daemon --auto-setup-venv` 完全一致（`--data-dir` 默认同 daemon），已就绪幂等跳过。`--plugins-dir` 必填；`<插件目录名>` 与 `--all` 必须且只能给一个；名称只能是一级目录名（含路径分隔符、`.` / `..`、`.` 开头一律用法错误，不会逃出插件根目录）；显式给出的空白 `--uv-bin` / `--wheel-dir` / `--data-dir` 是用法错误；`--wheel-dir` 必须是已存在的目录；uv 依次按 `--uv-bin`、`duohelm` 同目录随附的 `uv`（`Env.ExeDir`）、`PATH` 定位，所有目录与 uv 在开始处理任何插件之前校验。一个插件失败不影响其余，全部处理完后有失败退出码 1（错误说明失败个数），`--json` 与人类输出都先输出完整结果：人类输出是 `NAME`、`PLUGIN ID`、`RESULT`（`synced` / `ready` / `failed`）、`ENV DIR / ERROR` 表（`--all` 没有插件时输出“没有插件”）；`--json` 是 `{ok, data_dir, uv, offline, plugins: [{name, plugin_id, ok, synced, env_dir, python, error}]}`（非 protojson，这是它与其他命令的差异，同 `audit verify` 一样失败时仍先输出结果）。Ctrl+C 取消时不再处理后面的插件。 | P8.1b |
 | `duohelm task list` | 任务表，列 `ID`、`HANDLER`、`ENABLED`、`NEXT RUN`、`TRIGGER`（没有下一次触发时 `NEXT RUN` 为 `-`） | M3.4b |
 | `duohelm task runs <任务ID> [--limit N]` | 任务最近的运行记录（内核顺序：最新在前），列 `RUN ID`、`STATUS`、`SCHEDULED`、`STARTED`、`FINISHED`、`REASON`（未设置的时刻为 `-`） | M3.4b |
 | `duohelm audit tail [--limit N]` | 审计链最新的若干条记录，**按 seq 升序**（最新在最后），列 `SEQ`、`TIME`、`ACTOR`、`ACTION`、`PAYLOAD` | M3.4b |
@@ -81,7 +82,7 @@ cobra 的 `SilenceErrors` / `SilenceUsage` 已打开，错误统一由 `main` �
 
 ## `--json` 约定
 
-输出 protojson（`UseProtoNames: true`、`EmitUnpopulated: true`），一条命令一个 JSON 文档（`events` 例外：每行一个 JSON，即 JSON Lines）。protojson 会故意随机化空白，所以输出再经 `json.Indent` 规整为确定的两空格缩进。失败时 stdout 为空，错误在 stderr，退出码按上表；**唯一的例外**是 `audit verify` 校验不通过：校验不通过是正常响应（不是 RPC 错误），`--json` 下 stdout 先输出完整的响应文档（`valid=false`、`failed_seq`、`reason`），再以退出码 1 退出，错误同时写在 stderr。`plugin start|stop|pause --json` 输出各自的响应消息（`StartPluginResponse` 等，内含 `plugin` 快照），`audit tail --json` 输出 `ListAuditResponse`（`records` 已反转为 seq 升序），`halt --json` / `resume --json` 输出 `HaltResponse` / `ResumeResponse`。默认的人类输出（表格 / 键值）不保证稳定，脚本请用 `--json`。
+输出 protojson（`UseProtoNames: true`、`EmitUnpopulated: true`），一条命令一个 JSON 文档（`events` 例外：每行一个 JSON，即 JSON Lines）。protojson 会故意随机化空白，所以输出再经 `json.Indent` 规整为确定的两空格缩进。失败时 stdout 为空，错误在 stderr，退出码按上表；**例外有两处**：`plugin setup` 有插件失败时同样先输出完整结果再退出码 1（见上表），以及 `audit verify` 校验不通过：校验不通过是正常响应（不是 RPC 错误），`--json` 下 stdout 先输出完整的响应文档（`valid=false`、`failed_seq`、`reason`），再以退出码 1 退出，错误同时写在 stderr。`plugin start|stop|pause --json` 输出各自的响应消息（`StartPluginResponse` 等，内含 `plugin` 快照），`audit tail --json` 输出 `ListAuditResponse`（`records` 已反转为 seq 升序），`halt --json` / `resume --json` 输出 `HaltResponse` / `ResumeResponse`。默认的人类输出（表格 / 键值）不保证稳定，脚本请用 `--json`。
 
 ## 客户端类型与审计
 
@@ -89,7 +90,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 
 ## 查询与插件操作命令（M3.4b）
 
-- **位置参数**：`plugin start|stop|pause` 要且只要一个插件名，`task runs` 要且只要一个任务 ID；缺少、多余、空串或纯空白都是用法错误（退出码 2），**不向内核发请求**。`plugin`、`task`、`audit` 单独使用或写未知子命令同样是用法错误。
+- **位置参数**：`plugin start|stop|pause` 要且只要一个插件名（`plugin setup` 的参数规则见上表），`task runs` 要且只要一个任务 ID；缺少、多余、空串或纯空白都是用法错误（退出码 2），**不向内核发请求**。`plugin`、`task`、`audit` 单独使用或写未知子命令同样是用法错误。
 - **`--limit`**：`task runs` 与 `audit tail` 的 `--limit` 是 32 位整数（超出范围或非数字是用法错误），取值**原样交给内核**，客户端不复制内核的边界，避免与契约漂移。两者省略 `--limit` 时的行为不同：`task runs` 发 0，由内核取默认 50；`audit tail` 由 CLI 自己取默认 **20**（最新 20 条，区别于 `ListAudit` 面向通用分页的内核默认 100）。显式给出的值（含 `--limit 0`）一律原样发出：0 表示内核默认值（`task runs` 为 50、`audit tail` 为 100），负数与超过上限（`task runs` 500、`audit tail` 1000）由内核返回 `InvalidArgument`，退出码 1。
 - **`audit tail`**：以 `descending=true` 调用 `ListAudit`（取链尾最新的 limit 条、最新在前），再反转为 seq 升序输出，贴合 `tail` 的阅读习惯；`--json` 的 `records` 同样已反转。它不使用 `after_seq`，没有跟随（`-f`）模式，持续观察用 `events`。
 - **`audit verify`**：先输出结果再退出，见“`--json` 约定”里的例外。人类输出为“审计链校验：通过 / 失败”“记录数”“链尾 seq”“链尾哈希”，失败时追加“首个出错 seq”与“原因”；错误信息（stderr）也带出错 seq 与原因。

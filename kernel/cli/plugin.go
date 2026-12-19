@@ -29,12 +29,12 @@ var pluginTableHeader = []string{"NAME", "PLUGIN ID", "STATE", "DISABLED", "REAS
 func newPluginCmd(g *globals, env *Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "plugin",
-		Short:         "查看与操作插件（list、start、stop、pause）",
+		Short:         "查看与操作插件（list、start、stop、pause）并准备插件环境（setup）",
 		Args:          cobra.NoArgs,
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(*cobra.Command, []string) error {
-			return Usagef("缺少子命令 list、start、stop 或 pause（用 duohelm plugin --help 查看用法）")
+			return Usagef("缺少子命令 list、start、stop、pause 或 setup（用 duohelm plugin --help 查看用法）")
 		},
 	}
 	cmd.AddCommand(&cobra.Command{
@@ -79,6 +79,7 @@ func newPluginCmd(g *globals, env *Env) *cobra.Command {
 				}
 				return r.Msg, nil
 			}),
+		newPluginSetupCmd(g, env),
 	)
 	return cmd
 }
