@@ -21,7 +21,7 @@ import (
 //
 // 本包受 archtest R3 约束不得导入 kernel，所以“怎样停 daemon”“能不能现在更新”都由调用方经 [StopDaemonFunc] 与
 // [PreApplyGuard] 注入（正式使用时，CLI 经 kernel/client 调用 Shutdown 并等待端口关闭）；真实的分渠道替换
-// 由 [Installer] 的实现负责（P8.2b-2），本包只定义接口与调用约定。
+// 由 [Installer] 的实现负责（P8.2b-2，渠道判定见 [DetectChannel]、构造见 [NewInstaller]）。
 //
 // 已知边界：
 //   - 停 daemon 之后 Install 失败并回滚成功，旧版本文件完好，但 daemon 仍是停着的；本包不负责重启它，
@@ -87,7 +87,7 @@ type InstallRequest struct {
 	StagingDir string
 }
 
-// Installer 是一个安装渠道的替换实现（archive / macos-app / nsis / deb，由 P8.2b-2 提供）。
+// Installer 是一个安装渠道的替换实现（archive / macos-app / nsis / deb，见 installer.go；可选实现 [Preflighter] 以便在下载之前拒绝）。
 type Installer interface {
 	// Channel 返回渠道名（[ChannelArchive] 等），用来在清单里选择对应的制品。
 	Channel() string
@@ -178,11 +178,17 @@ func (u *Updater) Apply(ctx context.Context, r ApplyRequest) (*ApplyResult, erro
 	}
 	res.TargetVersion = m.Version.String()
 	channel := u.Installer.Channel()
-	art, ok := m.Find(r.OS, r.Arch, r.Component, channel)
-	if !ok {
+	art, found := m.Find(r.OS, r.Arch, r.Component, channel)
+	plan := Plan{CurrentVersion: r.CurrentVersion, TargetVersion: res.TargetVersion, Channel: channel, Artifact: art}
+	// 渠道可以在任何下载与停机之前拒绝（deb 只提示不替换）；此时制品可能并不存在，所以它先于 ErrNoArtifact。
+	if pf, ok := u.Installer.(Preflighter); ok {
+		if err := pf.Preflight(ctx, plan); err != nil {
+			return res, err
+		}
+	}
+	if !found {
 		return res, fmt.Errorf("%w: os=%s arch=%s component=%s channel=%s", ErrNoArtifact, r.OS, r.Arch, r.Component, channel)
 	}
-	plan := Plan{CurrentVersion: r.CurrentVersion, TargetVersion: res.TargetVersion, Channel: channel, Artifact: art}
 
 	stage, err := newStagingDir(u.StagingParent)
 	if err != nil {
