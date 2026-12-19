@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/xiaoapple0/duohelm/internal/pyenv"
+	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 )
 
 // plugin setup 的测试：假 uv 是本测试二进制重入（TestMain），不依赖宿主的 uv，不联网，不碰真实用户目录。
@@ -84,6 +85,7 @@ type setupFixture struct {
 
 func newSetupFixture(t *testing.T) *setupFixture {
 	t.Helper()
+	testsandbox.New(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

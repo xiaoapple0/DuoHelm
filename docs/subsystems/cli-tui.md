@@ -27,7 +27,7 @@
 | 流空闲看门狗 | [`kernel/client/watch.go`](../../kernel/client/watch.go)（`Watch`、`EventStream`、`StreamIdleTimeout`）、[`clock.go`](../../kernel/client/clock.go) |
 | 命令树、全局参数、退出码 | [`kernel/cli/cli.go`](../../kernel/cli/cli.go)（`Execute`、`ExitCode`、`UsageError`） |
 | `status` 与 `--json` 输出 | [`kernel/cli/status.go`](../../kernel/cli/status.go)、[`dial.go`](../../kernel/cli/dial.go)（`writeJSON`） |
-| `plugin` / `task` / `audit` 子命令 | [`kernel/cli/plugin.go`](../../kernel/cli/plugin.go)、[`task.go`](../../kernel/cli/task.go)、[`audit.go`](../../kernel/cli/audit.go)；表格输出与转义在 [`render.go`](../../kernel/cli/render.go)（`cell`、`writeTable`）；统一的“拨号 + 超时 + 关闭”在 [`dial.go`](../../kernel/cli/dial.go)（`withClient`） |
+| `plugin` / `task` / `audit` 子命令 | [`kernel/cli/plugin.go`](../../kernel/cli/plugin.go)、[`task.go`](../../kernel/cli/task.go)、[`audit.go`](../../kernel/cli/audit.go)，`plugin setup` 在 [`pluginsetup.go`](../../kernel/cli/pluginsetup.go)；表格输出与转义在 [`render.go`](../../kernel/cli/render.go)（`cell`、`writeTable`）；统一的“拨号 + 超时 + 关闭”在 [`dial.go`](../../kernel/cli/dial.go)（`withClient`） |
 | TUI 的状态机、渲染、I/O 接口与入口 | [`kernel/tui/model.go`](../../kernel/tui/model.go)（`Model`、`Update`、连接代数与重连状态机、急停 / 解除确认）、[`view.go`](../../kernel/tui/view.go)（`View`、状态栏、卡片墙、提示行）、[`panel.go`](../../kernel/tui/panel.go)（任务面板）、[`watch.go`](../../kernel/tui/watch.go)（事件流泵 `pump` 与 goroutine 跟踪器）、[`io.go`](../../kernel/tui/io.go)（`API`、`NewAPI`、`Redial`）、[`run.go`](../../kernel/tui/run.go)（`Run`）、[`clean.go`](../../kernel/tui/clean.go)（服务端文本转义） |
 | `remote` 子命令（Issue #86 R3b） | [`kernel/cli/remote.go`](../../kernel/cli/remote.go)（`newRemoteCmd`）；真实 daemon 的端到端测试在 [`kernel/cmd/duohelm/remoteadmin_test.go`](../../kernel/cmd/duohelm/remoteadmin_test.go) |
 | `gateway` 子命令与配对码脱敏 | [`kernel/cli/gateway.go`](../../kernel/cli/gateway.go)（`newGatewayCmd`、`redactCode`、`redactError`）；真实 daemon + 真实 `duohelm-gateway` 的端到端测试在 [`kernel/cmd/duohelm/e2e_gateway_test.go`](../../kernel/cmd/duohelm/e2e_gateway_test.go) |
@@ -82,7 +82,7 @@ cobra 的 `SilenceErrors` / `SilenceUsage` 已打开，错误统一由 `main` �
 
 ## `--json` 约定
 
-输出 protojson（`UseProtoNames: true`、`EmitUnpopulated: true`），一条命令一个 JSON 文档（`events` 例外：每行一个 JSON，即 JSON Lines）。protojson 会故意随机化空白，所以输出再经 `json.Indent` 规整为确定的两空格缩进。失败时 stdout 为空，错误在 stderr，退出码按上表；**唯一的例外**是 `audit verify` 校验不通过：校验不通过是正常响应（不是 RPC 错误），`--json` 下 stdout 先输出完整的响应文档（`valid=false`、`failed_seq`、`reason`），再以退出码 1 退出，错误同时写在 stderr。`plugin start|stop|pause --json` 输出各自的响应消息（`StartPluginResponse` 等，内含 `plugin` 快照），`audit tail --json` 输出 `ListAuditResponse`（`records` 已反转为 seq 升序），`halt --json` / `resume --json` 输出 `HaltResponse` / `ResumeResponse`。默认的人类输出（表格 / 键值）不保证稳定，脚本请用 `--json`。
+输出 protojson（`UseProtoNames: true`、`EmitUnpopulated: true`），一条命令一个 JSON 文档（`events` 例外：每行一个 JSON，即 JSON Lines）。protojson 会故意随机化空白，所以输出再经 `json.Indent` 规整为确定的两空格缩进。失败时 stdout 为空，错误在 stderr，退出码按上表；**例外有两处**：`plugin setup` 有插件失败时同样先输出完整结果再退出码 1（见上表），以及 `audit verify` 校验不通过：校验不通过是正常响应（不是 RPC 错误），`--json` 下 stdout 先输出完整的响应文档（`valid=false`、`failed_seq`、`reason`），再以退出码 1 退出，错误同时写在 stderr。`plugin start|stop|pause --json` 输出各自的响应消息（`StartPluginResponse` 等，内含 `plugin` 快照），`audit tail --json` 输出 `ListAuditResponse`（`records` 已反转为 seq 升序），`halt --json` / `resume --json` 输出 `HaltResponse` / `ResumeResponse`。默认的人类输出（表格 / 键值）不保证稳定，脚本请用 `--json`。
 
 ## 客户端类型与审计
 

@@ -55,7 +55,7 @@
 // # 输出
 //
 // 默认输出面向人阅读，不保证稳定；--json 输出 protojson（UseProtoNames、EmitUnpopulated）一个 JSON 文档，
-// 失败时 stdout 不输出任何内容、错误写在 stderr（唯一的例外是 audit verify 校验不通过：它先把完整的校验结果写到 stdout，再以退出码 1 退出）。
+// 失败时 stdout 不输出任何内容、错误写在 stderr（例外有两处：audit verify 校验不通过、plugin setup 有插件失败：它们先把完整的结果写到 stdout，再以退出码 1 退出）。
 // 服务端给出的文本（原因、payload）里的控制字符在人类输出中转义，不会控制用户的终端。Token 不会出现在任何输出里。
 // 客户端类型固定为 cli（写入内核的操作审计）。
 //
