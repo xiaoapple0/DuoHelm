@@ -14,6 +14,9 @@
 //	duohelm status                  内核版本、已运行时长、急停状态、插件按状态计数、任务数
 //	duohelm plugin list             列出插件（NAME、PLUGIN ID、STATE、DISABLED、REASON）
 //	duohelm plugin start|stop|pause <插件名>
+//	duohelm plugin setup <插件目录名>|--all --plugins-dir <目录> [--uv-bin 路径] [--wheel-dir 目录] [--offline]
+//	                                直接调用 uv 为插件在 <数据目录>/venvs 准备独立 Python 环境（幂等；不连接内核、不写审计，环境目录与 daemon --auto-setup-venv 一致）；
+//	                                某个插件失败不影响其余，有失败退出码 1；--json 先输出完整 {ok, data_dir, uv, offline, plugins[]} 再退出
 //	duohelm task list               列出调度任务
 //	duohelm task runs <任务ID> [--limit N]
 //	duohelm audit tail [--limit N]  最新的审计记录，按 seq 升序（最新在最后）
@@ -90,6 +93,9 @@ type Env struct {
 	// IsTerminal 判断 Stdin 是否是交互终端（resume 与 update apply 在没有 --yes 时据此决定提示确认还是以用法错误拒绝）；
 	// 可注入以便测试三种确认路径，nil 视为非终端（Fail-Closed，即必须 --yes）。
 	IsTerminal func(io.Reader) bool
+
+	// ExeDir 是 duohelm 可执行文件所在目录，plugin setup 在其中查找随附的 uv；空表示不查随附（只看 --uv-bin 与 PATH）。
+	ExeDir string
 
 	// Update 是 update 命令的装配：内置更新源与信任公钥、默认清单地址，以及测试里可注入的渠道判定与外部命令。
 	// Component 与 CurrentVersion 由命令按 Version 补全，不必设置。零值没有内置更新源与公钥：

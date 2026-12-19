@@ -2,7 +2,7 @@
 //
 // 一个 [Supervisor] 对应一个插件，负责：
 //   - 拉起前的静态判定（清单损坏 → failed；平台或契约不兼容 → incompatible）；
-//   - 拉起 .venv 内的 python -m <entrypoint>（环境准备与拉起分离，依赖安装不计入握手时限），
+//   - 拉起环境目录（默认 .venv，见 Options.VenvDir）内的 python -m <entrypoint>（环境准备与拉起分离，依赖安装不计入握手时限），
 //     并经 [pluginipc] 的一次性会话 Token 与就绪文件完成 Handshake，校验插件自报的身份与契约；
 //   - active 期间周期性 Health 探活，连续失败即重启；
 //   - 永久错误直接转 failed，瞬态启动失败与运行期崩溃按指数退避重启，连续失败达上限转 paused；

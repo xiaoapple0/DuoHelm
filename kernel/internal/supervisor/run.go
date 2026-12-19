@@ -157,7 +157,7 @@ type instance struct {
 // 返回时本次拉起的全部资源（进程树、会话目录、连接、读取协程）都已释放。
 func (s *Supervisor) attempt(ctx context.Context, m *manifest.Manifest, launch int) (res attemptResult) {
 	cfg := s.cfg
-	cmd, err := cfg.builder(LaunchSpec{Ctx: ctx, PluginDir: cfg.PluginDir, Manifest: m, Launch: launch})
+	cmd, err := cfg.builder(LaunchSpec{Ctx: ctx, PluginDir: cfg.PluginDir, VenvDir: cfg.VenvDir, Manifest: m, Launch: launch})
 	if ctx.Err() != nil {
 		// 构造期间（可能耗时的环境准备）被停用：不创建会话、不拉起进程，无论构造器返回了什么。
 		return attemptResult{err: errStopped}

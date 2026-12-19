@@ -5,8 +5,10 @@
 //	duohelm --version
 //	duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>]
 //	               [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径>] [--api=false]
+//	               [--auto-setup-venv [--uv-bin <路径>] [--wheel-dir <目录>] [--offline-venv]]   （Issue #87 P8.1b：拉起前自动准备插件环境）
 //	duohelm status [--data-dir <目录>] [--json]
 //	duohelm plugin list|start|stop|pause <插件名> | task list|runs <任务ID> | audit tail|verify   （M3.4b，见 kernel/cli）
+//	duohelm plugin setup <插件目录名>|--all --plugins-dir <目录> [--uv-bin <路径>] [--wheel-dir <目录>] [--offline]   （Issue #87 P8.1b，见 kernel/cli）
 //	duohelm halt [--reason 文本] | resume [--reason 文本] [--yes] | events [--topic 前缀]...         （M3.4c，见 kernel/cli）
 //	duohelm gateway list | pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>] | unpair <网关ID>   （G3b-2，见 kernel/cli）
 //	duohelm update check|apply [--manifest-url <URL>|--offline-dir <目录>] [--pubkey-file <文件>] [--yes]   （Issue #87 P8.2c，见 kernel/cli）
@@ -53,6 +55,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		// resume 的交互确认读真实标准输入；run 的调用方（测试）不关心它，没有终端时 resume 必须 --yes。
 		Stdin:      os.Stdin,
 		IsTerminal: isTerminal,
+		// plugin setup 在 duohelm 同目录查找随附的 uv。
+		ExeDir: executableDir(),
 	})
 }
 

@@ -36,7 +36,7 @@ import (
 )
 
 // daemonUsage 是 daemon 子命令的用法，出现在参数错误里。
-const daemonUsage = "用法: duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径> | --secrets-deferred-unlock] [--api=false]"
+const daemonUsage = "用法: duohelm daemon --plugins-dir <目录> [--runtime-dir <目录>] [--data-dir <目录>] [--secrets-backend none|keyring|file] [--secrets-passphrase-file <路径> | --secrets-deferred-unlock] [--api=false] [--auto-setup-venv [--uv-bin <路径>] [--wheel-dir <目录>] [--offline-venv]]"
 
 // 密钥库后端的命令行取值。none 表示不打开密钥库（M2 没有任何消费者，默认不触碰系统密钥库）。
 const (
@@ -68,6 +68,17 @@ type daemonConfig struct {
 	// DisableAPI 为 true（命令行 --api=false）时不启动控制 API、不写状态文件；默认（零值）启动，监听 127.0.0.1 的随机端口。
 	DisableAPI bool
 
+	// AutoSetupVenv 为 true（命令行 --auto-setup-venv，默认 false）时，每个插件在拉起前先经 internal/pyenv 在
+	// <DataDir>/venvs 下准备（或校验）独立环境并以它启动；失败只让该插件进入 failed。默认关闭时保持 M1 起的行为：
+	// 只使用插件目录里人预先准备好的 .venv，缺失即 failed，daemon 不创建任何环境。
+	AutoSetupVenv bool
+	// UVBin 是 uv 可执行文件路径（--uv-bin，仅 AutoSetupVenv 时有效）；空表示按“可执行文件同目录随附 → PATH”定位。
+	UVBin string
+	// WheelDir 是本地 wheel 目录（--wheel-dir，仅 AutoSetupVenv 时有效），经 uv --find-links 使用，必须是已存在的目录。
+	WheelDir string
+	// OfflineVenv 为 true（--offline-venv，仅 AutoSetupVenv 时有效）时 uv 以离线模式同步（--offline --no-index）。
+	OfflineVenv bool
+
 	// tune 在创建每个 Supervisor 之前调整它的选项（测试用来放宽冷启动的握手时限）；nil 表示不调整。
 	// 它在 daemon 装配好 OnStateChange 之后调用，测试若覆盖 OnStateChange 就会让审计与事件失效，由测试自己负责。
 	tune func(*supervisor.Options)
@@ -83,6 +94,8 @@ type daemonConfig struct {
 	gatewayTune func(*gatewayclient.ManagerConfig)
 	// beforeStopPlugins 在停机时、停用插件之前调用（测试用它模拟“停用插件很慢”）；nil 表示不调用。
 	beforeStopPlugins func()
+	// exeDir 覆盖“随附 uv 所在目录”（测试用，避免依赖测试二进制所在目录）；空表示可执行文件所在目录。
+	exeDir string
 	// remoteTune 在创建远程管理控制器之前调整它的选项（测试用它注入时钟、缩短风险日志间隔与停止超时）；nil 表示不调整。
 	remoteTune func(*remoteControllerOptions)
 }
@@ -148,6 +161,10 @@ func parseDaemonArgs(args []string) (daemonConfig, error) {
 	fs.StringVar(&cfg.SecretsBackend, "secrets-backend", secretsBackendNone, "密钥库后端 none|keyring|file（默认 none）")
 	fs.StringVar(&cfg.SecretsPassphraseFile, "secrets-passphrase-file", "", "口令文件路径（--secrets-backend file 时必填）")
 	fs.BoolVar(&cfg.SecretsDeferredUnlock, "secrets-deferred-unlock", false, "密钥库以锁定态启动，稍后在内存中解锁（仅 --secrets-backend file 且不给 --secrets-passphrase-file）")
+	fs.BoolVar(&cfg.AutoSetupVenv, "auto-setup-venv", false, "拉起每个插件前自动准备其独立 Python 环境（默认 false；环境放 <数据目录>/venvs）")
+	fs.StringVar(&cfg.UVBin, "uv-bin", "", "uv 可执行文件路径（仅 --auto-setup-venv；默认先找可执行文件同目录随附的 uv，再查 PATH）")
+	fs.StringVar(&cfg.WheelDir, "wheel-dir", "", "本地 wheel 目录（仅 --auto-setup-venv；经 uv --find-links 使用）")
+	fs.BoolVar(&cfg.OfflineVenv, "offline-venv", false, "自动准备环境时以离线模式运行 uv（仅 --auto-setup-venv）")
 	enableAPI := fs.Bool("api", true, "是否启动控制 API（默认开启；--api=false 关闭，不写状态文件）")
 	if err := fs.Parse(args); err != nil {
 		return daemonConfig{}, usagef("daemon 参数错误: %v\n%s", err, daemonUsage)
@@ -168,6 +185,9 @@ func parseDaemonArgs(args []string) (daemonConfig, error) {
 		return daemonConfig{}, usagef("--data-dir 不能为空白\n%s", daemonUsage)
 	}
 	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, set["secrets-passphrase-file"], cfg.SecretsDeferredUnlock); err != nil {
+		return daemonConfig{}, err
+	}
+	if err := validateVenvFlags(cfg.AutoSetupVenv, cfg.UVBin, cfg.WheelDir, set["uv-bin"], set["wheel-dir"], cfg.OfflineVenv); err != nil {
 		return daemonConfig{}, err
 	}
 	cfg.DisableAPI = !*enableAPI
@@ -339,8 +359,8 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //
 // 无法再静默的目录参数错误（插件目录、runtime 目录、重复插件 ID）在打开数据目录之前就返回，不留下任何副作用。
 // 进程树管理只经 supervisor：本包不直接依赖 proctree。单个插件启动失败（清单损坏、缺 .venv、不兼容……）
-// 只记日志、不影响其他插件，也不让 daemon 退出。daemon 不负责创建插件的 .venv：缺环境的插件直接进入 failed，
-// 依赖安装（uv sync）留待后续里程碑。
+// 只记日志、不影响其他插件，也不让 daemon 退出。默认（不带 --auto-setup-venv）daemon 不创建插件的 .venv：
+// 缺环境的插件直接进入 failed；带 --auto-setup-venv 时每个插件拉起前经 internal/pyenv 准备数据目录里的独立环境（见 venvsetup.go）。
 func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (err error) {
 	// ctx 在收到停止信号（parent 被取消）或控制 API 的 Shutdown RPC 受理后被取消，二者走同一条有序停机路径（teardown）。
 	ctx, cancelCause := context.WithCancelCause(parent)
@@ -351,9 +371,18 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	if err := validateSecretsFlags(cfg.SecretsBackend, cfg.SecretsPassphraseFile, cfg.SecretsPassphraseFile != "", cfg.SecretsDeferredUnlock); err != nil {
 		return err
 	}
+	if err := validateVenvFlags(cfg.AutoSetupVenv, cfg.UVBin, cfg.WheelDir, cfg.UVBin != "", cfg.WheelDir != "", cfg.OfflineVenv); err != nil {
+		return err
+	}
 	pluginsDir, err := resolveDir("plugins-dir", cfg.PluginsDir)
 	if err != nil {
 		return err
+	}
+	wheelDir := ""
+	if cfg.AutoSetupVenv && cfg.WheelDir != "" {
+		if wheelDir, err = resolveDir("wheel-dir", cfg.WheelDir); err != nil {
+			return err
+		}
 	}
 	runtimeDir := ""
 	if cfg.RuntimeDir != "" {
@@ -592,6 +621,15 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		sup  *supervisor.Supervisor
 	}
 	var skipped []deferredPlugin
+	var venv *venvSetup
+	if cfg.AutoSetupVenv {
+		exeDir := cfg.exeDir
+		if exeDir == "" {
+			exeDir = executableDir()
+		}
+		venv = &venvSetup{dataDir: dataDir, uvBin: cfg.UVBin, exeDir: exeDir, wheelDir: wheelDir, offline: cfg.OfflineVenv, logger: logger}
+		logger.Info("已开启插件环境自动准备", "env_root", filepath.Join(dataDir, "venvs"), "offline", cfg.OfflineVenv)
+	}
 	for _, dir := range dirs {
 		name := filepath.Base(dir)
 		opts := supervisor.Options{
@@ -600,6 +638,9 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		}
 		if cfg.tune != nil {
 			cfg.tune(&opts)
+		}
+		if venv != nil {
+			opts.CommandBuilder = venv.wrap(opts.CommandBuilder) // 在 tune 之后包装：测试替换的构造器同样先经环境准备
 		}
 		s, err := supervisor.New(opts)
 		if err != nil {
