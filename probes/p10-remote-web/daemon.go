@@ -50,6 +50,11 @@ const stubPlugin = "probe-stub"
 // startDaemon 以 env 为环境启动 `duohelm daemon`，日志写 dir/daemon.log。数据目录交给 daemon 自己创建
 // （Windows 上它会设置私有 ACL；预先建好的目录会因继承了过宽的 ACL 被拒绝），插件目录里放一个占位插件。
 func startDaemon(bin, dir string, env []string) (*daemon, string, error) {
+	return startDaemonWith(bin, dir, env, nil, "daemon.log")
+}
+
+// startDaemonWith 同 [startDaemon]，另追加 extra 参数（密钥库开关），日志写 dir/logName（同一目录多次启动时各用各的日志名）。
+func startDaemonWith(bin, dir string, env, extra []string, logName string) (*daemon, string, error) {
 	dataDir := filepath.Join(dir, "data")
 	pluginsDir := filepath.Join(dir, "plugins")
 	runtimeDir := filepath.Join(dir, "run")
@@ -62,12 +67,12 @@ func startDaemon(bin, dir string, env []string) (*daemon, string, error) {
 	if err := os.WriteFile(filepath.Join(stubDir, "duohelm.toml"), []byte(stubManifest), 0o600); err != nil {
 		return nil, "", err
 	}
-	logPath := filepath.Join(dir, "daemon.log")
+	logPath := filepath.Join(dir, logName)
 	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, "", err
 	}
-	cmd := exec.Command(bin, "daemon", "--plugins-dir", pluginsDir, "--runtime-dir", runtimeDir, "--data-dir", dataDir)
+	cmd := exec.Command(bin, append([]string{"daemon", "--plugins-dir", pluginsDir, "--runtime-dir", runtimeDir, "--data-dir", dataDir}, extra...)...)
 	cmd.Env = env
 	cmd.Stdout, cmd.Stderr = lf, lf
 	if err := cmd.Start(); err != nil {

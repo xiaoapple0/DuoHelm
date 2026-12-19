@@ -18,6 +18,8 @@ type config struct {
 	Bin     string // duohelm 二进制的绝对路径
 	WorkDir string // 工作目录（数据目录、日志、沙箱的用户目录都在其下）
 	Strict  bool   // 要求的环境（非回环网卡）缺失记为 FAIL 而不是 SKIP
+
+	HeartbeatWait time.Duration // 等 WatchEvents 心跳的时限；0 用默认值（服务端间隔 30 秒）
 }
 
 const (
@@ -116,6 +118,31 @@ func runAccess(ctx context.Context, cfg config, rep *report) {
 	}
 }
 
+// runUnlock 运行第 9 项：在独立的数据目录上先以凭据式启动、再重启为锁定态启动，对比两条解锁路径。
+func runUnlock(ctx context.Context, cfg config, rep *report) {
+	home := filepath.Join(cfg.WorkDir, "home")
+	dir := filepath.Join(cfg.WorkDir, "p10-unlock")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		rep.add("setup.unlock-workdir", "创建第二阶段工作目录", fail, err.Error())
+		skipRest(rep, "创建工作目录失败，无法继续", unlockIDs...)
+		return
+	}
+	for _, d := range sandboxDirs(home) {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			rep.add("setup.unlock-workdir", "创建第二阶段工作目录", fail, err.Error())
+			skipRest(rep, "创建工作目录失败，无法继续", unlockIDs...)
+			return
+		}
+	}
+	h, err := newDaemonHost(ctx, cfg.Bin, dir, sandboxEnv(os.Environ(), home))
+	if err != nil {
+		rep.add("setup.unlock-workdir", "创建第二阶段工作目录", fail, err.Error())
+		skipRest(rep, "创建工作目录失败，无法继续", unlockIDs...)
+		return
+	}
+	runUnlockChecks(cfg, rep, h, randToken(24))
+}
+
 // runAccessChecks 在已就绪的内核（ctl 是它的本机一侧）上运行全部访问控制检查；与进程拉起分开，便于对假内核做单测。
 func runAccessChecks(cfg config, rep *report, ctl control) {
 	const title = "默认关闭：没有启用前远程服务不监听"
@@ -146,7 +173,7 @@ func runAccessChecks(cfg config, rep *report, ctl control) {
 	}
 	rep.add("setup.enable", enableTitle, pass, "")
 
-	e := &env{rep: rep, ctl: ctl, addr: st.ActualAddr, pool: pool}
+	e := &env{rep: rep, ctl: ctl, addr: st.ActualAddr, pool: pool, heartbeatWait: cfg.HeartbeatWait}
 	checkUnpaired(e)
 	if p, err := e.pair("readonly", "p10-guards"); err != nil {
 		rep.add("c2.control", "对照：已配对设备带正常浏览器请求头访问得到 200", fail, "配对失败："+err.Error())
@@ -162,6 +189,9 @@ func runAccessChecks(cfg config, rep *report, ctl control) {
 	}
 	checkRevoke(e)
 	checkNoConfigAPI(e)
+	checkReauth(e)
+	checkStream(e)
+	checkNarrowLayout(e)
 
 	runNonLoopback(cfg, e)
 }
