@@ -202,7 +202,7 @@ func (f *fakeKernel) pairHTTP(w http.ResponseWriter, r *http.Request, reject fun
 		if f.m("cookie-lax") {
 			ck.SameSite = http.SameSiteLaxMode
 		}
-		if !(f.nonLoop && f.m("nl-no-cookie")) { // 303 但不签发 Cookie：只在非回环阶段生效
+		if !f.nonLoop || !f.m("nl-no-cookie") { // 303 但不签发 Cookie：只在非回环阶段生效
 			http.SetCookie(w, ck)
 		}
 		w.Header().Set("Location", "/")
