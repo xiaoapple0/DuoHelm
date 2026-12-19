@@ -1,6 +1,7 @@
-// Package update 是 DuoHelm 的自研更新模块（Issue #87 P8.2a-1 起）：更新清单契约与 Ed25519 验签。
+// Package update 是 DuoHelm 的自研更新模块（Issue #87 P8.2a-1 起）：更新清单契约、Ed25519 验签与更新包安全解压。
 // 纯 Go、无 CGO，只依赖标准库，不依赖 kernel、gateway（archtest R3），所以 duohelm、duohelm-desktop 与 duohelm-gateway 都可以共用。
-// 本 PR 只交付“清单是否可信、是否应当更新”的判定；下载、安全解压、安全门禁与分渠道替换属后续子任务（P8.2a-2 / P8.2b-1 / P8.2b-2）。
+// 目前交付两块：“清单是否可信、是否应当更新”的判定（P8.2a-1），与把已校验的更新包安全解到全新目录的解压器（P8.2a-2，见 [Extract]）；
+// 下载、安全门禁与分渠道替换属后续子任务（P8.2b-1 / P8.2b-2）。发布方的离线签名工具在子目录 cmd/duohelm-sign，不随客户端分发。
 //
 // # 清单与签名
 //
@@ -16,6 +17,13 @@
 // [Verifier.Check] 在此之上再做 [Manifest.CheckUpgrade]：dev 构建拒绝自动更新（[ErrDevVersion]）、目标版本低于当前（[ErrDowngrade]）、
 // 等于当前（[ErrUpToDate]）、当前版本低于 min_from_version（[ErrBelowMinFrom]）。当前版本不是严格 SemVer 也不是 "dev" 时报
 // [ErrInvalidVersion]，绝不当作“可更新”。
+//
+// # 安全解压
+//
+// [Extract]（与 [ExtractTarGz]、[ExtractZip]）只解压 .tar.gz 与 .zip，目标目录必须不存在或为空；条目只允许普通文件与目录，
+// 符号链接、硬链接、设备等一律拒绝（[ErrUnsafeArchive]），路径必须是不含 ".."、反斜杠、盘符、冒号与 Windows 保留名的相对路径，
+// 大小写折叠后重名也拒绝；条目数、单文件字节数与总解压字节数受 [Limits] 约束，按实际读出的字节计、不信任头里声明的大小
+// （[ErrArchiveTooLarge]，防 Zip Bomb）。任何一项不合规整包拒绝，并清理已写出的内容。细则与已知边界见 extract.go 顶部注释。
 //
 // # 已知边界
 //
