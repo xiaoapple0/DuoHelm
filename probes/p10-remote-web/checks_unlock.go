@@ -215,14 +215,14 @@ func runUnlockChecks(cfg config, rep *report, h host, pass string) {
 func systemdCredsInfo() string {
 	path, err := exec.LookPath("systemd-creds")
 	if err != nil {
-		return "未找到 systemd-creds：凭据式启动只模拟了它的运行期产物（0400 的口令文件），没有实测加密 / 解密与 TPM2 绑定"
+		return "未找到 systemd-creds：凭据式启动只模拟了它的运行期产物（0600 的口令文件），没有实测加密 / 解密与 TPM2 绑定"
 	}
 	out, err := exec.Command(path, "--version").CombinedOutput()
 	if err != nil {
 		return "找到 " + path + " 但 --version 失败：" + err.Error()
 	}
 	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-	return "找到 " + path + "（" + first + "）；探针仍只模拟其运行期产物（0400 的口令文件），没有实测加密 / 解密与 TPM2 绑定"
+	return "找到 " + path + "（" + first + "）；探针仍只模拟其运行期产物（0600 的口令文件），没有实测加密 / 解密与 TPM2 绑定"
 }
 
 // checkLocked：锁定期间只读与急停可用，且密钥库路径确实不可用。

@@ -225,7 +225,7 @@ Windows 上可执行文件带 `.exe`；Windows 没有 `SIGTERM`，结束 daemon 
 - 环境：GitHub Actions 托管 runner，宿主内核 `7.0.0-1024-azure`；容器镜像 `debian:12-slim`（`debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c`，Debian GNU/Linux 12 bookworm），以普通用户 `probe` 运行探针；`duohelm` 以 `CGO_ENABLED=0` 构建；工作流先在 runner 上跑探针自己的 `gofmt` / `vet` / `test`（带 `P10_DUOHELM_BIN`）/ `test -race` / 固定版本 `golangci-lint`，全部通过；
 - 结果：`PASS 47，FAIL 0，INFO 3，SKIP 0`，上文“通过标准”表里的全部必需检查都是 `PASS`（含 `setup.daemon-stop`：Linux 上 `SIGTERM` 后 daemon 有序退出、退出码 0）；`INFO` 三项是 `c10.manual`（人工步骤提示）、`c9.measure` 与 `c9.systemd-creds`；
 - `c9.measure`（单次运行，非统计结果）：凭据式启动就绪 250 ms，锁定态启动就绪 60 ms，远程解锁（口令校验含 Argon2id）180 ms；锁定态启动之后还需要一位管理员经远程页面完成二次验证；
-- `c9.systemd-creds`：容器里没有 `systemd-creds`，凭据式启动只模拟了它的运行期产物（0400 的口令文件）；没有实测加密 / 解密与 TPM2 绑定；
+- `c9.systemd-creds`：容器里没有 `systemd-creds`，凭据式启动只模拟了它的运行期产物（0600 的口令文件）；没有实测加密 / 解密与 TPM2 绑定；
 - 偏差：没有 `FAIL`，也没有因环境缺失而 `SKIP` 的必需检查（`-strict` 要求非回环网卡，容器的 `eth0` 提供了它）；此前在 Windows 11 开发机上的本地试跑（46 项 `PASS`）只是开发期自检，不作为本探针的结论，上文对比表“解锁耗时”一行里的 Windows 数字已被本次 Linux 实测取代。
 
 **Maintainer 确认**：Maintainer 已确认上述实测结论与“网页远程高危解锁 vs `systemd-creds` 自动解锁 vs 二者并存”的推荐（门禁 `P10` 放行，见 Issue #86 的进度看板），决策已回写，见上文“建议”处的链接。

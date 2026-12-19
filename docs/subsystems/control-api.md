@@ -20,7 +20,7 @@
   - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）的适配器把 `supervisor`、`scheduler`、`audit`、`config`、`halt`、`eventbus` 接上；
   - 事件的持久化与断线续传（事件总线本身不持久化，见下文“事件流”）；
   - 客户端：CLI / TUI / 桌面外壳 / 网页都只是客户端，统一走同一套 API，没有任何客户端专属的后门接口；
-  - TLS、多用户 / 多凭据、远程访问（属 M4）。
+  - TLS、多用户 / 多凭据、远程访问（后者由 [远程网页管理](remote-web.md) 另行落地，不经本回环 API）。
 - **依赖方向**：`kernel/internal/api` **不导入任何其他 `kernel/internal` 包**，由 `archtest` 规则 **R16** 机械锁定（必须保持单包：子包依赖 `api` 本身也会被判为违规）；它可以依赖 `kernel/apistate`、生成的契约 `gen/go`、`connectrpc.com/connect` 与标准库。`kernel/apistate` 只依赖标准库，以及仅 Windows 才编译的根 `internal/winacl`（DACL 校验，R3 允许；它不是 `kernel/internal`）与其依赖 `golang.org/x/sys/windows`，因为 CLI / TUI 要读它，受 R1（`kernel/cli`、`kernel/tui`、`kernel/client`、`kernel/apistate` 不得依赖 `kernel/internal`；M3.7 把后两者加入来源）约束。除 `kernel/cmd/duohelm` 与包自身外，任何包（含测试文件）不得导入 `kernel/internal/api` 与 `kernel/internal/halt`，由 R17 锁定；`api` 反向依赖 `halt` 由 R16 抓。
 
 ## 单一真相源（Source of Truth）
@@ -234,7 +234,7 @@
 - **`halt.Open` 失败拒绝启动（Fail-Closed）**：`halt_state` 读不出或行不合法意味着“是否急停”未知，不当作“未急停”。启动时若处于急停状态，日志记一条警告。因为 `kernel.start` 已写入，拒绝启动也会经收尾路径写 `kernel.stop`（`reason = startup_failed`）。
 - **`plugins.disabled` 的读取口径**：键不存在是空列表；值必须是**元素非空的 JSON 字符串数组**，`null`、对象、非字符串元素、空字符串元素、数组之后的多余内容都是非法值，拒绝启动，错误信息指明配置键 `kernel/plugins.disabled`（`config` 的 `kernel` 命名空间）。列表里有插件目录中不存在的名字时只记警告日志。`api` 的 `LoadDisabled` 用同一个解析函数，所以运行期读到非法值同样是错误而不是空列表。
 - **被停用的插件**：用目录名登记进 `Manager`（客户端能看到它处于 `off` 且 `disabled = true`，并能 `StartPlugin`），但不参与 `StartAll`。因为 `Manager.StartAll` 会启动全部已登记的插件，这些插件在 `StartAll` 之后才登记；此前没有任何东西能操作它们（控制 API 在最后才启动），所以不存在被误启动的窗口。
-- **控制 API 最后启动**：全部插件与调度器就绪之后才开放，客户端看到的是装配完整的内核。监听 `127.0.0.1` 的随机端口，不提供修改监听地址的参数（远程访问属 M4）。启动失败（监听、状态文件写入）拒绝整个 daemon 启动。
+- **控制 API 最后启动**：全部插件与调度器就绪之后才开放，客户端看到的是装配完整的内核。监听 `127.0.0.1` 的随机端口，不提供修改监听地址的参数（远程访问由 [远程网页管理](remote-web.md) 另行提供，不经本回环 API）。启动失败（监听、状态文件写入）拒绝整个 daemon 启动。
 - **`--api=false`**：不启动控制 API、不监听端口、不写状态文件，日志写明“控制 API 已关闭”；其余装配（含急停与停用列表）照常。默认开启。`--api false`（空格分隔）不是合法写法（布尔参数只认 `--api`、`--api=true`、`--api=false`），会作为多余的位置参数被拒绝。
 - **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后才是原有顺序——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
 - **状态文件残留**：内核崩溃后 `api.json` 会留下；新实例启动时 `apistate.Write` 原子覆盖它（数据目录单实例锁保证不会覆盖仍在运行的实例）。客户端对“文件在但进程已退出”的处理：连接被拒绝时 `kernel/client` 返回 `ErrNotRunning` 并提示状态文件可能残留，CLI 退出码为 3（见 [CLI 与 TUI](cli-tui.md)）。
