@@ -2,10 +2,12 @@ package pyenv
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -88,7 +90,9 @@ func TestRealUVSimEchoOfflineFromLocalCache(t *testing.T) {
 	}
 }
 
-// copyTree 把 src 复制到 dst；只复制普通文件与目录（符号链接与特殊文件跳过）。
+// copyTree 把 src 复制到 dst：保留普通文件的权限位（uv 管理的 Python 依赖 bin/python* 的可执行位），
+// 并复制符号链接（bin/python → python3.x、lib/libpython*.so 等）；特殊文件跳过。
+// 链接目标必须是相对路径且解析后仍在 src 内，否则测试失败，避免把宿主机其他位置带进沙箱。
 func copyTree(t *testing.T, dst, src string) {
 	t.Helper()
 	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
@@ -103,12 +107,57 @@ func copyTree(t *testing.T, dst, src string) {
 		switch {
 		case d.IsDir():
 			return os.MkdirAll(target, 0o755)
+		case d.Type()&fs.ModeSymlink != 0:
+			link, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			if filepath.IsAbs(link) {
+				return fmt.Errorf("符号链接 %s 指向绝对路径 %s，拒绝复制", p, link)
+			}
+			resolved := filepath.Join(filepath.Dir(p), link)
+			if inside, err := filepath.Rel(src, resolved); err != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("符号链接 %s 指向 %s，逃出了 %s", p, link, src)
+			}
+			return os.Symlink(link, target)
 		case d.Type().IsRegular():
-			copyFile(t, target, p, 0o644)
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			copyFile(t, target, p, fi.Mode().Perm())
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("复制 %s: %v", src, err)
+	}
+}
+
+func TestCopyTreePreservesModeAndRelativeSymlinks(t *testing.T) {
+	src := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(src, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(src, "bin", "python3.12"), "fake")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(src, "bin", "python3.12"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("python3.12", filepath.Join(src, "bin", "python")); err != nil {
+		t.Skipf("当前环境不能创建符号链接: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "copy")
+	copyTree(t, dst, src)
+	fi, err := os.Stat(filepath.Join(dst, "bin", "python3.12"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0 {
+		t.Errorf("可执行位被丢弃: %v", fi.Mode())
+	}
+	if link, err := os.Readlink(filepath.Join(dst, "bin", "python")); err != nil || link != "python3.12" {
+		t.Errorf("符号链接应原样复制: %q %v", link, err)
 	}
 }

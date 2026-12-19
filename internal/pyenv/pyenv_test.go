@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -69,7 +70,7 @@ func TestSyncEnvStripsInheritedAndIsolates(t *testing.T) {
 	}
 	want := map[string]string{
 		"PATH": "/bin", "KEEP_ME": "1", "UV_PROJECT_ENVIRONMENT": "/env", "UV_PYTHON_INSTALL_DIR": "/py",
-		"UV_CACHE_DIR": "/cache", "UV_PYTHON_DOWNLOADS": "never", "UV_NO_PROGRESS": "1",
+		"UV_CACHE_DIR": "/cache", "UV_PYTHON_DOWNLOADS": "never", "UV_NO_PROGRESS": "1", "UV_NO_CONFIG": "1",
 	}
 	for k, v := range want {
 		if m[k] != v {
@@ -79,11 +80,15 @@ func TestSyncEnvStripsInheritedAndIsolates(t *testing.T) {
 	if _, ok := m[""]; !ok {
 		t.Error("Windows 内部变量（空名）应原样保留")
 	}
-	// 在线模式不设 UV_PYTHON_DOWNLOADS。
-	for _, kv := range syncEnv(base, Options{PythonDir: "/py", CacheDir: "/c"}, "/env") {
+	// 在线模式不设 UV_PYTHON_DOWNLOADS，但同样禁止读取宿主机的 uv.toml。
+	online := syncEnv(base, Options{PythonDir: "/py", CacheDir: "/c"}, "/env")
+	for _, kv := range online {
 		if strings.HasPrefix(kv, "UV_PYTHON_DOWNLOADS=") {
 			t.Errorf("在线模式不应设置 %s", kv)
 		}
+	}
+	if !slices.Contains(online, "UV_NO_CONFIG=1") {
+		t.Errorf("在线模式也必须设置 UV_NO_CONFIG=1: %v", online)
 	}
 }
 
@@ -118,6 +123,7 @@ func TestEnsureEnvFirstSyncAndIdempotent(t *testing.T) {
 	if env["UV_PROJECT_ENVIRONMENT"] != wantDir ||
 		env["UV_PYTHON_INSTALL_DIR"] != filepath.Join(o.DataDir, "python") ||
 		env["UV_CACHE_DIR"] != filepath.Join(o.DataDir, "uv-cache") ||
+		env["UV_NO_CONFIG"] != "1" ||
 		env["KEEP_ME"] != "1" {
 		t.Errorf("环境变量不符: %v", env)
 	}
@@ -241,6 +247,14 @@ func TestEnsureEnvUnknownStateResyncs(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"标记是非空目录", func(t *testing.T, r Result) {
+			p := filepath.Join(r.EnvDir, MarkerName)
+			mustRemove(t, p)
+			if err := os.Mkdir(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(p, "child"), "x")
+		}},
 		{"解释器缺失", func(t *testing.T, r Result) { mustRemove(t, r.Python) }},
 	}
 	for _, c := range cases {
@@ -307,7 +321,23 @@ func TestEnsureEnvRejectsBadPluginDir(t *testing.T) {
 		}, "plugin.id"},
 		{"plugin.id 以点开头", func(t *testing.T, d string) { writeFile(t, filepath.Join(d, ManifestName), "[plugin]\nid = \"..\"\n") }, "plugin.id"},
 		{"plugin.id 过长", func(t *testing.T, d string) {
-			writeFile(t, filepath.Join(d, ManifestName), "[plugin]\nid = \""+strings.Repeat("a", maxIDLen+1)+"\"\n")
+			writeFile(t, filepath.Join(d, ManifestName), "[plugin]\nid = \"a."+strings.Repeat("a", maxIDLen)+"\"\n")
+		}, "plugin.id"},
+		// 与 manifest.ValidatePluginID 同一口径：反向域名，小写字母数字（段内可含连字符），至少两段。
+		{"plugin.id 含大写", func(t *testing.T, d string) {
+			writeFile(t, filepath.Join(d, ManifestName), "[plugin]\nid = \"Cn.duohelm.sim\"\n")
+		}, "plugin.id"},
+		{"plugin.id 只有单段", func(t *testing.T, d string) {
+			writeFile(t, filepath.Join(d, ManifestName), "[plugin]\nid = \"echo\"\n")
+		}, "plugin.id"},
+		{"plugin.id 含下划线", func(t *testing.T, d string) {
+			writeFile(t, filepath.Join(d, ManifestName), "[plugin]\nid = \"cn.duohelm.sim_echo\"\n")
+		}, "plugin.id"},
+		{"plugin.id 含连续点", func(t *testing.T, d string) {
+			writeFile(t, filepath.Join(d, ManifestName), "[plugin]\nid = \"cn..duohelm\"\n")
+		}, "plugin.id"},
+		{"plugin.id 以点结尾", func(t *testing.T, d string) {
+			writeFile(t, filepath.Join(d, ManifestName), "[plugin]\nid = \"cn.duohelm.\"\n")
 		}, "plugin.id"},
 		{"uv.lock 是符号链接", func(t *testing.T, d string) {
 			outside := filepath.Join(t.TempDir(), "outside.lock")
@@ -568,5 +598,27 @@ func TestEnvReadyRequiresRegularInterpreterAndMarker(t *testing.T) {
 	}
 	if envReady(envDir, lockHash("other")) {
 		t.Fatal("哈希不一致不应就绪")
+	}
+}
+
+func TestEnsureEnvAcceptsUTF8BOM(t *testing.T) {
+	// manifest.Load 会剥掉 UTF-8 BOM；Windows 编辑器保存的清单与 pyproject 在这里也必须通过（同一口径）。
+	testsandbox.New(t)
+	uv, _ := useFakeUV(t, "ok")
+	o := baseOpts(t, uv)
+	writeFile(t, filepath.Join(o.PluginDir, ManifestName), "\xef\xbb\xbf"+validManifest)
+	writeFile(t, filepath.Join(o.PluginDir, PyprojectName), "\xef\xbb\xbf"+validPyproject)
+	res, err := EnsureEnv(context.Background(), o)
+	if err != nil || res.PluginID != "cn.duohelm.sim.echo" {
+		t.Fatalf("带 BOM 的清单应通过: %+v %v", res, err)
+	}
+}
+
+func TestEnvDirNameShortHashDoesNotPanic(t *testing.T) {
+	if got := EnvDirName("a.b", "abc"); got != "a.b-abc" {
+		t.Errorf("短哈希应原样拼接而不是 panic: %q", got)
+	}
+	if got, want := EnvDirName("a.b", lockHash(validLock)), "a.b-"+lockHash(validLock)[:HashPrefixLen]; got != want {
+		t.Errorf("完整哈希应取前 %d 位: %q", HashPrefixLen, got)
 	}
 }

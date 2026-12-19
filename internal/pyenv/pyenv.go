@@ -19,7 +19,8 @@
 // # 隔离
 //
 // 传给 uv 的环境先剔除继承来的 UV_* 、PIP_*、PYTHON* 与 VIRTUAL_ENV（宿主机的 uv 配置、索引与解释器选择不得影响结果），
-// 再显式设置 UV_PROJECT_ENVIRONMENT、UV_PYTHON_INSTALL_DIR、UV_CACHE_DIR（默认都在数据目录下，绝不写宿主机全局目录）。
+// 再显式设置 UV_PROJECT_ENVIRONMENT、UV_PYTHON_INSTALL_DIR、UV_CACHE_DIR（默认都在数据目录下，绝不写宿主机全局目录），
+// 并设置 UV_NO_CONFIG=1，使 uv 不读取宿主机用户级与系统级的 uv.toml。
 //
 // # 已知边界
 //
@@ -82,8 +83,12 @@ var (
 	// ErrSync 表示 uv sync 没有成功（非零退出、超时、启动失败或同步后校验失败）。
 	ErrSync = errors.New("pyenv: 同步插件环境失败")
 
-	// 与 kernel/internal/manifest.ValidateIdentifier 同一口径（根 internal 受 R3 约束不能导入它，所以在此复述）。
-	idRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	// 与 kernel/internal/manifest.ValidatePluginID 同一口径：反向域名，小写字母数字，至少两段（根 internal 受 R3
+	// 约束不能导入 manifest，所以在此复述）。它同时保证 ID 不含路径分隔符、不含大小写差异，
+	// 因此在大小写不敏感的文件系统上不同 ID 不会映射到同一个环境目录。maxIDLen 是本包额外的路径长度上限。
+	idRe = regexp.MustCompile(`^[a-z0-9]+(\.[a-z0-9-]+)+$`)
+
+	utf8BOM = []byte("\xef\xbb\xbf")
 
 	envLocks sync.Map // 环境目录 → *sync.Mutex
 )
@@ -112,7 +117,7 @@ type Result struct {
 
 // EnvDirName 返回环境目录名 <plugin_id>-<lockSHA256 前 12 位>。
 func EnvDirName(pluginID, lockSHA256 string) string {
-	return pluginID + "-" + lockSHA256[:HashPrefixLen]
+	return pluginID + "-" + lockSHA256[:min(len(lockSHA256), HashPrefixLen)]
 }
 
 // PythonPath 返回环境目录内的解释器路径：Windows 是 Scripts\python.exe，其他系统是 bin/python。
@@ -163,8 +168,9 @@ func EnsureEnv(ctx context.Context, opts Options) (Result, error) {
 			return Result{}, fmt.Errorf("%w: 创建目录 %s: %w", ErrSync, d, err)
 		}
 	}
-	// 先删标记：同步中途崩溃或失败后，旧标记不能让半成品被当作就绪。
-	if err := os.Remove(filepath.Join(res.EnvDir, MarkerName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// 先删标记：同步中途崩溃或失败后，旧标记不能让半成品被当作就绪。标记位置可能被破坏成（非空）目录，
+	// 所以用 RemoveAll，否则 envReady 判为未就绪后这里会永久无法自愈。
+	if err := os.RemoveAll(filepath.Join(res.EnvDir, MarkerName)); err != nil {
 		return Result{}, fmt.Errorf("%w: 删除旧标记: %w", ErrSync, err)
 	}
 
@@ -284,6 +290,7 @@ func syncEnv(base []string, o Options, envDir string) []string {
 		"UV_PYTHON_INSTALL_DIR="+o.PythonDir,
 		"UV_CACHE_DIR="+o.CacheDir,
 		"UV_NO_PROGRESS=1",
+		"UV_NO_CONFIG=1", // 不读宿主机用户级与系统级 uv.toml（镜像源、Python 下载、缓存配置）
 		"NO_COLOR=1",
 	)
 	if o.Offline {
@@ -391,16 +398,23 @@ type plugin struct {
 }
 
 // loadPlugin 校验插件目录的三个文件并返回插件 id 与 uv.lock 哈希。读取、解析或校验失败一律是错误。
+// 三个文件都经同一个 os.Root 打开（与 kernel/internal/manifest.Load 同口径）：dir 本身可以经符号链接访问，
+// 但目录内的文件路径无法借符号链接逃出插件目录。
 func loadPlugin(dir string) (plugin, error) {
-	manifestBytes, err := readPluginFile(dir, ManifestName, maxManifestSize)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return plugin{}, fmt.Errorf("%w: 打开插件目录 %s: %w", ErrInvalidPlugin, dir, err)
+	}
+	defer func() { _ = root.Close() }()
+	manifestBytes, err := readPluginFile(root, dir, ManifestName, maxManifestSize)
 	if err != nil {
 		return plugin{}, err
 	}
-	pyBytes, err := readPluginFile(dir, PyprojectName, maxPyprojectSize)
+	pyBytes, err := readPluginFile(root, dir, PyprojectName, maxPyprojectSize)
 	if err != nil {
 		return plugin{}, err
 	}
-	lockBytes, err := readPluginFile(dir, LockName, maxLockSize)
+	lockBytes, err := readPluginFile(root, dir, LockName, maxLockSize)
 	if err != nil {
 		return plugin{}, err
 	}
@@ -409,28 +423,29 @@ func loadPlugin(dir string) (plugin, error) {
 			ID string `toml:"id"`
 		} `toml:"plugin"`
 	}
-	if err := toml.Unmarshal(manifestBytes, &m); err != nil {
+	// UTF-8 BOM 常由 Windows 编辑器写入，manifest.Parse 会剥掉它；这里同口径处理，否则同一份清单两边判定不一致。
+	if err := toml.Unmarshal(bytes.TrimPrefix(manifestBytes, utf8BOM), &m); err != nil {
 		return plugin{}, fmt.Errorf("%w: 解析 %s: %w", ErrInvalidPlugin, ManifestName, err)
 	}
 	if len(m.Plugin.ID) > maxIDLen || !idRe.MatchString(m.Plugin.ID) {
-		return plugin{}, fmt.Errorf("%w: %s 的 plugin.id %q 不是合法标识符（%s，最长 %d）", ErrInvalidPlugin, ManifestName, m.Plugin.ID, idRe, maxIDLen)
+		return plugin{}, fmt.Errorf("%w: %s 的 plugin.id %q 不是合法插件 ID（%s，最长 %d）", ErrInvalidPlugin, ManifestName, m.Plugin.ID, idRe, maxIDLen)
 	}
 	var py map[string]any
-	if err := toml.Unmarshal(pyBytes, &py); err != nil {
+	if err := toml.Unmarshal(bytes.TrimPrefix(pyBytes, utf8BOM), &py); err != nil {
 		return plugin{}, fmt.Errorf("%w: 解析 %s: %w", ErrInvalidPlugin, PyprojectName, err)
 	}
 	sum := sha256.Sum256(lockBytes)
 	return plugin{id: m.Plugin.ID, lockSHA: hex.EncodeToString(sum[:])}, nil
 }
 
-// readPluginFile 读取 dir 下的普通文件 name：不跟随符号链接（含 Windows 的符号链接与联接点）、非空、不超过 limit，
-// 并确认打开的句柄就是 Lstat 看到的那个文件（防 Lstat 与 Open 之间被换成链接）。
-func readPluginFile(dir, name string, limit int64) ([]byte, error) {
+// readPluginFile 经 root 读取插件目录下的普通文件 name：不跟随符号链接（含 Windows 的符号链接与联接点）、非空、
+// 不超过 limit，并确认打开的句柄就是 Lstat 看到的那个文件（防 Lstat 与 Open 之间被换成链接）。dir 只用于报错文案。
+func readPluginFile(root *os.Root, dir, name string, limit int64) ([]byte, error) {
 	path := filepath.Join(dir, name)
 	bad := func(format string, args ...any) error {
 		return fmt.Errorf("%w: %s %s", ErrInvalidPlugin, path, fmt.Sprintf(format, args...))
 	}
-	li, err := os.Lstat(path)
+	li, err := root.Lstat(name)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, bad("不存在")
@@ -439,7 +454,7 @@ func readPluginFile(dir, name string, limit int64) ([]byte, error) {
 	case !li.Mode().IsRegular():
 		return nil, bad("不是普通文件（%v；符号链接一律拒绝）", li.Mode().Type())
 	}
-	f, err := os.Open(path)
+	f, err := root.Open(name)
 	if err != nil {
 		return nil, bad("无法打开: %v", err)
 	}
