@@ -115,6 +115,10 @@ type Options struct {
 	// 它只会被 Serve 挂在本机回环控制 API 上；NewServiceHandler（远程端口复用）不接受也不挂载它。
 	RemoteAdmin RemoteAdminController
 
+	// Shutdown 触发 daemon 的有序停机（Issue #87 P8.0，KernelService.Shutdown）；nil 表示不支持，Shutdown 一律返回 PermissionDenied。
+	// 只有 Serve（本机回环控制 API）接受它；NewServiceHandler（远程端口复用）没有这个字段，远程永远不能停机。
+	Shutdown ShutdownController
+
 	// PluginLock 串行化 StartPlugin / StopPlugin（停用列表的读改写）；nil 为服务自带的互斥锁。
 	// 同一进程里另有经 [NewServiceHandler] 构造的 handler 与本服务共用同一份停用列表时，必须传同一把锁，否则两边的读改写会丢更新。
 	PluginLock sync.Locker
@@ -141,6 +145,10 @@ type Server struct {
 
 	serveDone chan struct{}
 	serveErr  error // 在 serveDone 关闭之前写入
+
+	// shutdownMu 串行化 Shutdown RPC 的“写审计 → 标记受理 → 触发停机”；shutdownAccepted 为 true 表示停机已受理。
+	shutdownMu       sync.Mutex
+	shutdownAccepted bool
 
 	shutdownOnce sync.Once
 	shutdownErr  error

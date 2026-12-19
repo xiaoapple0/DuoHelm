@@ -339,7 +339,10 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 // 进程树管理只经 supervisor：本包不直接依赖 proctree。单个插件启动失败（清单损坏、缺 .venv、不兼容……）
 // 只记日志、不影响其他插件，也不让 daemon 退出。daemon 不负责创建插件的 .venv：缺环境的插件直接进入 failed，
 // 依赖安装（uv sync）留待后续里程碑。
-func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err error) {
+func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (err error) {
+	// ctx 在收到停止信号（parent 被取消）或控制 API 的 Shutdown RPC 受理后被取消，二者走同一条有序停机路径（teardown）。
+	ctx, cancelCause := context.WithCancelCause(parent)
+	defer cancelCause(nil)
 	if cfg.SecretsBackend == "" {
 		cfg.SecretsBackend = secretsBackendNone
 	}
@@ -664,6 +667,8 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 			Halt: halts, Plugins: plugins, Tasks: handlerOpts.Tasks, Audit: auditor,
 			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: handlerOpts.Events,
 			Gateways: handlerOpts.Gateways, PluginLock: pluginLock,
+			// Shutdown RPC 只挂在本机回环控制 API 上：它取消 ctx 触发与 SIGTERM 相同的有序停机；远程端口复用的 NewServiceHandler 没有它。
+			Shutdown: shutdownTrigger{cancel: cancelCause},
 			// 本机专用的 RemoteAdminService 只挂在这个回环 API 上；远程端口复用的 NewServiceHandler 不含它。
 			RemoteAdmin: newRemoteAdminAdapter(remoteStore, rctl, alog, logger),
 		})
@@ -688,13 +693,22 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger) (err 
 	}
 
 	<-ctx.Done()
-	logger.Info("收到停止信号，正在有序停机", "reason", context.Cause(ctx))
+	logger.Info("收到停止请求，正在有序停机", "reason", context.Cause(ctx))
 	if err := teardown("shutdown"); err != nil {
 		return err
 	}
 	logger.Info("daemon 已停止，全部插件已停用")
 	return nil
 }
+
+// errShutdownRequested 是控制 API 的 Shutdown RPC 取消 daemon 上下文时给出的原因（context.Cause）。
+var errShutdownRequested = errors.New("收到控制 API 的 Shutdown 请求")
+
+// shutdownTrigger 把 Shutdown RPC 接到 daemon 的有序停机：取消 runDaemon 的上下文，之后与收到 SIGTERM 完全相同。
+// 它只取消、不等待（RequestShutdown 在请求处理路径上调用，而停机流程要等该请求结束才能关闭控制 API）。
+type shutdownTrigger struct{ cancel context.CancelCauseFunc }
+
+func (t shutdownTrigger) RequestShutdown(string) { t.cancel(errShutdownRequested) }
 
 // shutdownSignals 是触发有序停机的信号。Windows 上 os.Interrupt 对应 Ctrl+C / Ctrl+Break，
 // SIGTERM 对应控制台关闭、注销与关机事件（Go 运行时的映射）。

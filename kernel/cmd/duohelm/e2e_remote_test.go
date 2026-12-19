@@ -323,6 +323,18 @@ func TestRemoteE2ERolesAndReauth(t *testing.T) {
 		t.Errorf("挪用 Resume 令牌解锁 = %d，期望 403", code)
 	}
 
+	// Shutdown 是本机专用方法（Issue #87 P8.0）：任何远程角色（含 admin）都被拒绝，daemon 不停机、不写 kernel.shutdown 审计。
+	for _, d := range []remoteDevice{ro, ops, adm} {
+		_, err = d.kernel.Shutdown(ctx, connect.NewRequest(&kernelv1.ShutdownRequest{Reason: "远程 " + string(d.role)}))
+		wantCode(t, string(d.role)+" 远程 Shutdown", err, connect.CodePermissionDenied)
+		if code, _, _ := rawPost(t, d.hc, "https://"+d.addr+"/api"+kernelv1connect.KernelServiceShutdownProcedure, "application/json", []byte("{}"), nil); code != http.StatusForbidden {
+			t.Errorf("%s 远程 Shutdown 的 HTTP 状态 = %d，期望 403", d.role, code)
+		}
+	}
+	if _, err := local.GetStatus(ctx, connect.NewRequest(&kernelv1.GetStatusRequest{})); err != nil {
+		t.Fatalf("远程 Shutdown 被拒后 daemon 应仍在运行: %v", err)
+	}
+
 	// 远程解锁密钥库（admin + 二次验证）：无令牌 403；令牌正确且口令正确 → 解锁；锁回后口令错误保持锁定。
 	if code, _ := adm.unlock(t, e2ePass, ""); code != http.StatusForbidden {
 		t.Errorf("无令牌解锁 = %d，期望 403", code)
@@ -385,6 +397,11 @@ func TestRemoteE2ERolesAndReauth(t *testing.T) {
 	}
 	if r := find("plugin.stop", ops.deviceID); r == nil || r.Payload["client"] != "web" || r.Payload["role"] != "ops" {
 		t.Errorf("ops 的 plugin.stop 审计应带设备元数据：%+v", r)
+	}
+	for _, r := range rows {
+		if r.Action == "kernel.shutdown" {
+			t.Errorf("被拒绝的远程 Shutdown 不得写 kernel.shutdown 审计：%+v", r)
+		}
 	}
 	unlockedOK := 0
 	for _, r := range rows {

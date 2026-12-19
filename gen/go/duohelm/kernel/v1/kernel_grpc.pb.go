@@ -50,6 +50,7 @@ const (
 	KernelService_ListGateways_FullMethodName  = "/duohelm.kernel.v1.KernelService/ListGateways"
 	KernelService_PairGateway_FullMethodName   = "/duohelm.kernel.v1.KernelService/PairGateway"
 	KernelService_UnpairGateway_FullMethodName = "/duohelm.kernel.v1.KernelService/UnpairGateway"
+	KernelService_Shutdown_FullMethodName      = "/duohelm.kernel.v1.KernelService/Shutdown"
 )
 
 // KernelServiceClient is the client API for KernelService service.
@@ -123,6 +124,16 @@ type KernelServiceClient interface {
 	// 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
 	// 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
 	UnpairGateway(ctx context.Context, in *UnpairGatewayRequest, opts ...grpc.CallOption) (*UnpairGatewayResponse, error)
+	// Shutdown 请求内核有序停机：服务端先写 kernel.shutdown 审计（含 reason 与更新场景的 update_to_version、artifact_sha256），
+	// 审计落库后才触发与收到 SIGTERM 完全相同的有序停机流程（关闭控制 API、停用全部插件并清理进程树、写 kernel.stop），然后返回。
+	// 响应在停机流程关闭控制 API 之前送达；返回 OK 只表示“已受理”，客户端要确认内核真的退出，须等待状态文件 api.json 消失且端口关闭。
+	// 只允许本机回环控制 API 调用：远程网页管理端口不挂载本方法，经远程端口调用一律被拒绝（HTTP 403 / PermissionDenied），
+	// 将来新增的远程角色表也不得登记它。
+	// 幂等：停机已受理后再次调用返回 OK 且 already_in_progress = true，不重复写审计。
+	// reason 超长或含控制字符、update_to_version 超长或含控制字符、artifact_sha256 不是 64 位小写十六进制、
+	// 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
+	// 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
+	Shutdown(ctx context.Context, in *ShutdownRequest, opts ...grpc.CallOption) (*ShutdownResponse, error)
 }
 
 type kernelServiceClient struct {
@@ -302,6 +313,16 @@ func (c *kernelServiceClient) UnpairGateway(ctx context.Context, in *UnpairGatew
 	return out, nil
 }
 
+func (c *kernelServiceClient) Shutdown(ctx context.Context, in *ShutdownRequest, opts ...grpc.CallOption) (*ShutdownResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ShutdownResponse)
+	err := c.cc.Invoke(ctx, KernelService_Shutdown_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // KernelServiceServer is the server API for KernelService service.
 // All implementations must embed UnimplementedKernelServiceServer
 // for forward compatibility.
@@ -373,6 +394,16 @@ type KernelServiceServer interface {
 	// 配对记录已删除但私钥条目清理失败时返回 Internal，错误信息写明“已解除配对”。
 	// 本调用只删内核侧的记录：网关侧仍保留内核的客户端证书，须在网关本机 unpair 才能让它拒绝该内核。
 	UnpairGateway(context.Context, *UnpairGatewayRequest) (*UnpairGatewayResponse, error)
+	// Shutdown 请求内核有序停机：服务端先写 kernel.shutdown 审计（含 reason 与更新场景的 update_to_version、artifact_sha256），
+	// 审计落库后才触发与收到 SIGTERM 完全相同的有序停机流程（关闭控制 API、停用全部插件并清理进程树、写 kernel.stop），然后返回。
+	// 响应在停机流程关闭控制 API 之前送达；返回 OK 只表示“已受理”，客户端要确认内核真的退出，须等待状态文件 api.json 消失且端口关闭。
+	// 只允许本机回环控制 API 调用：远程网页管理端口不挂载本方法，经远程端口调用一律被拒绝（HTTP 403 / PermissionDenied），
+	// 将来新增的远程角色表也不得登记它。
+	// 幂等：停机已受理后再次调用返回 OK 且 already_in_progress = true，不重复写审计。
+	// reason 超长或含控制字符、update_to_version 超长或含控制字符、artifact_sha256 不是 64 位小写十六进制、
+	// 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
+	// 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
+	Shutdown(context.Context, *ShutdownRequest) (*ShutdownResponse, error)
 	mustEmbedUnimplementedKernelServiceServer()
 }
 
@@ -430,6 +461,9 @@ func (UnimplementedKernelServiceServer) PairGateway(context.Context, *PairGatewa
 }
 func (UnimplementedKernelServiceServer) UnpairGateway(context.Context, *UnpairGatewayRequest) (*UnpairGatewayResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UnpairGateway not implemented")
+}
+func (UnimplementedKernelServiceServer) Shutdown(context.Context, *ShutdownRequest) (*ShutdownResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Shutdown not implemented")
 }
 func (UnimplementedKernelServiceServer) mustEmbedUnimplementedKernelServiceServer() {}
 func (UnimplementedKernelServiceServer) testEmbeddedByValue()                       {}
@@ -733,6 +767,24 @@ func _KernelService_UnpairGateway_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _KernelService_Shutdown_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ShutdownRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(KernelServiceServer).Shutdown(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: KernelService_Shutdown_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(KernelServiceServer).Shutdown(ctx, req.(*ShutdownRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // KernelService_ServiceDesc is the grpc.ServiceDesc for KernelService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -799,6 +851,10 @@ var KernelService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UnpairGateway",
 			Handler:    _KernelService_UnpairGateway_Handler,
+		},
+		{
+			MethodName: "Shutdown",
+			Handler:    _KernelService_Shutdown_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

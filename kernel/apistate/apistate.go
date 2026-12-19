@@ -320,7 +320,7 @@ func RemoveFile(dataDir, name string, expect State) error {
 	if subtle.ConstantTimeCompare([]byte(cur.Token), []byte(expect.Token)) != 1 {
 		return nil
 	}
-	if err := os.Remove(filepath.Join(dataDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeStateFile(filepath.Join(dataDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("apistate: 删除 %s: %w", name, err)
 	}
 	return nil

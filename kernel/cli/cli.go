@@ -21,6 +21,8 @@
 //	duohelm halt [--reason 文本]    全局急停，立即执行不需要确认
 //	duohelm resume [--reason 文本] [--yes]
 //	                                解除急停；没有 --yes 时标准输入是终端才提示并要求输入 resume，不是终端以用法错误（退出码 2）拒绝
+//	duohelm shutdown [--reason 文本] [--wait 30s]
+//	                                请求本机内核有序停机（先写 kernel.shutdown 审计，与 SIGTERM 同一停机路径）；默认等待 api.json 消失且端口关闭，--wait 0 只确认已受理；--json 输出 {accepted, already_in_progress, stopped}
 //	duohelm events [--topic 前缀]...  持续打印内核事件直到 Ctrl+C（退出码 0）；断连或 90 秒无任何消息退出码 1；--json 为 JSON Lines
 //	duohelm gateway list            列出已配对的跨机网关（ID、NAME、ADDR、STATE、ENABLED、PAIRED AT）
 //	duohelm gateway pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>]
@@ -169,7 +171,7 @@ func newRootCmd(g *globals, env *Env, rawArgs []string) *cobra.Command {
 	root.PersistentFlags().StringVar(&g.dataDir, "data-dir", "", "数据目录，客户端命令据此找到内核状态文件（默认 <用户配置目录>/duohelm，与 daemon 相同）")
 	root.PersistentFlags().BoolVar(&g.json, "json", false, "输出 JSON（protojson，一条命令一个文档）")
 	root.AddCommand(newDaemonCmd(env, rawArgs), newStatusCmd(g, env), newPluginCmd(g, env), newTaskCmd(g, env), newAuditCmd(g, env),
-		newHaltCmd(g, env), newResumeCmd(g, env), newEventsCmd(g, env), newGatewayCmd(g, env), newRemoteCmd(g, env), newTUICmd(g, env))
+		newHaltCmd(g, env), newResumeCmd(g, env), newShutdownCmd(g, env), newEventsCmd(g, env), newGatewayCmd(g, env), newRemoteCmd(g, env), newTUICmd(g, env))
 	return root
 }
 

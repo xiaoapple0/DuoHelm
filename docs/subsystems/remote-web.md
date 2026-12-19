@@ -59,7 +59,9 @@
 | `ops` | `readonly` + `StartPlugin` / `StopPlugin` / `PausePlugin` |
 | `admin` | `ops` + 高危操作，**每项都须先通过二次验证**：`Resume`（解除急停）、`PairGateway` / `UnpairGateway`、`UnlockSecrets`（解锁密钥库） |
 
-急停对所有已认证角色开放：它只会让系统更安全，门槛最低。完整设备列表只对 `admin` 可见，`readonly` / `ops` 只能看到自己这台设备。`authz_test.go` 遍历 `KernelService` 描述符，要求每个方法都在表中有明确结论：新增 RPC 未登记时测试失败，登记前对远程设备一律不可用。
+**`Shutdown`（有序停机，Issue #87 P8.0）是本机专用方法，不在角色表里**：它登记在 `authz.go` 的 `localOnly`，`Authorize` 对任何角色（含 `admin` 与已通过二次验证）恒拒绝，远程 HTTP 返回 403，二次验证提示头也不带——远程设备不能让内核停机，因为停机后没有任何远程手段再把它拉起。远程端口复用的 `NewServiceHandler` 另有第二道门（没有注入停机控制器，恒 `PermissionDenied`）。
+
+急停对所有已认证角色开放：它只会让系统更安全，门槛最低。完整设备列表只对 `admin` 可见，`readonly` / `ops` 只能看到自己这台设备。`authz_test.go` 遍历 `KernelService` 描述符，要求每个方法在 `rules`（角色表）或 `localOnly`（本机专用）二者之一有明确结论：新增 RPC 未登记时测试失败，登记前对远程设备一律不可用。
 
 ## 重要约束
 

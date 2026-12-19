@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -181,5 +182,55 @@ func TestNamedFileRejectsWideDACL(t *testing.T) {
 	winacltest.GrantUsers(t, filepath.Join(dir, testGatewayName))
 	if _, err := ReadFile(dir, testGatewayName); !errors.Is(err, ErrInvalid) || !errors.Is(err, winacl.ErrInsecure) {
 		t.Fatalf("err = %v，期望同时满足 ErrInvalid 与 winacl.ErrInsecure", err)
+	}
+}
+
+// 别的进程（如 duohelm shutdown 的 WaitStopped）恰好打开着 api.json 时，Windows 的 DeleteFile 以共享冲突失败；
+// Remove 必须有界重试，等对方放手后删除成功，而不是让 daemon 停机时残留状态文件并以非 0 退出。
+func TestRemoveRetriesWhileFileHeldOpen(t *testing.T) {
+	dir := newDir(t)
+	s := goodState()
+	if err := Write(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(Path(dir)) // Go 的 os.Open 不带 FILE_SHARE_DELETE，与 Read 打开状态文件的方式一致
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		time.Sleep(300 * time.Millisecond)
+		_ = f.Close()
+	}()
+	t.Cleanup(func() { <-released })
+	if err := Remove(dir, s); err != nil {
+		t.Fatalf("Remove 应在读取方放手后成功: %v", err)
+	}
+	if _, err := os.Stat(Path(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("文件应已被删除: %v", err)
+	}
+}
+
+// 读取方一直不放手时，重试有界：超过上限返回错误（不吞），文件仍在。
+func TestRemoveRetryIsBounded(t *testing.T) {
+	old := removeRetryWindow
+	removeRetryWindow = 200 * time.Millisecond
+	t.Cleanup(func() { removeRetryWindow = old })
+	dir := newDir(t)
+	s := goodState()
+	if err := Write(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	if err := Remove(dir, s); err == nil {
+		t.Fatal("读取方一直持有句柄时 Remove 应返回错误")
+	}
+	if _, err := os.Stat(Path(dir)); err != nil {
+		t.Fatalf("文件应仍在: %v", err)
 	}
 }
