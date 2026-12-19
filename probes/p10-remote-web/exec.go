@@ -81,6 +81,11 @@ func sandboxEnv(base []string, home string) []string {
 	)
 }
 
+// sandboxDirs 返回 sandboxEnv 指向的、必须真实存在的目录（临时目录与 XDG_RUNTIME_DIR）：子进程调用 os.CreateTemp 等不会替它们建目录。
+func sandboxDirs(home string) []string {
+	return []string{home, filepath.Join(home, "tmp"), filepath.Join(home, "xdg-run")}
+}
+
 // tail 返回 s 的最后 n 个字节（丢弃被截断的残缺 UTF-8 前缀），用于把过长的输出截短写进报告。
 func tail(s string, n int) string {
 	s = strings.TrimSpace(s)

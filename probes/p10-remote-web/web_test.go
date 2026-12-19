@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,5 +203,72 @@ func TestStartDaemonPreparesLayoutButNotDataDir(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(dir, "plugins", stubPlugin, "duohelm.toml"))
 	if err != nil || !strings.Contains(string(b), "cn.duohelm.probe.stub") {
 		t.Errorf("占位插件清单缺失：%v", err)
+	}
+}
+
+// 配对令牌不得经传输错误进入报告：对 /pair/<令牌> 的请求失败时，错误文本里不能出现令牌。
+func TestTransportErrorRedactsPairToken(t *testing.T) {
+	const secret = "SECRET-pair-token_123"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil { // 端口已关闭：连接必然被拒绝
+		t.Fatal(err)
+	}
+	check := func(name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s：连接已关闭的端口应当失败", name)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("%s：错误文本泄露了配对令牌：%v", name, err)
+		}
+		if !strings.Contains(err.Error(), pairPrefix+"<redacted>") {
+			t.Errorf("%s：错误文本应保留脱敏后的路径：%v", name, err)
+		}
+	}
+	c := newWebClient(addr, x509.NewCertPool())
+	_, err = c.get(pairPrefix+secret, opts{})
+	check("webClient.get", err)
+	_, err = c.do(pairPrefix+secret, opts{})
+	check("webClient.do POST", err)
+	_, err = plainHTTP(addr, http.MethodPost, pairPrefix+secret, nil, []byte("{}"))
+	check("plainHTTP", err)
+}
+
+func TestRedactURLError(t *testing.T) {
+	inner := errors.New("boom")
+	got := redactURLError(&url.Error{Op: "Get", URL: "https://1.2.3.4:5/pair/TOK", Err: inner})
+	var ue *url.Error
+	if !errors.As(got, &ue) || ue.Op != "Get" || !errors.Is(got, inner) || strings.Contains(got.Error(), "TOK") {
+		t.Errorf("脱敏结果 = %v", got)
+	}
+	plain := errors.New("not a url error")
+	if redactURLError(plain) != plain {
+		t.Error("非 *url.Error 应原样返回")
+	}
+	if got := redactURLError(&url.Error{Op: "Get", URL: "https://h/api/x", Err: inner}); !strings.Contains(got.Error(), "https://h/api/x") {
+		t.Errorf("不含令牌的 URL 不应被改写：%v", got)
+	}
+}
+
+// 沙箱环境变量指向的临时目录与运行时目录必须由探针创建：子进程不会替 TMPDIR / XDG_RUNTIME_DIR 建目录。
+func TestSandboxDirsCoverTempEnv(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	dirs := sandboxDirs(home)
+	for _, kv := range sandboxEnv(nil, home) {
+		k, v, _ := strings.Cut(kv, "=")
+		switch k {
+		case "TMPDIR", "TEMP", "TMP", "XDG_RUNTIME_DIR":
+			found := false
+			for _, d := range dirs {
+				found = found || d == v
+			}
+			if !found {
+				t.Errorf("%s=%s 不在探针创建的目录 %v 里", k, v, dirs)
+			}
+		}
 	}
 }

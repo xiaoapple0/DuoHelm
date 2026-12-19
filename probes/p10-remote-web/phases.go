@@ -77,7 +77,7 @@ func enableLoopback(ctl control) (remoteStatus, error) {
 func runAccess(ctx context.Context, cfg config, rep *report) {
 	home := filepath.Join(cfg.WorkDir, "home")
 	dir := filepath.Join(cfg.WorkDir, "p10")
-	for _, d := range []string{home, dir} {
+	for _, d := range append(sandboxDirs(home), dir) {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			rep.add("setup.workdir", "创建工作目录", fail, err.Error())
 			return
@@ -175,17 +175,21 @@ func runNonLoopback(cfg config, e *env) {
 		return
 	}
 	var st remoteStatus
+	var lastErr error
 	for range 3 {
 		port, err := freePort(ip)
 		if err != nil {
 			e.rep.add(id, title, fail, fmt.Sprintf("无法在 %s 上监听：%v", ip, err))
 			return
 		}
-		if st, err = e.ctl.Enable(net.JoinHostPort(ip, fmt.Sprint(port))); err == nil {
+		if st, lastErr = e.ctl.Enable(net.JoinHostPort(ip, fmt.Sprint(port))); lastErr == nil {
 			break
 		}
 	}
 	switch {
+	case lastErr != nil:
+		e.rep.add(id, title, fail, fmt.Sprintf("在 %s 上启用远程管理失败（已重试 3 次）：%v", ip, lastErr))
+		return
 	case !st.Running || !st.NonLoopback || st.TLSMode != "REMOTE_TLS_MODE_AUTO_CA" || len(st.Warnings) == 0:
 		e.rep.add(id, title, fail, fmt.Sprintf("running=%v non_loopback=%v tls_mode=%s 风险提示 %d 条（期望运行中、非回环、自签 CA、至少 1 条提示）",
 			st.Running, st.NonLoopback, st.TLSMode, len(st.Warnings)))

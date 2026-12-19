@@ -121,6 +121,34 @@ func TestNonLoopbackRiskNoticeMissing(t *testing.T) {
 	}
 }
 
+// 非回环阶段的 fail-open 回归：每个缺陷都必须让对应检查真实 FAIL，且不得有检查无声缺席（只在本机有非回环网卡时可测）。
+func TestNonLoopbackFailClosed(t *testing.T) {
+	if addrs, err := net.InterfaceAddrs(); err != nil {
+		t.Skip("读不到网卡地址：" + err.Error())
+	} else if _, ok := nonLoopbackIPv4(addrs); !ok {
+		t.Skip("本机没有非回环 IPv4 地址，无法进入非回环阶段")
+	}
+	cases := []struct {
+		mut  string
+		want map[string]status
+	}{
+		{"nl-no-hsts", map[string]status{"c2.nonloop-guards": fail}},
+		{"nl-root-500", map[string]status{"c2.nonloop-guards": fail}},
+		// 303 却没有 Cookie：兑换判 FAIL，依赖它的两项显式 SKIP（不得无声缺席）。
+		{"nl-no-cookie", map[string]status{"c2.plaintext-no-consume": fail, "c2.nonloop-guards": skip, "c2.nonloop-risk": skip}},
+	}
+	for _, c := range cases {
+		t.Run(c.mut, func(t *testing.T) {
+			rep := runFake(t, c.mut)
+			for id, want := range c.want {
+				if r, ok := rep.find(id); !ok || r.Status != want {
+					t.Errorf("缺陷 %s：%s = %+v（存在 %v），期望 %s", c.mut, id, r, ok, want)
+				}
+			}
+		})
+	}
+}
+
 // 缺少非回环网卡时：默认 SKIP，-strict 记 FAIL（要求的环境没有准备好，不得静默通过）。
 func TestNeedStrict(t *testing.T) {
 	for _, strict := range []bool{false, true} {

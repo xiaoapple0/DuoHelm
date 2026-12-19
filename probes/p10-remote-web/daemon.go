@@ -54,7 +54,7 @@ func startDaemon(bin, dir string, env []string) (*daemon, string, error) {
 	pluginsDir := filepath.Join(dir, "plugins")
 	runtimeDir := filepath.Join(dir, "run")
 	stubDir := filepath.Join(pluginsDir, stubPlugin)
-	for _, d := range []string{stubDir, runtimeDir, filepath.Join(dir, "tmp")} {
+	for _, d := range []string{stubDir, runtimeDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, "", err
 		}

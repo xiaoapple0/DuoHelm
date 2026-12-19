@@ -110,3 +110,7 @@ jobs:
           echo "::group::daemon.log"
           docker exec p10 sh -c "tail -n 60 /home/probe/p10-work/p10/daemon.log" 2>&1 || true
           echo "::endgroup::"
+
+      - name: 清理容器
+        if: always()
+        run: docker rm -f p10 || true

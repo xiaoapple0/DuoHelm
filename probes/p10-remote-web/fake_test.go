@@ -103,7 +103,11 @@ func (f *fakeKernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if f.nonLoop {
+		if f.nonLoop && f.m("nl-root-500") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		if f.nonLoop && !f.m("nl-no-hsts") {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		if f.m("static-cookie") {
@@ -198,7 +202,9 @@ func (f *fakeKernel) pairHTTP(w http.ResponseWriter, r *http.Request, reject fun
 		if f.m("cookie-lax") {
 			ck.SameSite = http.SameSiteLaxMode
 		}
-		http.SetCookie(w, ck)
+		if !(f.nonLoop && f.m("nl-no-cookie")) { // 303 但不签发 Cookie：只在非回环阶段生效
+			http.SetCookie(w, ck)
+		}
 		w.Header().Set("Location", "/")
 		w.WriteHeader(http.StatusSeeOther)
 	default:

@@ -398,11 +398,16 @@ func (f *failures) cookieAttrs(ck *http.Cookie) {
 func checkReadonly(e *env, p *paired) {
 	// 只读查询与卡片。
 	var f failures
+	var plugins reply
+	pluginsOK := false
 	for _, m := range []string{"GetStatus", "ListPlugins", "ListTasks", "ListAudit", "VerifyAudit", "GetHalt"} {
 		rp, err := p.c.call(kernelSvc+m, "", opts{})
-		f.status("readonly "+m, rp, err, http.StatusOK)
+		ok := f.status("readonly "+m, rp, err, http.StatusOK)
+		if m == "ListPlugins" {
+			plugins, pluginsOK = rp, ok // 复用这次已经校验过状态码的响应；失败时上面已记入不符
+		}
 	}
-	if rp, err := p.c.call(kernelSvc+"ListPlugins", "", opts{}); err == nil && rp.Status == http.StatusOK {
+	if rp := plugins; pluginsOK {
 		var lp struct {
 			Plugins []struct {
 				Name string `json:"name"`
@@ -666,8 +671,15 @@ func checkNonLoopback(e *env, addr string) {
 	f.status("明文尝试之后 HTTPS GET 确认页", rp, err, http.StatusOK)
 	val, rp, err := redeem(c, token)
 	f.status("明文尝试之后 HTTPS 兑换", rp, err, http.StatusSeeOther)
+	if val == "" {
+		f.addf("HTTPS 兑换没有签发 %s（303 也不算兑换成功）", cookieSecure)
+	}
 	e.rep.verdict("c2.plaintext-no-consume", "明文兑换被拒后令牌未被消费，HTTPS 兑换成功（自签证书对监听 IP 有效）", f.String())
 	if val == "" {
+		// 没有会话就无法继续：后两项必须显式登记为 SKIP，不得因提前返回而无声缺席。
+		const why = "HTTPS 兑换没有签发会话 Cookie，无法继续（见 c2.plaintext-no-consume）"
+		e.rep.add("c2.nonloop-guards", "非回环监听上 HTTPS 访问可用，非法 Host 与 Origin: null 仍 403，带 HSTS", skip, why)
+		e.rep.add("c2.nonloop-risk", "非回环监听时会话信息带 listenNonLoopback 与风险提示（前端据此显示常驻横幅）", skip, why)
 		return
 	}
 	dev := c.withCookie(val)
@@ -679,7 +691,8 @@ func checkNonLoopback(e *env, addr string) {
 	f.status("非回环监听上的非法 Host", rp, err, http.StatusForbidden)
 	rp, err = dev.call(kernelSvc+"GetStatus", "", opts{Hdr: map[string]string{"Origin": "null"}})
 	f.status("非回环监听上的 Origin: null", rp, err, http.StatusForbidden)
-	if rp, err = dev.get("/", opts{}); err == nil && rp.Status == http.StatusOK {
+	rp, err = dev.get("/", opts{})
+	if f.status("非回环监听上 HTTPS GET /", rp, err, http.StatusOK) {
 		if rp.Header.Get("Strict-Transport-Security") == "" {
 			f.addf("非回环主机经 HTTPS 访问时缺少 Strict-Transport-Security")
 		}

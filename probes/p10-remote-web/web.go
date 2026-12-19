@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -106,7 +107,7 @@ func (c *webClient) do(path string, o opts) (reply, error) {
 	}
 	req, err := http.NewRequest(method, "https://"+c.addr+path, bytes.NewReader(o.Body))
 	if err != nil {
-		return reply{}, err
+		return reply{}, redactURLError(err)
 	}
 	host := c.addr
 	if o.Host != "" {
@@ -137,7 +138,7 @@ func (c *webClient) do(path string, o opts) (reply, error) {
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return reply{}, err
+		return reply{}, redactURLError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -165,6 +166,26 @@ func (c *webClient) call(method string, body string, o opts) (reply, error) {
 // streamBody 返回一个空 JSON 消息的 Connect 流式请求体（1 字节标志 + 4 字节大端长度 + 消息）。
 func streamBody() []byte { return []byte{0, 0, 0, 0, 2, '{', '}'} }
 
+// redactURLError 抹掉传输层错误里 URL 中的配对令牌。*url.Error 的 Error() 会带完整请求 URL，
+// 对 /pair/<令牌> 发请求失败时，令牌会随错误文本进入探针报告与日志；这里把 /pair/ 之后的内容换成 <redacted>，保留 Op 与底层错误（超时等判断仍可用）。
+func redactURLError(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	redacted := *ue
+	redacted.URL = redactPairPath(ue.URL)
+	return &redacted
+}
+
+// redactPairPath 把 raw 中 /pair/ 之后到结尾的部分换成 <redacted>。raw 无法解析时只保留 /pair/ 之前的文本（宁可多抹也不泄露）。
+func redactPairPath(raw string) string {
+	if i := strings.Index(raw, pairPrefix); i >= 0 {
+		return raw[:i+len(pairPrefix)] + "<redacted>"
+	}
+	return raw
+}
+
 // plainHTTP 向 addr 发一个明文 HTTP 请求（探针用它确认 TLS 端口不接受明文）。传输层错误与任何响应都原样返回，由调用方判定。
 func plainHTTP(addr, method, path string, hdr map[string]string, body []byte) (reply, error) {
 	hc := &http.Client{
@@ -174,14 +195,14 @@ func plainHTTP(addr, method, path string, hdr map[string]string, body []byte) (r
 	}
 	req, err := http.NewRequest(method, "http://"+addr+path, bytes.NewReader(body))
 	if err != nil {
-		return reply{}, err
+		return reply{}, redactURLError(err)
 	}
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return reply{}, err
+		return reply{}, redactURLError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
