@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // 本文件是探针 P10 的访问控制类检查（Issue #86 R4a-1：第 1–4、6 项与第 5 项的 Cookie 部分）。
@@ -22,6 +23,8 @@ type env struct {
 	ctl  control
 	addr string // 被测的远程端口 host:port（回环）
 	pool *x509.CertPool
+
+	heartbeatWait time.Duration // 等心跳的时限；0 用 defaultHeartbeatWait
 }
 
 func (e *env) anon() *webClient { return newWebClient(e.addr, e.pool) }
@@ -528,7 +531,6 @@ func checkRevoke(e *env) {
 		f.addf("--all 设备列表应含已吊销的 A 并带吊销时刻（%v）", err)
 	}
 	e.rep.verdict("c5.revoke-cookie", title, f.String())
-	e.rep.add("c5.passkey", "设备吊销后已绑定的 Passkey 立即失效", skip, "Passkey 部分需要探针内的软件 WebAuthn 认证器，属于后续子任务 R4a-2")
 }
 
 // hasDevice 报告列表里是否有指定设备，且其吊销状态符合 revoked。

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeKernel 是安全设计的“最小模型”：一个 httptest TLS 服务器按设计实现 Host / noFramedAPI / Origin / Cookie / 角色 / 配对 / 吊销，
@@ -30,6 +31,10 @@ type fakeKernel struct {
 	halted           bool
 	stubDisabled     bool
 	seq              int
+
+	// 二次验证、Passkey、事件流与密钥库（fake_reauth_test.go）
+	reauth
+	hbEvery time.Duration // 事件流心跳间隔
 }
 
 type fakeDev struct {
@@ -39,7 +44,8 @@ type fakeDev struct {
 
 func newFake(t *testing.T, muts ...string) *fakeKernel {
 	t.Helper()
-	f := &fakeKernel{mut: map[string]bool{}, tokens: map[string]string{}}
+	f := &fakeKernel{mut: map[string]bool{}, tokens: map[string]string{}, hbEvery: 50 * time.Millisecond}
+	f.init()
 	for _, m := range muts {
 		f.mut[m] = true
 	}
@@ -82,7 +88,14 @@ func deny(w http.ResponseWriter, status int, code string) {
 
 func (f *fakeKernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	locked := true
+	unlock := func() { // 事件流在开始推送前放掉锁，其余请求全程持锁
+		if locked {
+			locked = false
+			f.mu.Unlock()
+		}
+	}
+	defer unlock()
 	reject := func() {
 		if f.m("cors-header") {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -97,7 +110,7 @@ func (f *fakeKernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, pairPrefix):
 		f.pairHTTP(w, r, reject)
 	case strings.HasPrefix(strings.ToLower(path.Clean("/"+r.URL.Path)), apiPrefix):
-		f.apiHTTP(w, r, reject)
+		f.apiHTTP(w, r, reject, unlock)
 	default:
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -113,8 +126,7 @@ func (f *fakeKernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.m("static-cookie") {
 			http.SetCookie(w, &http.Cookie{Name: cookieSecure, Value: "x"})
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte("<!doctype html><html></html>"))
+		f.static(w, r)
 	}
 }
 
@@ -212,7 +224,7 @@ func (f *fakeKernel) pairHTTP(w http.ResponseWriter, r *http.Request, reject fun
 	}
 }
 
-func (f *fakeKernel) apiHTTP(w http.ResponseWriter, r *http.Request, reject func()) {
+func (f *fakeKernel) apiHTTP(w http.ResponseWriter, r *http.Request, reject, unlock func()) {
 	if !f.guard(r) {
 		reject()
 		return
@@ -248,21 +260,18 @@ func (f *fakeKernel) apiHTTP(w http.ResponseWriter, r *http.Request, reject func
 			return
 		}
 		deny(w, http.StatusNotFound, "not_found")
-	case rest == ownSvc+"GetSession":
-		jsonReply(w, http.StatusOK, map[string]any{
-			"device": map[string]string{"deviceId": d.id, "role": d.role}, "listenNonLoopback": f.nonLoop,
-			"riskNotice": map[bool]string{true: "风险", false: ""}[f.nonLoop && !f.m("no-risk-notice")],
-		})
-	case rest == ownSvc+"UnlockSecrets":
-		deny(w, http.StatusForbidden, "permission_denied")
+	case strings.HasPrefix(rest, ownSvc):
+		f.own(w, r, d, strings.TrimPrefix(rest, ownSvc))
+	case rest == kernelSvc+"WatchEvents":
+		f.watch(w, r, unlock)
 	case strings.HasPrefix(rest, kernelSvc):
-		f.kernel(w, d, strings.TrimPrefix(rest, kernelSvc))
+		f.kernel(w, r, d, strings.TrimPrefix(rest, kernelSvc))
 	default:
 		deny(w, http.StatusNotFound, "not_found")
 	}
 }
 
-func (f *fakeKernel) kernel(w http.ResponseWriter, d *fakeDev, method string) {
+func (f *fakeKernel) kernel(w http.ResponseWriter, r *http.Request, d *fakeDev, method string) {
 	ok := func(v any) { jsonReply(w, http.StatusOK, v) }
 	forbidden := func() { deny(w, http.StatusForbidden, "permission_denied") }
 	opsUp := d.role == "ops" || d.role == "admin"
@@ -273,7 +282,9 @@ func (f *fakeKernel) kernel(w http.ResponseWriter, d *fakeDev, method string) {
 			return
 		}
 		ok(map[string]any{"plugins": []map[string]string{{"name": stubPlugin}}})
-	case "GetStatus", "ListTasks", "ListAudit", "VerifyAudit":
+	case "ListAudit":
+		ok(f.auditJSON())
+	case "GetStatus", "ListTasks", "VerifyAudit":
 		ok(map[string]any{})
 	case "GetHalt":
 		ok(map[string]any{"halt": map[string]bool{"halted": f.halted}})
@@ -282,7 +293,12 @@ func (f *fakeKernel) kernel(w http.ResponseWriter, d *fakeDev, method string) {
 			forbidden()
 			return
 		}
+		if f.sec.supported && f.sec.locked && f.m("locked-blocks-halt") {
+			forbidden()
+			return
+		}
 		f.halted = f.halted || !f.m("halt-noop")
+		f.emitHalt(f.halted)
 		ok(map[string]any{"halt": map[string]bool{"halted": true}})
 	case "StartPlugin", "PausePlugin":
 		if !opsUp {
@@ -298,11 +314,16 @@ func (f *fakeKernel) kernel(w http.ResponseWriter, d *fakeDev, method string) {
 		f.stubDisabled = true
 		ok(map[string]any{})
 	case "Resume":
-		if d.role != "admin" && !f.m("ro-can-resume") {
-			forbidden()
+		if d.role != "admin" {
+			if !f.m("ro-can-resume") {
+				forbidden()
+				return
+			}
+		} else if !f.reauthOK(w, r, d, actResume) {
 			return
 		}
 		f.halted = false
+		f.emitHalt(false)
 		ok(map[string]any{})
 	default:
 		deny(w, http.StatusNotFound, "not_found")
@@ -321,6 +342,9 @@ func (f *fakeKernel) status() remoteStatus {
 	st := remoteStatus{Enabled: f.enabled, Running: f.enabled, ListenAddr: f.listenAddr, TLSMode: "REMOTE_TLS_MODE_AUTO_CA", DeviceCount: n}
 	if f.enabled {
 		st.ActualAddr, st.CACertPEM, st.NonLoopback = f.addr, f.caPEM(), f.nonLoop
+		if f.m("new-ca") && f.sec.supported {
+			st.CACertPEM += "\n" // 重启后重新生成了自签 CA（内容不同，仍是合法 PEM）
+		}
 		if f.nonLoop {
 			st.Warnings = []string{"非回环监听"}
 		}
@@ -401,6 +425,7 @@ func (f *fakeKernel) Resume() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.halted = false
+	f.emitHalt(false)
 	return nil
 }
 

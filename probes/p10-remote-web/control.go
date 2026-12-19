@@ -54,6 +54,11 @@ type control interface {
 	Halted() (bool, error)
 	Plugins() ([]pluginInfo, error)
 	Resume() error
+	// ConfirmCode 生成一个本机一次性确认码（路径 B 的二次验证凭证）。确认码是凭证：只在探针内存里使用。
+	ConfirmCode() (string, error)
+	// GatewayPairProbe 用一个必然无效的配对码调用本机 `duohelm gateway pair`，据错误区分“密钥库不可用”与“已越过密钥库检查”。
+	// 内核对 PairGateway 的第一道检查就是密钥库是否可用，所以它是不依赖任何网关就能观察到“密钥库已能读写”的真实入口。
+	GatewayPairProbe() (secretsUnavailable bool, detail string, err error)
 	// EnableRaw 原样执行 `remote enable <args...>`，返回退出码与合并输出（用来确认 CLI 没有“允许明文 HTTP”之类的开关）。
 	EnableRaw(args ...string) (code int, out string, err error)
 	// EnableHelp 返回 `remote enable --help` 的输出。
@@ -146,6 +151,35 @@ func (c cliControl) Plugins() ([]pluginInfo, error) {
 }
 
 func (c cliControl) Resume() error { return c.call(nil, "resume", "--yes") }
+
+func (c cliControl) ConfirmCode() (string, error) {
+	var out struct {
+		Code string `json:"code"`
+	}
+	if err := c.call(&out, "remote", "confirm-code", "--json"); err != nil {
+		return "", err
+	}
+	if out.Code == "" {
+		return "", errors.New("remote confirm-code --json 没有返回 code")
+	}
+	return out.Code, nil
+}
+
+// secretsUnavailableText 是内核对“密钥库不可用”的固定文案（api.ErrGatewaySecretsUnavailable）里的特征片段。
+const secretsUnavailableText = "密钥库不可用"
+
+func (c cliControl) GatewayPairProbe() (bool, string, error) {
+	// 配对码故意写成不合法：密钥库可用时，内核在参数校验处拒绝（不会去连接任何地址）；锁定时它在校验之前就以“密钥库不可用”拒绝。
+	r := c.run("gateway", "pair", "--name", "p10-probe", "--addr", "127.0.0.1:9", "--code", "p10-not-a-pairing-code")
+	if r.Err != nil {
+		return false, "", r.Err
+	}
+	if r.Code == 0 {
+		return false, "", errors.New("用无效配对码配对网关竟然成功（退出码 0）")
+	}
+	text := r.Stderr + r.Stdout
+	return strings.Contains(text, secretsUnavailableText), tail(text, 160), nil
+}
 
 func (c cliControl) Disable() error { return c.call(nil, "remote", "disable") }
 

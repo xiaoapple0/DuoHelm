@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -100,14 +101,15 @@ func (c *webClient) withCookie(value string) *webClient {
 	return &n
 }
 
-func (c *webClient) do(path string, o opts) (reply, error) {
+// newRequest 按 opts 构造一个请求（默认头模拟同源浏览器，见 webClient 的说明）。
+func (c *webClient) newRequest(ctx context.Context, path string, o opts) (*http.Request, error) {
 	method := o.Method
 	if method == "" {
 		method = http.MethodPost
 	}
-	req, err := http.NewRequest(method, "https://"+c.addr+path, bytes.NewReader(o.Body))
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+c.addr+path, bytes.NewReader(o.Body))
 	if err != nil {
-		return reply{}, redactURLError(err)
+		return nil, redactURLError(err)
 	}
 	host := c.addr
 	if o.Host != "" {
@@ -136,6 +138,14 @@ func (c *webClient) do(path string, o opts) (reply, error) {
 			req.Header.Set(k, v)
 		}
 	}
+	return req, nil
+}
+
+func (c *webClient) do(path string, o opts) (reply, error) {
+	req, err := c.newRequest(context.Background(), path, o)
+	if err != nil {
+		return reply{}, err
+	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return reply{}, redactURLError(err)
@@ -146,6 +156,22 @@ func (c *webClient) do(path string, o opts) (reply, error) {
 		return reply{}, err
 	}
 	return reply{Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
+}
+
+// openStream 发起一个长连接请求并在收到响应头后返回响应（调用方负责读取与关闭 Body；ctx 取消即断开）。
+// 它用不带总超时的 http.Client：http.Client.Timeout 覆盖整个响应体的读取，会把持续的流在 requestWait 后切断。
+func (c *webClient) openStream(ctx context.Context, path string, o opts) (*http.Response, error) {
+	req, err := c.newRequest(ctx, path, o)
+	if err != nil {
+		return nil, err
+	}
+	hc := *c.hc
+	hc.Timeout = 0
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, redactURLError(err)
+	}
+	return resp, nil
 }
 
 // get 发一个 GET。

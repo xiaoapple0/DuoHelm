@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // runFake 对（带缺陷的）假内核运行完整的访问控制检查（含 setup 与非回环阶段），返回报告。
@@ -13,7 +15,7 @@ func runFake(t *testing.T, muts ...string) *report {
 	t.Helper()
 	f := newFake(t, muts...)
 	rep := &report{}
-	runAccessChecks(config{}, rep, f)
+	runAccessChecks(config{HeartbeatWait: 2 * time.Second}, rep, f)
 	return rep
 }
 
@@ -24,10 +26,12 @@ var coreIDs = []string{
 	"c2.host", "c2.cookie-name", "c2.origin-null", "c2.fetch-dest", "c2.cross-site", "c2.origin", "c2.preflight", "c2.no-plain-switch",
 	"c3.preview-no-consume", "c3.redeem-cookie", "c3.reuse-rejected",
 	"c4.read", "c4.halt", "c4.denied",
-	"c5.revoke-cookie", "c6.remote-admin-absent", "c6.config-unchanged",
+	"c5.revoke-cookie", "c5.passkey", "c6.remote-admin-absent", "c6.config-unchanged",
+	"c7.required", "c7.confirm-code", "c7.passkey-origin", "c7.passkey", "c7.passkey-signcount",
+	"c8.stream-events", "c8.heartbeat", "c10.narrow-layout",
 }
 
-// 按设计实现的假内核：全部核心检查 PASS，没有任何 FAIL；SKIP 只允许是 R4a-2 的 Passkey 与缺少网卡时的非回环阶段。
+// 按设计实现的假内核：全部核心检查 PASS，没有任何 FAIL；SKIP 只允许是缺少网卡时的非回环阶段。
 func TestSecureFakePassesEverything(t *testing.T) {
 	rep := runFake(t)
 	for _, id := range coreIDs {
@@ -41,13 +45,10 @@ func TestSecureFakePassesEverything(t *testing.T) {
 		case fail:
 			t.Errorf("安全模型不应有 FAIL：%+v", r)
 		case skip:
-			if r.ID != "c5.passkey" && !strings.HasPrefix(r.ID, "c2.nonloop") {
+			if !strings.HasPrefix(r.ID, "c2.nonloop") {
 				t.Errorf("意外的 SKIP：%+v", r)
 			}
 		}
-	}
-	if r, _ := rep.find("c5.passkey"); r.Status != skip {
-		t.Errorf("Passkey 部分属于 R4a-2，应显式 SKIP：%+v", r)
 	}
 	// 本机有非回环网卡时，非回环阶段也必须全部 PASS（明文被拒、令牌未消费、HTTPS 可用、风险提示）。
 	if addrs, err := net.InterfaceAddrs(); err == nil {
@@ -95,16 +96,66 @@ func TestMutantsAreCaught(t *testing.T) {
 		{"revoke-noop", []string{"c5.revoke-cookie"}},
 		{"revoke-all", []string{"c5.revoke-cookie"}},
 		{"admin-config", []string{"c6.remote-admin-absent", "c6.config-unchanged"}},
+		// 第 7 项：二次验证
+		{"reauth-open", []string{"c7.required"}},
+		{"reauth-any-action", []string{"c7.required"}},
+		{"reauth-any-device", []string{"c7.required"}},
+		{"reauth-token-reusable", []string{"c7.confirm-code"}},
+		{"readonly-redeem", []string{"c7.confirm-code"}},
+		{"code-reusable", []string{"c7.confirm-code"}},
+		{"passkey-bad-sig-ok", []string{"c7.passkey"}},
+		{"challenge-reusable", []string{"c7.passkey"}},
+		{"rpid-ignored", []string{"c7.passkey"}},
+		{"origin-ignored", []string{"c7.passkey"}},
+		{"uv-ignored", []string{"c7.passkey"}},
+		{"signcount-ignored", []string{"c7.passkey-signcount"}},
+		{"passkey-survives-revoke", []string{"c5.passkey"}},
+		// 第 8 项：事件流与心跳
+		{"stream-silent", []string{"c8.stream-events"}},
+		{"stream-seq-skip", []string{"c8.stream-events"}},
+		{"stream-no-heartbeat", []string{"c8.heartbeat"}},
+		// 第 10 项：窄屏布局的静态前提
+		{"no-viewport", []string{"c10.narrow-layout"}},
+		{"no-media-query", []string{"c10.narrow-layout"}},
 	}
 	for _, c := range cases {
 		t.Run(c.mut, func(t *testing.T) {
-			rep := runFake(t, strings.Split(c.mut, ",")...)
+			f := newFake(t, strings.Split(c.mut, ",")...)
+			rep := &report{}
+			runAccessChecks(config{HeartbeatWait: time.Second}, rep, f)
 			for _, id := range c.want {
 				if r, ok := rep.find(id); !ok || r.Status != fail {
 					t.Errorf("缺陷 %s：%s = %+v（存在 %v），期望 FAIL", c.mut, id, r, ok)
 				}
 			}
+			noSecretsInReport(t, f, rep)
 		})
+	}
+}
+
+// noSecretsInReport 断言报告（含 FAIL 的原因文本）里没有出现任何凭证：授权令牌、确认码、设备 Cookie、密钥库口令。
+func noSecretsInReport(t *testing.T, f *fakeKernel, rep *report) {
+	t.Helper()
+	f.mu.Lock()
+	var secrets []string
+	for tok := range f.toks {
+		secrets = append(secrets, tok)
+	}
+	secrets = append(secrets, f.issuedCodes...)
+	for _, d := range f.devs {
+		secrets = append(secrets, d.cookie)
+	}
+	if f.sec.pass != "" {
+		secrets = append(secrets, f.sec.pass)
+	}
+	f.mu.Unlock()
+	for _, r := range rep.results {
+		text := r.Title + " " + r.Detail
+		for _, s := range secrets {
+			if s != "" && strings.Contains(text, s) {
+				t.Errorf("%s 的文本里出现了凭证（%d 字符）", r.ID, len(s))
+			}
+		}
 	}
 }
 
@@ -261,5 +312,125 @@ func TestFlagDeny(t *testing.T) {
 	}
 	if !slices.Equal(got, []string{"addr", "help", "tls-cert"}) {
 		t.Errorf("解析出的参数 = %v", got)
+	}
+}
+
+// ---- 第 9 项：无桌面重启后的密钥库解锁 ----
+
+func runFakeUnlock(t *testing.T, muts ...string) (*report, *fakeKernel) {
+	t.Helper()
+	f := newFake(t, muts...)
+	rep := &report{}
+	runUnlockChecks(config{}, rep, fakeHost{f}, "p10-pass-"+randToken(9))
+	return rep, f
+}
+
+func TestSecureFakeUnlock(t *testing.T) {
+	rep, f := runFakeUnlock(t)
+	for _, id := range unlockIDs {
+		if r, ok := rep.find(id); !ok || r.Status != pass {
+			t.Errorf("%s = %+v（存在 %v），期望 PASS", id, r, ok)
+		}
+	}
+	for _, id := range []string{"c9.measure", "c9.systemd-creds"} {
+		if r, ok := rep.find(id); !ok || r.Status != info {
+			t.Errorf("%s = %+v（存在 %v），期望 INFO", id, r, ok)
+		}
+	}
+	for _, r := range rep.failed() {
+		t.Errorf("安全模型不应有 FAIL：%+v", r)
+	}
+	noSecretsInReport(t, f, rep)
+}
+
+func TestUnlockMutantsAreCaught(t *testing.T) {
+	cases := []struct {
+		mut  string
+		want []string
+	}{
+		{"no-secrets-file", []string{"c9.credential-boot"}},
+		{"restart-forgets-devices", []string{"c9.reboot-restore"}},
+		{"new-ca", []string{"c9.reboot-restore"}},
+		{"pair-ignores-lock", []string{"c9.locked"}},
+		{"locked-blocks-halt", []string{"c9.locked"}},
+		{"ro-can-unlock", []string{"c9.unlock-denied"}},
+		{"unlock-no-reauth", []string{"c9.unlock-denied"}},
+		{"wrong-pass-ok", []string{"c9.unlock-flow"}},
+		{"unlock-noop", []string{"c9.unlock-flow", "c9.recovered"}},
+		{"no-unlock-audit", []string{"c9.recovered"}},
+		{"leak-pass", []string{"c9.no-leak"}},
+		{"both-flags-ok", []string{"c9.coexist"}},
+		{"missing-cred-ok", []string{"c9.coexist"}},
+	}
+	for _, c := range cases {
+		t.Run(c.mut, func(t *testing.T) {
+			rep, f := runFakeUnlock(t, c.mut)
+			for _, id := range c.want {
+				if r, ok := rep.find(id); !ok || r.Status != fail {
+					t.Errorf("缺陷 %s：%s = %+v（存在 %v），期望 FAIL", c.mut, id, r, ok)
+				}
+			}
+			noSecretsInReport(t, f, rep)
+		})
+	}
+}
+
+// 启动失败时 9.* 全部有交代：启动那一项 FAIL，其余显式 SKIP，不得无声缺席。
+type bootFailHost struct{ fakeHost }
+
+func (bootFailHost) Boot(bootMode, string) (control, time.Duration, error) {
+	return nil, 0, errors.New("daemon 起不来")
+}
+
+func TestUnlockBootFailureAccountsForEveryCheck(t *testing.T) {
+	rep := &report{}
+	runUnlockChecks(config{}, rep, bootFailHost{fakeHost{newFake(t)}}, "x")
+	if r, _ := rep.find("c9.credential-boot"); r.Status != fail {
+		t.Errorf("c9.credential-boot = %+v，期望 FAIL", r)
+	}
+	for _, id := range unlockIDs[1:] {
+		if r, ok := rep.find(id); !ok || r.Status != skip {
+			t.Errorf("%s = %+v（存在 %v），期望显式 SKIP", id, r, ok)
+		}
+	}
+}
+
+// ---- 软件认证器 ----
+
+func TestSoftAuthenticator(t *testing.T) {
+	a, err := newSoftAuthenticator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := []byte("0123456789abcdef0123456789abcdef")
+	ao, cdj := a.register("example.test", "https://example.test", ch)
+	v, _, err := decodeCBOR(ao)
+	m, ok := v.(map[any]any)
+	if err != nil || !ok || m["fmt"] != "none" {
+		t.Fatalf("attestation object 解析失败：%v %v", err, m)
+	}
+	ad, _ := m["authData"].([]byte)
+	id, pub, err := parseAttested(ad)
+	if err != nil || string(id) != string(a.credID) || !pub.Equal(&a.key.PublicKey) {
+		t.Fatalf("凭据 ID / 公钥与认证器不符：%v", err)
+	}
+	if !strings.Contains(string(cdj), "webauthn.create") {
+		t.Errorf("clientDataJSON 类型不对：%s", cdj)
+	}
+	// 计数：每次断言加一；同步型恒为 0。
+	for want := range uint32(3) {
+		as := a.assert("example.test", "https://example.test", ch)
+		if got := binary.BigEndian.Uint32(as.AuthData[33:37]); got != want {
+			t.Errorf("第 %d 次断言的计数 = %d", want, got)
+		}
+		if as.AuthData[32] != flagUP|flagUV {
+			t.Errorf("断言标志位 = %#x，期望 UP|UV", as.AuthData[32])
+		}
+	}
+	a.fixedZero = true
+	for range 2 {
+		if as := a.assert("example.test", "https://example.test", ch); binary.BigEndian.Uint32(as.AuthData[33:37]) != 0 {
+			t.Error("同步型认证器的计数应恒为 0")
+		}
 	}
 }

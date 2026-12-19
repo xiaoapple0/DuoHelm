@@ -1,8 +1,9 @@
 // Command p10-remote-web 是探针 P10：远程网页管理的安全与可用性实测。
 //
 // 它拉起真实的 duohelm daemon，经本机 CLI 启用远程管理、生成一次性配对链接、吊销设备，再用信任自签 CA 的 HTTPS 客户端
-// 像浏览器一样访问远程端口，逐项判定访问控制是否按设计生效。本探针（R4a-1）覆盖第 1–4、6 项与第 5 项的 Cookie 部分；
-// 高危二次验证、长流与无桌面密钥库解锁是后续的 R4a-2。运行方法、通过标准与实测结论见 README.md。
+// 像浏览器一样访问远程端口，逐项判定访问控制是否按设计生效。覆盖 P10 的全部 10 项：访问控制（1–6）、高危二次验证（7，含探针自带的软件 WebAuthn 认证器）、
+// 长流与心跳（8）、无桌面重启后的密钥库锁定态启动与远程高危解锁（9，含与凭据式启动的对比）、窄屏布局的静态前提（10）。
+// 运行方法、通过标准、对比结论与人工清单见 README.md。
 //
 // 探针是一个驱动程序：只依赖标准库，不 import 根模块，只通过命令行与被测二进制和它的回环 / 非回环 HTTPS 端口打交道。
 // 手动运行，不进入默认 CI 与发布物，不访问外网，不使用任何真实凭证；数据目录、用户目录与临时目录都在临时工作目录里。
@@ -75,7 +76,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	rep := &report{progress: stdout}
-	runAccess(ctx, config{Bin: abs, WorkDir: work, Strict: *strict}, rep)
+	cfg := config{Bin: abs, WorkDir: work, Strict: *strict}
+	runAccess(ctx, cfg, rep)
+	runUnlock(ctx, cfg, rep)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		rep.add("run.timeout", "整次运行在总时限内完成", fail, fmt.Sprintf("超过 %s", *timeout))
 	}
@@ -83,7 +86,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	say(stdout, "\n")
 	rep.writeTable(stdout)
 	if *summary != "" {
-		if err := appendSummary(*summary, rep, "探针 P10（访问控制类检查 1–6）"); err != nil {
+		if err := appendSummary(*summary, rep, "探针 P10（检查 1–10）"); err != nil {
 			say(stderr, "写 -summary 失败：%v\n", err)
 			return 1
 		}
