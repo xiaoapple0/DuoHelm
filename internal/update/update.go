@@ -3,7 +3,7 @@
 // 除标准库外只依赖根 internal 的 egress（受控出站，R24 只允许本包与 gatewayclient 导入）与 winacl（Windows 私有暂存目录）。
 // 目前交付三块：“清单是否可信、是否应当更新”的判定（P8.2a-1），把已校验的更新包安全解到全新目录的解压器（P8.2a-2，见 [Extract]），
 // 以及经 egress 的流式下载校验 [Downloader]、安全门禁 [PreApplyGuard]、停机钩子 [StopDaemonFunc] 与固定顺序的编排 [Updater.Apply]（P8.2b-1，见 apply.go 与 download.go 顶部说明）；
-// 安装渠道判定与分渠道替换 / 回滚的真实 [Installer] 实现属 P8.2b-2，目前没有生产调用方接入（P8.2c 的 CLI 才会装配）。发布方的离线签名工具在子目录 cmd/duohelm-sign，不随客户端分发。
+// 安装渠道判定 [DetectChannel] 与四个真实 [Installer]（archive / macos-app / nsis / deb，P8.2b-2，见 installer.go 顶部说明）已经就绪，目前没有生产调用方接入（P8.2c 的 CLI 才会装配）。发布方的离线签名工具在子目录 cmd/duohelm-sign，不随客户端分发。
 //
 // # 清单与签名
 //
@@ -33,6 +33,14 @@
 // 流式写入同分区暂存文件并边下边算 SHA-256，字节上限取清单 size 与 [Downloader.MaxBytes] 的较小者；摘要不符返回 [ErrChecksumMismatch]、超限返回 [ErrDownloadTooLarge]，失败一律删除临时文件。
 // [Updater.Apply] 固定顺序执行“验签清单 → 下载校验 → 安全门禁 → 停 daemon → Installer.Install → 失败时 Installer.Rollback”，前一步失败绝不进入后一步；
 // 任何依赖缺失都拒绝运行（nil 门禁不是放行，nil 停机钩子不是跳过）。
+//
+// # 渠道安装（P8.2b-2）
+//
+// [DetectChannel] 按安装标记文件 [ChannelMarkerName] 或无歧义的可执行文件位置判定渠道，判不出或自相矛盾返回 [ErrUnknownChannel]（不默认 archive）；
+// [NewInstaller] 据此构造 [ArchiveInstaller]（旧二进制改名 .bak → 新二进制就位 → --version 冒烟 → 失败还原）、[MacOSAppInstaller]
+// （整体替换 .app，替换前后 codesign --verify，失败还原）、[NSISInstaller]（静默执行安装包并校验安装后版本，执行后无法回滚）与
+// [DebInstaller]（只经 [Preflighter] 在下载之前返回 [ManualUpgradeError]，绝不替换）。各安装器的回滚只撤销本次 Install 自己做过的改动；
+// 外部命令经可注入的 [Runner]。已知边界见各 install_*.go 顶部注释。
 //
 // # 已知边界
 //
