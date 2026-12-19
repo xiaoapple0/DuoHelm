@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // 外部命令（Issue #87 P8.2b-2）：渠道安装器要执行的外部程序——新二进制的 --version 冒烟、codesign、hdiutil、ditto 与 NSIS 安装包——
@@ -132,7 +133,12 @@ func summarizeOutput(out []byte) string {
 	}, string(out))
 	s = strings.TrimSpace(s)
 	if len(s) > keep {
-		s = "…" + s[len(s)-keep:]
+		// 按字节截断后起点可能落在多字节字符中间：前移到下一个字符边界，避免产生非法 UTF-8。
+		i := len(s) - keep
+		for i < len(s) && !utf8.RuneStart(s[i]) {
+			i++
+		}
+		s = "…" + s[i:]
 	}
 	if s == "" {
 		return "（空）"

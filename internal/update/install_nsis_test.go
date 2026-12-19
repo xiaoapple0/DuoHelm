@@ -26,7 +26,8 @@ func newNSISEnv(t *testing.T, installDir string) *nsisEnv {
 }
 
 func TestNSISSilentInstallArgsAndPostInstallVersionCheck(t *testing.T) {
-	const dir = `C:\Program Files\DuoHelm`
+	// 含空格的绝对路径要在三个平台上都满足 filepath.IsAbs，所以以 t.TempDir() 为前缀，不硬编码盘符。
+	dir := filepath.Join(t.TempDir(), "Program Files", "DuoHelm")
 	e := newNSISEnv(t, dir)
 	var setupAtRun string
 	e.r.fn = func(_ context.Context, c Command) ([]byte, error) {
@@ -71,11 +72,13 @@ func TestNSISWithoutInstallDirOmitsD(t *testing.T) {
 
 // 安装目录不合规时在启动安装包之前就拒绝：引号会破坏 /D= 的解析，控制字符可能注入额外参数。
 func TestNSISRejectsUnsafeInstallDirBeforeRunning(t *testing.T) {
+	// 除“相对路径”外，其余用例都以 t.TempDir() 为前缀：保证在所有平台上先通过绝对路径检查，真正命中引号与控制字符守卫。
+	abs := filepath.Join(t.TempDir(), "Program Files")
 	for name, dir := range map[string]string{
-		"相对路径":  `Program Files\DuoHelm`,
-		"含引号":   `C:\Program Files\"x`,
-		"含换行":   "C:\\Program Files\n/S",
-		"含 NUL": "C:\\x\x00",
+		"相对路径":  filepath.Join("Program Files", "DuoHelm"),
+		"含引号":   abs + string(filepath.Separator) + `"x`,
+		"含换行":   abs + "\n/S",
+		"含 NUL": abs + "\x00",
 	} {
 		e := newNSISEnv(t, dir)
 		if err := e.inst.Install(context.Background(), e.req); !errors.Is(err, ErrInvalidUpdater) {

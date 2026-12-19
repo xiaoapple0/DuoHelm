@@ -4,6 +4,7 @@ package update
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,7 +96,7 @@ func TestElevatedFallbackOnlyHandlesElevationRequired(t *testing.T) {
 	if _, handled, _ := elevatedFallback(context.Background(), Command{Path: "x"}, os.ErrNotExist); handled {
 		t.Fatal("只有 ERROR_ELEVATION_REQUIRED 才走回退，其他启动失败必须保留原错误")
 	}
-	// 已取消的 ctx：回退路径等待时能及时返回，不会无限等。
+	// 有余量的 ctx：立即退出的程序正常完成。
 	stage := t.TempDir()
 	exe := filepath.Join(stage, shellExecHelperName)
 	writeFile(t, exe, helperBytes(t), 0o755)
@@ -103,5 +104,20 @@ func TestElevatedFallbackOnlyHandlesElevationRequired(t *testing.T) {
 	defer cancel()
 	if err := shellExecuteWait(ctx, exe, ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ctx 已取消时不得启动程序（否则会白白弹出 UAC 并运行安装包）。
+func TestShellExecuteWaitDoesNotStartWhenContextCanceled(t *testing.T) {
+	stage := t.TempDir()
+	exe := filepath.Join(stage, shellExecHelperName)
+	writeFile(t, exe, helperBytes(t), 0o755)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := shellExecuteWait(ctx, exe, "marker"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("应返回 context.Canceled，实际 %v", err)
+	}
+	if exists(filepath.Join(stage, "shellexec-args.txt")) {
+		t.Fatal("ctx 已取消时不得启动程序")
 	}
 }

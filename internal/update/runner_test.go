@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestCheckVersionOutputMatchesWholeTokensOnly(t *testing.T) {
@@ -73,6 +74,11 @@ func TestSummarizeOutputStripsControlAndKeepsTail(t *testing.T) {
 	long := strings.Repeat("x", 1000) + "TAIL"
 	if got := summarizeOutput([]byte(long)); !strings.HasSuffix(got, "TAIL") || len(got) > 400 {
 		t.Fatalf("应保留尾部并限长：%d", len(got))
+	}
+	// 多字节字符：尾部 300 字节的起点落在“错”字中间时不得产生非法 UTF-8。
+	cjk := strings.Repeat("错", 200) + "TAIL"
+	if got := summarizeOutput([]byte(cjk)); !utf8.ValidString(got) || !strings.HasSuffix(got, "TAIL") {
+		t.Fatalf("截断后必须是合法 UTF-8 且保留尾部：%q", got)
 	}
 	if got := summarizeOutput(nil); got != "（空）" {
 		t.Fatalf("%q", got)

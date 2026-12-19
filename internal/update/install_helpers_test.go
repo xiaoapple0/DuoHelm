@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -68,7 +69,12 @@ func helperMain(mode string) int {
 	case mode == "crash":
 		fmt.Println("boom")
 		return 3
-	case mode == "hang" || mode == "sleep":
+	case mode == "sleep":
+		// 就绪信号：告诉 startSleeper 本进程已经跑起来（可执行文件已被映射），不必盲等。
+		fmt.Println(sleeperReady)
+		time.Sleep(2 * time.Minute)
+		return 0
+	case mode == "hang":
 		time.Sleep(2 * time.Minute)
 		return 0
 	}
@@ -130,32 +136,68 @@ func exists(path string) bool {
 	return err == nil
 }
 
-// startSleeper 把 exePath（须是测试二进制的副本）作为“正在运行的旧二进制”启动，并保证测试结束前它已被强杀并回收。
-func startSleeper(t *testing.T, exePath string) *exec.Cmd {
+const sleeperReady = "SLEEPER-READY"
+
+// sleeper 是一个正在运行的“旧二进制”进程：exited 在进程退出（被强杀或自行结束）并被回收后关闭。
+type sleeper struct {
+	cmd    *exec.Cmd
+	exited chan struct{}
+	once   sync.Once
+}
+
+// alive 如实报告进程是否仍在运行（由后台 Wait 的结果决定，而不是 ProcessState 之类调用 Wait 之前恒为空的字段）。
+func (s *sleeper) alive() bool {
+	select {
+	case <-s.exited:
+		return false
+	default:
+		return true
+	}
+}
+
+// stop 幂等：强杀并等待回收（Windows 上进程退出后文件锁的释放可能略有延迟，所以等一小会儿）。
+func (s *sleeper) stop() {
+	s.once.Do(func() {
+		_ = s.cmd.Process.Kill()
+		<-s.exited
+		time.Sleep(200 * time.Millisecond)
+	})
+}
+
+// startSleeper 把 exePath（须是测试二进制的副本）作为“正在运行的旧二进制”启动，等它打印就绪行后才返回，
+// 并保证测试结束前它已被强杀并回收。
+func startSleeper(t *testing.T, exePath string) *sleeper {
 	t.Helper()
 	cmd := exec.Command(exePath)
 	cmd.Env = append(os.Environ(), helperEnv+"=sleep")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	killed := false
-	kill := func() {
-		if !killed {
-			killed = true
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+	s := &sleeper{cmd: cmd, exited: make(chan struct{})}
+	t.Cleanup(s.stop)
+	line := make(chan string, 1)
+	go func() {
+		l, _ := bufio.NewReader(stdout).ReadString('\n')
+		line <- strings.TrimSpace(l)
+		// 就绪行之后子进程不再输出；Wait 必须在读取结束之后调用。
+		_ = cmd.Wait()
+		close(s.exited)
+	}()
+	select {
+	case got := <-line:
+		if got != sleeperReady {
+			s.stop()
+			t.Fatalf("旧进程没有给出就绪信号，实际 %q", got)
 		}
+	case <-time.After(30 * time.Second):
+		s.stop()
+		t.Fatal("等待旧进程就绪超时")
 	}
-	t.Cleanup(kill)
-	return cmd
-}
-
-// stopSleeper 强杀并回收 startSleeper 启动的进程（Windows 上进程退出后文件锁的释放可能略有延迟，所以等一小会儿）。
-func stopSleeper(t *testing.T, cmd *exec.Cmd) {
-	t.Helper()
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
-	time.Sleep(200 * time.Millisecond)
+	return s
 }
 
 // fakeRunner 记录每次调用并交给 fn 处理；fn 为 nil 时返回空输出与成功。

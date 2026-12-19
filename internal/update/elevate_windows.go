@@ -58,6 +58,10 @@ func elevatedFallback(ctx context.Context, c Command, cause error) ([]byte, bool
 
 // shellExecuteWait 以默认动词启动 path（目标清单要求管理员时系统会弹 UAC），等待它退出并检查退出码；ctx 结束时强杀。
 func shellExecuteWait(ctx context.Context, path, params string) error {
+	// ctx 已结束时不再启动：否则会白白弹出 UAC 并启动安装包。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	file, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err

@@ -325,20 +325,32 @@ func TestArchiveRollbackFailureIsReportedAndRetryable(t *testing.T) {
 func TestArchiveReplacesRunningBinary(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, exeName())
-	oldContent := append(append([]byte{}, helperBytes(t)...), []byte("OLD-MARK")...)
-	writeFile(t, exe, oldContent, 0o755)
-	child := startSleeper(t, exe)
-	time.Sleep(300 * time.Millisecond) // 让子进程真正映射可执行文件
+	// 旧二进制与新二进制字节相同（不向可执行文件追加标记，否则会破坏 macOS arm64 上 Mach-O 的 ad-hoc 签名而被内核杀掉），
+	// 新旧靠旧文件上预先设置的固定 mtime 区分（重命名保留 mtime，新解压出的文件是当前时间）；
+	// 不用 os.SameFile：Windows 上 os.Stat 的文件身份是按路径惰性取得的，替换前后会指向同一个新文件。
+	writeFile(t, exe, helperBytes(t), 0o755)
+	oldTime := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	if err := os.Chtimes(exe, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	child := startSleeper(t, exe) // 返回时旧进程已打印就绪行
+	if !child.alive() {
+		t.Fatal("前提不成立：旧进程应在运行")
+	}
 
 	pkg := helperTarGz(t, exeName())
 	inst := &ArchiveInstaller{ExePath: exe, SmokeEnv: envFor("version:1.2.0")}
 	if err := inst.Install(context.Background(), installReq(t, "tar.gz", pkg, "1.2.0")); err != nil {
 		t.Fatalf("替换正在运行的二进制应成功（重命名语义）：%v", err)
 	}
-	if got := readFile(t, exe); len(got) != len(helperBytes(t)) || strings.HasSuffix(got, "OLD-MARK") {
-		t.Fatal("exe 应已是新二进制")
+	after, err := os.Stat(exe)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if child.ProcessState != nil {
+	if after.ModTime().Equal(oldTime) || readFile(t, exe) != string(helperBytes(t)) {
+		t.Fatalf("exe 应已被替换为新文件（mtime 仍是旧标记 %v）", after.ModTime())
+	}
+	if !child.alive() {
 		t.Fatal("旧进程不应被更新器杀掉")
 	}
 	bak := exe + ".bak"
@@ -350,7 +362,7 @@ func TestArchiveReplacesRunningBinary(t *testing.T) {
 		t.Fatal("POSIX 上应立即清理 .bak")
 	}
 
-	stopSleeper(t, child)
+	child.stop()
 	if err := inst.Install(context.Background(), installReq(t, "tar.gz", pkg, "1.2.0")); err != nil {
 		t.Fatalf("下一次更新应能清掉遗留 .bak：%v", err)
 	}
