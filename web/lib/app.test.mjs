@@ -86,14 +86,17 @@ function makeWatch() {
   return fn;
 }
 
-function setup(handlers, { pages, confirm } = {}) {
+/** 默认探测结果为本机模式（不裁剪）；远程模式用例传入自己的 probe。 */
+const LOCAL_PROBE = async () => ({ kind: "local" });
+
+function setup(handlers, { pages, confirm, ...extra } = {}) {
   const doc = new FakeDocument();
   buildShell(doc, REQUIRED_IDS);
   const win = new FakeWindow();
   const call = makeCall(handlers);
   const watch = makeWatch();
   const clock = new FakeClock();
-  const app = createApp({ doc, win, call, watch, clock, pages, confirm, storage: undefined });
+  const app = createApp({ doc, win, call, watch, clock, pages, confirm, storage: undefined, probe: LOCAL_PROBE, ...extra });
   const el = (id) => doc.getElementById(id);
   return { doc, win, call, watch, w: watch.w, clock, app, el };
 }
@@ -183,7 +186,7 @@ test("viewModel：已急停显示固定文字，按钮变为解除；详情含�
   assert.equal(vm.badge, HALTED_TEXT);
   assert.equal(HALTED_TEXT, "已急停 HALTED");
   assert.equal(vm.mode, "halted");
-  assert.deepEqual(vm.button, { action: "resume", label: "解除急停", disabled: false });
+  assert.deepEqual(vm.button, { action: "resume", label: "解除急停", disabled: false, why: "" });
   assert.equal(vm.showReason, false);
   assert.match(vm.detail, /来自 cli/);
   assert.match(vm.detail, /原因：行情异常/);
@@ -576,7 +579,7 @@ test("主题切换按钮循环偏好并写入 localStorage", async () => {
   buildShell(doc, REQUIRED_IDS);
   const store = new Map();
   const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
-  const app = createApp({ doc, win: new FakeWindow(), call: makeCall({ GetStatus: status() }), watch: makeWatch(), clock: new FakeClock(), storage });
+  const app = createApp({ doc, win: new FakeWindow(), call: makeCall({ GetStatus: status() }), watch: makeWatch(), clock: new FakeClock(), storage, probe: LOCAL_PROBE });
   await app.start();
   const toggle = doc.getElementById("theme-toggle");
   assert.equal(toggle.textContent, "主题：跟随系统");

@@ -332,7 +332,7 @@
 - **审计**：`remote.enable` / `remote.disable` / `remote.revoke` 由 `remote.Store` 在写事务里记（`actor = user`，`client` 为 `cli` 等本机客户端类型，不会是 `web`）；新增 `remote.pair_link`（设备名、角色、`expires_at_ns`、`non_loopback`）与 `remote.confirm_code`（`expires_at_ns`）由适配器**先写审计、再交出凭证**：写不进审计就不把凭证交给调用方（Fail-Closed）。
 - **热生效**：`Enable` = 校验 → `remote.Store.Enable` 落库 → `remoteController.Reconfigure` 让监听器收敛 → 返回状态；`Disable` 同理。第二步失败时配置已保存、监听器保持停止（Fail-Closed），返回 `FailedPrecondition`，再次 `Enable` 即可重试。
 - **风险提示**：`Enable` / `GetRemoteStatus` 的 `warnings` 以**配置的**监听地址为准（启动失败时同样提示）：非回环监听提示“向网络暴露、只在可信网络使用、不要直连公网”；已启用但未监听提示去看 `last_error`；`CreatePairing` 另提示“链接是一次性凭证”，角色为 `admin` 时提示高危权限；监听通配地址（`0.0.0.0` / `::`）时配对链接的主机取 `allowed_hosts` 的第一项（缺端口补监听端口），没有则保留实际监听地址并提示替换。CLI 把这些提示写 stderr（见 [CLI 与 TUI 客户端](cli-tui.md)）。
-- **已知边界**：桌面外壳的反向代理没有转发 `RemoteAdminService`（外壳只代理 `KernelService`），桌面前端暂无远程管理界面（属后续里程碑）；`Disable` / `RevokeDevice` 对已处于目标状态的对象幂等且不重复写审计；`GetRemoteStatus` 返回的自签 CA 是公钥证书（公开信息），不含私钥。
+- **已知边界**：桌面外壳的反向代理没有转发 `RemoteAdminService`（外壳只代理 `KernelService`），桌面里的前端因此按本机模式运行、没有远程管理入口（远程管理界面只在经 `remote.Server` 访问的网页端，见 [桌面外壳与主壳前端](desktop-shell.md)）；`Disable` / `RevokeDevice` 对已处于目标状态的对象幂等且不重复写审计；`GetRemoteStatus` 返回的自签 CA 是公钥证书（公开信息），不含私钥。
 
 ## 停机
 

@@ -8,6 +8,7 @@ import {
   applyTheme,
   cleanReason,
   confirmDialog,
+  focusableIn,
   formatTimeNs,
   loadThemePref,
   mountSafe,
@@ -228,6 +229,23 @@ test("confirmDialog：Tab / Shift+Tab 在弹窗内循环，不会跳出", async 
   cancel.focus();
   assert.equal(key(cancel, "Tab").defaultPrevented, false);
   byAction(dialog, "cancel").click();
+});
+
+test("focusableIn：跳过带 hidden 的节点的整棵子树（被隐藏的 label 里的 input 不可聚焦）", () => {
+  const doc = new FakeDocument();
+  const root = doc.createElement("div");
+  const label = doc.createElement("label");
+  const hiddenInput = doc.createElement("input");
+  label.append(hiddenInput);
+  label.setAttribute("hidden", "");
+  const shownBtn = doc.createElement("button");
+  const nestedBtn = doc.createElement("button");
+  const wrap = doc.createElement("div");
+  wrap.append(nestedBtn);
+  root.append(label, shownBtn, wrap);
+  assert.deepEqual(focusableIn(root), [shownBtn, nestedBtn]);
+  label.removeAttribute("hidden");
+  assert.deepEqual(focusableIn(root), [hiddenInput, shownBtn, nestedBtn], "取消隐藏后恢复可聚焦");
 });
 
 test("confirmDialog：输入框里按回车确认", async () => {

@@ -13,7 +13,7 @@
 - **不负责**：
   - 数据目录的创建与私有权限（POSIX 为 `0700`，Windows 为受保护的私有 DACL）、单实例锁（属 [本地存储](storage.md)；调用方须在持有数据目录锁之后才 `Open`）；
   - 把密钥按清单注入插件进程、`permissions.secrets` 的运行期执行（Issue #36 非目标）；
-  - 远程 / 交互式解锁入口与界面（远程解锁 HTTP 接口已由 Issue #86 R3a-1 的 `remote.Server` 落地，界面属 R3c，daemon 装配由 Issue #86 R3a-2 的 `remoteController` 落地；本包只提供 `LockedStore.Unlock` 原语与 `ReadPassphrase` 流式读口令辅助，目前 `--secrets-backend file` 要么经 `--secrets-passphrase-file` 启动即解锁，要么经 `--secrets-deferred-unlock` 锁定启动、远程服务只在 `remote_settings.enabled = 1` 时由 daemon 监听，此时远程解锁接口（admin + 二次验证）是锁定态下提交口令的调用方；默认关闭时仍没有调用方）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
+  - 远程 / 交互式解锁入口与界面（远程解锁 HTTP 接口已由 Issue #86 R3a-1 的 `remote.Server` 落地，界面由 Issue #86 R3c 的 `web/` 远程模式前端落地（锁定提示与 admin 解锁表单，口令以原始字节上送并清零），daemon 装配由 Issue #86 R3a-2 的 `remoteController` 落地；本包只提供 `LockedStore.Unlock` 原语与 `ReadPassphrase` 流式读口令辅助，目前 `--secrets-backend file` 要么经 `--secrets-passphrase-file` 启动即解锁，要么经 `--secrets-deferred-unlock` 锁定启动、远程服务只在 `remote_settings.enabled = 1` 时由 daemon 监听，此时远程解锁接口（admin + 二次验证）是锁定态下提交口令的调用方；默认关闭时仍没有调用方）；Windows 上 DACL 的设置与判定口径（属 `internal/winacl`，见下文“权限”）；
   - 配置存储：配置**不得**存放密钥，密钥走本包。
 - 依赖方向：只依赖 `kernel/internal/manifest`（复用 `ValidateIdentifier`）、`golang.org/x/crypto`（`argon2`、`chacha20poly1305`），以及系统密钥库后端的平台依赖：Windows 的 `golang.org/x/sys/windows`、Linux 的 `github.com/godbus/dbus/v5`（M2.6b 新增，纯 Go，无 CGO）；macOS 只用标准库 `os/exec`。其 `archtest` 依赖方向规则是 R9（不依赖 `supervisor`、`proctree`、`pluginipc`）、R11（运行时层与清单层不得反向依赖它）与 R14（不得依赖 `audit`、`config`、`scheduler`），见 [本地存储](storage.md) 的“包依赖方向”一节。
 

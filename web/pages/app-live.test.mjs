@@ -52,7 +52,7 @@ function setup(handlers, { pages } = {}) {
   const win = new FakeWindow();
   const call = makeCall({ GetStatus: status(), ListPlugins: { plugins: [P("sim")] }, ListTasks: { tasks: [] }, ListAudit: {}, ...handlers });
   const watch = makeWatch();
-  const app = createApp({ doc, win, call, watch, clock: new FakeClock(), pages, storage: undefined });
+  const app = createApp({ doc, win, call, watch, clock: new FakeClock(), pages, storage: undefined, probe: async () => ({ kind: "local" }) });
   return { doc, win, call, w: watch.w, app, el: (id) => doc.getElementById(id) };
 }
 

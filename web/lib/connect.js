@@ -98,11 +98,11 @@ function checkMethod(method) {
  * 调用方取消为 canceled；超过 timeoutMs 为 deadline_exceeded。
  * @param {string} method
  * @param {object} [request]
- * @param {{signal?: AbortSignal, timeoutMs?: number, clock?: typeof defaultClock, fetch?: typeof fetch, base?: string}} [opts]
+ * @param {{signal?: AbortSignal, timeoutMs?: number, clock?: typeof defaultClock, fetch?: typeof fetch, base?: string, headers?: Record<string, string>}} [opts]
  * @returns {Promise<any>}
  */
 export async function callUnary(method, request = {}, opts = {}) {
-  const { signal, timeoutMs, clock = defaultClock, fetch: fetchImpl = globalThis.fetch, base = API_BASE } = opts;
+  const { signal, timeoutMs, clock = defaultClock, fetch: fetchImpl = globalThis.fetch, base = API_BASE, headers } = opts;
   checkMethod(method);
   if (signal && signal.aborted) throw new ConnectError("canceled", "调用已取消");
 
@@ -127,7 +127,8 @@ export async function callUnary(method, request = {}, opts = {}) {
     try {
       res = await fetchImpl(`${base}/${SERVICE}/${method}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "Connect-Protocol-Version": "1" },
+        // 额外请求头（如远程模式的二次验证授权令牌）先铺底，协议必需的两项固定在后，不可被覆盖
+        headers: { ...headers, "Content-Type": "application/json", "Connect-Protocol-Version": "1" },
         body: JSON.stringify(request ?? {}),
         signal: ctl.signal,
         cache: "no-store",

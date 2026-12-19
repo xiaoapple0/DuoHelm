@@ -5,7 +5,7 @@ import test from "node:test";
 import { ConnectError } from "../lib/connect.js";
 import { settle } from "../lib/fakedom.testutil.mjs";
 import { mountSafe } from "../lib/ui.js";
-import { buttonsFor, mapPlugin, mapPlugins, render, stateOf } from "./plugins.js";
+import { applyRoleDenial, buttonsFor, mapPlugin, mapPlugins, render, stateOf } from "./plugins.js";
 import { byAttr, byTag, deferred, makeCtx, mount, text } from "./pages.testutil.mjs";
 
 const P = (over = {}) => ({ name: "sim-echo", pluginId: "sim.echo", state: "PLUGIN_STATE_ACTIVE", ...over });
@@ -432,4 +432,58 @@ test("刷新按钮：手动刷新重新拉取列表", async () => {
   byTag(container, "button").find((b) => b.getAttribute("data-action") === "reload").click();
   await settle();
   assert.equal(t.count("ListPlugins"), 2);
+});
+
+// ---------- 远程模式：角色裁剪 ----------
+
+test("applyRoleDenial：有拒绝原因时三个写按钮全部禁用并带同一原因；无原因时原样返回", () => {
+  const base = buttonsFor("off", false);
+  assert.equal(applyRoleDenial(base, ""), base);
+  const denied = applyRoleDenial(base, "只读设备仅保留一键急停");
+  for (const action of ["start", "stop", "pause"]) assert.deepEqual(denied[action], { disabled: true, why: "只读设备仅保留一键急停", denied: true }, action);
+});
+
+const caps = (pluginWrite) => ({ pluginWrite });
+
+test("角色裁剪：readonly 的启动 / 停用 / 暂停按钮全部禁用并提示原因，点击不发请求", async () => {
+  const { container } = mount();
+  const h = makeCtx({ ListPlugins: { plugins: [P()] }, PausePlugin: {} });
+  h.ctx.caps = () => caps(false);
+  h.ctx.denyReason = () => "只读设备仅保留一键急停";
+  await render(container, h.ctx);
+  for (const action of ["start", "stop", "pause"]) {
+    const b = button(container, "sim-echo", action);
+    assert.equal(b.hasAttribute("disabled"), true, action);
+    assert.equal(b.getAttribute("title"), "只读设备仅保留一键急停", action);
+    assert.equal(b.getAttribute("data-denied"), "role", action);
+    b.click();
+  }
+  await settle();
+  assert.equal(h.count("PausePlugin") + h.count("StartPlugin") + h.count("StopPlugin"), 0);
+  const note = container.findAll((n) => n.getAttribute("data-role") === "role-note")[0];
+  assert.equal(note.hasAttribute("hidden"), false);
+  assert.match(text(note), /只读设备仅保留一键急停/);
+});
+
+test("角色裁剪：有写权限（ops / admin / 本机）时按钮按插件状态正常可用，没有角色提示", async () => {
+  const { container } = mount();
+  const h = makeCtx({ ListPlugins: { plugins: [P()] } });
+  h.ctx.caps = () => caps(true);
+  await render(container, h.ctx);
+  assert.equal(button(container, "sim-echo", "pause").hasAttribute("disabled"), false);
+  assert.equal(button(container, "sim-echo", "pause").getAttribute("data-denied"), null);
+  assert.equal(container.findAll((n) => n.getAttribute("data-role") === "role-note")[0].hasAttribute("hidden"), true);
+});
+
+test("角色裁剪：会话变化事件（session）立即重绘，角色降级后按钮随即被禁用", async () => {
+  const { container } = mount();
+  const h = makeCtx({ ListPlugins: { plugins: [P()] } });
+  let write = true;
+  h.ctx.caps = () => caps(write);
+  h.ctx.denyReason = () => "无权限";
+  await render(container, h.ctx);
+  assert.equal(button(container, "sim-echo", "pause").hasAttribute("disabled"), false);
+  write = false;
+  h.fire({ kind: "session" });
+  assert.equal(button(container, "sim-echo", "pause").hasAttribute("disabled"), true);
 });

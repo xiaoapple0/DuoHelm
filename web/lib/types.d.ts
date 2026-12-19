@@ -214,3 +214,28 @@ export interface UnaryMethods {
   Halt: [HaltRequest, HaltResponse];
   Resume: [ResumeRequest, ResumeResponse];
 }
+
+// ---------- 远程模式（kernel/internal/remote，Issue #86）：/api/duohelm.remote.v1/<方法> ----------
+// 这些接口只存在于远程 HTTPS 端口；本机回环 / 桌面外壳的 /api 没有它们（GetSession 返回 404，前端据此判定为本机模式）。
+
+export type RemoteRole = "readonly" | "ops" | "admin";
+
+export interface RemoteDevice {
+  deviceId: string;
+  name: string;
+  role: RemoteRole;
+  createdAtNs: Int64;
+  lastSeenNs: Int64;
+  /** 是否是当前浏览器所用的设备。 */
+  current: boolean;
+}
+
+/** GetSession 响应。devices：readonly / ops 只有本设备一项，admin 是全部未吊销设备。 */
+export interface RemoteSession {
+  device: RemoteDevice;
+  devices: RemoteDevice[];
+  listenNonLoopback: boolean;
+  riskNotice?: string;
+  secrets: { supported: boolean; locked: boolean; backend?: string };
+  passkey: { available: boolean; rpId?: string; registered: number; reason?: string; hint?: string };
+}

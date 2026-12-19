@@ -15,7 +15,7 @@
   - 服务端、鉴权与状态文件的写入（[控制 API](control-api.md)）；
   - 自动重连：`kernel/client` 不重连，只在断线时返回可判别的错误；重连由 TUI 负责（M3.5b，见“断线重连”），CLI 的 `events` 不重连；
   - 版本协商：`GetStatus` 的 `api_version` 由调用方判断；
-  - 桌面外壳与网页客户端（它们是同一套 API 的另外两个客户端，不在本文档；桌面外壳与主壳前端见 [桌面外壳与主壳前端](desktop-shell.md)，网页远程管理属后续阶段）。
+  - 桌面外壳与网页客户端（它们是同一套 API 的另外两个客户端，不在本文档；桌面外壳与主壳前端见 [桌面外壳与主壳前端](desktop-shell.md)，网页远程管理的前端见该文档的“远程模式”一节）。
 - **依赖方向**：`kernel/client` 只依赖 `kernel/apistate`、`gen/go`、`connectrpc.com/connect`、`internal/netguard` 与标准库；`kernel/cli` 依赖 `kernel/client` 与 cobra，**不导入 `kernel/tui`**，也不导入 daemon 的实现（由 `kernel/cmd/duohelm` 注入）；`kernel/tui` 只依赖 `kernel/client`、`gen/go/...`、Bubble Tea、Lip Gloss 与标准库（不导入 `kernel/cli`，避免把 cobra 带进来）。三者都不得依赖 `kernel/internal/...`（`archtest` R1 机械约束 `kernel/cli`、`kernel/tui`、`kernel/client` 与 `kernel/apistate`，M3.7 把后两者加入来源）。第三方库的范围同样由规则锁定：只有 `kernel/cli`（含子包）、`kernel/cmd/duohelm` 与 `gateway/cmd/duohelm-gateway`（网关自己的二进制，不属于本文档范围）可以直接导入 cobra（R19），只有 `kernel/tui`（含子包）可以直接导入 `github.com/charmbracelet/...`（R20）；`kernel/cmd/duohelm` 是唯一可以导入 `kernel/internal/api` 与 `kernel/internal/halt` 的包（R17）。
 
 ## 单一真相源（Source of Truth）
@@ -138,7 +138,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - **退出码**：0 成功；1 服务端拒绝或运行期错误（如远程未运行时 `pair`、端口被占用、设备不存在）；2 用法错误（缺 / 非法 `--role`、`--name` 空白、证书与私钥没成对、`--ttl` 非整秒 / 越界、缺少子命令、多余位置参数、`devices revoke` 缺 ID——全部在**发请求之前**拒绝）；3 无法连接内核或 Token 被拒。
 - **凭证不泄露**：配对链接与确认码**只**出现在成功输出的 stdout（那正是命令要给出的东西）；错误信息只含服务端的固定说明，不含链接、确认码、会话 Token；`--json` 时不写 stderr、stdout 是单个 JSON 文档；服务端文本（设备名、`last_error`）输出前转义控制字符。
 - **风险提示**：非回环监听、`admin` 角色、链接是一次性凭证等提示由内核给出，CLI 写 stderr（前缀“警告: ”），不混进 stdout；当前是**打印提示、不交互确认**（避免阻塞自动化脚本；用 `status` / `--json` 可读到 `non_loopback` 与 `warnings`）。
-- **已知边界**：桌面外壳与 TUI 没有远程管理界面；没有 `remote passkey` 管理命令（Passkey 在远程网页端注册，属 R3c）。
+- **已知边界**：桌面外壳与 TUI 没有远程管理界面（远程管理界面只在网页端，见 [桌面外壳与主壳前端](desktop-shell.md)）；没有 `remote passkey` 管理命令（Passkey 在远程网页端“设备与安全”页注册，Issue #86 R3c）。
 
 ## 终端界面（M3.5a / M3.5b）
 

@@ -159,6 +159,15 @@ test("callUnary: 请求体是传入对象的 JSON", async () => {
   assert.equal(fetch.calls[0].init.body, '{"name":"sim-echo"}');
 });
 
+test("callUnary: 额外请求头（远程二次验证授权令牌）随请求发出，但不能覆盖协议必需头", async () => {
+  const fetch = scriptedFetch([() => jsonResponse({})]);
+  await callUnary("Resume", {}, { fetch, headers: { "Duohelm-Reauth-Token": "tok", "Content-Type": "text/plain", "Connect-Protocol-Version": "2" } });
+  const { headers } = fetch.calls[0].init;
+  assert.equal(headers["Duohelm-Reauth-Token"], "tok");
+  assert.equal(headers["Content-Type"], "application/json");
+  assert.equal(headers["Connect-Protocol-Version"], "1");
+});
+
 test("callUnary: Connect 错误体解析为结构化 ConnectError", async () => {
   const fetch = scriptedFetch([
     () => jsonResponse({ code: "failed_precondition", message: "插件已在运行", details: [{ type: "x" }] }, 400),
