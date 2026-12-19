@@ -205,11 +205,11 @@ Windows 上可执行文件带 `.exe`；Windows 没有 `SIGTERM`，结束 daemon 
 | 解锁要什么 | admin 设备 + 二次验证（确认码或 Passkey）+ 口令；readonly / ops、不带令牌、错误口令、令牌重放都不能解锁，错误口令保持锁定（实测 `c9.unlock-denied` / `c9.unlock-flow`） | 无人为门槛：任何能让 systemd 交付该凭据的主机状态即解锁 | — |
 | 口令放在哪 | **不落盘**：锁定态启动不读口令文件；口令（含错误口令）不出现在 daemon 日志与审计里（实测 `c9.no-leak`）；Go 运行时与 HTTP 栈可能留下无法清零的副本（已知限制，不承诺内存无残留） | 运行期在服务可读的凭据文件里（推导：systemd 的 `$CREDENTIALS_DIRECTORY` 内存文件）；静态保存为 `systemd-creds` 加密（推导：主机密钥或 TPM2，**未测**）。内核对口令文件要求只有本人可读（实测：权限过宽的口令文件被拒，Windows 上见 `restrictToOwner`） | — |
 | 取得口令需要攻陷什么 | 要同时拿到 admin 设备的会话与二次验证因素，并知道口令（推导） | 读到凭据文件即可：root 或服务用户（推导）；主机被攻陷即暴露口令 | — |
-| 解锁耗时 | 解锁请求本身约 0.1 秒（口令校验含 Argon2id 128 MiB）加人为响应时间。**数字来自 Windows 11 开发机的一次运行（INFO `c9.measure`，凭据式启动就绪约 0.3 秒、锁定态启动就绪约 0.2 秒、远程解锁约 0.09 秒），不是 Linux 容器的留档数据** | 无额外耗时 | — |
+| 解锁耗时 | 解锁请求本身约 0.2 秒（口令校验含 Argon2id 128 MiB）加人为响应时间。**数字来自 2026-12-19 `debian:12-slim` 容器里的一次运行（INFO `c9.measure`，凭据式启动就绪 250 ms、锁定态启动就绪 60 ms、远程解锁 180 ms），单次测量、不是统计结果** | 无额外耗时 | — |
 | 失败时的表现 | 没有管理员：保持锁定，Fail-Closed | 凭据没交付：daemon **拒绝启动**（实测 `c9.coexist`：口令文件不存在时非零退出，不退回锁定态） | 见下 |
 | 并存 | — | — | **同一进程里不能并存**：`--secrets-deferred-unlock` 与 `--secrets-passphrase-file` 同时给被拒（实测 `c9.coexist`）。并存只能是部署层面的选择——同一主机预备两种启动方式，由运维选其一，或由 unit 的前置步骤判断凭据是否存在再决定参数。产品目前没有这种编排，探针也没有测 |
 
-**建议（探针作者的意见，待 Maintainer 确认，回写决策记录属 R4b）**：
+**建议（探针作者的意见；Maintainer 已确认，门禁 `P10` 放行，决策已回写到 [平台技术选型决策记录](../../docs/decisions/platform-tech-stack.md) 的“远程管理方案”与“密钥存储”两行，契约见 [密钥库](../../docs/subsystems/secrets.md) 的“无桌面 Linux 的解锁方案（P10 定案）”）**：
 
 1. **默认推荐网页远程高危解锁。** 它让口令不落盘，解锁需要“管理员设备 + 二次验证 + 口令”三样，锁定期间仍可只读与急停；代价是每次重启都要有人在场（手机即可）。适合“无桌面 Linux、偶尔重启、有人能用手机”的主机。
 2. **必须断电后自动恢复、且接受“主机被攻陷即暴露口令”的主机，用 systemd-creds 自动解锁。** 这是把信任放在主机与 systemd 上的做法，应当在文档里明说这个代价。
@@ -219,8 +219,15 @@ Windows 上可执行文件带 `.exe`；Windows 没有 `SIGTERM`，结束 daemon 
 
 ## 实测结论
 
-**尚未实测。** 本节在手动触发工作流 `probe-p10.yml`（或在真机上运行）之后，由人工回写：运行日期、平台与版本、镜像摘要、结果表与任何偏差。
+**Linux 容器实测已完成（2026-12-19），真机复测尚未完成。**
 
-开发过程中在 Windows 11 上对本分支构建的 `duohelm` 做过本地试跑（R4a-1：29 项 `PASS`；R4a-2 完成后：第 1–10 项的全部必需检查 46 项 `PASS`、0 项 `FAIL`、`INFO` 4 项——`setup.daemon-stop`、`c9.measure`、`c9.systemd-creds`、`c10.manual`，没有 `SKIP`；`c8.heartbeat` 在流打开后约 30 秒收到第一条心跳）。那不是留档的实测：它没有在无桌面 Linux 容器里运行，Windows 上没有 `SIGTERM`、没有 `systemd-creds`，所以不能作为本探针的结论，上文对比表里的耗时也只是这次试跑的数字。
+- 运行：手动触发工作流 `probe-p10.yml`，[运行 50441525403](https://github.com/xiaoapple0/DuoHelm/actions/runs/50441525403)（`workflow_dispatch`，被测提交 `e93097f`，即合入 R4a-2 之后的 `main`），整个 job 成功；
+- 环境：GitHub Actions 托管 runner，宿主内核 `7.0.0-1024-azure`；容器镜像 `debian:12-slim`（`debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c`，Debian GNU/Linux 12 bookworm），以普通用户 `probe` 运行探针；`duohelm` 以 `CGO_ENABLED=0` 构建；工作流先在 runner 上跑探针自己的 `gofmt` / `vet` / `test`（带 `P10_DUOHELM_BIN`）/ `test -race` / 固定版本 `golangci-lint`，全部通过；
+- 结果：`PASS 47，FAIL 0，INFO 3，SKIP 0`，上文“通过标准”表里的全部必需检查都是 `PASS`（含 `setup.daemon-stop`：Linux 上 `SIGTERM` 后 daemon 有序退出、退出码 0）；`INFO` 三项是 `c10.manual`（人工步骤提示）、`c9.measure` 与 `c9.systemd-creds`；
+- `c9.measure`（单次运行，非统计结果）：凭据式启动就绪 250 ms，锁定态启动就绪 60 ms，远程解锁（口令校验含 Argon2id）180 ms；锁定态启动之后还需要一位管理员经远程页面完成二次验证；
+- `c9.systemd-creds`：容器里没有 `systemd-creds`，凭据式启动只模拟了它的运行期产物（0400 的口令文件）；没有实测加密 / 解密与 TPM2 绑定；
+- 偏差：没有 `FAIL`，也没有因环境缺失而 `SKIP` 的必需检查（`-strict` 要求非回环网卡，容器的 `eth0` 提供了它）；此前在 Windows 11 开发机上的本地试跑（46 项 `PASS`）只是开发期自检，不作为本探针的结论，上文对比表“解锁耗时”一行里的 Windows 数字已被本次 Linux 实测取代。
 
-**还需要人工完成后再回写本节**：① 手动触发 `probe-p10.yml` 并记录结果表、镜像摘要；② 手机窄屏检查项与局域网 IP / Tailscale MagicDNS 真机复测（上文两个清单）；③ Maintainer 对上文“建议”的确认。
+**Maintainer 确认**：Maintainer 已确认上述实测结论与“网页远程高危解锁 vs `systemd-creds` 自动解锁 vs 二者并存”的推荐（门禁 `P10` 放行，见 Issue #86 的进度看板），决策已回写，见上文“建议”处的链接。
+
+**仍未完成（`Not tried`，需要人工在真机上执行后回写本节）**：① 手机窄屏检查项（上文 11 项清单）；② 局域网 IP 与 Tailscale MagicDNS 域名的真机复测（上文步骤 A / B），含平台认证器（Touch ID、Windows Hello、手机）上的 Passkey 注册与断言、同步型 Passkey 的 `sign_count` 恒为 0 行为；③ 真实 `systemd-creds` 的加密 / 解密、TPM2 绑定与 `LoadCredentialEncrypted=` 交付。

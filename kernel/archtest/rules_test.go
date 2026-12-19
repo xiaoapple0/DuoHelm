@@ -79,6 +79,12 @@ const (
 	ruleGatewayLayers      = "R30"
 )
 
+// 远程网页管理的架构守卫规则 ID（Issue #86 R4b，接在 R30 之后；设计见 docs/subsystems/remote-web.md）。
+const (
+	ruleRemoteOnly  = "R31"
+	ruleRemoteScope = "R32"
+)
+
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
 	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
@@ -407,6 +413,40 @@ var importRules = []importRule{
 			From:      []string{"gateway/internal/host/..."},
 			Forbidden: []string{"gateway/internal/state/...", "gateway/internal/auth/...", "gateway/internal/guard/...", "gateway/internal/server/...", "gateway/internal/admin/..."},
 		}},
+	},
+	// Issue #86 R4b：远程网页管理 kernel/internal/remote 的依赖边界（设计见 docs/subsystems/remote-web.md）。
+	{
+		// 与 R17、R27 同型的收口：远程服务只在 daemon（kernel/cmd/duohelm）里汇合——KernelService handler、急停与解锁等能力由 daemon 写适配器注入，
+		// 客户端层（kernel/cli、kernel/tui、kernel/client）与网关（gateway）都不得导入它：远程管理的开关与设备管理只经本机回环控制 API 的 RemoteAdminService 到达 daemon，
+		// 客户端与网关一旦直接链接 remote，就绕开了“远程端口只挂 KernelService”的结构性隔离。
+		// Except 里 remote 带 "/..."（包自身与子包不受约束），kernel/cmd/duohelm 是精确匹配（它的子包不在豁免范围）。
+		// 只检查直接 import（含测试文件）：daemon 经它的上游调用方间接依赖 remote 是合法的；经任何中间包依赖 remote，那个中间包自己会被直接检查抓到。
+		// 目录本身消失由 TestRemoteRuleTargetExists 判失败，避免规则静默失效。
+		ID:   ruleRemoteOnly,
+		Desc: "除 kernel/cmd/duohelm 与包自身外，任何包（含测试文件、客户端 kernel/cli、kernel/tui、kernel/client 与 gateway）不得直接依赖 kernel/internal/remote（远程网页管理只在 daemon 里汇合）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"kernel/cmd/duohelm", "kernel/internal/remote/..."},
+			Forbidden: []string{"kernel/internal/remote/..."},
+			Direct:    true,
+		},
+	},
+	{
+		// remote 的依赖面固定为 store、audit、secrets（设备与配置持久化、同事务审计、密钥库锁定状态）加 web（嵌入的前端）、生成契约与根 internal 的辅助包（winacl、testsandbox）。
+		// 它定义自己的小接口，由 daemon 写适配器接入：不得依赖 api、halt（R17 同时禁止）与 gatewayclient（R27 同时禁止），
+		// 也不得依赖 config、scheduler、eventbus、manifest、supervisor、proctree、pluginipc 与客户端层 cli、tui、client（内核内部包不得反向依赖客户端层）。
+		// 只检查直接 import（含测试文件）：secrets 自己依赖 manifest 是合法的传递依赖。已知限制：黑名单不含将来新增的包，由评审把关（与 R18 同型）。
+		ID:   ruleRemoteScope,
+		Desc: "remote 只依赖 store、audit、secrets、web、生成契约与根 internal 的辅助包，不得依赖 api、halt、gatewayclient、config、scheduler、eventbus、manifest、supervisor、proctree、pluginipc 与客户端层 cli、tui、client",
+		importClause: importClause{
+			From: []string{"kernel/internal/remote/..."},
+			Forbidden: []string{
+				"kernel/internal/api/...", "kernel/internal/halt/...", "kernel/internal/gatewayclient/...", "kernel/internal/config/...",
+				"kernel/internal/scheduler/...", "kernel/internal/eventbus/...", "kernel/internal/manifest/...", "kernel/internal/supervisor/...",
+				"internal/proctree/...", "internal/pluginipc/...", "kernel/cli/...", "kernel/tui/...", "kernel/client/...",
+			},
+			Direct: true,
+		},
 	},
 	{
 		// Wails 需要 CGO 与系统 WebView，只能出现在独立模块 desktop/（它不属于根模块，扫描不进入）；根 go.mod 的 require 由 checkGoMod 检查。
