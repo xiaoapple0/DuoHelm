@@ -1,0 +1,194 @@
+name: Probe P8 (manual)
+
+# 探针 P8（打包与更新的真实环境验证）的手动实测。只允许手动触发（workflow_dispatch）：
+# 探针不是产品代码，绝不挂 push / pull_request，不进入默认 CI（约定见 probes/README.md）。
+# 结果打印在日志与 Job Summary 里，由人工回写 probes/p8-packaging-update/README.md 的“实测结论”。
+#
+# 每个平台各做三件事：
+#   1. 用 packaging/build.mjs 现场构建两份 cli archive 产物（1.0.0 与 1.1.0，与发布流水线同一入口，随附 uv 与 python-build-standalone）；
+#   2. 探针自己的检查：gofmt、vet、单元测试（纯离线）、竞态检测（Windows 不跑）与固定版本的 golangci-lint；
+#   3. 运行探针：解压旧版本、daemon 离线 / 常规建 sim-echo 的 .venv、产物不含 probes/、本地签名镜像的篡改 / 降级 / 过期拒绝、
+#      有效新版本在 daemon 运行时应用并核对 kernel.shutdown 审计与哈希链、签名 / 公证 / GPG 核对清单。
+# Linux 在最小容器 debian:12-slim 里以普通用户运行（-strict：容器里没有 python3，PATH 上出现系统 Python 即 FAIL）；
+# Windows 与 macOS 直接在 runner 上运行（runner 自带 Python，探针只在“只含系统目录”的沙箱 PATH 下运行被测进程，并如实记录）。
+#
+# 探针运行阶段不访问外网（只有构建产物需要联网下载 python-build-standalone 与依赖），不读写真实用户数据目录，不使用任何凭证；
+# 更新签名用的是探针现场生成、随进程销毁的一次性 Ed25519 密钥；Windows 代码签名、macOS 公证与 Linux GPG 没有凭证，探针只记录 NOT RUN。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # 容器镜像按 tag 引用（Issue 规定 debian:12-slim）；实际使用的摘要写在 Job Summary 里，回写 README 时一并记录。
+  P8_IMAGE: debian:12-slim
+  # 旧版本与新版本：build.mjs 要求严格 SemVer；探针要求新版本高于旧版本。
+  P8_OLD_VERSION: 1.0.0
+  P8_NEW_VERSION: 1.1.0
+
+jobs:
+  p8:
+    name: P8 packaging and update (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "linux-amd64 (debian:12-slim container)", os: ubuntu-latest, kind: linux, race: true }
+          - { name: windows-amd64, os: windows-latest, kind: windows, race: false }
+          - { name: macos-arm64, os: macos-latest, kind: macos, race: true }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # 版本取自探针自己的 go.mod，与根模块同为 Go 1.26.0；构建 duohelm 用的也是它。
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: probes/p8-packaging-update/go.mod
+
+      # uv 版本全仓唯一真源是 Taskfile.yml 的 UV_VERSION：随附进产物的 uv 就是它，探针用 -uv-version 核对。
+      - name: Read uv version from Taskfile.yml
+        run: |
+          v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 UV_VERSION" >&2; exit 1; }
+          echo "UV_VERSION=$v" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: Runner info
+        run: |
+          {
+            echo "### Runner（${{ matrix.name }}）"
+            echo "- $RUNNER_OS $RUNNER_ARCH（image ${ImageOS:-?} ${ImageVersion:-?}）"
+            echo "- $(go version)；node $(node --version)；uv $(uv --version)"
+            echo "- 旧版本 $P8_OLD_VERSION → 新版本 $P8_NEW_VERSION"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # 探针自己的检查：纯离线单元测试（解压器、扫描器、签名与篡改、解析器、参数校验、进程测量）。
+      - name: 探针检查（gofmt / vet / test）
+        working-directory: probes/p8-packaging-update
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "gofmt 需要整理:"; echo "$out"; exit 1; fi
+          go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: 探针竞态检测（go test -race）
+        if: matrix.race
+        working-directory: probes/p8-packaging-update
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+      # 固定版本的 golangci-lint（版本读自 Taskfile.yml，与根 CI 同源），每个平台各跑一次。
+      # setup-go 经 GITHUB_ENV 把 GOTOOLCHAIN 设为 local，会盖过 job 级 env；golangci-lint 要求的 Go 比 1.26.0 新，
+      # 所以在 setup-go 之后写 GITHUB_ENV 改回 auto（只影响下面的 go run 工具，本地已有 1.26.0 时不会触发下载）。
+      - name: golangci-lint
+        working-directory: probes/p8-packaging-update
+        run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+          export GOTOOLCHAIN=auto
+          v=$(sed -n 's/^  GOLANGCI_LINT_VERSION: *//p' ../../Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 GOLANGCI_LINT_VERSION" >&2; exit 1; }
+          go run "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$v" run --config ../../.golangci.yml ./...
+
+      # 构建探针驱动（CGO_ENABLED=0，静态链接，可以直接拷进最小容器）。
+      - name: 构建探针驱动
+        working-directory: probes/p8-packaging-update
+        run: |
+          export GOTOOLCHAIN=local
+          mkdir -p "$RUNNER_TEMP/p8"
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/p8/p8$(go env GOEXE)" .
+          ls -l "$RUNNER_TEMP/p8"
+
+      # 两份真实产物：与发布流水线同一入口（node packaging/build.mjs --product cli --format archive），各用自己的输出目录。
+      # Windows 上 uv 路径给 build.mjs 用 mixed 路径（cygpath -m）。
+      - name: 构建两个版本的 cli archive 产物
+        run: |
+          set -euo pipefail
+          uv_bin="$(command -v uv)"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            uv_bin="$(cygpath -m "$uv_bin")"
+            case "$uv_bin" in *.exe) ;; *) uv_bin="$uv_bin.exe" ;; esac
+          fi
+          for v in "$P8_OLD_VERSION" "$P8_NEW_VERSION"; do
+            out="$RUNNER_TEMP/pkg-$v"
+            if [ "$RUNNER_OS" = "Windows" ]; then out="$(cygpath -m "$out")"; fi
+            mkdir -p "$out"
+            node packaging/build.mjs --product cli --format archive --version "$v" --out "$out" --uv-bin "$uv_bin"
+            ls -l "$out"
+          done
+
+      # 定位产物文件（每个输出目录里只有一个顶层压缩包），写进环境变量供后面的步骤使用。
+      - name: 定位产物压缩包
+        run: |
+          set -euo pipefail
+          for tag in OLD NEW; do
+            v="$P8_OLD_VERSION"; [ "$tag" = NEW ] && v="$P8_NEW_VERSION"
+            shopt -s nullglob
+            files=("$RUNNER_TEMP/pkg-$v"/duohelm-"$v"-*.tar.gz "$RUNNER_TEMP/pkg-$v"/duohelm-"$v"-*.zip)
+            [ "${#files[@]}" -eq 1 ] || { echo "pkg-$v 里应恰好有一个压缩包，实际 ${#files[@]}：${files[*]:-无}" >&2; exit 1; }
+            f="${files[0]}"
+            if [ "$RUNNER_OS" = "Windows" ]; then f="$(cygpath -m "$f")"; fi
+            echo "P8_${tag}_PKG=$f" >> "$GITHUB_ENV"
+            echo "$tag: $f"
+          done
+
+      # ------------------------------------------------------------ Windows / macOS：直接在 runner 上运行
+      - name: 运行探针（runner 本机）
+        if: matrix.kind != 'linux'
+        run: |
+          exe="$RUNNER_TEMP/p8/p8$(go env GOEXE)"
+          work="$RUNNER_TEMP/p8-work"
+          summary="$RUNNER_TEMP/p8-summary.md"
+          if [ "$RUNNER_OS" = "Windows" ]; then work="$(cygpath -m "$work")"; summary="$(cygpath -m "$summary")"; fi
+          rc=0
+          "$exe" -package "$P8_OLD_PKG" -new-package "$P8_NEW_PKG" -version "$P8_OLD_VERSION" -new-version "$P8_NEW_VERSION" \
+            -uv-version "$UV_VERSION" -work-dir "$work" -summary "$summary" || rc=$?
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+
+      # ------------------------------------------------------------ Linux：最小容器 debian:12-slim，普通用户
+      # 容器里只有镜像自带的包（没有 python3）；探针 -strict：PATH 上出现系统 Python 即 FAIL。
+      # 创建普通用户 probe；--init 让容器里有 init 进程回收僵尸。容器只在回环上通信，不需要网络。
+      - name: 准备最小容器与普通用户
+        if: matrix.kind == 'linux'
+        run: |
+          set -euo pipefail
+          docker run -d --init --network none --name p8 "$P8_IMAGE" sleep infinity
+          {
+            echo "### 容器"
+            echo "- 镜像：$(docker image inspect --format '{{index .RepoDigests 0}}' "$P8_IMAGE" 2>/dev/null || echo "$P8_IMAGE（无摘要）")"
+            echo "- $(docker exec p8 sh -c '. /etc/os-release && echo "$PRETTY_NAME"')，内核 $(uname -r)（与宿主机共享）"
+            echo "- 容器内 python3：$(docker exec p8 sh -c 'command -v python3 || echo 无')；网络：none"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          docker exec p8 sh -c 'mkdir -p /opt/p8 && useradd -m -s /bin/bash -p "*" probe'
+          docker cp "$RUNNER_TEMP/p8/p8" p8:/opt/p8/p8
+          docker cp "$P8_OLD_PKG" p8:/opt/p8/
+          docker cp "$P8_NEW_PKG" p8:/opt/p8/
+          docker exec p8 chmod -R a+rX /opt/p8
+          docker exec p8 chmod 0755 /opt/p8/p8
+
+      - name: 运行探针（debian:12-slim 容器，普通用户，-strict）
+        if: matrix.kind == 'linux'
+        run: |
+          rc=0
+          docker exec -u probe -w /home/probe -e HOME=/home/probe -e USER=probe p8 \
+            /opt/p8/p8 -package "/opt/p8/$(basename "$P8_OLD_PKG")" -new-package "/opt/p8/$(basename "$P8_NEW_PKG")" \
+            -version "$P8_OLD_VERSION" -new-version "$P8_NEW_VERSION" -uv-version "$UV_VERSION" -strict \
+            -work-dir /home/probe/p8-work -summary /home/probe/p8-summary.md || rc=$?
+          docker exec p8 cat /home/probe/p8-summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+
+      - name: 清理容器
+        if: always() && matrix.kind == 'linux'
+        run: docker rm -f p8 || true
