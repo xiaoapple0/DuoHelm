@@ -36,5 +36,22 @@ trap 'rm -rf "${work}"' EXIT
 ditto "${app}" "${work}/$(basename "${app}")"
 ln -s /Applications "${work}/Applications"
 mkdir -p "$(dirname "${dmg}")"
-hdiutil create -quiet -volname "${vol}" -srcfolder "${work}" -format UDZO "${dmg}"
+# 不加 -quiet：它会关掉 hdiutil 的 stdout / stderr，失败时调用方只剩一句空的“封装 DMG失败”。
+# macOS runner（尤其 Intel）上 hdiutil create 会因 Spotlight / diskarbitrationd 占着临时镜像而偶发 “Resource busy”，
+# 所以有限重试；每次失败先删掉半成品（没有 -ov，已存在的输出会让下一次直接失败），再退避。
+attempts=4
+attempt=1
+while :; do
+  rc=0
+  hdiutil create -volname "${vol}" -srcfolder "${work}" -format UDZO "${dmg}" || rc=$?
+  [ "${rc}" -ne 0 ] || break
+  rm -f "${dmg}"
+  if [ "${attempt}" -ge "${attempts}" ]; then
+    echo "make-dmg.sh: hdiutil create 失败（退出码 ${rc}），已尝试 ${attempts} 次" >&2
+    exit "${rc}"
+  fi
+  echo "make-dmg.sh: hdiutil create 第 ${attempt} 次失败（退出码 ${rc}），3 秒后重试" >&2
+  sleep 3
+  attempt=$((attempt + 1))
+done
 echo "make-dmg.sh: 已生成 ${dmg}"
