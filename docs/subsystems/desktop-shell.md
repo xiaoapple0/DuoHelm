@@ -134,13 +134,15 @@
 - **“设备与安全”页**（`pages/remote.js`，仅远程模式出现在导航里）：本设备（角色、设备名）、已配对设备表（设备名、角色、最近访问时间、配对时间，当前设备带“本设备”标记；仅 admin 能列出全部设备，其他角色只看到本设备）、admin 的 Passkey 绑定（仅 HTTPS + 非 IP 域名可用，否则提示改用本机确认码）、密钥库状态与远程解锁入口。设备吊销、改角色与创建配对链接只能在本机 `duohelm remote` 命令里做，网页没有这些入口。
 - **375px 手机布局**：≤ 640px 时顶部横幅、紧凑导航、视图、状态栏四行堆叠；弹窗按钮铺满、配对输入框与解锁按钮不溢出。`shell.test.mjs` 机械核对 `.shell` 的 `grid-template-areas` 与窄屏断点位于样式表末尾。
 
-## 依赖方向与守卫（`archtest` R21–R23）
+## 依赖方向与守卫（`archtest` R21–R23，另含 R24、R34、R36 在 `desktop/` 上的同型约束）
 
 | 规则 | 约束 | 位置 |
 | --- | --- | --- |
 | R21 | `web/...` 只能依赖标准库：不得依赖项目内任何包（含 `gen`、`internal`、`kernel`、`gateway`）、第三方库或 `import "C"`（以“非标准库”白名单表达，将来新增的包同样被覆盖；检查测试文件与全部 12 种构建环境） | `rules_test.go` 的 `importRules` |
 | R22 | 独立模块 `desktop/` 的任何包（含测试文件）不得依赖 `kernel/internal/...` 与 `probes/...`；`desktop/go.mod` 的模块路径必须是 `<根模块>/desktop`，必须 `replace <根模块> => ..`，不得 require / replace probes 模块或 replace 到 probes 目录。外壳只经生成契约 `gen/go`、`kernel/apistate`、`kernel/client`、根 `internal/netguard`、`web` 与同源 HTTP 与内核交互。扫描在 12 种构建环境之外再解析 Linux 的 `-tags gtk3` | [`desktop_test.go`](../../kernel/archtest/desktop_test.go) |
 | R24（desktop 部分） | 根模块的 R24 只允许 `kernel/internal/gatewayclient` 与 `internal/update` 直接导入 `internal/egress`（显式非回环出站入口，Issue #85 G0a）；根模块扫描会整体跳过 `desktop/`，所以同一约束在 `desktopRules` 里对整个 desktop 模块（含测试文件与 gtk3 环境）单独施加：`desktop/` 不得直接导入 `internal/egress`，出站只能经 `internal/netguard` | [`desktop_test.go`](../../kernel/archtest/desktop_test.go)（根模块部分见 `rules_test.go`） |
+| R34（desktop 部分） | 根模块的 R34 只允许 `kernel/cli`、`kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway` 直接导入 `internal/pyenv`（环境准备只在命令入口汇合，Issue #87 P8.4b）；`desktop/` 不在根模块扫描内、但 Go 的 `internal` 规则允许它导入，所以 `desktopRules` 对整个 desktop 模块（含测试文件与 gtk3 环境）单独禁止直接导入 `internal/pyenv` | [`desktop_test.go`](../../kernel/archtest/desktop_test.go)（根模块部分见 `rules_test.go`） |
+| R36（desktop 部分） | 根模块的 R36 限定 `internal/update` 与 `internal/updatecli` 只能被命令入口直接导入（更新能力只在命令入口汇合）；`desktopRules` 对整个 desktop 模块单独禁止直接导入这两个包：直接导入 `update` 还会经 `update.Downloader` 间接获得 `egress` 的非回环出站能力而绕过 R24。外壳目前没有接入自动更新入口，`desktop/` 下没有任何包导入这三个包 | [`desktop_test.go`](../../kernel/archtest/desktop_test.go)（根模块部分见 `rules_test.go`） |
 | R23 | Wails 只能出现在独立模块 `desktop/`：根模块任何包不得直接导入 `github.com/wailsapp/...`，根 `go.mod` 不得 require 它（根模块保持纯 Go、无 CGO） | `rules_test.go`（`importRules` 与 `checkGoMod`） |
 
 守卫遵循 `archtest` 的统一约定：读取、解析失败或来源范围没匹配到任何包都按“未知”判失败；每条规则都有只触发它自己的反例（`archtest_test.go` 的 `violationCases`，`TestEveryRuleHasViolationCase` 机械核对）。已知限制：反射或 `linkname` 绕过 import 的引用不在检查范围内；`desktop/` 之外的自定义 build tag 不在扫描中。
@@ -192,5 +194,5 @@ go build ./cmd/duohelm-desktop
 - Linux 只支持 GTK3 / WebKitGTK 4.1 路径（`-tags gtk3`），官方说明 GTK3 的保留期只到 Wails v3.1；真实桌面（GNOME / KDE 等）的托盘行为没有实测。
 - 复用的已有内核退出后外壳不会自动拉起（设计如此），但前端目前没有“启动内核”按钮，只能重启外壳或自行启动 daemon。
 - 回环承载层只在 Windows 上默认启用；Cookie 按主机而不是按端口隔离（见上）。
-- 打包（NSIS / DMG / deb / AppImage）、代码签名、公证、WebView2 运行时分发与自动更新**不在**本子系统范围内，由打包更新子系统负责（见 [打包、uv 引导与自动更新](packaging-update.md)，桌面外壳所在的独立模块 `desktop/` 不在 `archtest` R34 / R36 的扫描范围内，将来外壳接入更新入口时须同步改 R36 与 `desktop_test.go`）：Windows NSIS 安装包（Issue #87 P8.3a-1）由 `packaging/` 构建并带 WebView2 检测提示（不内置引导程序、不联网下载），其开始菜单快捷方式用 `--daemon-arg` 让拉起的 daemon 带 `--auto-setup-venv --offline-venv --wheel-dir --python-dir`（首次启动在用户数据目录离线建插件环境）；macOS DMG 的 `.app` 以 shell launcher（`CFBundleExecutable`）补齐同样的参数后 exec 外壳，Linux deb 的 `.desktop` 与 AppImage 的 `AppRun` 用同口径参数（Issue #87 P8.3a-2，AppImage 的常驻内核落地到用户数据目录运行）；这些安装包的构建与验包由发布流水线 `.github/workflows/release-package.yml` 覆盖（Issue #87 P8.3b），真实的代码签名与公证凭证不在仓库内、保持环境变量门控。
+- 打包（NSIS / DMG / deb / AppImage）、代码签名、公证、WebView2 运行时分发与自动更新**不在**本子系统范围内，由打包更新子系统负责（见 [打包、uv 引导与自动更新](packaging-update.md)；桌面外壳所在的独立模块 `desktop/` 不在根模块 `archtest` 的扫描范围内，R34 / R36 由 `desktop_test.go` 的 `desktopRules` 单独施加：`desktop/` 不得直接导入 `internal/pyenv`、`internal/update`、`internal/updatecli`，将来外壳接入更新入口时须先同步改 R36 与 `desktopRules`）：Windows NSIS 安装包（Issue #87 P8.3a-1）由 `packaging/` 构建并带 WebView2 检测提示（不内置引导程序、不联网下载），其开始菜单快捷方式用 `--daemon-arg` 让拉起的 daemon 带 `--auto-setup-venv --offline-venv --wheel-dir --python-dir`（首次启动在用户数据目录离线建插件环境）；macOS DMG 的 `.app` 以 shell launcher（`CFBundleExecutable`）补齐同样的参数后 exec 外壳，Linux deb 的 `.desktop` 与 AppImage 的 `AppRun` 用同口径参数（Issue #87 P8.3a-2，AppImage 的常驻内核落地到用户数据目录运行）；这些安装包的构建与验包由发布流水线 `.github/workflows/release-package.yml` 覆盖（Issue #87 P8.3b），真实的代码签名与公证凭证不在仓库内、保持环境变量门控。
 - 托盘交互与窗口激活等需要真实桌面的手动项，探针与 CI 都没有覆盖。

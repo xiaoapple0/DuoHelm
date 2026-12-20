@@ -482,8 +482,9 @@ var importRules = []importRule{
 		// kernel/internal 的任何包（尤其 supervisor：它永远不创建环境，缺环境直接 failed）、gateway/internal 与根 internal 的其他包都不得导入它，
 		// 否则“环境准备与拉起分离”的边界会被悄悄打穿。Except 里 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 是精确匹配（不含子包）。
 		// 只检查直接 import（含测试文件）：入口的上游经入口间接使用它是合法的。目录消失时 R33 的来源模式会报“没有匹配到任何包”。
+		// 独立模块 desktop/ 不在根模块扫描范围内、但 Go 的 internal 规则允许它导入 internal/pyenv，所以 desktop_test.go 的 desktopRules 对整个 desktop 模块单独禁止。
 		ID:   rulePyenvOnly,
-		Desc: "只有 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（均精确匹配，含测试文件）与 pyenv 自身可以直接导入 internal/pyenv（环境准备只在命令入口汇合，supervisor 与其余内部包不得创建环境）",
+		Desc: "根模块内只有 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（均精确匹配，含测试文件）与 pyenv 自身可以直接导入 internal/pyenv（环境准备只在命令入口汇合，supervisor 与其余内部包不得创建环境）；独立模块 desktop/ 由 desktop_test.go 单独禁止",
 		importClause: importClause{
 			From:      []string{"..."},
 			Except:    []string{"kernel/cli", "kernel/cmd/duohelm", "gateway/cmd/duohelm-gateway", "internal/pyenv/..."},
@@ -499,7 +500,7 @@ var importRules = []importRule{
 		// 自身子包（含 cmd/duohelm-sign）的互相导入放行；只检查直接 import（含测试文件）。
 		// 来源模式 internal/update/... 与 internal/updatecli/... 在目录消失时会自行报“没有匹配到任何包”。
 		ID:   ruleUpdatePure,
-		Desc: "internal/update 只能依赖标准库、golang.org/x/sys、internal/egress、internal/winacl 与 internal/testsandbox，internal/updatecli 只能依赖标准库与 internal/update（纯 Go 无 CGO；不得依赖 kernel、gateway、gen、web、netguard、cobra、外壳框架等其他任何包）",
+		Desc: "internal/update 只能依赖标准库、golang.org/x/sys、internal/egress、internal/winacl 与 internal/testsandbox，internal/updatecli 只能依赖标准库、internal/update 与 internal/testsandbox（纯 Go 无 CGO；不得依赖 kernel、gateway、gen、web、netguard、cobra、外壳框架等其他任何包）",
 		importClause: importClause{
 			From:      []string{"internal/update/..."},
 			Forbidden: []string{nonStdlibPattern},
@@ -520,9 +521,10 @@ var importRules = []importRule{
 		// kernel/internal（含 supervisor）、gateway/internal 与根 internal 的其他包不得自己下载或替换二进制，也不得绕过 updatecli 直接拼装更新编排。
 		// 两组分开列出：把它们放进同一组会让 update 被禁止依赖自己的 cmd 子包（与 R7 注释里的陷阱同理）。
 		// Except 里 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 是精确匹配（不含子包），update、updatecli 自身带 "/..."（含子包）。
-		// 只检查直接 import（含测试文件）。独立模块 desktop/ 不在根模块扫描范围内，它目前不导入这两个包；将来外壳接入更新入口时须同步改本规则与 desktop_test.go。
+		// 只检查直接 import（含测试文件）。独立模块 desktop/ 不在根模块扫描范围内、但 Go 的 internal 规则允许它导入这两个包（还会经 update.Downloader 间接绕过 R24），
+		// 所以 desktop_test.go 的 desktopRules 对整个 desktop 模块单独施加同一条约束；将来外壳接入更新入口时须先同步改本规则与 desktopRules。
 		ID:   ruleUpdateOnly,
-		Desc: "update 只能被 internal/updatecli、kernel/cli、gateway/cmd/duohelm-gateway 直接导入，updatecli 只能被 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 直接导入（均精确匹配，含测试文件；更新能力只在命令入口汇合）",
+		Desc: "update 只能被 internal/updatecli、kernel/cli、gateway/cmd/duohelm-gateway 直接导入，updatecli 只能被 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 直接导入（kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 精确匹配，不含子包；internal/update、internal/updatecli 自身含子包；均含测试文件；独立模块 desktop/ 由 desktop_test.go 单独禁止；更新能力只在命令入口汇合）",
 		importClause: importClause{
 			From:      []string{"..."},
 			Except:    []string{"internal/updatecli/...", "kernel/cli", "gateway/cmd/duohelm-gateway", "internal/update/..."},

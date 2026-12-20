@@ -83,10 +83,10 @@
 - **依赖边界由 `archtest` R33–R37 机械锁定**（直接 import，含测试文件）：
   - R33：`pyenv` 只依赖标准库、`go-toml` 与 `internal/testsandbox`（白名单，不依赖 `egress` / `netguard` / `proctree` / `pluginipc` / `update` / `kernel` / `gateway` 与其他任何包）；
   - R34：只有 `kernel/cli`、`kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway`（精确匹配）与 `pyenv` 自身可以导入 `pyenv`，所以 `supervisor` 与其余内部包不能创建环境；
-  - R35：`update` 只依赖标准库、`golang.org/x/sys`、`egress`、`winacl` 与 `testsandbox`，`updatecli` 只依赖标准库与 `update`（出站只在 `update.Downloader` 里经 `egress` 发生）；
+  - R35：`update` 只依赖标准库、`golang.org/x/sys`、`egress`、`winacl` 与 `testsandbox`，`updatecli` 只依赖标准库、`update` 与 `testsandbox`（出站只在 `update.Downloader` 里经 `egress` 发生）；
   - R36：`update` 只能被 `updatecli`、`kernel/cli`、`gateway/cmd/duohelm-gateway` 导入，`updatecli` 只能被 `kernel/cli`、`kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway` 导入（更新能力只在命令入口汇合）；
   - R37：`runver` 只依赖标准库、`store`、`audit` 与 `testsandbox`，且只有 `kernel/cmd/duohelm` 与自身可以导入它；
-  - 同时受既有规则约束：R1（`kernel/cli` 不依赖 `kernel/internal`，所以 CLI 不写审计、不持有数据库）、R3（根 `internal` 不依赖 `kernel` / `gateway`）、R4（生产代码不依赖 `probes`）、R8（`proctree` 收口在 `supervisor`）、R24（只有 `gatewayclient` 与 `update` 能导入 `egress`）。独立模块 `desktop/` 不在根模块扫描范围内，目前不导入这些包；将来外壳接入更新入口时须同步改 R36 与 `desktop_test.go`。
+  - 同时受既有规则约束：R1（`kernel/cli` 不依赖 `kernel/internal`，所以 CLI 不写审计、不持有数据库）、R3（根 `internal` 不依赖 `kernel` / `gateway`）、R4（生产代码不依赖 `probes`）、R8（`proctree` 收口在 `supervisor`）、R24（只有 `gatewayclient` 与 `update` 能导入 `egress`）。独立模块 `desktop/` 不在根模块扫描范围内、但 Go 的 `internal` 规则允许它导入 `internal/pyenv`、`internal/update`、`internal/updatecli`（直接导入 `update` 还会经 `update.Downloader` 间接获得 `egress` 的出站能力而绕过 R24），所以 [`desktop_test.go`](../../kernel/archtest/desktop_test.go) 的 `desktopRules` 对整个 desktop 模块（含测试文件与 `-tags gtk3` 环境）单独施加同型的 R34 / R36：`desktop/` 不得直接导入这三个包；将来外壳接入更新入口时须先同步改 R36 与 `desktopRules`。
 - **Fail-Closed 验签与防篡改**：未签名、签名无效、公钥不在信任集合、SHA-256 不匹配、目标版本低于或等于当前版本、当前是 `dev` 构建、清单过期、压缩包路径穿越 / 绝对路径 / 符号链接 / 硬链接 / 大小写折叠重名 / 超限，一律拒绝并清理临时文件。信任集合只能由使用者在本机提供，清单自己不能声明信任谁。
 - **出站只经 `egress`**：`internal/netguard` 只允许拨回环，没有“允许 HTTPS 外网”的选项；真实更新下载必须经 `internal/egress`，而回环测试通过**不能**证明真实下载可用。
 - **审计一律由 daemon 写**：CLI 与 `internal/update` 都不写审计。内核运行时由旧 daemon 写 `kernel.shutdown`，新版本启动后由 `runver` 补写 `kernel.updated`；内核没在运行时 `update apply` 没有任何审计可写，`kernel.updated` 是唯一的更新审计。

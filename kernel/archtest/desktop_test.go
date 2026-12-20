@@ -43,6 +43,11 @@ func desktopScanContexts() []build.Context {
 // 而根模块的包扫描会整体跳过 desktop/，importRules 里的 R24 看不到它，所以这里单独禁止。
 // desktop 不在 R24 的豁免名单（gatewayclient、update）里，因此整个 desktop 模块（含测试文件与 gtk3 构建环境）都不得直接导入 egress；
 // 只检查直接 import，与 R24 同口径。
+//
+// 第三、四条是 R34、R36 在 desktop 模块上的同型约束（Issue #87 P8.4b）：根模块的 R34、R36 同样看不到 desktop/，
+// 而 desktop 不在它们的入口白名单（kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway）里，所以整个 desktop 模块
+// 不得直接导入 internal/pyenv、internal/update 与 internal/updatecli。直接导入 update 还会经 update.Downloader 间接获得 egress 的非回环出站能力，绕过上面的 R24。
+// 将来外壳要接入更新入口时，须先同步改 R36、本规则与 docs/subsystems/packaging-update.md。
 func desktopRules(rootModule string) []importRule {
 	return []importRule{{
 		ID:   ruleDesktopScope,
@@ -57,6 +62,22 @@ func desktopRules(rootModule string) []importRule {
 		importClause: importClause{
 			From:      []string{"..."},
 			Forbidden: []string{extPrefix + rootModule + "/internal/egress/..."},
+			Direct:    true,
+		},
+	}, {
+		ID:   rulePyenvOnly,
+		Desc: "desktop 模块不得直接导入 internal/pyenv（只有 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 可以；环境准备只在命令入口汇合）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Forbidden: []string{extPrefix + rootModule + "/internal/pyenv/..."},
+			Direct:    true,
+		},
+	}, {
+		ID:   ruleUpdateOnly,
+		Desc: "desktop 模块不得直接导入 internal/update 与 internal/updatecli（更新能力只在命令入口汇合；update 经 Downloader 间接拥有 egress 的非回环出站能力，会同时绕过 R24）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Forbidden: []string{extPrefix + rootModule + "/internal/update/...", extPrefix + rootModule + "/internal/updatecli/..."},
 			Direct:    true,
 		},
 	}}

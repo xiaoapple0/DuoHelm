@@ -798,6 +798,14 @@ var violationCases = []struct {
 	{"R34 其他包的外部测试包导入 pyenv", "R34", map[string]string{"kernel/internal/core/x_x_test.go": "package core_test\n\nimport _ \"" + realModule + "/internal/pyenv\"\n"}, "kernel/internal/core → internal/pyenv"},
 	{"R34 名字相近的 pyenvx 不在豁免范围", "R34", map[string]string{"internal/pyenvx/x.go": impAs("pyenvx", "internal/pyenv")}, "internal/pyenvx → internal/pyenv"},
 	{"R34 导入 pyenv 的子包", "R34", map[string]string{"kernel/internal/core/x.go": impAs("core", "internal/pyenv/sub"), "internal/pyenv/sub/s.go": "package sub\n"}, "kernel/internal/core → internal/pyenv/sub"},
+	// R34 对独立模块 desktop/ 同样生效（根模块扫描跳过 desktop/，由 desktopRules 单独施加）。
+	{"R34 desktop 导入 pyenv", "R34", map[string]string{"desktop/cmd/bad/main.go": "package main\n\nimport _ \"" + realModule + "/internal/pyenv\"\n\nfunc main() {}\n"}, "cmd/bad → " + realModule + "/internal/pyenv"},
+	{"R34 desktop 的内部包导入 pyenv", "R34", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/pyenv")}, "internal/x → " + realModule + "/internal/pyenv"},
+	{"R34 desktop 的测试文件导入 pyenv", "R34", map[string]string{"desktop/cmd/app/main_test.go": impAs("main", "internal/pyenv")}, "cmd/app → " + realModule + "/internal/pyenv"},
+	{"R34 desktop 的外部测试包导入 pyenv", "R34", map[string]string{"desktop/cmd/app/main_x_test.go": "package main_test\n\nimport _ \"" + realModule + "/internal/pyenv\"\n"}, "cmd/app → " + realModule + "/internal/pyenv"},
+	{"R34 desktop 仅 gtk3 tag 才编译的文件导入 pyenv", "R34", map[string]string{"desktop/internal/x/x_gtk3.go": "//go:build gtk3\n\n" + impAs("x", "internal/pyenv")}, "internal/x → " + realModule + "/internal/pyenv"},
+	{"R34 desktop 仅 windows 才编译的文件导入 pyenv", "R34", map[string]string{"desktop/internal/x/x_windows.go": impAs("x", "internal/pyenv")}, "internal/x → " + realModule + "/internal/pyenv"},
+	{"R34 desktop 导入 pyenv 的子包", "R34", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/pyenv/sub"), "internal/pyenv/sub/s.go": "package sub\n"}, "internal/x → " + realModule + "/internal/pyenv/sub"},
 
 	// R35：update 与 updatecli 的白名单依赖面（直接 import，含测试文件与子包）。
 	{"R35 update 依赖 netguard（出站只经 egress）", "R35", map[string]string{"internal/update/x.go": impAs("update", "internal/netguard")}, "internal/update → internal/netguard"},
@@ -846,6 +854,17 @@ var violationCases = []struct {
 	{"R36 kernel/cmd/duohelm 的子包导入 updatecli 不在豁免范围", "R36", map[string]string{"kernel/cmd/duohelm/sub/s.go": impAs("sub", "internal/updatecli")}, "kernel/cmd/duohelm/sub → internal/updatecli"},
 	{"R36 其他包的外部测试包导入 updatecli", "R36", map[string]string{"kernel/internal/core/x_x_test.go": "package core_test\n\nimport _ \"" + realModule + "/internal/updatecli\"\n"}, "kernel/internal/core → internal/updatecli"},
 	{"R36 pyenv 导入 updatecli（同时违反 R33）", "R33+R36", map[string]string{"internal/pyenv/x.go": impAs("pyenv", "internal/updatecli")}, "internal/pyenv → internal/updatecli"},
+	// R36 对独立模块 desktop/ 同样生效：update 经 Downloader 间接拥有 egress 的出站能力，直接导入它还会绕过 R24，所以 desktop 对 update 与 updatecli 都不得直接导入。
+	{"R36 desktop 导入 update", "R36", map[string]string{"desktop/cmd/bad/main.go": "package main\n\nimport _ \"" + realModule + "/internal/update\"\n\nfunc main() {}\n"}, "cmd/bad → " + realModule + "/internal/update"},
+	{"R36 desktop 的内部包导入 update", "R36", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/update")}, "internal/x → " + realModule + "/internal/update"},
+	{"R36 desktop 的测试文件导入 update", "R36", map[string]string{"desktop/cmd/app/main_test.go": impAs("main", "internal/update")}, "cmd/app → " + realModule + "/internal/update"},
+	{"R36 desktop 的外部测试包导入 update", "R36", map[string]string{"desktop/cmd/app/main_x_test.go": "package main_test\n\nimport _ \"" + realModule + "/internal/update\"\n"}, "cmd/app → " + realModule + "/internal/update"},
+	{"R36 desktop 仅 gtk3 tag 才编译的文件导入 update", "R36", map[string]string{"desktop/internal/x/x_gtk3.go": "//go:build gtk3\n\n" + impAs("x", "internal/update")}, "internal/x → " + realModule + "/internal/update"},
+	{"R36 desktop 导入 update 的子包", "R36", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/update/sub"), "internal/update/sub/s.go": "package sub\n"}, "internal/x → " + realModule + "/internal/update/sub"},
+	{"R36 desktop 导入 updatecli", "R36", map[string]string{"desktop/cmd/bad/main.go": "package main\n\nimport _ \"" + realModule + "/internal/updatecli\"\n\nfunc main() {}\n"}, "cmd/bad → " + realModule + "/internal/updatecli"},
+	{"R36 desktop 的内部包导入 updatecli", "R36", map[string]string{"desktop/internal/x/x.go": impAs("x", "internal/updatecli")}, "internal/x → " + realModule + "/internal/updatecli"},
+	{"R36 desktop 的测试文件导入 updatecli", "R36", map[string]string{"desktop/cmd/app/main_test.go": impAs("main", "internal/updatecli")}, "cmd/app → " + realModule + "/internal/updatecli"},
+	{"R36 desktop 仅 gtk3 tag 才编译的文件导入 updatecli", "R36", map[string]string{"desktop/internal/x/x_gtk3.go": "//go:build gtk3\n\n" + impAs("x", "internal/updatecli")}, "internal/x → " + realModule + "/internal/updatecli"},
 
 	// R37：runver 只依赖标准库、store、audit 与 testsandbox（白名单），且只有 kernel/cmd/duohelm（精确匹配）与 runver 自身可以直接导入它。
 	{"R37 runver 依赖 halt（同时违反 R17）", "R17+R37", map[string]string{"kernel/internal/runver/x.go": impAs("runver", "kernel/internal/halt")}, "kernel/internal/runver → kernel/internal/halt"},
@@ -1181,10 +1200,16 @@ func TestUnknownStateFailsClosed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// desktop 的两条规则（R22、R24）来源范围都是整个 desktop 模块，各自报告一次“没有匹配到任何包”。
-		if got := ruleIDs(vs); len(vs) != 2 || len(got) != 2 || got[0] != "R22" || got[1] != "R24" ||
-			!strings.Contains(vs[0].Msg, "没有匹配到任何包") || !strings.Contains(vs[1].Msg, "没有匹配到任何包") {
-			t.Fatalf("desktop 没有任何包应由 R22、R24 各报告一次“没有匹配到任何包”，实际 %v", vs)
+		// desktop 的四条规则（R22、R24、R34、R36）来源范围都是整个 desktop 模块，各自报告一次“没有匹配到任何包”。
+		want := []string{"R22", "R24", "R34", "R36"}
+		got := ruleIDs(vs)
+		if len(vs) != len(want) || len(got) != len(want) {
+			t.Fatalf("desktop 没有任何包应由 %v 各报告一次“没有匹配到任何包”，实际 %v", want, vs)
+		}
+		for i, v := range vs {
+			if got[i] != want[i] || !strings.Contains(v.Msg, "没有匹配到任何包") {
+				t.Fatalf("desktop 没有任何包应由 %v 各报告一次“没有匹配到任何包”，实际 %v", want, vs)
+			}
 		}
 	})
 	t.Run("desktop 源码无法解析", func(t *testing.T) {

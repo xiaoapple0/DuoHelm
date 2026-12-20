@@ -196,7 +196,7 @@
 - 默认参数：Health 间隔 5s、探活超时取清单值（默认 2s）、连续 3 次失败重启；退避 1s→2s→4s→…，上限 30s；稳定窗口 60s；连续 5 次失败转 `paused`。三个生命周期超时取清单声明且不超过 `manifest.Max*MS`。
 - 负数选项在 `New` 阶段报错，不被静默改成默认值。
 - 停用时 Shutdown RPC 超时或失败不阻止强杀（有测试覆盖）；`Terminate` 失败时保留 `failed` 状态与错误，**并保留进程树句柄**：再次 `Stop` / `Start` 会真正重试终止，成功后才转 `off` / 继续拉起（经未导出的 `Options.startProc` 注入失败，有测试覆盖）。
-- **依赖边界（`archtest` R34，Issue #87 P8.4b）**：只有 `kernel/cli`、`kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway` 能导入 `internal/pyenv`，`supervisor` 及其余内部包都不能，所以“`supervisor` 永远不创建环境”由机械规则而非约定保证；环境准备只能经 `CommandBuilder` 边界由 daemon 装配层注入。`pyenv` 自身只依赖标准库、`go-toml` 与 `internal/testsandbox`（R33）。网关宿主 `duohelm-gateway` 目前没有接入 `pyenv`，要求 `--plugin-dir` 里已有 `.venv`。
+- **依赖边界（`archtest` R34，Issue #87 P8.4b）**：根模块内只有 `kernel/cli`、`kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway` 能导入 `internal/pyenv`，`supervisor` 及其余内部包都不能（独立模块 `desktop/` 不在根模块扫描内，由 `desktop_test.go` 的 `desktopRules` 单独禁止），所以“`supervisor` 永远不创建环境”由机械规则而非约定保证；环境准备只能经 `CommandBuilder` 边界由 daemon 装配层注入。`pyenv` 自身只依赖标准库、`go-toml` 与 `internal/testsandbox`（R33）。网关宿主 `duohelm-gateway` 目前没有接入 `pyenv`，要求 `--plugin-dir` 里已有 `.venv`。
 - `Options.VenvDir` 空表示 `<插件目录>/.venv`（M1 起的原有行为）；纯空白在 `New` 阶段报错（fail closed），相对路径在拉起前转成绝对路径；显式 `VenvDir` 缺解释器**不会**回退到插件目录的 `.venv`（环境与插件目录分离时，旧位置的解释器不得被悄悄选中）。
 - 构造命令（`CommandBuilder`，可能耗时）期间被停用：构造器返回后不创建会话、不拉起进程；`LaunchSpec.Ctx` 在 `Stop` 时取消，供构造器提前放弃。
 - `New` 会克隆 `Options.KernelContracts`，调用方之后修改自己的表不影响已创建的 Supervisor。
