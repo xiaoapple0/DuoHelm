@@ -57,3 +57,37 @@ func TestPathWithinResolvesSymlinks(t *testing.T) {
 		t.Errorf("符号链接解析后仍须按分段判定")
 	}
 }
+
+// 用确定性的假 eval 复现 macOS：/var 是指向 /private/var 的符号链接，只有已存在的路径能被解析，
+// 不存在的路径 eval 返回错误。不依赖宿主的符号链接权限，三个平台行为一致。
+func TestResolveWithNonexistentUnderSymlink(t *testing.T) {
+	fs := func(p string) string { return filepath.FromSlash(p) }
+	existing := map[string]string{
+		fs("/var"):          fs("/private/var"),
+		fs("/var/f"):        fs("/private/var/f"),
+		fs("/var/f/py"):     fs("/private/var/f/py"),
+		fs("/var/f/py/lib"): fs("/private/var/f/py/lib"),
+	}
+	eval := func(p string) (string, error) {
+		if r, ok := existing[p]; ok {
+			return r, nil
+		}
+		return "", os.ErrNotExist
+	}
+	cases := map[string]string{
+		fs("/var/f/py"):       fs("/private/var/f/py"),
+		fs("/var/f/py/不存在/x"): fs("/private/var/f/py/不存在/x"),
+		fs("/var/f/其他/y"):     fs("/private/var/f/其他/y"),
+		fs("/nowhere/a"):      fs("/nowhere/a"),
+	}
+	for in, want := range cases {
+		if got := resolveWith(in, eval); got != want {
+			t.Errorf("resolveWith(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+	// 同一棵树下已存在与不存在的路径，规整后必须仍能判定归属。
+	py, ghost := resolveWith(fs("/var/f/py"), eval), resolveWith(fs("/var/f/py/不存在/x"), eval)
+	if rel, err := filepath.Rel(py, ghost); err != nil || rel != filepath.Join("不存在", "x") {
+		t.Errorf("Rel(%q, %q) = %q, %v", py, ghost, rel, err)
+	}
+}
