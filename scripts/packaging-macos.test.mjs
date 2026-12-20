@@ -37,10 +37,14 @@ const JAVA_CLASS = Buffer.from('cafebabe00000034', 'hex');
 function shellTools() {
   const probe = spawnSync('bash', ['-c', 'echo ok'], { encoding: 'utf8' });
   if (probe.error || probe.status !== 0) return null;
-  if (process.platform !== 'win32') return { posix: (p) => p };
+  if (process.platform !== 'win32') return { posix: (p) => p, native: (p) => p };
   const cyg = spawnSync('cygpath', ['-u', os.tmpdir()], { encoding: 'utf8' });
   if (cyg.error || cyg.status !== 0) return null;
-  return { posix: (p) => spawnSync('cygpath', ['-u', p], { encoding: 'utf8' }).stdout.trim() };
+  return {
+    posix: (p) => spawnSync('cygpath', ['-u', p], { encoding: 'utf8' }).stdout.trim(),
+    // 同一目录在 Git Bash 里有多种写法（/tmp/x 与 pwd -P 解出的 /c/Users/.../Temp/x），比较前统一还原成 Windows 路径。
+    native: (p) => path.normalize(spawnSync('cygpath', ['-w', p], { encoding: 'utf8' }).stdout.trim()).toLowerCase(),
+  };
 }
 function runBash(tools, script, args, opts = {}) {
   return spawnSync('bash', [tools.posix(script), ...args.map((a) => tools.posix(a))], { encoding: 'utf8', env: isolatedEnv(opts.env), cwd: opts.cwd });
@@ -372,13 +376,15 @@ test('launcher.sh：补齐插件目录与 daemon 参数后 exec 外壳，路径�
     const args = r.stdout.split('\n').filter((l, i, a) => l !== '' || i < a.length - 1);
     const res = tools.posix(path.join(d, 'Resources'));
     const macos = tools.posix(path.join(d, 'MacOS'));
-    assert.deepEqual(args, [
+    // launcher 用 pwd -P 取物理路径：Windows 的 Git Bash 里 /tmp 会被解成 /c/Users/.../Temp，所以带路径的参数按“还原后的真实路径”比较，而不是比字面写法。
+    const canon = (a) => a.replace(/\/.*$/, (p) => tools.native(p));
+    assert.deepEqual(args.map(canon), [
       '--daemon-bin', `${macos}/duohelm`,
       '--plugins-dir', `${res}/plugins`,
       '--daemon-arg=--auto-setup-venv', '--daemon-arg=--offline-venv',
       `--daemon-arg=--wheel-dir=${res}/wheels`, `--daemon-arg=--python-dir=${res}/python`,
       '--extra', 'x y',
-    ], name);
+    ].map(canon), name);
   }
 });
 
