@@ -188,6 +188,14 @@ export function listTree(root) {
 }
 
 /**
+ * 不随包的 python-build-standalone 子树（相对 cpython-… 目录，正斜杠）。
+ * - share/terminfo：Linux 发行版带的 ncurses 终端描述库，里面有大量仅大小写不同的条目（如 2621A 与 2621a）。归档写入器（assertEntryNames）与更新器的
+ *   安全解压器（internal/update/extract.go 的 claim）都按大小写折叠拒绝重名，保留它会让 Linux 归档构建直接失败（Issue #87 P8 门禁探针实测）。
+ *   插件运行时（uv 建环境、`python -m <entrypoint>`）不使用 curses / terminfo，去掉不影响功能。
+ */
+export const PYTHON_EXCLUDED_DIRS = Object.freeze(['share/terminfo']);
+
+/**
  * 把完整 python-build-standalone 目录树（<install-dir> 下的 cpython-X.Y.Z-… 真实目录，跳过 uv 建立的小版本符号链接 / 联接点）复制到 dest。
  * Linux / macOS 的发行版内部带相对符号链接（bin/python → python3.12、lib/libpython3.12.so → …so.1.0 等）：它们被安全解引用成普通文件
  * （目标必须在该 cpython 目录之内，越界 / 悬空 / 指向目录一律拒绝），因为归档写入器与更新器的解压器都不允许归档内有符号链接。
@@ -206,7 +214,8 @@ export function copyPythonRuntime(installDir, dest, pythonVersion = PYTHON_VERSI
   }
   if (picked.length !== 1) throw new Error(`${installDir} 里应恰好有一个 cpython-${pythonVersion}-… 目录，实际 ${JSON.stringify(picked)}`);
   const srcRoot = path.join(installDir, picked[0]);
-  copyTree(srcRoot, path.join(dest, picked[0]), () => false, { dereferenceInside: srcRoot, fs: fsApi });
+  const excluded = PYTHON_EXCLUDED_DIRS.map((rel) => path.join(srcRoot, ...rel.split('/')));
+  copyTree(srcRoot, path.join(dest, picked[0]), () => false, { dereferenceInside: srcRoot, skipPath: (p) => excluded.includes(p), fs: fsApi });
   return picked[0];
 }
 
