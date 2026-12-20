@@ -192,5 +192,5 @@ go build ./cmd/duohelm-desktop
 - Linux 只支持 GTK3 / WebKitGTK 4.1 路径（`-tags gtk3`），官方说明 GTK3 的保留期只到 Wails v3.1；真实桌面（GNOME / KDE 等）的托盘行为没有实测。
 - 复用的已有内核退出后外壳不会自动拉起（设计如此），但前端目前没有“启动内核”按钮，只能重启外壳或自行启动 daemon。
 - 回环承载层只在 Windows 上默认启用；Cookie 按主机而不是按端口隔离（见上）。
-- 打包（NSIS / DMG / deb / AppImage）、代码签名、公证、WebView2 运行时分发与自动更新**不在**本子系统范围内，属于打包更新阶段：Windows NSIS 安装包（Issue #87 P8.3a-1）由 `packaging/` 构建并带 WebView2 检测提示（不内置引导程序、不联网下载），其开始菜单快捷方式用 `--daemon-arg` 让拉起的 daemon 带 `--auto-setup-venv --offline-venv --wheel-dir --python-dir`（首次启动在用户数据目录离线建插件环境）；macOS DMG 的 `.app` 以 shell launcher（`CFBundleExecutable`）补齐同样的参数后 exec 外壳，Linux deb 的 `.desktop` 与 AppImage 的 `AppRun` 用同口径参数（Issue #87 P8.3a-2，AppImage 的常驻内核落地到用户数据目录运行）；这些安装包的真实签名、公证与发布流水线仍属后续子任务（P8.3b）。
+- 打包（NSIS / DMG / deb / AppImage）、代码签名、公证、WebView2 运行时分发与自动更新**不在**本子系统范围内，属于打包更新阶段：Windows NSIS 安装包（Issue #87 P8.3a-1）由 `packaging/` 构建并带 WebView2 检测提示（不内置引导程序、不联网下载），其开始菜单快捷方式用 `--daemon-arg` 让拉起的 daemon 带 `--auto-setup-venv --offline-venv --wheel-dir --python-dir`（首次启动在用户数据目录离线建插件环境）；macOS DMG 的 `.app` 以 shell launcher（`CFBundleExecutable`）补齐同样的参数后 exec 外壳，Linux deb 的 `.desktop` 与 AppImage 的 `AppRun` 用同口径参数（Issue #87 P8.3a-2，AppImage 的常驻内核落地到用户数据目录运行）；这些安装包的构建与验包由发布流水线 `.github/workflows/release-package.yml` 覆盖（Issue #87 P8.3b），真实的代码签名与公证凭证不在仓库内、保持环境变量门控。
 - 托盘交互与窗口激活等需要真实桌面的手动项，探针与 CI 都没有覆盖。

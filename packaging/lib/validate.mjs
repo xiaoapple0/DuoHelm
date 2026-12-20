@@ -121,21 +121,76 @@ export function validateRequest(req) {
   };
 }
 
-/** 发布产物里任何位置都不允许出现的路径段（大小写不敏感）。P8.3b 的机械守卫复用同一判定。 */
+/** 发布产物里任何位置都不允许出现的路径段（大小写不敏感）。P8.3b 的机械守卫（packaging/verify-no-probes.mjs）复用同一判定。 */
 export const FORBIDDEN_SEGMENTS = Object.freeze(['probes']);
 
-/** 条目路径（正斜杠或反斜杠）含被禁路径段时返回该段，否则返回 null。 */
+/**
+ * 发布产物里任何位置都不允许出现的文件 / 目录名（大小写不敏感，忽略一个 .exe 后缀）：
+ * 探针模块与探针检查程序的二进制名（probes/ 的每个模块目录名与 probes/p7-desktop-shell/cmd 下的程序名），
+ * 以及只在发布机与测试里使用的离线签名工具 duohelm-sign（internal/update/cmd/duohelm-sign，不随任何产物分发）。
+ * scripts/packaging-verify.test.mjs 会枚举 probes/ 与 internal/update/cmd，新增探针或命令却没登记到这里时测试失败。
+ * p7 的外壳程序叫 shell，名字太泛（会误伤正常文件），不登记；它位于 probes/ 路径段之下，由 FORBIDDEN_SEGMENTS 覆盖。
+ */
+export const FORBIDDEN_NAMES = Object.freeze([
+  'duohelm-sign',
+  'mock-daemon',
+  'check71',
+  'check72',
+  'check74',
+  'p1-local-ipc',
+  'p2-process-tree',
+  'p3-secret-store',
+  'p6-gateway-sim',
+  'p7-desktop-shell',
+  'p8-packaging-update',
+  'p9-cli-tui',
+  'p10-remote-web',
+]);
+
+/**
+ * 路径段的规范形：小写；去掉 NTFS 备用数据流后缀（probes:x）；去掉末尾的点与空格（Windows 创建 `probes.` 与 `probes ` 时会静默去掉它们，
+ * 解压后就是 probes）。禁入判定一律在规范形上进行。
+ */
+export function normalizeSegment(seg) {
+  return String(seg).split(':')[0].replace(/[. ]+$/, '').toLowerCase();
+}
+
+function segmentsOf(entryPath) {
+  return String(entryPath).split(/[\\/]+/);
+}
+
+/** 条目路径（正斜杠或反斜杠）含被禁路径段时返回该段（原样），否则返回 null。 */
 export function forbiddenSegment(entryPath) {
-  for (const seg of String(entryPath).split(/[\\/]+/)) {
-    if (FORBIDDEN_SEGMENTS.includes(seg.toLowerCase())) return seg;
+  for (const seg of segmentsOf(entryPath)) {
+    if (FORBIDDEN_SEGMENTS.includes(normalizeSegment(seg))) return seg;
   }
   return null;
 }
 
-/** 断言一组条目路径里没有被禁路径段，否则抛出并指出第一个违规条目。 */
+/** 条目路径里有段是被禁的探针 / 发布方工具名时返回该段（原样），否则返回 null。 */
+export function forbiddenName(entryPath) {
+  for (const seg of segmentsOf(entryPath)) {
+    const n = normalizeSegment(seg).replace(/\.exe$/, '');
+    if (FORBIDDEN_NAMES.includes(n)) return seg;
+  }
+  return null;
+}
+
+/** 条目路径违反禁入规则时返回人读的原因，否则返回 null。 */
+export function forbiddenReason(entryPath) {
+  const seg = forbiddenSegment(entryPath);
+  if (seg) return `含 ${seg}/ 路径段`;
+  const name = forbiddenName(entryPath);
+  if (name) return `含探针或发布方工具的文件名 ${name}`;
+  return null;
+}
+
+/** 断言一组条目路径里没有被禁路径段与被禁文件名，否则抛出并指出第一个违规条目。 */
 export function assertNoForbidden(entryPaths) {
   for (const p of entryPaths) {
     const seg = forbiddenSegment(p);
     if (seg) throw new Error(`发布产物不得包含 ${seg}/ 路径段，发现 ${JSON.stringify(p)}`);
+    const name = forbiddenName(p);
+    if (name) throw new Error(`发布产物不得包含探针或发布方工具 ${name}，发现 ${JSON.stringify(p)}`);
   }
 }

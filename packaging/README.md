@@ -2,6 +2,7 @@
 
 Issue #87 P8.3a-1：三平台共用的构建入口、无桌面包（CLI / 网关）的 `.tar.gz` / `.zip`，以及 Windows NSIS 安装包。
 Issue #87 P8.3a-2：macOS `.app` / DMG（`macos/`）与 Linux deb / AppImage / systemd 单元（`linux/`），复用同一个构建入口与暂存布局。
+Issue #87 P8.3b：发布打包工作流 `.github/workflows/release-package.yml`、发布物“不含 probes/”机械校验 `verify-no-probes.mjs` 与更新清单生成 `release-manifest.mjs`（见文末“发布流水线与验包”）。
 本目录是 Node.js（≥ 22）脚本、一个 NSIS 脚本，以及 macOS / Linux 的 shell 脚本（`.sh`、`AppRun`）与模板（`.plist`、`.service`），不引入任何第三方依赖。
 
 ## 构建入口
@@ -24,7 +25,7 @@ node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis|
 其他组合一律拒绝。每个产物旁写一个 `<产物>.sha256`。输出已存在时拒绝覆盖。
 
 - **版本号**必须是严格 SemVer（口径与 `internal/update/semver.go` 相同：无前导 0、无 `+build`、无 `v` 前缀）。`dev` 等未注入的版本无法被更新器识别为可更新，所以拒绝打包。版本经 `-ldflags "-s -w -X main.version=<版本>"` 注入；桌面外壳在 Windows 上另加 `-H windowsgui`。
-- **只编译白名单里的三个包**（`./kernel/cmd/duohelm`、`./gateway/cmd/duohelm-gateway`、`desktop` 模块的 `./cmd/duohelm-desktop`），从不使用 `./...`；`GOFLAGS` 显式清空，不受宿主环境影响。`probes/` 是独立模块，不可能被编进来；暂存完成后对整棵树、写入压缩包的条目名再各断言一次“没有 `probes` 路径段”（大小写不敏感）。P8.3b 的发布验包复用同一判定（`packaging/lib/validate.mjs` 的 `assertNoForbidden`）。
+- **只编译白名单里的三个包**（`./kernel/cmd/duohelm`、`./gateway/cmd/duohelm-gateway`、`desktop` 模块的 `./cmd/duohelm-desktop`），从不使用 `./...`；`GOFLAGS` 显式清空，不受宿主环境影响。`probes/` 是独立模块，不可能被编进来；暂存完成后对整棵树、写入压缩包的条目名再各断言一次“没有 `probes` 路径段”（大小写不敏感）。P8.3b 的发布验包复用同一判定（`packaging/lib/validate.mjs` 的 `forbiddenReason` / `assertNoForbidden`，同时拒绝探针二进制名与 `duohelm-sign`）。
 - **完整构建要在目标平台的原生 runner 上进行**：内置 Python 与 wheel 需要运行目标平台的 `uv` 与 `pip`。`--uv-bin` 跟随符号链接后必须是普通文件（Homebrew 等的链接形式可用，暂存为普通文件；悬空或指向目录拒绝），其版本必须等于 `Taskfile.yml` 的 `UV_VERSION`（目标平台不是宿主时无法运行它，只能由发布流水线保证）。`--skip-runtime` 只用于开发与测试（可交叉构建），产物没有内置 Python 与 wheel，**不能离线建环境，不得发布**。
 - 压缩包用自研的确定性写入器：固定修改时间（2020-01-01，或 `SOURCE_DATE_EPOCH`）、条目排序、uid / gid 为 0、权限只有 0755 / 0644、不含符号链接，同输入产出同字节。包内只有一个顶层目录 `<产物名去掉扩展名>/`，满足更新器 `internal/update` 对“压缩包根或唯一顶层目录里找到新二进制”的约定，并能通过它的安全解压器（拒绝链接、PAX 头、反斜杠、冒号、以点或空格结尾的名字）。
 
@@ -98,3 +99,34 @@ LICENSE、README.txt
 `scripts/packaging-macos.test.mjs` 与 `scripts/packaging-linux.test.mjs`（P8.3a-2）覆盖：`Info.plist`、Mach-O 判定、签名 / 公证环境变量门控与调用顺序（假执行器）、`assemble-app.sh` / `launcher.sh` / `AppRun` 在沙箱里的真实运行、bash 3.2 与 BSD `install` 的静态守卫、deb 的 control / Depends / 版本转换 / 文件树 / `postrm`、systemd 单元与 `.desktop` 渲染、`baseline-build.sh --print-only` 与各验包脚本的参数校验。
 
 `makensis` 编译、静默安装 / 卸载、真实的 hdiutil / codesign / notarytool / stapler、dpkg-deb、appimagetool、docker 基线容器构建与 `apt` 安装的实跑需要对应的原生 runner 与工具链（也不能离线，部分需要苹果证书），不在这些离线测试里，由 P8.3b 的发布流水线用 `verify-nsis.sh`、`verify-dmg.sh` 与 `verify-linux.sh` 覆盖。
+
+## 发布流水线与验包（P8.3b）
+
+### `verify-no-probes.mjs`：发布物绝不含 probes/
+
+```sh
+node packaging/verify-no-probes.mjs <目录|.zip|.tar.gz|.tgz|.tar|.deb>...
+```
+
+递归扫描目录、展开压缩包 / deb 并逐条检查条目名。判定（`lib/validate.mjs`，构建期的 `assertNoForbidden` 是同一口径）：任何位置出现 `probes/` 路径段，或探针 / 发布方工具的文件名（`probes/` 每个模块目录名、`check71` / `check72` / `check74` / `mock-daemon`、离线签名工具 `duohelm-sign`；忽略一个 `.exe`），即为违规。匹配大小写不敏感、两种分隔符、忽略末尾的点与空格与 NTFS 流后缀。`scripts/packaging-verify.test.mjs` 枚举 `probes/`、`probes/p7-desktop-shell/cmd` 与 `internal/update/cmd`，新增探针或命令却没登记到 `FORBIDDEN_NAMES` 时测试失败。
+
+- **退出码**：0 通过；1 发现违规（逐条打印）；2 没能完成检查——路径不存在、压缩包损坏 / 截断 / 有歧义、格式不支持、外部解压命令缺失，或一个条目都没扫到。“什么都没测到”与“读不懂”都不是通过。
+- **Fail-Closed 的读取器**（`lib/inspect.mjs`，只读条目名）：tar 同时检查 ustar 前缀、GNU 长名与 pax `path` / `linkpath`，按 pax `size` 跳过数据，拒绝目录 / 链接条目带非零 size、稀疏文件、校验和错误与结束标记之后的非零数据；zip 要求中央目录与本地头名字一致，同时检查 Info-ZIP Unicode Path 扩展与 UTF-8 / Latin-1 两种解读，拒绝 zip64、前置数据与多个末尾目录结束记录；deb 展开 `control.tar.*` 与 `data.tar.*`（gzip 用内置 zlib，xz / zstd / bzip2 调用系统的 `xz` / `zstd` / `bzip2`，缺失时退出码 2）；链接目标也要检查；解压后字节数有上限。
+- 目录里按**文件头**判定压缩包（`.whl` 与改了名的压缩包同样展开），符号链接不跟随。
+- **不展开的内容**：NSIS 安装包、DMG、AppImage 本身（Node 读不了，扫描目录时打印 NOTE，单独作为参数传入则退出码 2）——流水线分别扫描 NSIS 的暂存目录、挂载后的 DMG 与 `--appimage-extract` 解出的目录；压缩包内部再嵌套的压缩包（如 deb 里的 wheel）只检查它的条目名。
+
+### `release-manifest.mjs`：校验和与更新清单
+
+`node packaging/release-manifest.mjs --dir <制品目录> --version <SemVer> --base-url <https://…> --manifest <manifest.json> --checksums <SHA256SUMS>`：目录里只允许 `build.mjs` 产出的制品及其 `.sha256`（文件名必须正好是该版本下某个合法组合的名字，旁路摘要与实测一致），否则报错。清单字段口径与 `internal/update/manifest.go` 一致；AppImage 的格式不在清单的 `format` 集合里，只进 `SHA256SUMS`。
+
+### `release-package.yml`
+
+只由 `workflow_dispatch`（输入严格 SemVer 版本号）与 `v*` tag 触发，不挂 `pull_request` 与分支 push，权限只读，第三方 action 固定到 SHA，不接触任何 secrets。`meta` 解析并校验版本号；`build` 在五个原生 runner（linux amd64 / arm64、windows amd64、macOS arm64 / amd64）上构建并验包后上传制品；`release` 汇总、再扫描最终发布集合、生成校验和与清单并签名。
+
+| 平台 | 构建 | 验包 |
+| --- | --- | --- |
+| Linux（`ubuntu-latest`、`ubuntu-24.04-arm`） | `linux/baseline-build.sh`（ubuntu:22.04 容器）：cli 压缩包、cli / desktop deb、desktop AppImage（仅 amd64） | `verify-no-probes.mjs`；在 ubuntu:22.04 / ubuntu:24.04 / debian:12 容器里 `verify-linux.sh deb`；amd64 上 `verify-linux.sh appimage`，并 `--appimage-extract` 后再扫描 |
+| Windows（`windows-latest`） | cli / gateway 压缩包、gateway / desktop NSIS | 扫描暂存目录与 zip；`windows/verify-nsis.sh` 静默安装 / 卸载 |
+| macOS（`macos-latest`、`macos-15-intel`） | cli 压缩包、desktop DMG（未签名） | 扫描暂存目录、tar.gz 与挂载后的 DMG；`macos/verify-dmg.sh … unsigned` |
+
+签名清单用本次运行里现场生成的**临时测试密钥**（`key_id=test-release`）经 `duohelm-sign` 签名并验签，再对改动一字节的清单做负向自检；私钥与 `duohelm-sign` 都在 `RUNNER_TEMP`，上传目录只有 `manifest.json`、`manifest.json.sig`、`SHA256SUMS` 与公钥，客户端信任集合里没有这把公钥，它不是正式更新源。工作流不创建 GitHub Release；Windows 代码签名与 macOS 签名 / 公证保持环境变量门控且这里不设置（产出未签名产物），启用方式见上文各节。`scripts/packaging-release.test.mjs` 静态守住触发器、权限、SHA 固定、不接触 secrets、不上传暂存目录与私钥、每个平台都调用验包与 `verify-no-probes.mjs` 等结构约束（`release-package.yml` 平时不会在 PR CI 里运行）。
