@@ -106,7 +106,7 @@
 
 - **没有正式更新源与内置公钥**：`kernel/cmd/duohelm` 注入的更新源白名单与内置公钥目前为空，所以生产环境只有 `--offline-dir` + `--pubkey-file` 可用，`--manifest-url` 会被白名单拒绝且不发请求；官方发布基础设施（更新源、正式公钥、密钥轮换流程）就绪后再注入。`release-package.yml` 产出的清单只用本次运行里现场生成的临时测试密钥（`key_id=test-release`）签名，它不是正式更新源。
 - **代码签名 / 公证 / GPG 仓库**：三项都是 `NOT RUN`（没有凭证），探针只记录前置、流程与未签名状态；未签名的 macOS `.app` 会被 Gatekeeper 拒绝，Windows 未签名安装包会触发 SmartScreen。NSIS 内嵌的 `uninstall.exe` 不在签名范围内（需要 `!uninstfinalize` 两遍构建）。
-- **Python 字节码缓存**：安装目录可写时，Python 会往 `plugins/sim-echo/duohelm_sim_echo/__pycache__` 写字节码缓存（Windows 实测 6 处，探针 `venv.bytecode` WARN）。只读安装位置不受影响，但对已签名、公证的 macOS `.app` 包，往包内写文件会破坏代码签名的封印。**这一项尚未处理，也没有做预编译或设置 `PYTHONDONTWRITEBYTECODE` 的决策**，需要在公证流程落地前单独决定。
+- **Python 字节码缓存（Issue #151 U0 已处理）**：Python 默认会往源码所在的 `__pycache__` 写字节码缓存（P8 实测 Windows 安装目录可写时写了 6 处）；对已签名、公证的 macOS `.app` 包，往包内写文件会破坏代码签名的封印，root 属主的 deb 目录里则会留下卸载清理不到的缓存。决策：**不做预编译，拉起插件进程时统一设置 `PYTHONDONTWRITEBYTECODE=1`**，安装目录因此可以保持只读。内核 `supervisor` 与网关 `host` 共用 [`pluginipc.InterpreterEnv`](../../internal/pluginipc/interpreter_env.go)（同时设置 `PYTHONUNBUFFERED=1`、`PYTHONUTF8=1`），宿主环境里已有的同名变量（含 `=0` 与大小写不同的写法）会被剔除，不能让它失效；两处的单测都断言子进程环境含该变量。探针 `venv.bytecode` 因此从 WARN 改为必需项：插件运行后安装目录里出现任何新增或变化的 `__pycache__` 即 FAIL。下方“实测结论”的数字是该决策之前的历史运行，Windows 那 1 条 WARN 即此项；`postrm` 对 `__pycache__` 的清理保留，只作为用户手动运行 Python 或旧版本遗留缓存的兜底。
 - **Windows 的 `.bak` 残留**：更新后顶层多一个 `duohelm.exe.bak`（旧 exe 被占用无法立即删除，探针 `update.leftover` INFO），到下次更新才清理。
 - **跨进程没有环境锁**：daemon 与 CLI 同时为同一插件准备环境时没有文件锁，依赖 `uv` 自身对环境与缓存的加锁。
 - **清理旧环境、更新通道（预发布）区分、在线更新的重启 daemon**：都不在本期范围。
@@ -128,7 +128,7 @@
 - **离线建环境**：发布包的 `uv.lock` 是可搬迁的（来源只有相对路径 `registry = "../../wheels"`），因此 `uv sync --frozen`、`--frozen --offline`、`--frozen --no-index` **不加 `--find-links` 也都成功**——`--find-links` 不是必须的，只是让“依赖只来自 wheel 目录”显式化；wheel 被改 1 字节被锁文件哈希拒绝，wheel 目录为空时失败。这与 P8.3a-1 的另一个实测一致：开发态 `uv.lock`（PyPI 来源）与 `--offline --no-index --find-links` 组合**不能**离线同步，必须用发布期重新生成的本地来源锁文件。`duohelm daemon --auto-setup-venv` 的离线 / 常规 / 不带 `--wheel-dir` 三种模式都把 `sim-echo` 建到 `active`。
 - **拒绝与应用**：全部拒绝场景（见上）旧版本完好；合法新版本在 daemon 运行中更新成功，审计顺序 `kernel.shutdown` → `kernel.stop` → `kernel.updated` → `kernel.start`，更新前后审计链 seq 连续且 `duohelm audit verify` 通过，新 daemon 用同一数据目录启动、`sim-echo` 回到 `active`。
 - **发布打包流水线**（[Release Package 运行 50590577715](https://github.com/xiaoapple0/DuoHelm/actions/runs/50590577715)，同一提交）：五个原生 runner 全部成功；发布物扫描 `verify-no-probes.mjs` 全部 PASS；Windows gateway 与 desktop 的 NSIS 静默安装 / 卸载 PASS；macOS DMG（未签名模式）安装 / 校验 / 卸载 PASS；Linux cli 与 desktop deb 在 Ubuntu 22.04 / 24.04 / Debian 12 容器里的安装、运行、卸载无残留 PASS，AppImage（amd64）PASS。
-- **WARN 与 INFO**：`venv.bytecode`（见“已知边界”）、`update.leftover`（Windows `.bak`）、`venv.uv.frozen-only` 等三项只记录 uv 的真实行为、`env.nopython`（Windows 与 macOS 宿主有 Python）。
+- **WARN 与 INFO**：`venv.bytecode`（Windows 那 1 条 WARN；该项已在 Issue #151 U0 改为必需 PASS，见“已知边界”，下一次三平台实测应为 0 WARN）、`update.leftover`（Windows `.bak`）、`venv.uv.frozen-only` 等三项只记录 uv 的真实行为、`env.nopython`（Windows 与 macOS 宿主有 Python）。
 
 逐项的通过标准与数据见 [探针 P8 README](../../probes/p8-packaging-update/README.md)。
 

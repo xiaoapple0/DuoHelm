@@ -64,7 +64,7 @@ Linux 在最小容器 `debian:12-slim` 里以普通用户运行（容器无网�
 | | `venv.uv.tampered-wheel` `venv.uv.empty-wheels` | wheel 被改 1 字节时被锁文件哈希拒绝；wheel 目录为空时失败（证明成功不是来自缓存或 PyPI） |
 | | `venv.uv.frozen-only` `venv.uv.offline-only` `venv.uv.no-index-only` | 只记录（INFO）：不加 `--find-links` 等参数时 uv 的真实行为 |
 | | `venv.offline` `venv.normal` `venv.normal-nowheels` | `duohelm daemon --auto-setup-venv`（离线 `--offline-venv --wheel-dir`、常规 `--wheel-dir`、常规不加 wheel 目录）在死代理环境下把 sim-echo 建环境并在 `plugin list` 里到 `active`，有序停机后插件进程无残留 |
-| | `venv.readonly` `venv.bytecode` | 建环境与插件运行不改动安装目录里的 plugins / wheels / python（POSIX 上先设只读，Windows 比对前后快照）；字节码缓存 `__pycache__` 单列：写了记 WARN |
+| | `venv.readonly` `venv.bytecode` | 建环境与插件运行不改动安装目录里的 plugins / wheels / python（POSIX 上先设只读，Windows 比对前后快照）；字节码缓存 `__pycache__` 单列（`venv.bytecode`，必需项）：supervisor 与网关 host 拉起插件时统一设置 `PYTHONDONTWRITEBYTECODE=1`，写了即 FAIL（Issue #151 U0 前是 WARN） |
 | 3 无 probes/ | `nopro.selfcheck` | 扫描器自检：含 `probes/` 的 zip、tar.gz 与目录树必须被报警，干净样本必须通过 |
 | | `nopro.archive-old` `nopro.archive-new` `nopro.tree-old` `nopro.tree-new` | 两份压缩包的条目名与两棵解压后的目录树都不含 `probes/` 路径段，也不含探针 / 发布方工具名；扫描条目数为 0 判 FAIL |
 | 4 拒绝篡改与降级 | `update.reject.tamper-body` `tamper-sig` `tamper-manifest` `unknown-key` `downgrade` `below-min-from` `expired` | 本地签名镜像（`--offline-dir`）里：篡改包体 1 字节、篡改签名 1 个 Base64 字符、清单被改 1 字节、未知 key_id、降级、低于 `min_from_version`、过期清单，`duohelm update apply` 都退出码非 0；且旧版本完好（二进制逐字节不变、`--version` 仍是旧版本、安装目录顶层条目不变、daemon 仍在运行） |
@@ -89,8 +89,8 @@ Linux 容器里的更新走 `archive` 渠道，而不是 deb / apt。
   `duohelm daemon --auto-setup-venv`：离线建环境到 `active` 约 3.2 s，常规约 2.5 s，不带 `--wheel-dir` 的常规模式同样成功（锁文件指向安装目录里的 wheels）。
 - 拒绝：包体、签名、清单篡改，未知 key_id，降级，低于 `min_from_version`，过期清单与 HTTP 镜像全部被拒绝，旧版本完好，且没有触发停机。
 - 应用：`update apply`（含有序停机）约 6.8 s；审计顺序为 `kernel.shutdown` → `kernel.stop` → `kernel.updated` → `kernel.start`，更新阶段结束时审计链 10 条记录，`audit verify` 通过。
-- **WARN `venv.bytecode`**：安装目录可写时，Python 往 `plugins/sim-echo/duohelm_sim_echo/__pycache__` 等写了 6 处字节码缓存。
-  对只读安装位置没有影响，但对已签名、公证的 macOS `.app` 包会破坏签名；是预编译还是设置 `PYTHONDONTWRITEBYTECODE` **尚未决定**（P8.4b 只把它记为已知边界，见 [打包、uv 引导与自动更新](../../docs/subsystems/packaging-update.md)）。
+- **`venv.bytecode`（已改为必需 PASS，Issue #151 U0）**：下方实测数字是该改动之前的历史运行——当时安装目录可写时，Python 往 `plugins/sim-echo/duohelm_sim_echo/__pycache__` 等写了 6 处字节码缓存（WARN）。
+  对只读安装位置没有影响，但对已签名、公证的 macOS `.app` 包会破坏签名。决策是不做预编译，由 supervisor 与网关 host 给插件进程统一设置 `PYTHONDONTWRITEBYTECODE=1`（`internal/pluginipc.InterpreterEnv`），此后插件运行后出现任何新增或变化的 `__pycache__` 都判 FAIL（见 [打包、uv 引导与自动更新](../../docs/subsystems/packaging-update.md)）。
 - **INFO `update.leftover`**：Windows 上正在运行的旧 `duohelm.exe` 无法立即删除，更新后顶层多了 `duohelm.exe.bak`，要到下次更新才清理。
 - 签名 / 公证 / GPG：`NOT RUN`（无凭证）。
 
@@ -103,7 +103,7 @@ Linux 容器里的更新走 `archive` 渠道，而不是 deb / apt。
 | macos-arm64（runner 本机） | 40 | 0 | 6 | 3 |
 
 - Linux 容器 PATH 上没有系统 Python（`-strict` 通过）；Windows 与 macOS runner 宿主上有 Python（`env.nopython` 记 INFO），被测进程在只含系统目录的沙箱 PATH 下运行。
-- 三平台的 `venv.*`、`update.reject.*`、`update.apply` 与审计顺序（`kernel.shutdown` → `kernel.stop` → `kernel.updated` → `kernel.start`）结论与上面 Windows 本机一致；WARN 只有 Windows 的 `venv.bytecode`，Linux 与 macOS 没有出现该 WARN。
+- 三平台的 `venv.*`、`update.reject.*`、`update.apply` 与审计顺序（`kernel.shutdown` → `kernel.stop` → `kernel.updated` → `kernel.start`）结论与上面 Windows 本机一致；WARN 只有 Windows 的 `venv.bytecode`（该项此后已改为必需 PASS），Linux 与 macOS 没有出现该 WARN。
 - 签名 / 公证 / GPG 在三平台均为 `NOT RUN`（无凭证）。
 - 发布打包流水线（`release-package.yml`，[运行 50590577715](https://github.com/xiaoapple0/DuoHelm/actions/runs/50590577715)）的 NSIS、DMG（未签名）、deb（Ubuntu 22.04 / 24.04 与 Debian 12 容器）与 AppImage 验包结果见 [打包、uv 引导与自动更新](../../docs/subsystems/packaging-update.md)。
 - 没有覆盖：真机（GPU、真实桌面）、Fedora / RPM、真实证书签名链、AppImage 的非 x86_64 与非 FUSE 环境。

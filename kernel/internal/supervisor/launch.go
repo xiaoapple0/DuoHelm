@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/xiaoapple0/duohelm/internal/pluginipc"
 )
 
 // venvPython 返回插件默认环境 <pluginDir>/.venv 内的解释器路径。
@@ -59,7 +61,8 @@ func DefaultCommandBuilder(spec LaunchSpec) (*exec.Cmd, error) {
 	}
 	cmd := exec.Command(py, "-m", spec.Manifest.Plugin.Entrypoint)
 	cmd.Dir = spec.PluginDir
-	// 解释器的 stdout 经管道时默认块缓冲，日志会迟迟不出现；强制无缓冲与 UTF-8，便于逐行转发。
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
+	// 强制无缓冲与 UTF-8（stdout 经管道时默认块缓冲，日志会迟迟不出现），并禁写字节码缓存（安装目录只读、.app 签名封印不被破坏）；
+	// 与网关 host 共用 pluginipc.InterpreterEnv，不各写一遍。
+	cmd.Env = pluginipc.InterpreterEnv(os.Environ())
 	return cmd, nil
 }
