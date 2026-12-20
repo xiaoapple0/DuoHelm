@@ -1,12 +1,20 @@
 name: Release Package
 
-# 发布打包流水线（Issue #87 P8.3b）：在三平台原生 runner 上构建正式产物（duohelm / duohelm-desktop / duohelm-gateway 的压缩包、
-# NSIS、DMG、deb、AppImage），运行安装验包脚本与“不含 probes/”机械校验，再生成校验和与用【临时测试密钥】签名的更新清单并上传制品。
+# 发布打包流水线（Issue #87 P8.3b；Issue #151 U2 扩展为签名与自动发布）：在五个原生 runner（linux-amd64、linux-arm64、windows-amd64、
+# macos-arm64、macos-amd64）上构建正式产物（duohelm / duohelm-desktop / duohelm-gateway 的压缩包、NSIS、DMG、deb、AppImage；macOS 不做 Universal，
+# AppImage 只有 amd64），运行安装验包脚本与“不含 probes/”机械校验，再生成校验和与更新清单，并用【临时测试密钥】签名自检。
 # 只由 workflow_dispatch 与 v* tag 触发：不挂 pull_request，也不挂分支 push，不进入常规 PR CI（约定见 packaging/README.md）。
-# 本工作流只产出制品，不创建 GitHub Release，也不接触任何发布凭证：
-#   - 签名清单用本次运行里现场生成的临时 Ed25519 密钥（key_id=test-release）签名，只用于验证“清单契约 + 签名工具”整条链路；
-#     私钥留在 RUNNER_TEMP，绝不进入上传目录，客户端的信任集合里也没有对应公钥，所以它不能被当作正式更新源；
-#   - Windows 代码签名与 macOS 签名 / 公证由环境变量门控（DUOHELM_SIGN_HOOK、DUOHELM_MACOS_*，见 packaging/README.md），这里一概不设置，产出未签名产物。
+#
+# 两种运行方式：
+#   - dry_run（手动触发的默认值）：只跑到临时密钥签名为止，只产出 Actions Artifact；不创建 Release、不进入 Environment、不接触任何 Secret；
+#   - 发布（推送 v* Tag，或在 Tag v<version> 上手动触发且 dry_run=false）：meta 校验 Tag、origin/main 祖先链与同名 Release，随后
+#       预发布版（版本号带预发布标识）：sign job（Environment release-prerelease）用测试私钥签名 → publish job 创建 Draft、上传全部制品、自动公开，
+#         并把 manifest.json 与 manifest.json.sig 覆盖到固定 Tag channel-prerelease → verify-published job 用新构建的 duohelm 真实下载自检；
+#       正式版：不签名（正式私钥离线冷备、不进入任何 CI），publish job 只上传未签名的 manifest.json 并停在 Draft，由 Maintainer 离线签名、上传 .sig 后手动公开。
+# 权限：整条流水线只读；只有 publish job 有 contents: write；只有 sign job 的一个步骤读得到测试私钥 Secret（UPDATE_SIGNING_KEY_PRERELEASE）。
+# 判定逻辑（Tag 正则、发布集合与摘要校验、资产核对、跳转链白名单）在 packaging/release-ci.mjs，由 scripts/packaging-release-ci.test.mjs 覆盖。
+# Windows 代码签名与 macOS 签名 / 公证由环境变量门控（DUOHELM_SIGN_HOOK、DUOHELM_MACOS_*，见 packaging/README.md），这里一概不设置，产出未签名产物；
+# 正式版发布前必须补齐（见 docs/subsystems/packaging-update.md）。
 # 完整构建要运行目标平台的 uv 与 pip，所以每个平台都在原生 runner 上构建；Linux 在 ubuntu:22.04 基线容器里构建（glibc 取最老的目标发行版）。
 on:
   workflow_dispatch:
@@ -15,6 +23,11 @@ on:
         description: "发布版本号（严格 SemVer，如 1.2.3 或 1.2.3-rc.1；不带 v 前缀）"
         required: true
         type: string
+      dry_run:
+        description: "只构建并用临时测试密钥自检，不创建 Release、不进入 Environment（取消勾选须从 Tag v<version> 运行）"
+        required: true
+        default: true
+        type: boolean
   push:
     tags:
       - "v*"
@@ -29,15 +42,22 @@ concurrency:
 
 # 第三方 action 固定到完整 commit SHA（注释为对应 tag），升级时同时更新两者。
 jobs:
-  # 统一版本号：tag 触发取 v 之后的部分，手动触发取输入；两者都必须是 packaging 接受的严格 SemVer（拒绝 dev、v 前缀、前导零、构建元数据）。
+  # 解析触发上下文：版本号、渠道与是否发布。版本号与 Tag 都必须是 packaging 接受的严格 SemVer（与 internal/update 同口径；
+  # 拒绝 dev、前导零、构建元数据；Tag 必须正好是 v 加该版本）。发布时另外要求：被打 Tag 的提交在 origin/main 的祖先链上、没有同名 Release。
   meta:
-    name: Resolve release version
+    name: Resolve release context
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      release_channel: ${{ steps.v.outputs.release_channel }}
+      publish: ${{ steps.v.outputs.publish }}
     steps:
+      # 祖先链检查需要完整历史。
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -47,18 +67,42 @@ jobs:
       - id: v
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            raw="${REF_NAME#v}"
-            [ "$raw" != "$REF_NAME" ] || { echo "tag $REF_NAME 不以 v 开头" >&2; exit 1; }
-          else
-            raw="$INPUT_VERSION"
+          set -euo pipefail
+          node packaging/release-ci.mjs meta | tee -a "$GITHUB_OUTPUT"
+
+      - name: Require the tagged commit to be an ancestor of origin/main
+        if: steps.v.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "提交 $GITHUB_SHA 不在 origin/main 的祖先链上：只能发布已合入 main 的提交" >&2
+            exit 1
           fi
-          VERSION_RAW="$raw" node -e "import('./packaging/lib/validate.mjs').then((m) => m.validateVersion(process.env.VERSION_RAW))"
-          echo "版本号: $raw"
-          echo "version=$raw" >> "$GITHUB_OUTPUT"
+
+      # 草稿 Release 对只读令牌不可见，这里只能拦住已公开的同名 Release；publish job 在创建前会用写权限令牌再查一遍（含草稿）。
+      - name: Require that no Release named after the tag exists
+        if: steps.v.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2> "$RUNNER_TEMP/gh.err"; then
+            echo "已存在名为 $TAG 的 Release：不覆盖、不重发" >&2
+            exit 1
+          fi
+          if ! grep -qi 'release not found' "$RUNNER_TEMP/gh.err"; then
+            echo "无法确认 $TAG 是否已有 Release：" >&2
+            cat "$RUNNER_TEMP/gh.err" >&2
+            exit 1
+          fi
 
   build:
     name: Build (${{ matrix.name }})
@@ -210,7 +254,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # 汇总：合并全部平台制品，对最终发布集合再扫描一遍，生成 SHA256SUMS 与更新清单，用本次运行的临时测试密钥签名并自检。
+  # 汇总：合并全部平台制品，对最终发布集合再扫描一遍，生成 SHA256SUMS 与更新清单，用本次运行的临时测试密钥签名并自检（dry_run 到此为止）。
   release:
     name: Checksums and test-signed manifest
     needs: [meta, build]
@@ -229,6 +273,7 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # 只合并 build job 的 release-<平台> 制品；清单类制品用别的名字（manifest-*），不会混进来。
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
@@ -245,9 +290,18 @@ jobs:
         env:
           BASE_URL: https://github.com/${{ github.repository }}/releases/download/v${{ needs.meta.outputs.version }}
         run: |
-          mkdir -p signed
-          node packaging/release-manifest.mjs --dir dist --version "$VERSION" --base-url "$BASE_URL" --manifest signed/manifest.json --checksums signed/SHA256SUMS
-          cat signed/SHA256SUMS
+          mkdir -p unsigned signed
+          node packaging/release-manifest.mjs --dir dist --version "$VERSION" --base-url "$BASE_URL" --manifest unsigned/manifest.json --checksums unsigned/SHA256SUMS
+          cat unsigned/SHA256SUMS
+          cp unsigned/manifest.json unsigned/SHA256SUMS signed/
+
+      # 未签名的清单与校验和：发布时由 sign job 签名（预发布）或原样上传 Draft（正式版）。清单里的时间戳只生成一次，签名对象与上传对象是同一份字节。
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: manifest-unsigned
+          path: unsigned/*
+          if-no-files-found: error
+          retention-days: 14
 
       # 临时测试密钥：私钥只存在于 RUNNER_TEMP，上传目录 signed/ 里只放公钥。duohelm-sign 编译到 RUNNER_TEMP，不进入任何上传目录。
       - name: Sign the manifest with an ephemeral test key and self-check
@@ -278,7 +332,282 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-signed-manifest
+          name: manifest-test-signed
           path: signed/*
           if-no-files-found: error
           retention-days: 14
+
+  # 预发布版签名（只在发布且渠道为 prerelease 时运行；dry_run 与正式版不进入 Environment）。
+  # Environment release-prerelease 只允许 v*-* Tag 部署，测试私钥 Secret UPDATE_SIGNING_KEY_PRERELEASE 只放在里面；它只被下面“Sign”这一个步骤读到。
+  # 正式私钥离线冷备，不进入任何 CI：正式版不经过本 job。
+  sign:
+    name: Sign prerelease manifest
+    needs: [meta, release]
+    if: ${{ needs.meta.outputs.publish == 'true' && needs.meta.outputs.release_channel == 'prerelease' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-prerelease
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: manifest-unsigned
+          path: unsigned
+
+      # 公钥与 key_id 取自内置源码（internal/updatecli/builtin/builtin.go）：二进制信任什么，就用什么来核对签名，不在工作流里另写一份。
+      # 签名工具编译到 RUNNER_TEMP，不进入任何上传目录。
+      - name: Build duohelm-sign and read the trusted prerelease public key from source
+        run: |
+          set -euo pipefail
+          go build -o "$RUNNER_TEMP/duohelm-sign" ./internal/update/cmd/duohelm-sign
+          src=internal/updatecli/builtin/builtin.go
+          id=$(sed -n 's/^[[:space:]]*keyIDPrerelease[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$src")
+          pub=$(sed -n 's/^[[:space:]]*pubKeyPrerelease[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$src")
+          test -n "$id" && test -n "$pub" || { echo "builtin.go 里找不到预发布 key_id 或公钥" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/trust"
+          printf '%s %s\n' "$id" "$pub" > "$RUNNER_TEMP/trust/prerelease.pub"
+          echo "SIGN_KEY_ID=$id" >> "$GITHUB_ENV"
+          echo "PUBKEY_FILE=$RUNNER_TEMP/trust/prerelease.pub" >> "$GITHUB_ENV"
+
+      - name: Sign the manifest with the prerelease test key
+        env:
+          UPDATE_SIGNING_KEY_PRERELEASE: ${{ secrets.UPDATE_SIGNING_KEY_PRERELEASE }}
+        run: |
+          set -euo pipefail
+          test -n "$UPDATE_SIGNING_KEY_PRERELEASE" || { echo "Environment release-prerelease 里没有 Secret UPDATE_SIGNING_KEY_PRERELEASE" >&2; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/signing.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY_PRERELEASE" > "$key"
+          mkdir -p signed
+          cp unsigned/manifest.json unsigned/SHA256SUMS signed/
+          "$RUNNER_TEMP/duohelm-sign" sign -key "$key" -id "$SIGN_KEY_ID" -manifest signed/manifest.json -out signed/manifest.json.sig
+
+      # 反向自检：签名必须能被源码里的公钥验过；篡改 1 字节必须失败；用本次新构建的 duohelm 接受清单；上传目录里没有私钥与签名工具。
+      - name: Reverse self-check of the signed manifest
+        run: |
+          set -euo pipefail
+          sign="$RUNNER_TEMP/duohelm-sign"
+          "$sign" verify -pub "$PUBKEY_FILE" -manifest signed/manifest.json -sig signed/manifest.json.sig
+
+          # 篡改清单 1 字节：验签与新构建的 duohelm 都必须拒绝
+          tampered="$RUNNER_TEMP/tampered"
+          mkdir -p "$tampered"
+          cp signed/manifest.json signed/manifest.json.sig "$tampered/"
+          printf ' ' >> "$tampered/manifest.json"
+          if "$sign" verify -pub "$PUBKEY_FILE" -manifest "$tampered/manifest.json" -sig "$tampered/manifest.json.sig"; then
+            echo "被篡改的清单居然通过了验签" >&2
+            exit 1
+          fi
+
+          # 新构建的 duohelm（linux-amd64 压缩包里的那个，渠道与版本号都是本次发布的）
+          cli="$RUNNER_TEMP/cli"
+          mkdir -p "$cli"
+          tar -xzf "dist/duohelm-${VERSION}-linux-amd64.tar.gz" -C "$cli"
+          bin="$cli/duohelm-${VERSION}-linux-amd64/duohelm"
+          test -x "$bin" || { echo "压缩包里没有可执行的 duohelm" >&2; exit 1; }
+          # 显式公钥文件与内置信任集（预发布二进制内置 prerelease-2026 与 stable-2026）都必须接受清单
+          "$bin" update check --json --offline-dir signed --pubkey-file "$PUBKEY_FILE" | node packaging/release-ci.mjs check-result --version "$VERSION"
+          "$bin" update check --json --offline-dir signed | node packaging/release-ci.mjs check-result --version "$VERSION"
+          if "$bin" update check --json --offline-dir "$tampered" --pubkey-file "$PUBKEY_FILE"; then
+            echo "新构建的 duohelm 接受了被篡改的清单" >&2
+            exit 1
+          fi
+
+          # 上传目录只能有 SHA256SUMS、manifest.json、manifest.json.sig（verify 同时核对制品摘要与清单内容）
+          if ls signed | grep -E '\.key$|\.pub$|duohelm-sign'; then
+            echo "signed/ 里出现了私钥、公钥文件或签名工具" >&2
+            exit 1
+          fi
+          node packaging/release-ci.mjs bundle --dist dist --bundle signed --version "$VERSION" --channel prerelease --repository "$GITHUB_REPOSITORY" > /dev/null
+          ls -l signed
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: manifest-signed
+          path: signed/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # 创建 Release 并上传（只有本 job 持有 contents: write）。预发布：Draft 校验通过后自动公开，再把清单覆盖到固定 Tag channel-prerelease；
+  # 正式版：只上传未签名的 manifest.json，停在 Draft，由 Maintainer 离线签名、上传 manifest.json.sig 后手动公开。
+  publish:
+    name: Create release and upload assets
+    needs: [meta, release, sign]
+    if: ${{ !cancelled() && needs.meta.outputs.publish == 'true' && needs.release.result == 'success' && (needs.sign.result == 'success' || (needs.meta.outputs.release_channel == 'stable' && needs.sign.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      CHANNEL: ${{ needs.meta.outputs.release_channel }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CHANNEL_TAG: channel-prerelease
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.meta.outputs.release_channel == 'prerelease' && 'manifest-signed' || 'manifest-unsigned' }}
+          path: bundle
+
+      # 上传前再核对一遍：五平台制品齐全、摘要与 SHA256SUMS 一致、清单目录里只有应当上传的文件（没有私钥与签名工具）。
+      - name: Verify the release set
+        run: |
+          set -euo pipefail
+          node packaging/release-ci.mjs bundle --dist dist --bundle bundle --version "$VERSION" --channel "$CHANNEL" --repository "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/upload.txt"
+          cat "$RUNNER_TEMP/upload.txt"
+
+      # 写权限令牌能看到草稿：同名 Release（含草稿）存在则拒绝。
+      - name: Require that no Release named after the tag exists (including drafts)
+        run: |
+          set -euo pipefail
+          tags=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qFx -- "$TAG" <<< "$tags"; then
+            echo "已存在名为 $TAG 的 Release（可能是上一次失败遗留的草稿）：请 Maintainer 确认后手动删除再重跑" >&2
+            exit 1
+          fi
+
+      - name: Create the draft release and upload all assets
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          node packaging/release-ci.mjs notes --bundle bundle --version "$VERSION" --channel "$CHANNEL" --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-url "$RUN_URL" > "$RUNNER_TEMP/notes.md"
+          mapfile -t files < "$RUNNER_TEMP/upload.txt"
+          flags=(--verify-tag --draft --title "DuoHelm $VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$CHANNEL" = prerelease ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "${flags[@]}" "${files[@]}"
+
+      - name: Verify the uploaded asset set
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json assets | node packaging/release-ci.mjs assets --dist dist --bundle bundle --version "$VERSION" --channel "$CHANNEL" --repository "$GITHUB_REPOSITORY"
+
+      - name: Stop at Draft (stable release awaits offline signing)
+        if: env.CHANNEL == 'stable'
+        run: |
+          {
+            echo "### $TAG 已创建为 Draft"
+            echo
+            echo "正式版不在 CI 签名。请 Maintainer 离线用正式私钥对 manifest.json 签名、上传 manifest.json.sig 后手动公开（见 docs/subsystems/packaging-update.md）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the prerelease
+        if: env.CHANNEL == 'prerelease'
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false --prerelease --latest=false
+
+      # 预发布清单的固定入口：Tag channel-prerelease 下的一个已公开的预发布 Release，只放 manifest.json 与 manifest.json.sig，每次发布覆盖。
+      # 先公开版本 Release 再覆盖清单：清单里的制品地址必须在被客户端看到时就可下载。
+      - name: Point channel-prerelease at this manifest
+        if: env.CHANNEL == 'prerelease'
+        run: |
+          set -euo pipefail
+          tags=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          if ! grep -qFx -- "$CHANNEL_TAG" <<< "$tags"; then
+            gh release create "$CHANNEL_TAG" --target "$GITHUB_SHA" --prerelease --latest=false --title "Prerelease channel" \
+              --notes "预发布渠道的更新清单入口（只放 manifest.json 与 manifest.json.sig，每次预发布覆盖）。请勿删除。" || {
+              echo "无法创建 $CHANNEL_TAG：Tag Ruleset 可能只允许管理员创建它，请 Maintainer 手动创建一次（预发布 Release、不含资产）后重跑" >&2
+              exit 1
+            }
+          fi
+          gh release view "$CHANNEL_TAG" --json isDraft,isPrerelease --jq '"isDraft=\(.isDraft) isPrerelease=\(.isPrerelease)"'
+          gh release upload "$CHANNEL_TAG" bundle/manifest.json bundle/manifest.json.sig --clobber
+          gh release view "$CHANNEL_TAG" --json assets,isDraft,isPrerelease | node packaging/release-ci.mjs channel-assets
+
+  # 发布后真实下载自检（只对预发布版：它们自动公开；正式版是 Draft，匿名下载不到）：用本次新构建的 duohelm 经内置更新源白名单真实拉取 channel-prerelease 的清单，
+  # 并核对制品下载的跳转链。跳转到白名单之外的主机、清单版本不是本次版本，都是失败。GitHub 侧偶有短暂延迟，所以重试几次。
+  verify-published:
+    name: Verify the published prerelease by real download
+    needs: [meta, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.meta.outputs.release_channel == 'prerelease' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      TAG: ${{ needs.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-linux-amd64
+          path: dist
+
+      - name: duohelm update check against the published manifest
+        run: |
+          set -euo pipefail
+          cli="$RUNNER_TEMP/cli"
+          mkdir -p "$cli"
+          tar -xzf "dist/duohelm-${VERSION}-linux-amd64.tar.gz" -C "$cli"
+          bin="$cli/duohelm-${VERSION}-linux-amd64/duohelm"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/channel-prerelease/manifest.json"
+          ok=0
+          for attempt in 1 2 3 4 5 6; do
+            if out=$("$bin" update check --json --manifest-url "$url") && node packaging/release-ci.mjs check-result --version "$VERSION" <<< "$out"; then
+              ok=1
+              break
+            fi
+            echo "第 $attempt 次自检未通过，10 秒后重试" >&2
+            sleep 10
+          done
+          test "$ok" = 1 || { echo "发布后的真实下载自检失败：$url" >&2; exit 1; }
+          echo "$out"
+
+      - name: Release asset redirect chain stays inside the update source allowlist
+        run: |
+          set -euo pipefail
+          for url in \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/channel-prerelease/manifest.json" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/duohelm-${VERSION}-linux-amd64.tar.gz"; do
+            headers="$RUNNER_TEMP/headers.txt"
+            curl -sS -L --proto '=https' --max-redirs 5 -r 0-0 -D "$headers" -o /dev/null "$url"
+            echo "== $url"
+            node packaging/release-ci.mjs redirects --builtin internal/updatecli/builtin/builtin.go < "$headers"
+          done

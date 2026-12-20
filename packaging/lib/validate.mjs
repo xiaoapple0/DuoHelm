@@ -9,6 +9,17 @@
 // 与 internal/update/semver.go 的 semverRe 逐字符一致；改动任一边都必须同步另一边（scripts/packaging-validate.test.mjs 锁定样例）。
 const SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
+/** 发布 Tag：`v` 加严格 SemVer（正则取自 SEMVER_RE 本身，Issue #151 U2；预发布标识符的前导零由 versionFromTag 经 validateVersion 再核对）。 */
+export const RELEASE_TAG_RE = new RegExp(`^v${SEMVER_RE.source.slice(1)}`);
+
+/** 由发布 Tag 取版本号；不是 v 加严格 SemVer 的 Tag 一律抛错。 */
+export function versionFromTag(tag) {
+  if (typeof tag !== 'string' || !RELEASE_TAG_RE.test(tag)) {
+    throw new Error(`Tag ${JSON.stringify(tag)} 不是 v 加严格 SemVer（如 v1.2.3、v0.1.0-alpha.1）`);
+  }
+  return validateVersion(tag.slice(1));
+}
+
 /** 校验并返回版本号；`dev` 等未经注入的开发版本不能打包（更新器会拒绝对 `dev` 自动更新）。 */
 export function validateVersion(version) {
   if (typeof version !== 'string' || !SEMVER_RE.test(version)) {
