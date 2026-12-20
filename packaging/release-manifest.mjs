@@ -13,9 +13,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { isDirectRun } from './lib/direct-run.mjs';
 import { FORMAT_CHANNEL, PRODUCTS, TARGETS, validateRequest, validateVersion } from './lib/validate.mjs';
 
 const COMPONENT = Object.freeze({ cli: 'duohelm', desktop: 'duohelm-desktop', gateway: 'duohelm-gateway' });
@@ -128,7 +128,7 @@ function main(argv) {
   console.error(`[release] ${r.artifacts.length} 个制品，${r.manifest.artifacts.length} 个进入清单 → ${values.manifest}、${values.checksums}`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectRun(import.meta.url)) {
   try {
     main(process.argv.slice(2));
   } catch (err) {

@@ -62,6 +62,18 @@ class ChunkReader {
     }
   }
 
+  /**
+   * 关闭上游迭代器：提前返回或抛错时，让上游异步生成器的 finally（如 externalDecompress 的杀子进程、关文件流）与流的销毁真正执行。
+   * 关闭自身失败不得掩盖扫描本身的结果，因此吞掉拒绝。
+   */
+  async close() {
+    try {
+      await this.it.return?.();
+    } catch {
+      // 上游清理失败不改变扫描结论
+    }
+  }
+
   /** 读 n 字节；只在流结束时才会少于 n。 */
   async read(n) {
     await this.fill(n);
@@ -148,6 +160,15 @@ function parsePax(body) {
  */
 export async function scanTarStream(chunks, emit, { requireTar = true, maxBytes = DEFAULT_MAX_BYTES } = {}) {
   const r = new ChunkReader(chunks, maxBytes);
+  try {
+    return await scanTarReader(r, emit, requireTar);
+  } finally {
+    // 无论正常结束、提前返回（非 tar 的 gzip）还是抛 InspectError，都要关闭上游，避免外部解压子进程与文件流泄漏
+    await r.close();
+  }
+}
+
+async function scanTarReader(r, emit, requireTar) {
   let pax = {};
   let longName = null;
   let longLink = null;
@@ -360,6 +381,11 @@ export async function* externalDecompress(kind, file, start, end, commands = {})
   } finally {
     child.kill();
     src.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+    child.stdin.destroy();
+    // 等子进程真正退出再返回：否则 Windows 上仍被占用的句柄会拖住临时目录删除（启动失败时 exited 已被拒绝，吞掉即可）
+    await exited.catch(() => {});
   }
 }
 

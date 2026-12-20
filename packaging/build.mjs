@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { collectEntries, writeTarGz, writeZip } from './lib/archive.mjs';
+import { isDirectRun } from './lib/direct-run.mjs';
 import { resolveSignHook, signFiles } from './lib/sign.mjs';
 import { isExecutablePath, isNativeTarget, readUvVersion, stageProduct } from './lib/stage.mjs';
 import { validateRequest } from './lib/validate.mjs';
@@ -141,7 +142,7 @@ export async function main(argv, { run = defaultRun, log = (m) => console.error(
   return { artifact, sha256: digest, req };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectRun(import.meta.url)) {
   main(process.argv.slice(2)).catch((err) => {
     console.error(`packaging/build.mjs: ${err.message}`);
     process.exitCode = 1;

@@ -17,8 +17,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
+import { isDirectRun } from './lib/direct-run.mjs';
 import { InspectError, listDeb, listTarGz, listZip, scanTarStream, sniff } from './lib/inspect.mjs';
 import { forbiddenReason } from './lib/validate.mjs';
 
@@ -163,7 +163,7 @@ export async function main(argv, { out = console.log, err = console.error, opts 
   return 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectRun(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;

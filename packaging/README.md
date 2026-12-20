@@ -111,7 +111,7 @@ node packaging/verify-no-probes.mjs <目录|.zip|.tar.gz|.tgz|.tar|.deb>...
 递归扫描目录、展开压缩包 / deb 并逐条检查条目名。判定（`lib/validate.mjs`，构建期的 `assertNoForbidden` 是同一口径）：任何位置出现 `probes/` 路径段，或探针 / 发布方工具的文件名（`probes/` 每个模块目录名、`check71` / `check72` / `check74` / `mock-daemon`、离线签名工具 `duohelm-sign`；忽略一个 `.exe`），即为违规。匹配大小写不敏感、两种分隔符、忽略末尾的点与空格与 NTFS 流后缀。`scripts/packaging-verify.test.mjs` 枚举 `probes/`、`probes/p7-desktop-shell/cmd` 与 `internal/update/cmd`，新增探针或命令却没登记到 `FORBIDDEN_NAMES` 时测试失败。
 
 - **退出码**：0 通过；1 发现违规（逐条打印）；2 没能完成检查——路径不存在、压缩包损坏 / 截断 / 有歧义、格式不支持、外部解压命令缺失，或一个条目都没扫到。“什么都没测到”与“读不懂”都不是通过。
-- **Fail-Closed 的读取器**（`lib/inspect.mjs`，只读条目名）：tar 同时检查 ustar 前缀、GNU 长名与 pax `path` / `linkpath`，按 pax `size` 跳过数据，拒绝目录 / 链接条目带非零 size、稀疏文件、校验和错误与结束标记之后的非零数据；zip 要求中央目录与本地头名字一致，同时检查 Info-ZIP Unicode Path 扩展与 UTF-8 / Latin-1 两种解读，拒绝 zip64、前置数据与多个末尾目录结束记录；deb 展开 `control.tar.*` 与 `data.tar.*`（gzip 用内置 zlib，xz / zstd / bzip2 调用系统的 `xz` / `zstd` / `bzip2`，缺失时退出码 2）；链接目标也要检查；解压后字节数有上限。
+- **Fail-Closed 的读取器**（`lib/inspect.mjs`，只读条目名）：tar 同时检查 ustar 前缀、GNU 长名与 pax `path` / `linkpath`，按 pax `size` 跳过数据，拒绝目录 / 链接条目带非零 size、稀疏文件、校验和错误与结束标记之后的非零数据；zip 要求中央目录与本地头名字一致，同时检查 Info-ZIP Unicode Path 扩展与 UTF-8 / Latin-1 两种解读，拒绝 zip64、前置数据与多个末尾目录结束记录；deb 展开 `control.tar.*` 与 `data.tar.*`（gzip 用内置 zlib，xz / zstd / bzip2 调用系统的 `xz` / `zstd` / `bzip2`，缺失时退出码 2）；链接目标也要检查；解压后字节数有上限。扫描提前结束（超限、校验和错误、识别出不是 tar）时一定关闭上游迭代器，外部解压子进程与文件流不泄漏。CLI 入口（`verify-no-probes.mjs`、`release-manifest.mjs`、`build.mjs`）经 `lib/direct-run.mjs` 的 `isDirectRun` 判断，Windows 上路径只有大小写不同时仍视为直接运行，不会静默退出 0。
 - 目录里按**文件头**判定压缩包（`.whl` 与改了名的压缩包同样展开），符号链接不跟随。
 - **不展开的内容**：NSIS 安装包、DMG、AppImage 本身（Node 读不了，扫描目录时打印 NOTE，单独作为参数传入则退出码 2）——流水线分别扫描 NSIS 的暂存目录、挂载后的 DMG 与 `--appimage-extract` 解出的目录；压缩包内部再嵌套的压缩包（如 deb 里的 wheel）只检查它的条目名。
 

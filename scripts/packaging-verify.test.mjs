@@ -528,3 +528,78 @@ test('构建产物的真实写入器：scanPaths 能读回 archive.mjs 写出的
     assert.equal(r.violations[0].entry, 'duohelm-1.0.0/probes/x');
   }
 });
+
+// ---------------------------------------------------------------- 上游清理与入口判断（审核 #1 / #2 阻塞项）
+
+/** 产出若干块后挂起的上游；记录 finally 是否被执行（模拟 externalDecompress 的 child.kill / src.destroy）。 */
+function trackedSource(state, chunks) {
+  return (async function* () {
+    state.started = true;
+    try {
+      for (const c of chunks) yield c;
+      await new Promise(() => {}); // 之后永不结束：只有被 return() 才能走到 finally
+    } finally {
+      state.cleaned = true;
+    }
+  })();
+}
+
+test('scanTarStream：超过 maxBytes、头校验和错误、非 tar 的 gzip 提前返回时，都会关闭上游（子进程与文件流不泄漏）', async () => {
+  const { InspectError, scanTarStream } = await import('../packaging/lib/inspect.mjs');
+  const good = tarBytes([{ name: 'a', data: 'x' }]);
+
+  const over = {};
+  await assert.rejects(scanTarStream(trackedSource(over, [good]), () => {}, { maxBytes: 600 }), InspectError);
+  assert.equal(over.cleaned, true, 'maxBytes 超限后上游 finally 必须执行');
+
+  const bad = {};
+  const badHdr = tarHdr({ name: 'a', badSum: true });
+  await assert.rejects(scanTarStream(trackedSource(bad, [Buffer.concat([good.subarray(0, 1024), badHdr])]), () => {}), InspectError);
+  assert.equal(bad.cleaned, true, '头校验和错误后上游 finally 必须执行');
+
+  const notTar = {};
+  const r = await scanTarStream(trackedSource(notTar, [Buffer.alloc(512, 0x41)]), () => {}, { requireTar: false });
+  assert.equal(r.isTar, false);
+  assert.equal(notTar.cleaned, true, '识别出不是 tar 而提前返回后上游 finally 必须执行');
+});
+
+test('deb：data.tar.xz 的外部解压在扫描中途失败时，注入的解压器清理逻辑实际执行', async (t) => {
+  const dir = sandbox(t);
+  const state = {};
+  const file = debFile(dir, 'xz.deb', [{ name: './a', data: 'x' }], { dataExt: 'gz', dataName: 'data.tar.xz' });
+  const r = await run([file], {
+    // 第二个头的校验和错误：control.tar.gz 正常通过，data.tar.xz 在扫描中途抛 InspectError
+    external: () => trackedSource(state, [tarBytes([{ name: './a', data: 'x' }], { end: false }), tarHdr({ name: 'b', badSum: true })]),
+  });
+  assert.equal(r.code, 2, r.err);
+  assert.equal(state.cleaned, true);
+});
+
+test('isDirectRun：Windows 上路径只有大小写不同也视为直接运行；其他平台区分大小写', async () => {
+  const { isDirectRun } = await import('../packaging/lib/direct-run.mjs');
+  const url = 'file:///C:/Repo/packaging/verify-no-probes.mjs';
+  const real = fileURLToPath(url);
+  const swapped = real.replace(/[A-Za-z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+  assert.equal(isDirectRun(url, real, 'win32'), true);
+  assert.equal(isDirectRun(url, swapped, 'win32'), true);
+  assert.equal(isDirectRun(url, undefined, 'win32'), false);
+  assert.equal(isDirectRun(url, path.join(path.dirname(real), 'other.mjs'), 'win32'), false);
+  assert.equal(isDirectRun(url, real, 'linux'), true);
+  assert.equal(isDirectRun(url, swapped, 'linux'), swapped === real);
+});
+
+// 同一行内 process.argv[1] 与 === 并排：手写入口比较的特征
+const ARGV1_COMPARE = /process\.argv\[1\].*===|===.*process\.argv\[1\]/;
+
+test('packaging/ 下所有 CLI 入口都经 isDirectRun 判断，不得再手写大小写敏感的 argv[1] 比较（同类点排查）', () => {
+  const offenders = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name.endsWith('.mjs') && ARGV1_COMPARE.test(fs.readFileSync(p, 'utf8'))) offenders.push(path.relative(REPO, p));
+    }
+  };
+  walk(path.join(REPO, 'packaging'));
+  assert.deepEqual(offenders, []);
+});
