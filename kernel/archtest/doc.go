@@ -93,6 +93,25 @@
 //     不得直接依赖 api、halt（R17 同时禁止）、gatewayclient（R27 同时禁止）、config、scheduler、eventbus、manifest、supervisor、proctree、pluginipc
 //     与客户端层 kernel/cli、kernel/tui、kernel/client。只检查直接 import（secrets 自己依赖 manifest 是合法的传递依赖）；黑名单不含将来新增的包，由评审把关（与 R18 同型）。
 //
+// 打包与更新的依赖边界追加 5 条规则（Issue #87 P8.4b，编号接在 R32 之后；设计见 docs/subsystems/packaging-update.md）：
+//   - R33：internal/pyenv（含子包与测试文件）只能依赖标准库、github.com/pelletier/go-toml/v2 与 internal/testsandbox，不得依赖其他任何包
+//     （egress、netguard、proctree、pluginipc、update、kernel、gateway、gen、web、其他第三方库与 import "C"）。pyenv 只调 uv 子进程，自己不联网、不托管进程。
+//     白名单由规则表新增的 Allow 字段表达：Forbidden 取 nonStdlibPattern，Allow 列出放行项，将来新增的依赖必须先改规则（Fail-Closed）。只检查直接 import。
+//   - R34：只有 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（均精确匹配，不含子包；含测试文件）与 pyenv 自身可以直接导入 internal/pyenv：
+//     环境准备只在命令入口汇合，kernel/internal（尤其 supervisor：它永远不创建环境）、gateway/internal 与根 internal 的其他包都不得导入。只检查直接 import。
+//     独立模块 desktop/ 不在根模块扫描范围内、但 Go 的 internal 规则允许它导入，所以 desktop_test.go 的 desktopRules 对整个 desktop 模块（含测试文件与 -tags gtk3 环境）单独施加同一条 R34。
+//   - R35：internal/update（含子包 cmd/duohelm-sign 与测试文件）只能依赖标准库、golang.org/x/sys、internal/egress、internal/winacl 与 internal/testsandbox；
+//     internal/updatecli 只能依赖标准库、internal/update 与 internal/testsandbox（出站只在 update.Downloader 里经 egress 发生）。两者纯 Go 无 CGO，不依赖 kernel、gateway、cobra 与任何外壳框架。
+//     与 R33 同型的白名单，两组来源分开列出。只检查直接 import。
+//   - R36：internal/update 只能被 internal/updatecli、kernel/cli、gateway/cmd/duohelm-gateway 直接导入；internal/updatecli 只能被 kernel/cli、kernel/cmd/duohelm、
+//     gateway/cmd/duohelm-gateway 直接导入（均精确匹配，含测试文件；两组分开列出）：更新能力只在命令入口汇合。独立模块 desktop/ 不在根模块扫描范围内，
+//     但 Go 的 internal 规则允许它导入这两个包（直接导入 update 还会经 update.Downloader 间接获得 egress 的出站能力而绕过 R24），
+//     所以 desktop_test.go 的 desktopRules 对整个 desktop 模块（含测试文件与 -tags gtk3 环境）单独施加同一条 R36；将来外壳接入更新入口时须先同步改 R36 与 desktopRules。只检查直接 import。
+//   - R37：kernel/internal/runver（含子包与测试文件）只能依赖标准库、kernel/internal/store、kernel/internal/audit 与 internal/testsandbox（与 R33 同型的白名单，不依赖 api、halt、supervisor、update 等其余包）；
+//     且只有 kernel/cmd/duohelm（精确匹配，不含子包）与 runver 自身可以直接导入它（与 R17、R27、R31 同型的收口：版本变化后的 kernel.updated 审计只在 daemon 启动路径里写）。两组分开列出，只检查直接 import。
+//     原先“archtest 尚未为 runver 新增依赖规则”的已知边界（storage.md、README）由本规则关闭。
+//     R33、R35、R37 的来源模式（internal/pyenv、internal/update、internal/updatecli、kernel/internal/runver）在目录消失时会自行报“没有匹配到任何包”，所以 R34、R36 与 R37 第二组的禁止目标不需要再单独写“目标存在”测试。
+//
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，
 // 这些基础设施包也会经它间接依赖运行时层，同时触发 R9。

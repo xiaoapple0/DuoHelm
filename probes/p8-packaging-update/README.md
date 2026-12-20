@@ -90,9 +90,20 @@ Linux 容器里的更新走 `archive` 渠道，而不是 deb / apt。
 - 拒绝：包体、签名、清单篡改，未知 key_id，降级，低于 `min_from_version`，过期清单与 HTTP 镜像全部被拒绝，旧版本完好，且没有触发停机。
 - 应用：`update apply`（含有序停机）约 6.8 s；审计顺序为 `kernel.shutdown` → `kernel.stop` → `kernel.updated` → `kernel.start`，更新阶段结束时审计链 10 条记录，`audit verify` 通过。
 - **WARN `venv.bytecode`**：安装目录可写时，Python 往 `plugins/sim-echo/duohelm_sim_echo/__pycache__` 等写了 6 处字节码缓存。
-  对只读安装位置没有影响，但对已签名、公证的 macOS `.app` 包会破坏签名；打包阶段需要决定是预编译还是设置 `PYTHONDONTWRITEBYTECODE`（留给 P8.4b 的决策回写）。
+  对只读安装位置没有影响，但对已签名、公证的 macOS `.app` 包会破坏签名；是预编译还是设置 `PYTHONDONTWRITEBYTECODE` **尚未决定**（P8.4b 只把它记为已知边界，见 [打包、uv 引导与自动更新](../../docs/subsystems/packaging-update.md)）。
 - **INFO `update.leftover`**：Windows 上正在运行的旧 `duohelm.exe` 无法立即删除，更新后顶层多了 `duohelm.exe.bak`，要到下次更新才清理。
 - 签名 / 公证 / GPG：`NOT RUN`（无凭证）。
 
-**Linux（`debian:12-slim` 容器，普通用户，无 Python，`-strict`）**：尚未实测（需手动触发 `Probe P8 (manual)` 工作流）。
-**macOS（macos-latest）**：尚未实测（同上）。本机验证只覆盖了 Windows；Linux 与 macOS 只做了 `GOOS=linux` / `GOOS=darwin` 的 `go vet`。
+**三平台 Actions 实测**（2026-12-20，手动工作流 `Probe P8 (manual)`，[运行 50590563136](https://github.com/xiaoapple0/DuoHelm/actions/runs/50590563136)，提交 `8c7df46`，旧 1.0.0 → 新 1.1.0）：三平台**全部退出码 0、FAIL 0**。
+
+| 平台 | PASS | WARN | INFO | NOT RUN |
+| --- | --- | --- | --- | --- |
+| windows-amd64（runner 本机） | 38 | 1（`venv.bytecode`） | 7 | 3 |
+| linux-amd64（`debian:12-slim` 容器，普通用户，无 Python，`-strict`） | 41 | 0 | 5 | 3 |
+| macos-arm64（runner 本机） | 40 | 0 | 6 | 3 |
+
+- Linux 容器 PATH 上没有系统 Python（`-strict` 通过）；Windows 与 macOS runner 宿主上有 Python（`env.nopython` 记 INFO），被测进程在只含系统目录的沙箱 PATH 下运行。
+- 三平台的 `venv.*`、`update.reject.*`、`update.apply` 与审计顺序（`kernel.shutdown` → `kernel.stop` → `kernel.updated` → `kernel.start`）结论与上面 Windows 本机一致；WARN 只有 Windows 的 `venv.bytecode`，Linux 与 macOS 没有出现该 WARN。
+- 签名 / 公证 / GPG 在三平台均为 `NOT RUN`（无凭证）。
+- 发布打包流水线（`release-package.yml`，[运行 50590577715](https://github.com/xiaoapple0/DuoHelm/actions/runs/50590577715)）的 NSIS、DMG（未签名）、deb（Ubuntu 22.04 / 24.04 与 Debian 12 容器）与 AppImage 验包结果见 [打包、uv 引导与自动更新](../../docs/subsystems/packaging-update.md)。
+- 没有覆盖：真机（GPU、真实桌面）、Fedora / RPM、真实证书签名链、AppImage 的非 x86_64 与非 FUSE 环境。

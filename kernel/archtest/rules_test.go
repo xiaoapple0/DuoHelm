@@ -19,6 +19,10 @@ type importClause struct {
 	// 用于“只有某个包可以直接依赖目标”的收口规则：其他包经被允许的包间接依赖目标是合法的，
 	// 展开传递依赖会把这类合法依赖误报成违规；而经任何其他中间包依赖目标，那个中间包自己会被直接检查抓到。
 	Direct bool
+	// Allow 把匹配到的目标从 Forbidden 里放行（命中 Forbidden 且命中 Allow 的 import 不算违规）。
+	// 只用来表达白名单规则：Forbidden 取 nonStdlibPattern，Allow 列出允许的项目内包与第三方库，
+	// 这样将来新增的任何其他依赖都会被拒绝（Fail-Closed），而不是靠黑名单追着新包补洞（R33、R35）。
+	Allow []string
 }
 
 // importRule 是一条依赖方向规则：来源包不得（默认是直接或间接）依赖目标包。
@@ -83,6 +87,15 @@ const (
 const (
 	ruleRemoteOnly  = "R31"
 	ruleRemoteScope = "R32"
+)
+
+// 打包与更新的架构守卫规则 ID（Issue #87 P8.4b，接在 R32 之后；设计见 docs/subsystems/packaging-update.md）。
+const (
+	rulePyenvPure   = "R33"
+	rulePyenvOnly   = "R34"
+	ruleUpdatePure  = "R35"
+	ruleUpdateOnly  = "R36"
+	ruleRunverScope = "R37"
 )
 
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
@@ -448,6 +461,104 @@ var importRules = []importRule{
 			Direct: true,
 		},
 	},
+	// Issue #87 P8.4b：打包与更新的依赖边界（设计见 docs/subsystems/packaging-update.md）。
+	{
+		// pyenv 是纯 Go、无 CGO 的环境准备库：只用标准库、go-toml（解析 duohelm.toml）与测试沙箱 internal/testsandbox。
+		// 它只负责调用 uv 子进程，自己不联网（不得依赖 egress、netguard），不托管进程（不得依赖 proctree、pluginipc，R8），
+		// 也不认识内核与网关（kernel、gateway 由 R3 同时禁止）；这些都靠白名单一并拒绝，将来新增的依赖必须先改本规则（Fail-Closed）。
+		// 自身子包（internal/pyenv/...）的互相导入放行；只检查直接 import（含测试文件）：go-toml 自己的依赖由 go.mod 与评审把关。
+		// 来源模式 internal/pyenv/... 在目录消失时会自行报“没有匹配到任何包”。
+		ID:   rulePyenvPure,
+		Desc: "internal/pyenv 只能依赖标准库、github.com/pelletier/go-toml/v2 与 internal/testsandbox（纯 Go 无 CGO；不得依赖 egress、netguard、proctree、pluginipc、update、kernel、gateway、gen、web 等其他任何包）",
+		importClause: importClause{
+			From:      []string{"internal/pyenv/..."},
+			Forbidden: []string{nonStdlibPattern},
+			Allow:     []string{"internal/pyenv/...", "internal/testsandbox/...", extPrefix + "github.com/pelletier/go-toml/v2/..."},
+			Direct:    true,
+		},
+	},
+	{
+		// 环境准备只在命令入口汇合：kernel/cli（duohelm plugin setup）、daemon（--auto-setup-venv）与 duohelm-gateway 的入口。
+		// kernel/internal 的任何包（尤其 supervisor：它永远不创建环境，缺环境直接 failed）、gateway/internal 与根 internal 的其他包都不得导入它，
+		// 否则“环境准备与拉起分离”的边界会被悄悄打穿。Except 里 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 是精确匹配（不含子包）。
+		// 只检查直接 import（含测试文件）：入口的上游经入口间接使用它是合法的。目录消失时 R33 的来源模式会报“没有匹配到任何包”。
+		// 独立模块 desktop/ 不在根模块扫描范围内、但 Go 的 internal 规则允许它导入 internal/pyenv，所以 desktop_test.go 的 desktopRules 对整个 desktop 模块单独禁止。
+		ID:   rulePyenvOnly,
+		Desc: "根模块内只有 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（均精确匹配，含测试文件）与 pyenv 自身可以直接导入 internal/pyenv（环境准备只在命令入口汇合，supervisor 与其余内部包不得创建环境）；独立模块 desktop/ 由 desktop_test.go 单独禁止",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"kernel/cli", "kernel/cmd/duohelm", "gateway/cmd/duohelm-gateway", "internal/pyenv/..."},
+			Forbidden: []string{"internal/pyenv/..."},
+			Direct:    true,
+		},
+	},
+	{
+		// update 与 updatecli 都是纯 Go、无 CGO，且不依赖任何外壳框架（三个二进制共用）：
+		// update 只用标准库、golang.org/x/sys（Windows 文件替换与私有目录）、internal/egress（唯一的受控非回环出站，R24）与 internal/winacl；
+		// updatecli 只在 update 之上接命令行，不再直接依赖 egress（出站只在 update.Downloader 里发生）。
+		// 与 R33 同型的白名单：kernel、gateway、cobra、bubbletea、Wails 等一律拒绝（kernel、gateway 由 R3 同时禁止），新依赖必须先改本规则。
+		// 自身子包（含 cmd/duohelm-sign）的互相导入放行；只检查直接 import（含测试文件）。
+		// 来源模式 internal/update/... 与 internal/updatecli/... 在目录消失时会自行报“没有匹配到任何包”。
+		ID:   ruleUpdatePure,
+		Desc: "internal/update 只能依赖标准库、golang.org/x/sys、internal/egress、internal/winacl 与 internal/testsandbox，internal/updatecli 只能依赖标准库、internal/update 与 internal/testsandbox（纯 Go 无 CGO；不得依赖 kernel、gateway、gen、web、netguard、cobra、外壳框架等其他任何包）",
+		importClause: importClause{
+			From:      []string{"internal/update/..."},
+			Forbidden: []string{nonStdlibPattern},
+			Allow: []string{"internal/update/...", "internal/egress", "internal/winacl", "internal/testsandbox/...",
+				extPrefix + "golang.org/x/sys/..."},
+			Direct: true,
+		},
+		Also: []importClause{{
+			From:      []string{"internal/updatecli/..."},
+			Forbidden: []string{nonStdlibPattern},
+			Allow:     []string{"internal/update", "internal/updatecli/...", "internal/testsandbox/..."},
+			Direct:    true,
+		}},
+	},
+	{
+		// 更新能力只在命令入口汇合：update 只能被 updatecli、kernel/cli（update.go 的 check|apply 命令与 daemon 停机适配）与 duohelm-gateway 入口导入；
+		// updatecli 只能被 kernel/cli、kernel/cmd/duohelm（注入内置更新源与版本）与 duohelm-gateway 入口导入。
+		// kernel/internal（含 supervisor）、gateway/internal 与根 internal 的其他包不得自己下载或替换二进制，也不得绕过 updatecli 直接拼装更新编排。
+		// 两组分开列出：把它们放进同一组会让 update 被禁止依赖自己的 cmd 子包（与 R7 注释里的陷阱同理）。
+		// Except 里 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 是精确匹配（不含子包），update、updatecli 自身带 "/..."（含子包）。
+		// 只检查直接 import（含测试文件）。独立模块 desktop/ 不在根模块扫描范围内、但 Go 的 internal 规则允许它导入这两个包（还会经 update.Downloader 间接绕过 R24），
+		// 所以 desktop_test.go 的 desktopRules 对整个 desktop 模块单独施加同一条约束；将来外壳接入更新入口时须先同步改本规则与 desktopRules。
+		ID:   ruleUpdateOnly,
+		Desc: "update 只能被 internal/updatecli、kernel/cli、gateway/cmd/duohelm-gateway 直接导入，updatecli 只能被 kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 直接导入（kernel/cli、kernel/cmd/duohelm、gateway/cmd/duohelm-gateway 精确匹配，不含子包；internal/update、internal/updatecli 自身含子包；均含测试文件；独立模块 desktop/ 由 desktop_test.go 单独禁止；更新能力只在命令入口汇合）",
+		importClause: importClause{
+			From:      []string{"..."},
+			Except:    []string{"internal/updatecli/...", "kernel/cli", "gateway/cmd/duohelm-gateway", "internal/update/..."},
+			Forbidden: []string{"internal/update/..."},
+			Direct:    true,
+		},
+		Also: []importClause{{
+			From:      []string{"..."},
+			Except:    []string{"kernel/cli", "kernel/cmd/duohelm", "gateway/cmd/duohelm-gateway", "internal/updatecli/..."},
+			Forbidden: []string{"internal/updatecli/..."},
+			Direct:    true,
+		}},
+	},
+	{
+		// runver（Issue #87 P8.2c）记录“上次运行的内核版本”并在版本变化时补写 kernel.updated 审计：它只依赖 store（单行表与写事务）与 audit（同事务审计），
+		// 测试里用 internal/testsandbox；不得依赖 api、halt、config、supervisor 等其余包，也不得依赖 update 与 updatecli（更新由 CLI 发起，daemon 只凭版本变化确认；R1 的另一面）。
+		// 与 R33 同型的白名单；自身子包放行；只检查直接 import（含测试文件）。
+		// 第二组与 R17、R27、R31 同型的收口：只有 kernel/cmd/duohelm（精确匹配，不含子包）与 runver 自身可以直接导入它，更新审计只在 daemon 启动路径里写。
+		// 第一组的来源模式在目录消失时会自行报“没有匹配到任何包”，所以第二组的禁止目标不需要再单独写“目标存在”测试。
+		ID:   ruleRunverScope,
+		Desc: "kernel/internal/runver 只能依赖标准库、kernel/internal/store、kernel/internal/audit 与 internal/testsandbox，且只有 kernel/cmd/duohelm（精确匹配，含测试文件）与 runver 自身可以直接导入它（更新审计只在 daemon 启动路径里写）",
+		importClause: importClause{
+			From:      []string{"kernel/internal/runver/..."},
+			Forbidden: []string{nonStdlibPattern},
+			Allow:     []string{"kernel/internal/runver/...", "kernel/internal/store", "kernel/internal/audit", "internal/testsandbox/..."},
+			Direct:    true,
+		},
+		Also: []importClause{{
+			From:      []string{"..."},
+			Except:    []string{"kernel/cmd/duohelm", "kernel/internal/runver/..."},
+			Forbidden: []string{"kernel/internal/runver/..."},
+			Direct:    true,
+		}},
+	},
 	{
 		// Wails 需要 CGO 与系统 WebView，只能出现在独立模块 desktop/（它不属于根模块，扫描不进入）；根 go.mod 的 require 由 checkGoMod 检查。
 		// 与 R15、R19、R20 同型：来源是整个根模块，目标是外部模块，只检查直接 import。
@@ -562,7 +673,7 @@ func checkClause(g *graph, r importRule, c importClause) []violation {
 	}
 	sort.Strings(sources)
 	for _, src := range sources {
-		for _, chain := range forbiddenChains(g, src, c.Forbidden, c.Direct) {
+		for _, chain := range forbiddenChains(g, src, c.Forbidden, c.Allow, c.Direct) {
 			out = append(out, violation{r.ID, fmt.Sprintf("%s（%s）", g.trim(chain), r.Desc)})
 		}
 	}
@@ -570,9 +681,10 @@ func checkClause(g *graph, r importRule, c importClause) []violation {
 }
 
 // forbiddenChains 从 src 出发广度优先搜索，返回到达每个被禁目标的最短依赖链。
+// 被禁目标是命中 forbidden 且没有命中 allow 的 import；命中 allow 的 import 当作普通包继续展开（direct 为 true 时不展开）。
 // 起点的边包含 src 自己的测试 import；之后只沿各包的生产代码 import 前进。命中目标后不再向下展开，避免噪音。
 // direct 为 true 时只看起点自己的 import，不展开传递依赖。
-func forbiddenChains(g *graph, src string, forbidden []string, direct bool) []string {
+func forbiddenChains(g *graph, src string, forbidden, allow []string, direct bool) []string {
 	s := g.Pkgs[src]
 	parent := map[string]string{}
 	var queue, hits []string
@@ -585,7 +697,7 @@ func forbiddenChains(g *graph, src string, forbidden []string, direct bool) []st
 				continue
 			}
 			parent[imp] = from
-			if matchAny(g.Module, forbidden, imp) {
+			if matchAny(g.Module, forbidden, imp) && !matchAny(g.Module, allow, imp) {
 				hits = append(hits, imp)
 				continue
 			}
