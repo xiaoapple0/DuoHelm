@@ -98,6 +98,9 @@ const (
 	ruleRunverScope = "R37"
 )
 
+// 内置更新配置的架构守卫规则 ID（Issue #151 U1，接在 R37 之后；设计见 docs/subsystems/packaging-update.md）。
+const ruleUpdateBuiltin = "R38"
+
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
 	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
@@ -556,6 +559,28 @@ var importRules = []importRule{
 			From:      []string{"..."},
 			Except:    []string{"kernel/cmd/duohelm", "kernel/internal/runver/..."},
 			Forbidden: []string{"kernel/internal/runver/..."},
+			Direct:    true,
+		}},
+	},
+	{
+		// 内置更新配置（Issue #151 U1）：internal/updatecli/builtin 存放按发布渠道写死的更新源白名单、默认清单地址与信任公钥，渠道名由 -ldflags 注入。
+		// 它只依赖标准库、update（严格 SemVer 与公钥解析口径）与 updatecli（Env 类型），不得依赖任何其他包（尤其不得依赖 egress / netguard：它不联网）；
+		// 且只有两个二进制入口 kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（精确匹配，不含子包）与自身可以直接导入它：
+		// kernel/cli 与 updatecli 本身只消费入口装配好的 Env，不得自己读取内置常量，否则“信任集只能由入口在编译期装配”的边界会被悄悄打穿。
+		// 第一组的来源模式在目录消失时会自行报“没有匹配到任何包”（第二组的禁止目标因此不需要再单独写“目标存在”测试）。
+		// 独立模块 desktop/ 由 desktop_test.go 对 internal/updatecli/... 的禁止覆盖（桌面外壳不接更新入口，也不链接内置更新配置）。只检查直接 import（含测试文件）。
+		ID:   ruleUpdateBuiltin,
+		Desc: "internal/updatecli/builtin 只能依赖标准库、internal/update 与 internal/updatecli，且只有 kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（均精确匹配，含测试文件）与 builtin 自身可以直接导入它（内置更新源与信任公钥只在二进制入口装配）",
+		importClause: importClause{
+			From:      []string{"internal/updatecli/builtin/..."},
+			Forbidden: []string{nonStdlibPattern},
+			Allow:     []string{"internal/update", "internal/updatecli", "internal/updatecli/builtin/..."},
+			Direct:    true,
+		},
+		Also: []importClause{{
+			From:      []string{"..."},
+			Except:    []string{"kernel/cmd/duohelm", "gateway/cmd/duohelm-gateway", "internal/updatecli/builtin/..."},
+			Forbidden: []string{"internal/updatecli/builtin/..."},
 			Direct:    true,
 		}},
 	},

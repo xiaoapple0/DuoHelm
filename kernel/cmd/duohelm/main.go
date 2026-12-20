@@ -33,12 +33,16 @@ import (
 	"os"
 
 	"github.com/xiaoapple0/duohelm/internal/updatecli"
+	"github.com/xiaoapple0/duohelm/internal/updatecli/builtin"
 	"github.com/xiaoapple0/duohelm/kernel/cli"
 	"github.com/xiaoapple0/duohelm/kernel/tui"
 )
 
 // version 由 M4 打包阶段用 -ldflags -X 注入真实版本，此前固定为 dev。
 var version = "dev"
+
+// updateEnv 返回本二进制内置的更新环境（Component 与 CurrentVersion 由 kernel/cli 补全）。
+func updateEnv() updatecli.Env { return builtin.For(version) }
 
 // run 执行一次命令行调用；args 不含程序名。ctx 被取消表示收到停止请求（只有 daemon 会等待它）。
 // 不认识的输入一律返回 usageError 且不向 stdout 写任何内容。
@@ -49,9 +53,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Version:   version,
 		RunDaemon: runDaemonArgs,
 		RunTUI:    tui.Run,
-		// duohelm update 的内置更新源与信任公钥：官方发布基础设施（更新源域名与发布公钥）就绪前保持为空，
-		// 此时 --manifest-url 一律被拒绝（没有白名单项），只能用 --offline-dir 配合 --pubkey-file 更新；见 internal/updatecli。
-		Update: updatecli.Env{},
+		// duohelm update 的内置更新源与信任公钥：发布构建按渠道（版本号带预发布标识为预发布渠道）经 -ldflags 注入，dev 构建与未注入渠道的构建为空，
+		// 此时 --manifest-url 一律被拒绝（没有白名单项），只能用 --offline-dir 配合 --pubkey-file 更新；见 internal/updatecli/builtin。
+		Update: updateEnv(),
 		// resume 的交互确认读真实标准输入；run 的调用方（测试）不关心它，没有终端时 resume 必须 --yes。
 		Stdin:      os.Stdin,
 		IsTerminal: isTerminal,

@@ -3,7 +3,7 @@
 #
 #   verify-nsis.sh <desktop|gateway> <安装包.exe> <安装目录> <SemVer>
 #
-# 步骤：静默安装（/S /D=，/D= 必须是最后一个参数且不带引号）→ 校验文件、渠道标记、64 位视图下的卸载项与 --version →
+# 步骤：静默安装（/S /D=，/D= 必须是最后一个参数且不带引号）→ 校验文件、渠道标记、64 位视图下的卸载项与每个随包可执行文件的 --version →
 # 在安装目录里放一个“别人的文件” → 静默卸载（uninstall.exe /S _?=<目录>，同步等待）→ 校验自有文件与注册表项都已清理、
 # “别人的文件”还在（卸载绝不整体删除安装目录）。任何一步失败都以非零退出码结束，不吞退出码。
 #
@@ -17,9 +17,9 @@ fi
 product="$1" setup="$2" inst="$3" version="$4"
 case "$product" in
   desktop) uninst_key='Software\Microsoft\Windows\CurrentVersion\Uninstall\DuoHelm'; reg_key='Software\DuoHelm'
-    root_files=(duohelm-desktop.exe duohelm.exe uv.exe .duohelm-install-channel LICENSE README.txt uninstall.exe); exe=duohelm.exe ;;
+    root_files=(duohelm-desktop.exe duohelm.exe uv.exe .duohelm-install-channel LICENSE README.txt uninstall.exe); version_exes=(duohelm.exe duohelm-desktop.exe) ;;
   gateway) uninst_key='Software\Microsoft\Windows\CurrentVersion\Uninstall\DuoHelmGateway'; reg_key='Software\DuoHelmGateway'
-    root_files=(duohelm-gateway.exe setup-plugin.cmd uv.exe .duohelm-install-channel LICENSE README.txt uninstall.exe); exe=duohelm-gateway.exe ;;
+    root_files=(duohelm-gateway.exe setup-plugin.cmd uv.exe .duohelm-install-channel LICENSE README.txt uninstall.exe); version_exes=(duohelm-gateway.exe) ;;
   *) echo "product 只能是 desktop 或 gateway: $product" >&2; exit 2 ;;
 esac
 [ -f "$setup" ] || { echo "安装包不存在: $setup" >&2; exit 2; }
@@ -55,8 +55,11 @@ marker="$(tr -d '\r\n' < "$inst/.duohelm-install-channel" 2>/dev/null || true)"
 [ "$marker" = nsis ] || fail "安装渠道标记应为 nsis，实际 '$marker'"
 reg_has "$uninst_key" || fail "64 位视图里没有卸载项 $uninst_key"
 reg_has "$reg_key" || fail "64 位视图里没有 $reg_key"
-got="$("$inst/$exe" --version 2>&1 || true)"
-case "$got" in *"$version"*) ;; *) fail "$exe --version 输出里没有 $version: $got" ;; esac
+# 随包的每个可执行文件都要自报安装的版本（发布构建经 -ldflags 注入，缺注入的二进制会报 dev）：desktop 含内核 duohelm.exe 与桌面外壳 duohelm-desktop.exe，gateway 是网关宿主。
+for exe in "${version_exes[@]}"; do
+  got="$("$inst/$exe" --version 2>&1 || true)"
+  case "$got" in *"$version"*) ;; *) fail "$exe --version 输出里没有 $version: $got" ;; esac
+done
 if [ "$product" = gateway ]; then
   [ -x "$inst/plugins/sim-echo/.venv/Scripts/python.exe" ] || fail "网关安装后插件环境 .venv 没有建好"
 fi

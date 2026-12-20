@@ -134,7 +134,7 @@ test('go build 命令：只构建白名单包，注入版本，清空 GOFLAGS，
   assert.equal(c.cwd, path.join('/repo', 'desktop'));
   assert.deepEqual([c.env.GOOS, c.env.GOARCH, c.env.CGO_ENABLED, c.env.GOFLAGS], ['windows', 'amd64', '0', '']);
   const k = goBuildCommand(req(), 'duohelm', '/repo', '/out/duohelm');
-  assert.equal(k.args[3], '-s -w -X main.version=1.2.3');
+  assert.equal(k.args[3], '-s -w -X main.version=1.2.3 -X github.com/xiaoapple0/duohelm/internal/updatecli/builtin.channel=stable');
   assert.equal(k.args.at(-1), './kernel/cmd/duohelm');
   assert.equal(k.env.GOOS, 'linux');
   assert.equal(ldflags('1.0.0', { gui: true, goos: 'linux' }), '-s -w -X main.version=1.0.0');
@@ -167,7 +167,7 @@ test('stageProduct（cli 压缩包，--skip-runtime）：统一布局、渠道�
   assert.ok(files.every((f) => !f.split('/').includes('probes')));
   const builds = calls.filter((c) => c.cmd === 'go');
   assert.equal(builds.length, 1);
-  assert.ok(builds[0].args.includes('-s -w -X main.version=1.2.3'));
+  assert.ok(builds[0].args.includes('-s -w -X main.version=1.2.3 -X github.com/xiaoapple0/duohelm/internal/updatecli/builtin.channel=stable'));
   assert.throws(() => stageProduct({ req: r, repoRoot: REPO, stageDir: stage, workDir: d, uvBin: fakeUv(d), run: fakeRun([]), skipRuntime: true, native: true }), /已存在/);
 });
 

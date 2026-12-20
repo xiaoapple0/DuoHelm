@@ -111,6 +111,9 @@
 //     且只有 kernel/cmd/duohelm（精确匹配，不含子包）与 runver 自身可以直接导入它（与 R17、R27、R31 同型的收口：版本变化后的 kernel.updated 审计只在 daemon 启动路径里写）。两组分开列出，只检查直接 import。
 //     原先“archtest 尚未为 runver 新增依赖规则”的已知边界（storage.md、README）由本规则关闭。
 //     R33、R35、R37 的来源模式（internal/pyenv、internal/update、internal/updatecli、kernel/internal/runver）在目录消失时会自行报“没有匹配到任何包”，所以 R34、R36 与 R37 第二组的禁止目标不需要再单独写“目标存在”测试。
+//   - R38：internal/updatecli/builtin（Issue #151 U1：按发布渠道写死的内置更新源白名单、默认清单地址与信任公钥，渠道名由 -ldflags 注入；含子包与测试文件）只能依赖标准库、internal/update 与 internal/updatecli；
+//     且只有 kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（均精确匹配，不含子包）与 builtin 自身可以直接导入它：kernel/cli 与 updatecli 只消费入口装配好的 Env，内置信任集只在二进制入口装配。
+//     两组分开列出，第一组的来源模式在目录消失时会自行报“没有匹配到任何包”；独立模块 desktop/ 由 desktopRules 对 internal/updatecli/... 的禁止覆盖。只检查直接 import。
 //
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，

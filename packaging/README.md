@@ -8,7 +8,7 @@ Issue #87 P8.3b：发布打包工作流 `.github/workflows/release-package.yml`�
 ## 构建入口
 
 ```sh
-node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis|dmg|deb|appimage> --version <SemVer> \
+node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis|dmg|deb|appimage> --version <SemVer> [--channel <stable|prerelease>] \
      --out <输出目录> --uv-bin <uv 可执行文件> [--goos <os> --goarch <arch>] [--makensis <路径>] [--appimagetool <路径>] [--skip-runtime]
 ```
 
@@ -25,6 +25,7 @@ node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis|
 其他组合一律拒绝。每个产物旁写一个 `<产物>.sha256`。输出已存在时拒绝覆盖。
 
 - **版本号**必须是严格 SemVer（口径与 `internal/update/semver.go` 相同：无前导 0、无 `+build`、无 `v` 前缀）。`dev` 等未注入的版本无法被更新器识别为可更新，所以拒绝打包。版本经 `-ldflags "-s -w -X main.version=<版本>"` 注入；桌面外壳在 Windows 上另加 `-H windowsgui`。
+- **发布渠道与内置更新配置**（Issue #151 U1）：版本号带预发布标识（`-alpha.1`、`-rc.1`）为 `prerelease` 渠道，否则为 `stable` 渠道。`duohelm` 与 `duohelm-gateway` 额外注入 `-X github.com/xiaoapple0/duohelm/internal/updatecli/builtin.channel=<渠道>`，它决定内置的更新源白名单、默认清单地址与信任公钥集合（正式渠道只信任 `stable-2026`，预发布渠道信任 `prerelease-2026` 与 `stable-2026`；常量写死在 `internal/updatecli/builtin`，构建时不可改）。桌面外壳不链接这份配置，不注入。`--channel` 可省略（按版本号推导）；显式给出时必须与版本号推导的渠道一致，否则编译之前就拒绝。`dev` 或未注入渠道的构建内置配置为空。契约见 [打包、uv 引导与自动更新](../docs/subsystems/packaging-update.md)“内置更新配置与发布渠道”。
 - **只编译白名单里的三个包**（`./kernel/cmd/duohelm`、`./gateway/cmd/duohelm-gateway`、`desktop` 模块的 `./cmd/duohelm-desktop`），从不使用 `./...`；`GOFLAGS` 显式清空，不受宿主环境影响。`probes/` 是独立模块，不可能被编进来；暂存完成后对整棵树、写入压缩包的条目名再各断言一次“没有 `probes` 路径段”（大小写不敏感）。P8.3b 的发布验包复用同一判定（`packaging/lib/validate.mjs` 的 `forbiddenReason` / `assertNoForbidden`，同时拒绝探针二进制名与 `duohelm-sign`）。
 - **完整构建要在目标平台的原生 runner 上进行**：内置 Python 与 wheel 需要运行目标平台的 `uv` 与 `pip`。`--uv-bin` 跟随符号链接后必须是普通文件（Homebrew 等的链接形式可用，暂存为普通文件；悬空或指向目录拒绝），其版本必须等于 `Taskfile.yml` 的 `UV_VERSION`（目标平台不是宿主时无法运行它，只能由发布流水线保证）。`--skip-runtime` 只用于开发与测试（可交叉构建），产物没有内置 Python 与 wheel，**不能离线建环境，不得发布**。
 - 压缩包用自研的确定性写入器：固定修改时间（2020-01-01，或 `SOURCE_DATE_EPOCH`）、条目排序、uid / gid 为 0、权限只有 0755 / 0644、不含符号链接，同输入产出同字节。包内只有一个顶层目录 `<产物名去掉扩展名>/`，满足更新器 `internal/update` 对“压缩包根或唯一顶层目录里找到新二进制”的约定，并能通过它的安全解压器（拒绝链接、PAX 头、反斜杠、冒号、以点或空格结尾的名字）。
@@ -68,7 +69,7 @@ LICENSE、README.txt
 - 与更新器的约定：`<安装包> /S /D=<目录>`（`/D=` 必须是最后一个参数）静默安装；安装目录里有内容为 `nsis` 的渠道标记。更新后更新器用 `<安装后的主程序> --version` 校验。
 - **卸载只删自己放进去的东西**：根目录文件逐个 `Delete`，`plugins`、`wheels`、`python` 三个自有子目录整体 `RMDir /r`，**绝不** `RMDir /r $INSTDIR`（用户可能把安装目录选在别人的目录上）。升级时把仍可能被占用的 exe 改名为 `*.old` 再覆盖，并先让旧内核 `duohelm.exe shutdown --wait 30s`。
 - 桌面版开始菜单快捷方式带 `--plugins-dir "$INSTDIR\plugins" --daemon-arg=--auto-setup-venv --daemon-arg=--offline-venv --daemon-arg=--wheel-dir=… --daemon-arg=--python-dir=…`，所以首次启动时内核在用户数据目录离线建插件环境。
-- `verify-nsis.sh <desktop|gateway> <安装包> <安装目录> <SemVer>`（Git Bash，需要管理员权限）：静默安装 → 校验文件、渠道标记、64 位视图里的卸载项与 `--version`（网关另校验 `.venv`）→ 在安装目录放一个“别人的文件” → `uninstall.exe /S _?=<目录>` 静默卸载 → 校验自有文件与注册表项都已清理、“别人的文件”还在。安装目录含空白或引号时以退出码 2 拒绝（Git Bash 会给这类参数自动补引号，NSIS 的 `/D=` 与 `_?=` 遇到引号会静默忽略而装进默认的 Program Files 目录）。由 P8.3b 的发布流水线调用。
+- `verify-nsis.sh <desktop|gateway> <安装包> <安装目录> <SemVer>`（Git Bash，需要管理员权限）：静默安装 → 校验文件、渠道标记、64 位视图里的卸载项与每个随包可执行文件的 `--version`（desktop 含 `duohelm.exe` 与 `duohelm-desktop.exe`，gateway 是 `duohelm-gateway.exe`；网关另校验 `.venv`）→ 在安装目录放一个“别人的文件” → `uninstall.exe /S _?=<目录>` 静默卸载 → 校验自有文件与注册表项都已清理、“别人的文件”还在。安装目录含空白或引号时以退出码 2 拒绝（Git Bash 会给这类参数自动补引号，NSIS 的 `/D=` 与 `_?=` 遇到引号会静默忽略而装进默认的 Program Files 目录）。由 P8.3b 的发布流水线调用。
 
 ### 代码签名（可选）
 
@@ -82,7 +83,7 @@ LICENSE、README.txt
 - `make-dmg.sh` 用 `ditto` + `hdiutil create -format UDZO` 封装（带 `/Applications` 链接）。`hdiutil create` 不加 `-quiet`（它会关掉 stderr，失败原因丢失）；macOS runner 上偶发 `Resource busy`，所以失败后先删半成品、退避 3 秒，最多尝试 4 次，最终失败时 stderr 带着 hdiutil 的真实报错。`verify-dmg.sh` 的挂载与受检卸载同样不静默。脚本遵守 macOS 自带的 bash 3.2 与 BSD `install`（没有 `-D`）约束，由离线测试静态守卫；`assemble-app.sh` 在任何 POSIX 宿主上都可运行并被测试真实执行。
 - `Info.plist` 由 `macos/app.mjs` 渲染：`CFBundleVersion` 取 SemVer 的 X.Y.Z，完整版本在 `DuoHelmFullVersion`；`CFBundleIdentifier` 与外壳的 Wails `UniqueID` 相同；最低系统版本 12.0，Go 构建带 `MACOSX_DEPLOYMENT_TARGET`。
 - **签名与公证（环境变量门控，`macos/sign.mjs`）**：`DUOHELM_MACOS_SIGN_IDENTITY`（设置即签名）、`DUOHELM_MACOS_NOTARY_PROFILE`（notarytool 钥匙串配置名，设置即公证并 staple，必须同时有签名身份）、`DUOHELM_MACOS_KEYCHAIN`（可选，绝对路径）。全部不设置产出未签名产物；已设置但为空、含控制字符、ad-hoc（`-`）或组合不合法都直接失败。顺序固定：.app 内每个 Mach-O 由内向外各签一次（含内置 Python 的 `.so` / `.dylib`；用文件头判定 Mach-O，区分同为 `CAFEBABE` 的 Java class）→ 签 .app → 验签 →（公证 .app 的 zip → staple）→ 封 DMG → 签 DMG →（公证并 staple DMG）。全部启用 hardened runtime、安全时间戳与 `entitlements.plist`（只有 `network.client`、`network.server` 与 `disable-library-validation` 三项，各有理由，不含 JIT）；只有 notarytool 返回的 `status` 严格等于 `Accepted` 才 staple。凭证不经命令行传递。
-- `verify-dmg.sh <dmg> <安装目录> <SemVer> <signed|unsigned>`（macOS）：挂载 → 拷出 .app → 校验布局、渠道标记、`Info.plist` 键、`--version`（signed 模式另校验 codesign、stapler 与 spctl）。由 P8.3b 调用。
+- `verify-dmg.sh <dmg> <安装目录> <SemVer> <signed|unsigned>`（macOS）：挂载 → 拷出 .app → 校验布局、渠道标记、`Info.plist` 键、`duohelm` / `duohelm-desktop` / `DuoHelmLauncher` 的 `--version`（signed 模式另校验 codesign、stapler 与 spctl）。由 P8.3b 调用。
 
 ## Linux deb / AppImage / systemd（`linux/`）
 
