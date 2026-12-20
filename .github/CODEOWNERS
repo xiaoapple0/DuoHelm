@@ -1,0 +1,10 @@
+# 以下高敏感路径涉及发布供应链、CI 必过检查与仓库机械守卫，
+# 须由 Maintainer 人工审核批准后方可合入 main（配合 protect-main 开启 Require review from Code Owners）。
+# 同时保护 CODEOWNERS 自身，防止未经审核被删除或改写。
+
+/.github/CODEOWNERS                  @xiaoapple0
+/.github/workflows/                  @xiaoapple0
+/packaging/                          @xiaoapple0
+/scripts/check-repo-guards.mjs       @xiaoapple0
+/scripts/check-commit-messages.mjs   @xiaoapple0
+/scripts/check-generated.mjs         @xiaoapple0
