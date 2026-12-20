@@ -3,6 +3,7 @@
 Issue #87 P8.3a-1：三平台共用的构建入口、无桌面包（CLI / 网关）的 `.tar.gz` / `.zip`，以及 Windows NSIS 安装包。
 Issue #87 P8.3a-2：macOS `.app` / DMG（`macos/`）与 Linux deb / AppImage / systemd 单元（`linux/`），复用同一个构建入口与暂存布局。
 Issue #87 P8.3b：发布打包工作流 `.github/workflows/release-package.yml`、发布物“不含 probes/”机械校验 `verify-no-probes.mjs` 与更新清单生成 `release-manifest.mjs`（见文末“发布流水线与验包”）。
+Issue #151 U1 / U2 / U3：按渠道编译期注入内置更新配置、预发布签名与自动发布，以及发布流程、正式版离线签名手册与密钥轮换文档（见文末“发布流水线与验包”与“发布与正式版离线签名”）。
 本目录是 Node.js（≥ 22）脚本、一个 NSIS 脚本，以及 macOS / Linux 的 shell 脚本（`.sh`、`AppRun`）与模板（`.plist`、`.service`），不引入任何第三方依赖。
 
 ## 构建入口
@@ -122,7 +123,7 @@ node packaging/verify-no-probes.mjs <目录|.zip|.tar.gz|.tgz|.tar|.deb>...
 
 ### `release-package.yml`
 
-只由 `workflow_dispatch`（输入严格 SemVer 版本号与 `dry_run`，默认 `true`）与 `v*` tag 触发，不挂 `pull_request` 与分支 push，默认权限只读（只有 `publish` job 有 `contents: write`），第三方 action 固定到 SHA，只有 `sign` job 的一个步骤读测试私钥 Secret。`meta` 解析并校验版本号与 Tag（发布时另查 `origin/main` 祖先链与同名 Release）并输出发布渠道；`build` 在五个原生 runner（linux amd64 / arm64、windows amd64、macOS arm64 / amd64）上构建并验包后上传制品；`release` 汇总、再扫描最终发布集合、生成校验和与未签名清单并用临时测试密钥自检（`dry_run` 到此为止）；发布时预发布版再经 `sign`（Environment `release-prerelease`）→ `publish`（Draft、上传、自动公开、覆盖 `channel-prerelease`）→ `verify-published`（真实下载自检），正式版不签名，`publish` 只上传未签名清单并停在 Draft。完整契约见 [打包、uv 引导与自动更新](../docs/subsystems/packaging-update.md)“发布流水线”。判定逻辑在 `release-ci.mjs`（触发上下文、发布集合与摘要校验、资产核对、自检结果、跳转链白名单），由 `scripts/packaging-release-ci.test.mjs` 覆盖。
+只由 `workflow_dispatch`（输入严格 SemVer 版本号与 `dry_run`，默认 `true`）与 `v*` tag 触发，不挂 `pull_request` 与分支 push，默认权限只读（只有 `publish` job 有 `contents: write`），第三方 action 固定到 SHA，只有 `sign` job 的一个步骤读测试私钥 Secret。`meta` 解析并校验版本号与 Tag（发布时另查 `origin/main` 祖先链与同名 Release）并输出发布渠道；`build` 在五个原生 runner（linux amd64 / arm64、windows amd64、macOS arm64 / amd64）上构建并验包后上传制品；`release` 汇总、再扫描最终发布集合、生成校验和与未签名清单并用临时测试密钥自检（`dry_run` 到此为止）；发布时预发布版再经 `sign`（Environment `release-prerelease`）→ `publish`（Draft、上传、自动公开、覆盖 `channel-prerelease`）→ `verify-published`（真实下载自检），正式版不签名，`publish` 只上传未签名清单并停在 Draft。完整契约见 [打包、uv 引导与自动更新](../docs/subsystems/packaging-update.md)“发布流水线”，发布流程、正式版离线签名与密钥轮换见同页“发布流程与正式版离线签名”。判定逻辑在 `release-ci.mjs`（触发上下文、发布集合与摘要校验、资产核对、自检结果、跳转链白名单），由 `scripts/packaging-release-ci.test.mjs` 覆盖。
 
 | 平台 | 构建 | 验包 |
 | --- | --- | --- |
@@ -131,3 +132,12 @@ node packaging/verify-no-probes.mjs <目录|.zip|.tar.gz|.tgz|.tar|.deb>...
 | macOS（`macos-latest`、`macos-15-intel`） | cli 压缩包、desktop DMG（未签名） | 扫描暂存目录、tar.gz 与挂载后的 DMG；`macos/verify-dmg.sh … unsigned` |
 
 `release` job 的临时测试密钥（`key_id=test-release`）只用来验证“清单契约 + 签名工具”整条链路：私钥与 `duohelm-sign` 都在 `RUNNER_TEMP`，上传目录只有 `manifest.json`、`manifest.json.sig`、`SHA256SUMS` 与公钥，任何渠道的信任集里都没有这把公钥，它不是更新源。真正随 Release 发布的清单由 `sign` job 用 `prerelease-2026` 签名（预发布），正式版由 Maintainer 离线签名。Windows 代码签名与 macOS 签名 / 公证保持环境变量门控且这里不设置（产出未签名产物），启用方式见上文各节。`scripts/packaging-release.test.mjs` 静态守住触发器、权限（唯一写权限在 `publish`）、SHA 固定、Secret 与 Environment 的位置、`dry_run` 默认值、不上传暂存目录与私钥、每个平台都调用验包与 `verify-no-probes.mjs`、构建矩阵与发布集合一致等结构约束（`release-package.yml` 平时不会在 PR CI 里运行）。
+
+### 发布与正式版离线签名（Issue #151 U3）
+
+本目录的脚本与 `release-package.yml` 只负责构建、验包、生成**未签名**的清单并上传；谁来签名取决于发布渠道（由版本号决定，见上文“发布渠道与内置更新配置”）：
+
+- **预发布版**（`v0.1.0-alpha.1` 这类带预发布标识的 Tag）：全自动。`sign` job 用 Environment `release-prerelease` 的 Secret `UPDATE_SIGNING_KEY_PRERELEASE`（`key_id` 为 `prerelease-2026`）签名，`publish` 创建 Draft、上传、自动公开并覆盖 `channel-prerelease` 的清单，`verify-published` 做发布后真实下载自检。
+- **正式版**：流水线**不签名**，`publish` 只上传全部制品与未签名的 `manifest.json`（没有 `manifest.json.sig`）并停在 Draft。Maintainer 在离线机器上用正式私钥（`stable-2026`，不入库、不入任何 CI）依次执行：`gh release download` 取回 `manifest.json` 与 `SHA256SUMS` 并人工核对 → 用该 Tag 的源码 `go build -o duohelm-sign ./internal/update/cmd/duohelm-sign` → `duohelm-sign sign -key stable-2026.key -id stable-2026 -manifest manifest.json -out manifest.json.sig` → `duohelm-sign verify` 与新构建的 `duohelm update check --offline-dir` 本地验签（篡改 1 字节必须失败）→ `gh release upload` 上传 `.sig` → `gh release edit --draft=false --latest` 公开 → 匿名下载与 `duohelm update check` 做发布后自检。清单有效期是生成后 30 天，超期 `duohelm-sign sign` 拒绝签名。逐步命令与核对项见 [打包、uv 引导与自动更新](../docs/subsystems/packaging-update.md)“发布流程与正式版离线签名”第二节。
+- **密钥轮换**：信任公钥是 `internal/updatecli/builtin` 里的编译期常量，先发一个新旧公钥并存的版本（仍用旧私钥签），再改用新私钥签名，最后下线旧公钥，不可一步切换（落后的客户端会得到未知密钥错误，只能手动更新）。步骤见同页第三节。
+- **跳转域名变化**：更新源白名单写死 `github.com:443` 与 `release-assets.githubusercontent.com:443`，不用通配。GitHub 改变资产下载的跳转域名时，发新版更新白名单；旧客户端无法自动发现或下载（Fail-Closed），只能手动更新。步骤见同页第四节。
