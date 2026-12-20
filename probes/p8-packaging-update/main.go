@@ -153,6 +153,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "-work-dir：%v\n", err)
 		return 2
 	}
+	// 目录此时已存在：解析符号链接（macOS 的 /var、/tmp 都是链接），因为内置 Python 报告的 sys.base_prefix 是解析后的真实路径。
+	if r, rerr := filepath.EvalSymlinks(work); rerr == nil {
+		work = r
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()

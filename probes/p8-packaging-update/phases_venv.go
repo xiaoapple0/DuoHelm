@@ -204,7 +204,7 @@ func (p *probe) rawUV(ctx context.Context) {
 			switch {
 			case !chk.ok():
 				p.rep.add(id, title, fail, detail+"；环境里导入 grpc / protobuf / duohelm_sdk / duohelm 失败："+chk.text())
-			case !strings.HasPrefix(strings.ToLower(filepath.Clean(strings.TrimSpace(chk.Stdout))), strings.ToLower(filepath.Clean(p.inst.python()))):
+			case !pathWithin(p.inst.python(), chk.Stdout):
 				p.rep.add(id, title, fail, detail+"；解释器不是内置 Python，base_prefix="+strings.TrimSpace(chk.Stdout))
 			default:
 				p.rep.add(id, title, pass, detail+"；依赖全部来自本地 wheels，解释器为内置 Python")

@@ -198,8 +198,10 @@ func (p *probe) scannerSelfCheck() string {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err.Error()
 	}
+	seq := 0
 	mk := func(entries []string, kind string) (string, error) {
-		path := filepath.Join(dir, fmt.Sprintf("%d.%s", len(entries)+int(time.Now().UnixNano()%1000), kind))
+		seq++
+		path := filepath.Join(dir, fmt.Sprintf("%d.%s", seq, kind))
 		f, err := os.Create(path)
 		if err != nil {
 			return "", err

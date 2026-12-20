@@ -80,6 +80,7 @@ func archiveNames(src string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
+		defer func() { _ = gz.Close() }()
 		tr := tar.NewReader(gz)
 		var out []string
 		for {
@@ -209,6 +210,7 @@ func extractArchive(src, dst string) (top string, err error) {
 		if err != nil {
 			return "", err
 		}
+		defer func() { _ = gz.Close() }()
 		tr := tar.NewReader(gz)
 		for {
 			h, err := tr.Next()

@@ -168,8 +168,11 @@ func (p *probe) applyValid(ctx context.Context, st *updState) {
 
 	// 二进制被替换，新版本生效；只替换主二进制。
 	probs = nil
-	newSHA, _, _ := fileDigest(p.newInst.Duohelm)
-	if sum, _, err := fileDigest(p.inst.Duohelm); err != nil || sum != newSHA {
+	newSHA, _, nerr := fileDigest(p.newInst.Duohelm)
+	if nerr != nil {
+		probs = append(probs, "读取新版本产物里的 duohelm 失败："+nerr.Error())
+	}
+	if sum, _, err := fileDigest(p.inst.Duohelm); err != nil || nerr != nil || sum != newSHA {
 		probs = append(probs, fmt.Sprintf("安装目录里的 duohelm 与新版本产物里的不是同一份字节（%v）", err))
 	}
 	if sum, _, _ := fileDigest(p.inst.Duohelm); sum == st.baseSHA {
