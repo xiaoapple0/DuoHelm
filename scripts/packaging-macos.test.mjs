@@ -23,9 +23,23 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAC = path.join(REPO, 'packaging', 'macos');
 
 function tmp(t) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-pkg-mac-'));
+  // 展开 Windows 8.3 短路径（如 CI 的 RUNNER~1）与 macOS /var -> /private/var，与 shell 的 pwd -P 物理路径一致。
+  const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-pkg-mac-')));
   t.after(() => fs.rmSync(d, { recursive: true, force: true }));
   return d;
+}
+
+/** 对可能尚未创建的子路径，把已存在的最长前缀展开为真实物理路径（消除 8.3 短路径与符号链接差异）。 */
+function realpathPrefix(p) {
+  const tail = [];
+  let cur = path.resolve(p);
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  return path.join(fs.existsSync(cur) ? fs.realpathSync.native(cur) : cur, ...tail);
 }
 const req = (o = {}) => validateRequest({ product: 'desktop', format: 'dmg', version: '1.2.3', goos: 'darwin', goarch: 'arm64', ...o });
 
@@ -42,8 +56,8 @@ function shellTools() {
   if (cyg.error || cyg.status !== 0) return null;
   return {
     posix: (p) => spawnSync('cygpath', ['-u', p], { encoding: 'utf8' }).stdout.trim(),
-    // 同一目录在 Git Bash 里有多种写法（/tmp/x 与 pwd -P 解出的 /c/Users/.../Temp/x），比较前统一还原成 Windows 路径。
-    native: (p) => path.normalize(spawnSync('cygpath', ['-w', p], { encoding: 'utf8' }).stdout.trim()).toLowerCase(),
+    // 同一目录在 Git Bash 里有多种写法（/tmp/x、8.3 短路径 RUNNER~1 与 pwd -P 解出的完整长路径），比较前统一还原成真实长路径。
+    native: (p) => path.normalize(realpathPrefix(spawnSync('cygpath', ['-w', p], { encoding: 'utf8' }).stdout.trim())).toLowerCase(),
   };
 }
 function runBash(tools, script, args, opts = {}) {
@@ -376,7 +390,7 @@ test('launcher.sh：补齐插件目录与 daemon 参数后 exec 外壳，路径�
     const args = r.stdout.split('\n').filter((l, i, a) => l !== '' || i < a.length - 1);
     const res = tools.posix(path.join(d, 'Resources'));
     const macos = tools.posix(path.join(d, 'MacOS'));
-    // launcher 用 pwd -P 取物理路径：Windows 的 Git Bash 里 /tmp 会被解成 /c/Users/.../Temp，所以带路径的参数按“还原后的真实路径”比较，而不是比字面写法。
+    // launcher 用 pwd -P 取物理路径：Windows 的 Git Bash 里 /tmp 与 8.3 短路径会被解成长路径，所以带路径的参数按“还原后的真实路径”比较，而不是比字面写法。
     const canon = (a) => a.replace(/\/.*$/, (p) => tools.native(p));
     assert.deepEqual(args.map(canon), [
       '--daemon-bin', `${macos}/duohelm`,

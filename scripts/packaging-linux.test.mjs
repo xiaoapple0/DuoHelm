@@ -24,7 +24,7 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LINUX = path.join(REPO, 'packaging', 'linux');
 
 function tmp(t) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-pkg-linux-'));
+  const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-pkg-linux-')));
   t.after(() => fs.rmSync(d, { recursive: true, force: true }));
   return d;
 }
