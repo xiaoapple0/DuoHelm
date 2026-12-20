@@ -25,6 +25,19 @@ export function validateVersion(version) {
   return version;
 }
 
+/**
+ * 发布渠道（Issue #151 U1）：版本号带预发布标识（`-alpha.1`、`-rc.1`）为预发布渠道，否则为正式渠道。
+ * 渠道名与 internal/updatecli/builtin 的 ChannelStable / ChannelPrerelease 逐字一致（scripts/packaging-channel.test.mjs 锁定），
+ * 决定编进二进制的内置更新源、默认清单地址与信任公钥集合；它与 FORMAT_CHANNEL 的“安装渠道”无关。
+ */
+export const RELEASE_CHANNELS = Object.freeze(['stable', 'prerelease']);
+
+/** 由版本号推导发布渠道（先校验为严格 SemVer）。 */
+export function releaseChannelOf(version) {
+  validateVersion(version);
+  return SEMVER_RE.exec(version)[4] ? 'prerelease' : 'stable';
+}
+
 /** 受支持的目标平台。 */
 export const TARGETS = Object.freeze([
   { goos: 'windows', goarch: 'amd64' },
@@ -76,10 +89,12 @@ export function debVersion(version) {
 
 /**
  * 校验打包请求并返回规范化后的对象（含派生的 exe 后缀、归档基名、渠道名与 deb 包名）。
- * @param {{product:string, format:string, version:string, goos:string, goarch:string}} req
+ * releaseChannel 可省（按版本号推导）；显式给出时必须是 RELEASE_CHANNELS 之一且与版本号推导的渠道一致，
+ * 否则拒绝（正式渠道的二进制配上预发布版本号会信任错误的公钥集合）。
+ * @param {{product:string, format:string, version:string, goos:string, goarch:string, releaseChannel?:string}} req
  */
 export function validateRequest(req) {
-  const { product, format, version, goos, goarch } = req ?? {};
+  const { product, format, version, goos, goarch, releaseChannel } = req ?? {};
   const spec = Object.hasOwn(PRODUCTS, product) ? PRODUCTS[product] : undefined;
   if (!spec) throw new Error(`未知产品 ${JSON.stringify(product)}，只支持 ${Object.keys(PRODUCTS).join('、')}`);
   if (!Object.hasOwn(FORMAT_CHANNEL, format)) {
@@ -99,6 +114,10 @@ export function validateRequest(req) {
     throw new Error(`${format} 格式只提供 ${FORMAT_ARCHES[format].join('、')} 架构，得到 ${goarch}`);
   }
   validateVersion(version);
+  const derived = releaseChannelOf(version);
+  if (releaseChannel !== undefined && !(RELEASE_CHANNELS.includes(releaseChannel) && releaseChannel === derived)) {
+    throw new Error(`发布渠道 ${JSON.stringify(releaseChannel)} 无效或与版本号 ${version} 不符（版本号推导出的渠道是 ${derived}，只接受 ${RELEASE_CHANNELS.join('、')}）`);
+  }
   const exe = goos === 'windows' ? '.exe' : '';
   const prefix = product === 'cli' ? 'duohelm' : `duohelm-${product}`;
   const baseName = `${prefix}-${version}-${goos}-${goarch}`;
@@ -111,6 +130,7 @@ export function validateRequest(req) {
     exe,
     baseName,
     channel: FORMAT_CHANNEL[format],
+    releaseChannel: derived,
     binaries: spec.binaries.map((b) => b + exe),
     display: spec.display,
     // 压缩包扩展名：Windows 用 zip，其余 tar.gz；其他格式见 FORMAT_EXT。

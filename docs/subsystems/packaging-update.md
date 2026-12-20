@@ -1,6 +1,6 @@
 # 打包、uv 引导与自动更新（Packaging, uv Bootstrap & Auto-Update）
 
-> **目前实现到 Issue #87 P8.4b**：插件环境准备 `internal/pyenv`（P8.1a、P8.1b）、自研更新模块 `internal/update` 与共用命令逻辑 `internal/updatecli`（P8.2a–P8.2c）、有序停机 RPC（P8.0）、三平台打包 `packaging/`（P8.3a-1、P8.3a-2）、发布打包工作流与“不含 `probes/`”机械校验（P8.3b）、探针 P8（P8.4a）与依赖边界 `archtest` R33–R37（P8.4b）。**仍然没有任何业务功能**；真实更新源、内置信任公钥与各平台代码签名凭证都未接入（见“已知边界”）。
+> **目前实现到 Issue #151 U1**（在 Issue #87 P8.4b 之上）：插件环境准备 `internal/pyenv`（P8.1a、P8.1b）、自研更新模块 `internal/update` 与共用命令逻辑 `internal/updatecli`（P8.2a–P8.2c）、有序停机 RPC（P8.0）、三平台打包 `packaging/`（P8.3a-1、P8.3a-2）、发布打包工作流与“不含 `probes/`”机械校验（P8.3b）、探针 P8（P8.4a）与依赖边界 `archtest` R33–R37（P8.4b），以及按发布渠道编译期注入的内置更新源与信任公钥 `internal/updatecli/builtin`（Issue #151 U1，依赖边界 R38）。**仍然没有任何业务功能**；发布流水线的签名与自动发布（Issue #151 U2）与各平台代码签名凭证都未接入（见“已知边界”）。
 
 本页是这块子系统的契约入口：只写职责边界、单一真相源、运行时路径、约束与验证命令，实现细节与易变的参数以链接到的源码和各包注释为准。
 
@@ -13,7 +13,7 @@
 | 插件环境准备 `internal/pyenv` | 按插件目录的 `duohelm.toml` + `pyproject.toml` + `uv.lock`，经随附的 `uv sync --frozen --no-dev` 把独立 `.venv` 建到**数据目录**（`<数据目录>/venvs/<plugin_id>-<uv.lock SHA-256 前 12 位>`）；幂等、失败清理、隔离宿主机 `uv` / `pip` / `PYTHON*` 环境 | 拉起插件进程（`supervisor` 永远不创建环境）；下载 Python；清理旧环境 |
 | 更新模块 `internal/update` | 清单契约与 Ed25519 验签（防降级、防冻结）、更新包安全解压、经 `internal/egress` 的流式下载校验、固定顺序的更新编排、安装渠道判定与四个渠道的替换 / 回滚 | 命令行与终端交互（`internal/updatecli`）；停 daemon 的具体手段与业务门禁（由调用方注入）；写审计 |
 | 更新命令 `internal/updatecli` + `kernel/cli`、`gateway/cmd/duohelm-gateway` | `update check` / `update apply`：来源（镜像站 URL 或离线目录）、信任公钥、确认提示、退出码；经 `kernel/client` 调 `Shutdown` 停内核 | 签名、解压、下载（都在 `internal/update`）；写审计（CLI 受 R1 约束不持有数据库） |
-| 打包 `packaging/` 与发布工作流 | 三平台共用的构建入口、统一产物布局、随附 `uv` 与内置 Python 与预构建 wheel、NSIS / DMG / deb / AppImage / 压缩包、`systemd --user` 单元、发布物“不含 `probes/`”校验与签名清单生成 | 真实证书与私钥（仓库不保管，签名与公证由环境变量门控）；正式更新源与正式更新公钥 |
+| 打包 `packaging/` 与发布工作流 | 三平台共用的构建入口、统一产物布局、随附 `uv` 与内置 Python 与预构建 wheel、NSIS / DMG / deb / AppImage / 压缩包、`systemd --user` 单元、发布物“不含 `probes/`”校验与签名清单生成 | 真实证书与私钥（仓库不保管，签名与公证由环境变量门控）；签名私钥（正式私钥离线保管，测试私钥只在 CI 的 Environment Secret 里） |
 
 不在范围内：deb 渠道的自动替换（只做“检查与提示”）、Windows MSI（P7 选定 NSIS）、Fedora RPM / Flatpak / Snap、交易日历在线更新、任何业务插件。
 
@@ -28,13 +28,14 @@
 | 安全解压 | [`internal/update/extract.go`](../../internal/update/extract.go) |
 | 下载与编排 | [`internal/update/download.go`](../../internal/update/download.go)、[`apply.go`](../../internal/update/apply.go)（`Updater.Apply`、`PreApplyGuard`、`StopDaemonFunc`） |
 | 渠道判定与替换 | [`internal/update/channel.go`](../../internal/update/channel.go)、[`installer.go`](../../internal/update/installer.go)、[`install_archive.go`](../../internal/update/install_archive.go)、[`install_macos.go`](../../internal/update/install_macos.go)、[`install_nsis.go`](../../internal/update/install_nsis.go)、[`install_deb.go`](../../internal/update/install_deb.go) |
+| 内置更新源与信任公钥 | [`internal/updatecli/builtin/builtin.go`](../../internal/updatecli/builtin/builtin.go)（按渠道写死的 `Sources`、默认清单地址与公钥常量，渠道名经 `-ldflags -X` 注入）、[`packaging/lib/validate.mjs`](../../packaging/lib/validate.mjs)（`RELEASE_CHANNELS` 与渠道推导）、[`packaging/lib/stage.mjs`](../../packaging/lib/stage.mjs)（`-ldflags` 注入）；装配点 [`kernel/cmd/duohelm/main.go`](../../kernel/cmd/duohelm/main.go) 与 [`gateway/cmd/duohelm-gateway/main.go`](../../gateway/cmd/duohelm-gateway/main.go) 的 `updateEnv()` |
 | 更新命令 | [`internal/updatecli/updatecli.go`](../../internal/updatecli/updatecli.go)、[`kernel/cli/update.go`](../../kernel/cli/update.go)、[`gateway/cmd/duohelm-gateway/update.go`](../../gateway/cmd/duohelm-gateway/update.go)；命令语义另见 [CLI 与 TUI](cli-tui.md)“更新命令” |
 | 离线签名工具（不随客户端分发） | [`internal/update/cmd/duohelm-sign`](../../internal/update/cmd/duohelm-sign/main.go) |
 | 有序停机与更新审计 | [`kernel/internal/api/shutdown.go`](../../kernel/internal/api/shutdown.go)（`kernel.shutdown`，见 [控制 API](control-api.md)“有序停机”）、[`kernel/internal/runver`](../../kernel/internal/runver/runver.go)（`kernel.updated`，迁移 `0070_run_version.sql`，见 [本地存储](storage.md)“内核版本记录”） |
 | 打包 | [`packaging/README.md`](../../packaging/README.md)（构建入口、统一产物布局、各平台细节与坑点）、[`packaging/build.mjs`](../../packaging/build.mjs)、[`packaging/lib/stage.mjs`](../../packaging/lib/stage.mjs)（暂存布局的文件头注释）、[`packaging/verify-no-probes.mjs`](../../packaging/verify-no-probes.mjs)、[`packaging/release-manifest.mjs`](../../packaging/release-manifest.mjs) |
 | 发布与实测工作流 | [`.github/workflows/release-package.yml`](../../.github/workflows/release-package.yml)（P8.3b）、[`.github/workflows/probe-p8.yml`](../../.github/workflows/probe-p8.yml)（P8.4a，仅手动） |
 | 实测探针与结论 | [`probes/p8-packaging-update`](../../probes/p8-packaging-update/README.md) |
-| 依赖边界 | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 R33–R37 与 [`kernel/archtest/doc.go`](../../kernel/archtest/doc.go) |
+| 依赖边界 | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 R33–R38 与 [`kernel/archtest/doc.go`](../../kernel/archtest/doc.go) |
 
 ## 主运行时路径
 
@@ -72,6 +73,22 @@
 
 更新器**不重启 daemon**：更新（或失败回滚）之后 daemon 保持停止，输出会提示用户启动；服务端版 deb 的 `systemd --user` 单元用 `Restart=on-failure`，有序停机退出码为 0，不会被立刻拉回来。
 
+## 内置更新配置与发布渠道（Issue #151 U1）
+
+发布构建里的 `duohelm` 与 `duohelm-gateway` 在编译期内置更新源白名单、默认清单地址与信任公钥，按**发布渠道**取值（`internal/updatecli/builtin`，由两个二进制入口的 `updateEnv()` 装配进 `updatecli.Env`）：
+
+| 渠道 | 判定 | 默认清单地址（`DefaultManifestURL`） | 信任公钥 |
+| --- | --- | --- | --- |
+| `stable`（正式） | 版本号不带预发布标识 | `https://github.com/xiaoapple0/DuoHelm/releases/latest/download/manifest.json` | 只有正式公钥 `stable-2026` |
+| `prerelease`（预发布） | 版本号带预发布标识（`-alpha.1`、`-rc.1`） | `https://github.com/xiaoapple0/DuoHelm/releases/download/channel-prerelease/manifest.json`（固定 Tag 下的预发布 Release，每次发布覆盖） | 测试公钥 `prerelease-2026` 与正式公钥 `stable-2026`（预发布用户才能升级到正式版） |
+
+- **更新源白名单**（`Sources`，两个渠道相同）：`github.com:443` 与 `release-assets.githubusercontent.com:443`（按 GitHub Release 资产下载的实测跳转链写死，精确匹配、不用通配）。跳转域名变化时，需发新版更新白名单；旧客户端无法跟随新跳转，只能手动更新（Fail-Closed）。
+- **来源只有源码常量**：域名、清单地址与公钥都写死在 `builtin.go`，不来自命令行、环境变量或清单；构建时唯一注入的是渠道名 `-X github.com/xiaoapple0/duohelm/internal/updatecli/builtin.channel=<stable|prerelease>`（只对 `duohelm` 与 `duohelm-gateway` 注入，桌面外壳不链接这份配置）。渠道**不写进清单**（清单的 `channel` 字段表示安装渠道），而是用不同的清单地址区分。
+- **`packaging/build.mjs --channel`**：可省略，缺省按版本号推导；显式给出时必须是 `RELEASE_CHANNELS` 之一且与版本号推导的渠道一致，否则在编译之前拒绝（正式渠道配预发布版本号会信任错误的公钥集合）。
+- **Fail-Closed 的空配置**：`dev` 构建、没有注入渠道（直接 `go build`）、渠道名不认识、版本号不是严格 SemVer、渠道与版本号不一致、公钥常量损坏，一律得到空配置：没有白名单项、没有信任公钥、没有默认清单地址，`--manifest-url` 被拒绝，只剩 `--offline-dir` + `--pubkey-file`。`--pubkey-file` 给出时仍取代内置公钥。
+- **私钥**：正式私钥离线保管、不进入任何 CI；测试私钥只在 CI 的 `release-prerelease` Environment Secret `UPDATE_SIGNING_KEY_PRERELEASE` 里，签名使用 `key_id` `prerelease-2026`（签名与自动发布流水线属 Issue #151 U2，发布与密钥轮换文档属 U3）。
+- **验包**：`verify-nsis.sh`、`verify-dmg.sh`、`verify-linux.sh` 逐个检查随包可执行文件（`duohelm`、`duohelm-desktop`、`duohelm-gateway`）的 `--version` 等于安装的版本（缺注入的二进制会报 `dev`）；`scripts/packaging-channel.test.mjs` 静态锁定每个产品的检查清单与 `PRODUCTS` 一致。
+
 ## 状态转换
 
 - **插件环境**：`未就绪` →（`EnsureEnv` 成功，写完成标记）→ `就绪`；`uv.lock` 变化得到新的环境目录名，旧目录不被复用也不被自动清理；同步失败（非零退出、超时、取消、校验失败）删除整个环境目录，不留半成品；读取或解析完成标记出现任何异常都当作“未就绪”重新同步（unknown 不等于 ready）。
@@ -80,12 +97,13 @@
 ## 重要约束
 
 - **纯 Go、无 CGO**：`internal/pyenv`、`internal/update`、`internal/updatecli` 只用标准库（`crypto/ed25519`、`crypto/sha256`、`archive/tar`、`archive/zip`、`compress/gzip`），第三方依赖只有 `pyenv` 的 `go-toml`、`update` 的 `golang.org/x/sys`；不依赖任何外壳框架，`duohelm` / `duohelm-desktop` / `duohelm-gateway` 共用。
-- **依赖边界由 `archtest` R33–R37 机械锁定**（直接 import，含测试文件）：
+- **依赖边界由 `archtest` R33–R38 机械锁定**（直接 import，含测试文件）：
   - R33：`pyenv` 只依赖标准库、`go-toml` 与 `internal/testsandbox`（白名单，不依赖 `egress` / `netguard` / `proctree` / `pluginipc` / `update` / `kernel` / `gateway` 与其他任何包）；
   - R34：只有 `kernel/cli`、`kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway`（精确匹配）与 `pyenv` 自身可以导入 `pyenv`，所以 `supervisor` 与其余内部包不能创建环境；
   - R35：`update` 只依赖标准库、`golang.org/x/sys`、`egress`、`winacl` 与 `testsandbox`，`updatecli` 只依赖标准库、`update` 与 `testsandbox`（出站只在 `update.Downloader` 里经 `egress` 发生）；
   - R36：`update` 只能被 `updatecli`、`kernel/cli`、`gateway/cmd/duohelm-gateway` 导入，`updatecli` 只能被 `kernel/cli`、`kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway` 导入（更新能力只在命令入口汇合）；
   - R37：`runver` 只依赖标准库、`store`、`audit` 与 `testsandbox`，且只有 `kernel/cmd/duohelm` 与自身可以导入它；
+  - R38：`internal/updatecli/builtin` 只依赖标准库、`update` 与 `updatecli`，且只有 `kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway`（精确匹配）与自身可以导入它：内置更新源与信任公钥只在二进制入口装配，`kernel/cli` 与 `updatecli` 只消费入口装配好的 `Env`；
   - 同时受既有规则约束：R1（`kernel/cli` 不依赖 `kernel/internal`，所以 CLI 不写审计、不持有数据库）、R3（根 `internal` 不依赖 `kernel` / `gateway`）、R4（生产代码不依赖 `probes`）、R8（`proctree` 收口在 `supervisor`）、R24（只有 `gatewayclient` 与 `update` 能导入 `egress`）。独立模块 `desktop/` 不在根模块扫描范围内、但 Go 的 `internal` 规则允许它导入 `internal/pyenv`、`internal/update`、`internal/updatecli`（直接导入 `update` 还会经 `update.Downloader` 间接获得 `egress` 的出站能力而绕过 R24），所以 [`desktop_test.go`](../../kernel/archtest/desktop_test.go) 的 `desktopRules` 对整个 desktop 模块（含测试文件与 `-tags gtk3` 环境）单独施加同型的 R34 / R36：`desktop/` 不得直接导入这三个包；将来外壳接入更新入口时须先同步改 R36 与 `desktopRules`。
 - **Fail-Closed 验签与防篡改**：未签名、签名无效、公钥不在信任集合、SHA-256 不匹配、目标版本低于或等于当前版本、当前是 `dev` 构建、清单过期、压缩包路径穿越 / 绝对路径 / 符号链接 / 硬链接 / 大小写折叠重名 / 超限，一律拒绝并清理临时文件。信任集合只能由使用者在本机提供，清单自己不能声明信任谁。
 - **出站只经 `egress`**：`internal/netguard` 只允许拨回环，没有“允许 HTTPS 外网”的选项；真实更新下载必须经 `internal/egress`，而回环测试通过**不能**证明真实下载可用。
@@ -104,7 +122,7 @@
 
 ## 已知边界
 
-- **没有正式更新源与内置公钥**：`kernel/cmd/duohelm` 注入的更新源白名单与内置公钥目前为空，所以生产环境只有 `--offline-dir` + `--pubkey-file` 可用，`--manifest-url` 会被白名单拒绝且不发请求；官方发布基础设施（更新源、正式公钥、密钥轮换流程）就绪后再注入。`release-package.yml` 产出的清单只用本次运行里现场生成的临时测试密钥（`key_id=test-release`）签名，它不是正式更新源。
+- **内置配置已有，但发布流水线还没有用它签名**：发布构建（带渠道注入）已内置更新源与公钥（见“内置更新配置与发布渠道”），但 `release-package.yml` 目前产出的清单仍只用本次运行里现场生成的临时测试密钥（`key_id=test-release`）签名，这把公钥不在任何渠道的信任集里，所以现有 Actions Artifact 不能被内置更新源自动更新；签名与自动发布由 Issue #151 U2 补齐。`dev` 与直接 `go build` 的构建没有内置配置，只能 `--offline-dir` + `--pubkey-file`。
 - **代码签名 / 公证 / GPG 仓库**：三项都是 `NOT RUN`（没有凭证），探针只记录前置、流程与未签名状态；未签名的 macOS `.app` 会被 Gatekeeper 拒绝，Windows 未签名安装包会触发 SmartScreen。NSIS 内嵌的 `uninstall.exe` 不在签名范围内（需要 `!uninstfinalize` 两遍构建）。
 - **Python 字节码缓存（Issue #151 U0 已处理）**：Python 默认会往源码所在的 `__pycache__` 写字节码缓存（P8 实测 Windows 安装目录可写时写了 6 处）；对已签名、公证的 macOS `.app` 包，往包内写文件会破坏代码签名的封印，root 属主的 deb 目录里则会留下卸载清理不到的缓存。决策：**不做预编译，拉起插件进程时统一设置 `PYTHONDONTWRITEBYTECODE=1`**，安装目录因此可以保持只读。内核 `supervisor` 与网关 `host` 共用 [`pluginipc.InterpreterEnv`](../../internal/pluginipc/interpreter_env.go)（同时设置 `PYTHONUNBUFFERED=1`、`PYTHONUTF8=1`），宿主环境里已有的同名变量（含 `=0` 与大小写不同的写法）会被剔除，不能让它失效；两处的单测都断言子进程环境含该变量。探针 `venv.bytecode` 因此从 WARN 改为必需项：插件运行后安装目录里出现任何新增或变化的 `__pycache__` 即 FAIL。下方“实测结论”的数字是该决策之前的历史运行，Windows 那 1 条 WARN 即此项；`postrm` 对 `__pycache__` 的清理保留，只作为用户手动运行 Python 或旧版本遗留缓存的兜底。
 - **Windows 的 `.bak` 残留**：更新后顶层多一个 `duohelm.exe.bak`（旧 exe 被占用无法立即删除，探针 `update.leftover` INFO），到下次更新才清理。
@@ -135,7 +153,7 @@
 ## 验证命令
 
 ```sh
-# 依赖边界（R33–R37 及其反例）
+# 依赖边界（R33–R38 及其反例）
 go test -count=1 ./kernel/archtest/
 
 # 各部件的离线单元与集成测试

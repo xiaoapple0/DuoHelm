@@ -23,7 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { copyTree, buildWheelsAndLock, stagePluginSources, uvEnv, runOrThrow } from './pyplugin.mjs';
-import { CHANNEL_MARKER_NAME, assertNoForbidden } from './validate.mjs';
+import { CHANNEL_MARKER_NAME, RELEASE_CHANNELS, assertNoForbidden } from './validate.mjs';
 
 /** 随包的插件（平台阶段只有模拟回声插件）。 */
 export const BUNDLED_PLUGINS = Object.freeze(['sim-echo']);
@@ -37,10 +37,16 @@ export const PYTHON_VERSION = '3.12.16';
 /** 随包 macOS 应用支持的最低系统版本：Go 构建的 MACOSX_DEPLOYMENT_TARGET 与 Info.plist 的 LSMinimumSystemVersion 共用（探针 P7c 的 macOS 12 基线）。 */
 export const MACOS_MIN_VERSION = '12.0';
 
-/** 白名单：可执行文件名（不含 .exe）→ 要编译的包、工作目录（相对仓库根）与是否需要 CGO。 */
+/** 发布渠道的注入目标（internal/updatecli/builtin 的未导出变量 channel，包路径由 internal/updatecli/builtin/builtin_test.go 锁定）。 */
+export const CHANNEL_VAR = 'github.com/xiaoapple0/duohelm/internal/updatecli/builtin.channel';
+
+/**
+ * 白名单：可执行文件名（不含 .exe）→ 要编译的包、工作目录（相对仓库根）与是否需要 CGO。
+ * update: true 表示该二进制链接了内置更新配置（internal/updatecli/builtin），构建时要注入发布渠道；桌面外壳不链接它，不注入。
+ */
 export const GO_PACKAGES = Object.freeze({
-  duohelm: { pkg: './kernel/cmd/duohelm', dir: '.' },
-  'duohelm-gateway': { pkg: './gateway/cmd/duohelm-gateway', dir: '.' },
+  duohelm: { pkg: './kernel/cmd/duohelm', dir: '.', update: true },
+  'duohelm-gateway': { pkg: './gateway/cmd/duohelm-gateway', dir: '.', update: true },
   // 桌面外壳是独立 Go 模块（desktop/）；Windows 上 Wails 纯 Go（WebView2），不需要 CGO。
   'duohelm-desktop': { pkg: './cmd/duohelm-desktop', dir: 'desktop', gui: true },
 });
@@ -52,9 +58,16 @@ export function readUvVersion(taskfileText) {
   return m[1];
 }
 
-/** 版本注入与精简符号表的 -ldflags 字符串；版本号已由 validateVersion 保证不含空白与引号。 */
-export function ldflags(version, { gui = false, goos = '' } = {}) {
+/**
+ * 版本（与可选的发布渠道）注入与精简符号表的 -ldflags 字符串；版本号已由 validateVersion 保证不含空白与引号。
+ * releaseChannel 只接受 RELEASE_CHANNELS 里的名字（其余抛错，不拼进命令行）。
+ */
+export function ldflags(version, { gui = false, goos = '', releaseChannel } = {}) {
   const flags = ['-s', '-w', `-X main.version=${version}`];
+  if (releaseChannel !== undefined) {
+    if (!RELEASE_CHANNELS.includes(releaseChannel)) throw new Error(`未知发布渠道 ${JSON.stringify(releaseChannel)}`);
+    flags.push(`-X ${CHANNEL_VAR}=${releaseChannel}`);
+  }
   if (gui && goos === 'windows') flags.push('-H windowsgui');
   return flags.join(' ');
 }
@@ -74,7 +87,7 @@ export function goBuildCommand(req, exeName, repoRoot, outFile) {
   if (req.goos === 'darwin') env.MACOSX_DEPLOYMENT_TARGET = MACOS_MIN_VERSION;
   return {
     cmd: 'go',
-    args: ['build', '-trimpath', ...tags, '-ldflags', ldflags(req.version, { gui: spec.gui, goos: req.goos }), '-o', outFile, spec.pkg],
+    args: ['build', '-trimpath', ...tags, '-ldflags', ldflags(req.version, { gui: spec.gui, goos: req.goos, releaseChannel: spec.update ? req.releaseChannel : undefined }), '-o', outFile, spec.pkg],
     cwd: path.join(repoRoot, spec.dir),
     // GOFLAGS 显式清空：继承来的 -tags / -mod 之类会改变产物，发布构建不接受宿主环境的影响。
     env,

@@ -5,11 +5,14 @@
  *   node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis|dmg|deb|appimage> --version <SemVer> \
  *        --out <输出目录> --uv-bin <目标平台的 uv 可执行文件> [--goos .. --goarch ..] [--makensis <路径>] [--appimagetool <路径>] [--skip-runtime]
  *
- * 做的事（顺序固定）：校验请求 → 只编译白名单里的包（-ldflags "-X main.version=<版本>"，不用 ./...，probes/ 不可能进入）
+ * 做的事（顺序固定）：校验请求 → 只编译白名单里的包（-ldflags "-X main.version=<版本>"，duohelm 与 duohelm-gateway 另注入发布渠道；不用 ./...，probes/ 不可能进入）
  * → 组装统一布局的暂存目录（随附 uv、内置 Python、wheels、脱离相对路径的 uv.lock、安装渠道标记）→ 断言整棵树不含 probes/
  * → 写 .tar.gz / .zip（archive 渠道）、调用 makensis（nsis）、把暂存树重排成 .app 封进 DMG（dmg，仅 macOS）、dpkg-deb（deb，仅 Linux）、
  *   appimagetool（appimage，仅 Linux）生成安装包，并写 SHA-256 旁路文件。
  * macOS 签名 / 公证由环境变量门控（packaging/macos/sign.mjs），Windows 签名见 lib/sign.mjs；都不设置则产出未签名产物。
+ *
+ * 发布渠道（--channel，Issue #151 U1）：版本号带预发布标识为 prerelease，否则为 stable；可省略（按版本号推导），显式给出时必须与版本号推导的一致，否则拒绝。
+ * 渠道决定编进 duohelm / duohelm-gateway 的内置更新源、默认清单地址与信任公钥集合（internal/updatecli/builtin），不写进清单。
  *
  * 版本号必须是严格 SemVer：`dev` 等未注入的版本无法被更新器自动更新，所以拒绝打包。
  * 完整构建（含内置 Python 与 wheels）要运行目标平台的 uv 与 pip，必须在目标平台的原生 runner 上进行；
@@ -55,6 +58,7 @@ export function parseCli(argv, host = { platform: process.platform, arch: proces
       product: { type: 'string' },
       format: { type: 'string' },
       version: { type: 'string' },
+      channel: { type: 'string' },
       goos: { type: 'string' },
       goarch: { type: 'string' },
       out: { type: 'string' },
@@ -74,6 +78,7 @@ export function parseCli(argv, host = { platform: process.platform, arch: proces
     version: values.version,
     goos: values.goos ?? HOST_GOOS[host.platform],
     goarch: values.goarch ?? HOST_GOARCH[host.arch],
+    releaseChannel: values.channel,
   });
   return {
     req,

@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// untrustedSource 证明发布物没有内置更新源：指向本机回环 HTTP 镜像的 --manifest-url 必须被拒绝，且一个请求都没有发出。
-// （经网络的镜像只允许内置更新源白名单里的 HTTPS 地址；发布物里没有内置源，所以能自动更新的只有 --offline-dir。）
+// untrustedSource 证明不在内置更新源白名单里的来源被拒绝：指向本机回环 HTTP 镜像的 --manifest-url 必须被拒绝，且一个请求都没有发出。
+// （经网络的镜像只允许内置更新源白名单里的 HTTPS 地址；本机回环镜像不在其中，所以探针里能更新的只有 --offline-dir。）
 func (p *probe) untrustedSource(ctx context.Context, st *updState) {
 	id := "update.reject.http-mirror"
 	title := "指向本机回环 HTTP 镜像的 --manifest-url 被拒绝，镜像站没有收到任何请求"
@@ -43,7 +43,7 @@ func (p *probe) untrustedSource(ctx context.Context, st *updState) {
 	r := st.cli("update", "apply", "--manifest-url", url, "--pubkey-file", st.pubFile, "--yes")
 	probs := p.rejectProblems(ctx, st, r, nil)
 	if n := hits.Load(); n != 0 {
-		probs = append(probs, fmt.Sprintf("镜像站收到了 %d 个请求：未内置的更新源不应被拨出", n))
+		probs = append(probs, fmt.Sprintf("镜像站收到了 %d 个请求：不在内置白名单里的更新源不应被拨出", n))
 	}
 	if len(probs) > 0 {
 		p.rep.add(id, title, fail, strings.Join(probs, "；"))

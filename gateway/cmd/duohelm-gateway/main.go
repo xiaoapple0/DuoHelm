@@ -25,18 +25,22 @@ import (
 	"syscall"
 
 	"github.com/xiaoapple0/duohelm/internal/updatecli"
+	"github.com/xiaoapple0/duohelm/internal/updatecli/builtin"
 )
 
 // version 由 M4 打包阶段用 -ldflags -X 注入真实版本，此前固定为 dev。
 var version = "dev"
 
+// updateEnv 返回本二进制内置的更新环境（Component 与 CurrentVersion 由本包的 update 命令补全）。
+func updateEnv() updatecli.Env { return builtin.For(version) }
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := execute(ctx, os.Args[1:], Env{
 		Stdout: os.Stdout, Stderr: os.Stderr, Version: version,
-		// 内置更新源与信任公钥：官方发布基础设施（更新源域名与发布公钥）就绪前保持为空，
-		// 此时 --manifest-url 一律被拒绝，只能用 --offline-dir 配合 --pubkey-file 更新；见 internal/updatecli。
-		Update: updatecli.Env{},
+		// 内置更新源与信任公钥：发布构建按渠道（版本号带预发布标识为预发布渠道）经 -ldflags 注入，dev 构建与未注入渠道的构建为空，
+		// 此时 --manifest-url 一律被拒绝，只能用 --offline-dir 配合 --pubkey-file 更新；见 internal/updatecli/builtin。
+		Update: updateEnv(),
 		Stdin:  os.Stdin, IsTerminal: isTerminal,
 	})
 	stop()

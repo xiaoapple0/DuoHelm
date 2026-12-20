@@ -75,8 +75,8 @@ Linux 在最小容器 `debian:12-slim` 里以普通用户运行（容器无网�
 | | `update.restart` `update.audit` `update.chain` `update.final-stop` | 新版本 daemon 用同一数据目录启动、sim-echo 回到 `active`；审计依次有 `kernel.shutdown`（带目标版本与摘要）→ `kernel.stop` → `kernel.updated` → `kernel.start`；更新前后审计链 seq 连续且 `duohelm audit verify` 通过；新 daemon 有序停机 |
 | 6 签名清单 | `sign.windows` `sign.macos` `sign.linux-gpg` | **NOT RUN**：没有凭证，只记录前置、流程与本次运行的未签名状态；NOT RUN 既不是通过也不是失败 |
 
-“本地签名镜像站”是 `--offline-dir` 目录，不是 HTTP 服务：发布版 `duohelm` 没有内置更新源与内置公钥，经网络的 `--manifest-url` 只允许内置更新源（且要求 HTTPS），
-所以探针用 `--offline-dir` + `--pubkey-file` 测签名与哨兵检查，并另用一个回环 HTTP 镜像证明未内置的更新源被拒绝。
+“本地签名镜像站”是 `--offline-dir` 目录，不是 HTTP 服务：经网络的 `--manifest-url` 只允许内置更新源白名单里的 HTTPS 地址（Issue #151 U1 起发布构建按渠道内置 GitHub 的更新源，探针的回环镜像不在其中；`--pubkey-file` 给出时取代内置公钥），
+所以探针用 `--offline-dir` + `--pubkey-file` 测签名与哨兵检查，并另用一个回环 HTTP 镜像证明不在内置白名单里的更新源被拒绝。
 Linux 容器里的更新走 `archive` 渠道，而不是 deb / apt。
 
 ## 实测结论

@@ -115,8 +115,11 @@ func cleanFiles() map[string]string {
 		"internal/update/u.go":      importsExt("update", realModule+"/internal/egress", realModule+"/internal/winacl", "golang.org/x/sys/windows"),
 		"internal/update/u_test.go": impAs("update", "internal/testsandbox"),
 		"internal/updatecli/u.go":   impAs("updatecli", "internal/update"),
-		"internal/pyenv/p.go":       impExt("pyenv", "github.com/pelletier/go-toml/v2"),
-		"internal/pyenv/p_test.go":  impAs("pyenv", "internal/testsandbox"),
+		// R38：builtin 只依赖 update 与 updatecli（内置更新配置，只被两个二进制入口导入）。
+		"internal/updatecli/builtin/b.go":      importsOf("builtin", "internal/update", "internal/updatecli"),
+		"internal/updatecli/builtin/b_test.go": importsOf("builtin", "internal/update", "internal/updatecli"),
+		"internal/pyenv/p.go":                  impExt("pyenv", "github.com/pelletier/go-toml/v2"),
+		"internal/pyenv/p_test.go":             impAs("pyenv", "internal/testsandbox"),
 		// R37：runver 只依赖 store、audit（测试文件可以用 testsandbox），只被 daemon 导入（daemon 的合法导入在 TestAllowedRuntimeEdgesAreNotFlagged 与干净模块的 main.go 里）。
 		"kernel/internal/runver/r.go":      importsOf("runver", "kernel/internal/store", "kernel/internal/audit"),
 		"kernel/internal/runver/r_test.go": impAs("runver", "internal/testsandbox"),
@@ -888,6 +891,23 @@ var violationCases = []struct {
 	{"R37 gateway 导入 runver（同时违反 R2）", "R2+R37", map[string]string{"gateway/internal/state/x.go": impAs("state", "kernel/internal/runver")}, "gateway/internal/state → kernel/internal/runver"},
 	{"R37 kernel/cmd/duohelm 的子包不在豁免范围", "R37", map[string]string{"kernel/cmd/duohelm/sub/s.go": impAs("sub", "kernel/internal/runver")}, "kernel/cmd/duohelm/sub → kernel/internal/runver"},
 	{"R37 其他包的测试文件导入 runver", "R37", map[string]string{"kernel/internal/core/x_test.go": impAs("core", "kernel/internal/runver")}, "kernel/internal/core → kernel/internal/runver"},
+	// R38：internal/updatecli/builtin 只依赖标准库、update 与 updatecli，且只有 kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（精确匹配）与自身可以直接导入它。
+	{"R38 builtin 依赖 egress（同时违反 R24、R35）", "R24+R35+R38", map[string]string{"internal/updatecli/builtin/x.go": impAs("builtin", "internal/egress")}, "internal/updatecli/builtin → internal/egress"},
+	{"R38 builtin 依赖 netguard（自己不联网，同时违反 R35）", "R35+R38", map[string]string{"internal/updatecli/builtin/x.go": impAs("builtin", "internal/netguard")}, "internal/updatecli/builtin → internal/netguard"},
+	{"R38 builtin 依赖 testsandbox（R35 允许、本规则更严）", "R38", map[string]string{"internal/updatecli/builtin/x_test.go": impAs("builtin", "internal/testsandbox")}, "internal/updatecli/builtin → internal/testsandbox"},
+	{"R38 builtin 依赖 pyenv", "R34+R35+R38", map[string]string{"internal/updatecli/builtin/x.go": impAs("builtin", "internal/pyenv")}, "internal/updatecli/builtin → internal/pyenv"},
+	{"R38 builtin 依赖 kernel/cli（同时违反 R3、R35）", "R3+R35+R38", map[string]string{"internal/updatecli/builtin/x.go": impAs("builtin", "kernel/cli")}, "internal/updatecli/builtin → kernel/cli"},
+	{"R38 builtin 依赖第三方库 x/sys", "R35+R38", map[string]string{"internal/updatecli/builtin/x.go": impExt("builtin", "golang.org/x/sys/windows")}, "internal/updatecli/builtin → golang.org/x/sys/windows"},
+	{"R38 builtin 导入 cgo 伪包 C", "R35+R38", map[string]string{"internal/updatecli/builtin/x.go": "package builtin\n\nimport \"C\"\n"}, "internal/updatecli/builtin → C"},
+	{"R38 builtin 的外部测试包依赖 netguard", "R35+R38", map[string]string{"internal/updatecli/builtin/x_x_test.go": "package builtin_test\n\nimport _ \"" + realModule + "/internal/netguard\"\n"}, "internal/updatecli/builtin → internal/netguard"},
+	{"R38 kernel/cli 导入 builtin（只有二进制入口装配内置配置）", "R38", map[string]string{"kernel/cli/x.go": impAs("cli", "internal/updatecli/builtin")}, "kernel/cli → internal/updatecli/builtin"},
+	{"R38 updatecli 导入 builtin（循环依赖）", "R38", map[string]string{"internal/updatecli/x.go": impAs("updatecli", "internal/updatecli/builtin")}, "internal/updatecli → internal/updatecli/builtin"},
+	{"R38 gateway/internal 导入 builtin（同时违反 R36）", "R36+R38", map[string]string{"gateway/internal/state/x.go": impAs("state", "internal/updatecli/builtin")}, "gateway/internal/state → internal/updatecli/builtin"},
+	{"R38 kernel/internal 导入 builtin（同时违反 R36）", "R36+R38", map[string]string{"kernel/internal/core/x.go": impAs("core", "internal/updatecli/builtin")}, "kernel/internal/core → internal/updatecli/builtin"},
+	{"R38 kernel/cmd/duohelm 的子包不在豁免范围（同时违反 R36）", "R36+R38", map[string]string{"kernel/cmd/duohelm/sub/s.go": impAs("sub", "internal/updatecli/builtin")}, "kernel/cmd/duohelm/sub → internal/updatecli/builtin"},
+	{"R38 gateway/cmd/duohelm-gateway 的子包不在豁免范围（同时违反 R36）", "R36+R38", map[string]string{"gateway/cmd/duohelm-gateway/sub/s.go": impAs("sub", "internal/updatecli/builtin")}, "gateway/cmd/duohelm-gateway/sub → internal/updatecli/builtin"},
+	{"R38 其他包的测试文件导入 builtin（同时违反 R36）", "R36+R38", map[string]string{"internal/lib/x_test.go": impAs("lib", "internal/updatecli/builtin")}, "internal/lib → internal/updatecli/builtin"},
+	{"R38 名字相近的 builtinx 不在豁免范围", "R38", map[string]string{"internal/updatecli/builtinx/x.go": impAs("builtinx", "internal/updatecli/builtin")}, "internal/updatecli/builtinx → internal/updatecli/builtin"},
 	{"R37 名字相近的 runverx 不在豁免范围", "R37", map[string]string{"kernel/internal/runverx/x.go": impAs("runverx", "kernel/internal/runver")}, "kernel/internal/runverx → kernel/internal/runver"},
 }
 
@@ -1028,7 +1048,7 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 		}},
 		{"daemon 及其测试文件直接依赖 remote", map[string]string{"kernel/cmd/duohelm/remote_test.go": impAs("main", "kernel/internal/remote")}},
 		{"名字相近的 remotex 不受 R32 约束", map[string]string{"kernel/internal/remotex/r.go": importsOf("remotex", "kernel/internal/config", "kernel/internal/scheduler")}},
-		// R33–R37 的正向对照：白名单内的依赖、合法的命令入口、子包与名字相近的路径不能被误报。
+		// R33–R38 的正向对照：白名单内的依赖、合法的命令入口、子包与名字相近的路径不能被误报。
 		{"pyenv 的测试文件、外部测试包与子包依赖标准库、go-toml、testsandbox 与自己的子包", map[string]string{
 			"internal/pyenv/x_test.go":   importsExt("pyenv", "os/exec", "github.com/pelletier/go-toml/v2/unstable", realModule+"/internal/testsandbox"),
 			"internal/pyenv/x_x_test.go": impExt("pyenv_test", realModule+"/internal/testsandbox"),
@@ -1064,6 +1084,12 @@ func TestAllowedRuntimeEdgesAreNotFlagged(t *testing.T) {
 		{"runver 的子包与测试文件依赖 store、audit、testsandbox 与自己的子包", map[string]string{
 			"kernel/internal/runver/sub/s.go":  importsOf("sub", "kernel/internal/runver", "kernel/internal/store", "kernel/internal/audit"),
 			"kernel/internal/runver/x_test.go": importsExt("runver", realModule+"/kernel/internal/store", realModule+"/kernel/internal/audit", realModule+"/internal/testsandbox", "testing"),
+		}},
+		{"daemon、网关入口及其测试文件依赖 builtin（内置更新配置只在二进制入口装配）", map[string]string{
+			"kernel/cmd/duohelm/main.go":                     importsOf("main", "internal/updatecli", "internal/updatecli/builtin"),
+			"kernel/cmd/duohelm/update_env_test.go":          impAs("main", "internal/updatecli/builtin"),
+			"gateway/cmd/duohelm-gateway/main.go":            importsOf("main", "internal/updatecli", "internal/updatecli/builtin"),
+			"gateway/cmd/duohelm-gateway/update_env_test.go": impAs("main", "internal/updatecli/builtin"),
 		}},
 		{"名字相近的 runverx 不受 R37 约束", map[string]string{"kernel/internal/runverx/x.go": importsOf("runverx", "kernel/internal/config", "kernel/internal/scheduler")}},
 		{"halt 的测试文件依赖 store、audit、eventbus、scheduler、manifest", map[string]string{"kernel/internal/halt/x_test.go": importsOf("halt", "kernel/internal/store", "kernel/internal/audit", "kernel/internal/eventbus", "kernel/internal/scheduler", "kernel/internal/manifest")}},

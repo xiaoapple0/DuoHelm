@@ -19,8 +19,8 @@ import (
 // 本文件是探针自己的“发布方”：生成 Ed25519 密钥、写更新清单与签名、摆放制品，全部用标准库按文档化的文件格式实现
 // （manifest.json / manifest.json.sig / 公钥文件，见 internal/update 与 duohelm-sign 的包注释），
 // 不复用产品里的签名工具，所以“产品验签接受 / 拒绝”的结论独立于被测实现。
-// 发布物里没有内置更新源与内置公钥，所以“本地签名镜像站”是一个 --offline-dir 目录（不经网络）；
-// 经网络的镜像（--manifest-url）只用来证明未内置的更新源被拒绝（见 phases_update.go）。
+// 探针的镜像站不在发布物内置的更新源白名单里，所以“本地签名镜像站”是一个 --offline-dir 目录（不经网络，信任公钥由 --pubkey-file 给出）；
+// 经网络的镜像（--manifest-url）只用来证明不在内置白名单里的更新源被拒绝（见 phases_update.go）。
 
 const keyID = "probe-p8"
 

@@ -55,6 +55,8 @@ exe_key="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${app}/Conten
 
 out="$("${macos}/duohelm" --version 2>&1 || true)"
 case "${out}" in *"${version}"*) ;; *) fail "duohelm --version 输出里没有 ${version}: ${out}" ;; esac
+out="$("${macos}/duohelm-desktop" --version 2>&1 || true)"
+case "${out}" in *"${version}"*) ;; *) fail "duohelm-desktop --version 输出里没有 ${version}: ${out}" ;; esac
 out="$("${macos}/DuoHelmLauncher" --version 2>&1 || true)"
 case "${out}" in *"${version}"*) ;; *) fail "launcher（DuoHelmLauncher --version）输出里没有 ${version}: ${out}" ;; esac
 "${macos}/uv" --version > /dev/null 2>&1 || fail "随附 uv 无法运行"
