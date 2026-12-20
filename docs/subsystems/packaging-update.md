@@ -1,6 +1,6 @@
 # 打包、uv 引导与自动更新（Packaging, uv Bootstrap & Auto-Update）
 
-> **目前实现到 Issue #151 U1**（在 Issue #87 P8.4b 之上）：插件环境准备 `internal/pyenv`（P8.1a、P8.1b）、自研更新模块 `internal/update` 与共用命令逻辑 `internal/updatecli`（P8.2a–P8.2c）、有序停机 RPC（P8.0）、三平台打包 `packaging/`（P8.3a-1、P8.3a-2）、发布打包工作流与“不含 `probes/`”机械校验（P8.3b）、探针 P8（P8.4a）与依赖边界 `archtest` R33–R37（P8.4b），以及按发布渠道编译期注入的内置更新源与信任公钥 `internal/updatecli/builtin`（Issue #151 U1，依赖边界 R38）。**仍然没有任何业务功能**；发布流水线的签名与自动发布（Issue #151 U2）与各平台代码签名凭证都未接入（见“已知边界”）。
+> **目前实现到 Issue #151 U2**（在 Issue #87 P8.4b 之上）：插件环境准备 `internal/pyenv`（P8.1a、P8.1b）、自研更新模块 `internal/update` 与共用命令逻辑 `internal/updatecli`（P8.2a–P8.2c）、有序停机 RPC（P8.0）、三平台打包 `packaging/`（P8.3a-1、P8.3a-2）、发布打包工作流与“不含 `probes/`”机械校验（P8.3b）、探针 P8（P8.4a）与依赖边界 `archtest` R33–R37（P8.4b），以及按发布渠道编译期注入的内置更新源与信任公钥 `internal/updatecli/builtin`（Issue #151 U1，依赖边界 R38）、发布流水线的签名与自动发布（Issue #151 U2，见“发布流水线”）。**仍然没有任何业务功能**；各平台代码签名凭证未接入，发布流程与离线签名操作手册、密钥轮换文档属 Issue #151 U3（见“已知边界”）。
 
 本页是这块子系统的契约入口：只写职责边界、单一真相源、运行时路径、约束与验证命令，实现细节与易变的参数以链接到的源码和各包注释为准。
 
@@ -13,7 +13,7 @@
 | 插件环境准备 `internal/pyenv` | 按插件目录的 `duohelm.toml` + `pyproject.toml` + `uv.lock`，经随附的 `uv sync --frozen --no-dev` 把独立 `.venv` 建到**数据目录**（`<数据目录>/venvs/<plugin_id>-<uv.lock SHA-256 前 12 位>`）；幂等、失败清理、隔离宿主机 `uv` / `pip` / `PYTHON*` 环境 | 拉起插件进程（`supervisor` 永远不创建环境）；下载 Python；清理旧环境 |
 | 更新模块 `internal/update` | 清单契约与 Ed25519 验签（防降级、防冻结）、更新包安全解压、经 `internal/egress` 的流式下载校验、固定顺序的更新编排、安装渠道判定与四个渠道的替换 / 回滚 | 命令行与终端交互（`internal/updatecli`）；停 daemon 的具体手段与业务门禁（由调用方注入）；写审计 |
 | 更新命令 `internal/updatecli` + `kernel/cli`、`gateway/cmd/duohelm-gateway` | `update check` / `update apply`：来源（镜像站 URL 或离线目录）、信任公钥、确认提示、退出码；经 `kernel/client` 调 `Shutdown` 停内核 | 签名、解压、下载（都在 `internal/update`）；写审计（CLI 受 R1 约束不持有数据库） |
-| 打包 `packaging/` 与发布工作流 | 三平台共用的构建入口、统一产物布局、随附 `uv` 与内置 Python 与预构建 wheel、NSIS / DMG / deb / AppImage / 压缩包、`systemd --user` 单元、发布物“不含 `probes/`”校验与签名清单生成 | 真实证书与私钥（仓库不保管，签名与公证由环境变量门控）；签名私钥（正式私钥离线保管，测试私钥只在 CI 的 Environment Secret 里） |
+| 打包 `packaging/` 与发布工作流 | 三平台共用的构建入口、统一产物布局、随附 `uv` 与内置 Python 与预构建 wheel、NSIS / DMG / deb / AppImage / 压缩包、`systemd --user` 单元、发布物“不含 `probes/`”校验、签名清单生成与发布流水线（签名、Draft 发布、发布后自检） | 真实证书与私钥（仓库不保管，签名与公证由环境变量门控）；签名私钥（正式私钥离线保管，测试私钥只在 CI 的 Environment Secret 里） |
 
 不在范围内：deb 渠道的自动替换（只做“检查与提示”）、Windows MSI（P7 选定 NSIS）、Fedora RPM / Flatpak / Snap、交易日历在线更新、任何业务插件。
 
@@ -33,7 +33,7 @@
 | 离线签名工具（不随客户端分发） | [`internal/update/cmd/duohelm-sign`](../../internal/update/cmd/duohelm-sign/main.go) |
 | 有序停机与更新审计 | [`kernel/internal/api/shutdown.go`](../../kernel/internal/api/shutdown.go)（`kernel.shutdown`，见 [控制 API](control-api.md)“有序停机”）、[`kernel/internal/runver`](../../kernel/internal/runver/runver.go)（`kernel.updated`，迁移 `0070_run_version.sql`，见 [本地存储](storage.md)“内核版本记录”） |
 | 打包 | [`packaging/README.md`](../../packaging/README.md)（构建入口、统一产物布局、各平台细节与坑点）、[`packaging/build.mjs`](../../packaging/build.mjs)、[`packaging/lib/stage.mjs`](../../packaging/lib/stage.mjs)（暂存布局的文件头注释）、[`packaging/verify-no-probes.mjs`](../../packaging/verify-no-probes.mjs)、[`packaging/release-manifest.mjs`](../../packaging/release-manifest.mjs) |
-| 发布与实测工作流 | [`.github/workflows/release-package.yml`](../../.github/workflows/release-package.yml)（P8.3b）、[`.github/workflows/probe-p8.yml`](../../.github/workflows/probe-p8.yml)（P8.4a，仅手动） |
+| 发布与实测工作流 | [`.github/workflows/release-package.yml`](../../.github/workflows/release-package.yml)（P8.3b、Issue #151 U2）、[`packaging/release-ci.mjs`](../../packaging/release-ci.mjs)（发布判定逻辑：触发上下文、发布集合与摘要校验、资产核对、自检结果与跳转链白名单）、[`.github/workflows/probe-p8.yml`](../../.github/workflows/probe-p8.yml)（P8.4a，仅手动） |
 | 实测探针与结论 | [`probes/p8-packaging-update`](../../probes/p8-packaging-update/README.md) |
 | 依赖边界 | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 R33–R38 与 [`kernel/archtest/doc.go`](../../kernel/archtest/doc.go) |
 
@@ -86,8 +86,29 @@
 - **来源只有源码常量**：域名、清单地址与公钥都写死在 `builtin.go`，不来自命令行、环境变量或清单；构建时唯一注入的是渠道名 `-X github.com/xiaoapple0/duohelm/internal/updatecli/builtin.channel=<stable|prerelease>`（只对 `duohelm` 与 `duohelm-gateway` 注入，桌面外壳不链接这份配置）。渠道**不写进清单**（清单的 `channel` 字段表示安装渠道），而是用不同的清单地址区分。
 - **`packaging/build.mjs --channel`**：可省略，缺省按版本号推导；显式给出时必须是 `RELEASE_CHANNELS` 之一且与版本号推导的渠道一致，否则在编译之前拒绝（正式渠道配预发布版本号会信任错误的公钥集合）。
 - **Fail-Closed 的空配置**：`dev` 构建、没有注入渠道（直接 `go build`）、渠道名不认识、版本号不是严格 SemVer、渠道与版本号不一致、公钥常量损坏，一律得到空配置：没有白名单项、没有信任公钥、没有默认清单地址，`--manifest-url` 被拒绝，只剩 `--offline-dir` + `--pubkey-file`。`--pubkey-file` 给出时仍取代内置公钥。
-- **私钥**：正式私钥离线保管、不进入任何 CI；测试私钥只在 CI 的 `release-prerelease` Environment Secret `UPDATE_SIGNING_KEY_PRERELEASE` 里，签名使用 `key_id` `prerelease-2026`（签名与自动发布流水线属 Issue #151 U2，发布与密钥轮换文档属 U3）。
+- **私钥**：正式私钥离线保管、不进入任何 CI；测试私钥只在 CI 的 `release-prerelease` Environment Secret `UPDATE_SIGNING_KEY_PRERELEASE` 里，签名使用 `key_id` `prerelease-2026`（签名与自动发布见下一节“发布流水线”，发布与密钥轮换文档属 Issue #151 U3）。
 - **验包**：`verify-nsis.sh`、`verify-dmg.sh`、`verify-linux.sh` 逐个检查随包可执行文件（`duohelm`、`duohelm-desktop`、`duohelm-gateway`）的 `--version` 等于安装的版本（缺注入的二进制会报 `dev`）；`scripts/packaging-channel.test.mjs` 静态锁定每个产品的检查清单与 `PRODUCTS` 一致。
+
+## 发布流水线（Issue #151 U2）
+
+`.github/workflows/release-package.yml` 是唯一的发布工作流（不另写新的 workflow，清单文件名、字段与签名格式以 `internal/update` 为准，不改清单 Schema）。判定逻辑集中在 [`packaging/release-ci.mjs`](../../packaging/release-ci.mjs)，由 `scripts/packaging-release-ci.test.mjs` 覆盖；工作流的结构约束（权限、Environment、Secret、触发器、job 条件）由 `scripts/packaging-release.test.mjs` 静态守住。
+
+| job | 何时运行 | 做什么 |
+| --- | --- | --- |
+| `meta` | 总是 | 版本号与 Tag 必须是严格 SemVer（Tag 正则取自 `validate.mjs` 的 `SEMVER_RE`，与 `internal/update` 同口径）；输出 `version`、`tag`、`release_channel`（`stable` / `prerelease`）与 `publish`。发布时另检查：被打 Tag 的提交在 `origin/main` 的祖先链上、没有同名 Release、仓库是 `xiaoapple0/DuoHelm` |
+| `build` | 总是 | 五个原生 runner 构建并验包（linux-amd64、linux-arm64、windows-amd64、macos-arm64、macos-amd64；macOS 不做 Universal，AppImage 只有 amd64，共 15 个制品） |
+| `release` | 总是 | 汇总、再扫描“不含 `probes/`”、生成 `SHA256SUMS` 与未签名的 `manifest.json`（上传为 `manifest-unsigned`），再用本次运行里现场生成的临时测试密钥（`key_id=test-release`）签名并自检；**`dry_run` 到此为止** |
+| `sign` | 仅发布且渠道为 `prerelease` | 绑定 Environment `release-prerelease`，用 Secret `UPDATE_SIGNING_KEY_PRERELEASE` 对 `manifest.json` 签名（`key_id` 与公钥取自 `builtin.go`）；反向自检：公钥验签通过、篡改 1 字节必须失败、新构建的 `duohelm update check --offline-dir --pubkey-file`（以及只用内置信任集）接受清单且拒绝被篡改的清单、上传目录里只有 `SHA256SUMS`、`manifest.json`、`manifest.json.sig`（没有私钥、公钥文件与 `duohelm-sign`） |
+| `publish` | 仅发布 | **唯一持有 `contents: write` 的 job**。再次核对发布集合（五平台制品齐全、摘要与 `SHA256SUMS` 一致、清单里的 URL / 摘要 / 大小与制品对应），写权限令牌下再查一次同名 Release（含草稿），`gh release create --draft --verify-tag` 上传全部制品与清单文件并核对资产名集合恰好相等。预发布：自动公开，再把 `manifest.json` 与 `manifest.json.sig` `--clobber` 到固定 Tag `channel-prerelease`（已公开的预发布 Release，只放这两个文件）；正式版：只上传未签名的 `manifest.json`、不上传 `.sig`，停在 Draft，由 Maintainer 离线签名、上传 `manifest.json.sig` 后手动公开 |
+| `verify-published` | 仅预发布且 `publish` 成功 | 发布后真实下载自检：用新构建的 `duohelm update check --manifest-url` 经内置更新源白名单真实拉取 `channel-prerelease` 的清单，清单版本必须是本次版本；再用 `curl` 核对清单与制品下载的每一跳跳转都在白名单内（不在白名单即失败）。GitHub 侧偶有短暂延迟，最多重试 6 次 |
+
+- **触发**：推送 `v*` Tag 即发布；`workflow_dispatch` 的 `dry_run` 默认 `true`，此时不创建 Release、不进入 Environment、不读任何 Secret，只验证五平台构建与临时密钥签名；`dry_run=false` 只能从 Tag `v<version>` 运行，不允许从分支发布。
+- **权限**：工作流默认只读；只有 `publish` job 有 `contents: write`；Secret 只有 `UPDATE_SIGNING_KEY_PRERELEASE` 一个，只出现在 `sign` job 的签名步骤的 `env` 里，私钥写入 `RUNNER_TEMP` 的 0600 文件并在步骤结束时删除。正式私钥不进入任何 CI。
+- **渠道**：由版本号决定（见上一节），不写进清单；预发布清单经 `channel-prerelease` 提供，正式清单经 `releases/latest/download/`（需要 Maintainer 公开 Draft 后才可见）。
+- **一次性前提**（Maintainer 手动配置，不属于任何 PR）：Tag Ruleset 保护 `v*` 与 `channel-prerelease`；Environment `release-prerelease` 只允许 `v*-*` Tag 部署并放测试私钥；`channel-prerelease` 这个预发布 Release 若不存在，`publish` 会尝试创建，Ruleset 不允许时失败并提示 Maintainer 手动创建一次。
+- **失败后重跑**：`publish` 中途失败会遗留 Draft 或半成品，同名 Release 检查（含草稿）会拒绝重跑，需要 Maintainer 确认后手动删除再重发，流水线不会自行覆盖或删除任何 Release。
+- **已知窗口**：`channel-prerelease` 的两个文件是先后覆盖的，覆盖期间客户端可能读到新 `manifest.json` 配旧 `.sig`，验签失败按 Fail-Closed 拒绝，重试即可。
+- **未覆盖**：正式版在 Draft 阶段匿名下载不到，所以没有发布后真实下载自检；Windows Authenticode 与 macOS 签名公证仍由环境变量门控、流水线不设置（正式版发布前需补齐，缺任一证书时流水线应失败，属后续工作）。
 
 ## 状态转换
 
@@ -122,12 +143,12 @@
 
 ## 已知边界
 
-- **内置配置已有，但发布流水线还没有用它签名**：发布构建（带渠道注入）已内置更新源与公钥（见“内置更新配置与发布渠道”），但 `release-package.yml` 目前产出的清单仍只用本次运行里现场生成的临时测试密钥（`key_id=test-release`）签名，这把公钥不在任何渠道的信任集里，所以现有 Actions Artifact 不能被内置更新源自动更新；签名与自动发布由 Issue #151 U2 补齐。`dev` 与直接 `go build` 的构建没有内置配置，只能 `--offline-dir` + `--pubkey-file`。
+- **内置配置与发布流水线已接通，但尚未做过一次真实发布**：发布构建（带渠道注入）内置更新源与公钥，`release-package.yml` 的预发布签名与发布 job 已就绪（见“发布流水线”），但流水线只在 Tag 推送或 `dry_run=false` 时才会签名与创建 Release，本仓库的真实发布与 `v0.1.0-alpha.2` 的真机自动更新验证尚未进行。`dev` 与直接 `go build` 的构建没有内置配置，只能 `--offline-dir` + `--pubkey-file`。
 - **代码签名 / 公证 / GPG 仓库**：三项都是 `NOT RUN`（没有凭证），探针只记录前置、流程与未签名状态；未签名的 macOS `.app` 会被 Gatekeeper 拒绝，Windows 未签名安装包会触发 SmartScreen。NSIS 内嵌的 `uninstall.exe` 不在签名范围内（需要 `!uninstfinalize` 两遍构建）。
 - **Python 字节码缓存（Issue #151 U0 已处理）**：Python 默认会往源码所在的 `__pycache__` 写字节码缓存（P8 实测 Windows 安装目录可写时写了 6 处）；对已签名、公证的 macOS `.app` 包，往包内写文件会破坏代码签名的封印，root 属主的 deb 目录里则会留下卸载清理不到的缓存。决策：**不做预编译，拉起插件进程时统一设置 `PYTHONDONTWRITEBYTECODE=1`**，安装目录因此可以保持只读。内核 `supervisor` 与网关 `host` 共用 [`pluginipc.InterpreterEnv`](../../internal/pluginipc/interpreter_env.go)（同时设置 `PYTHONUNBUFFERED=1`、`PYTHONUTF8=1`），宿主环境里已有的同名变量（含 `=0` 与大小写不同的写法）会被剔除，不能让它失效；两处的单测都断言子进程环境含该变量。探针 `venv.bytecode` 因此从 WARN 改为必需项：插件运行后安装目录里出现任何新增或变化的 `__pycache__` 即 FAIL。下方“实测结论”的数字是该决策之前的历史运行，Windows 那 1 条 WARN 即此项；`postrm` 对 `__pycache__` 的清理保留，只作为用户手动运行 Python 或旧版本遗留缓存的兜底。
 - **Windows 的 `.bak` 残留**：更新后顶层多一个 `duohelm.exe.bak`（旧 exe 被占用无法立即删除，探针 `update.leftover` INFO），到下次更新才清理。
 - **跨进程没有环境锁**：daemon 与 CLI 同时为同一插件准备环境时没有文件锁，依赖 `uv` 自身对环境与缓存的加锁。
-- **清理旧环境、更新通道（预发布）区分、在线更新的重启 daemon**：都不在本期范围。
+- **清理旧环境、在线更新的重启 daemon**：都不在本期范围。
 - **三平台原生 runner 之外的覆盖**：Windows 与 macOS 的探针与发布验包在 GitHub Actions 托管 runner 上运行，Linux 在最小容器 `debian:12-slim` 与 `ubuntu:22.04 / 24.04`、`debian:12` 的 deb 验包容器里运行；Fedora / RPM、真机（带 GPU 与真实桌面）上的安装体验、AppImage 在非 x86_64 与非 FUSE 环境、真实的证书签名链都没有覆盖。
 
 ## 实测结论（探针 P8，三平台）

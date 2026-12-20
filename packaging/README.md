@@ -122,7 +122,7 @@ node packaging/verify-no-probes.mjs <目录|.zip|.tar.gz|.tgz|.tar|.deb>...
 
 ### `release-package.yml`
 
-只由 `workflow_dispatch`（输入严格 SemVer 版本号）与 `v*` tag 触发，不挂 `pull_request` 与分支 push，权限只读，第三方 action 固定到 SHA，不接触任何 secrets。`meta` 解析并校验版本号；`build` 在五个原生 runner（linux amd64 / arm64、windows amd64、macOS arm64 / amd64）上构建并验包后上传制品；`release` 汇总、再扫描最终发布集合、生成校验和与清单并签名。
+只由 `workflow_dispatch`（输入严格 SemVer 版本号与 `dry_run`，默认 `true`）与 `v*` tag 触发，不挂 `pull_request` 与分支 push，默认权限只读（只有 `publish` job 有 `contents: write`），第三方 action 固定到 SHA，只有 `sign` job 的一个步骤读测试私钥 Secret。`meta` 解析并校验版本号与 Tag（发布时另查 `origin/main` 祖先链与同名 Release）并输出发布渠道；`build` 在五个原生 runner（linux amd64 / arm64、windows amd64、macOS arm64 / amd64）上构建并验包后上传制品；`release` 汇总、再扫描最终发布集合、生成校验和与未签名清单并用临时测试密钥自检（`dry_run` 到此为止）；发布时预发布版再经 `sign`（Environment `release-prerelease`）→ `publish`（Draft、上传、自动公开、覆盖 `channel-prerelease`）→ `verify-published`（真实下载自检），正式版不签名，`publish` 只上传未签名清单并停在 Draft。完整契约见 [打包、uv 引导与自动更新](../docs/subsystems/packaging-update.md)“发布流水线”。判定逻辑在 `release-ci.mjs`（触发上下文、发布集合与摘要校验、资产核对、自检结果、跳转链白名单），由 `scripts/packaging-release-ci.test.mjs` 覆盖。
 
 | 平台 | 构建 | 验包 |
 | --- | --- | --- |
@@ -130,4 +130,4 @@ node packaging/verify-no-probes.mjs <目录|.zip|.tar.gz|.tgz|.tar|.deb>...
 | Windows（`windows-latest`） | cli / gateway 压缩包、gateway / desktop NSIS | 扫描暂存目录与 zip；`windows/verify-nsis.sh` 静默安装 / 卸载 |
 | macOS（`macos-latest`、`macos-15-intel`） | cli 压缩包、desktop DMG（未签名） | 扫描暂存目录、tar.gz 与挂载后的 DMG；`macos/verify-dmg.sh … unsigned` |
 
-签名清单用本次运行里现场生成的**临时测试密钥**（`key_id=test-release`）经 `duohelm-sign` 签名并验签，再对改动一字节的清单做负向自检；私钥与 `duohelm-sign` 都在 `RUNNER_TEMP`，上传目录只有 `manifest.json`、`manifest.json.sig`、`SHA256SUMS` 与公钥，客户端信任集合里没有这把公钥，它不是正式更新源。工作流不创建 GitHub Release；Windows 代码签名与 macOS 签名 / 公证保持环境变量门控且这里不设置（产出未签名产物），启用方式见上文各节。`scripts/packaging-release.test.mjs` 静态守住触发器、权限、SHA 固定、不接触 secrets、不上传暂存目录与私钥、每个平台都调用验包与 `verify-no-probes.mjs` 等结构约束（`release-package.yml` 平时不会在 PR CI 里运行）。
+`release` job 的临时测试密钥（`key_id=test-release`）只用来验证“清单契约 + 签名工具”整条链路：私钥与 `duohelm-sign` 都在 `RUNNER_TEMP`，上传目录只有 `manifest.json`、`manifest.json.sig`、`SHA256SUMS` 与公钥，任何渠道的信任集里都没有这把公钥，它不是更新源。真正随 Release 发布的清单由 `sign` job 用 `prerelease-2026` 签名（预发布），正式版由 Maintainer 离线签名。Windows 代码签名与 macOS 签名 / 公证保持环境变量门控且这里不设置（产出未签名产物），启用方式见上文各节。`scripts/packaging-release.test.mjs` 静态守住触发器、权限（唯一写权限在 `publish`）、SHA 固定、Secret 与 Environment 的位置、`dry_run` 默认值、不上传暂存目录与私钥、每个平台都调用验包与 `verify-no-probes.mjs`、构建矩阵与发布集合一致等结构约束（`release-package.yml` 平时不会在 PR CI 里运行）。
