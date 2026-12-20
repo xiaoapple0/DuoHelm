@@ -133,3 +133,29 @@ func TestSupervisorPassesVenvDirToBuilder(t *testing.T) {
 		})
 	}
 }
+
+// 拉起插件的子进程环境必须强制 PYTHONDONTWRITEBYTECODE=1（Issue #151 U0）：安装目录只读、macOS .app 签名封印不被运行期写入破坏。
+// 宿主环境里已有的同名变量（含显式 =0 与大小写不同的写法）不得与它并存或覆盖它。
+func TestDefaultCommandBuilderDisablesBytecodeCache(t *testing.T) {
+	t.Setenv("PYTHONDONTWRITEBYTECODE", "0")
+	m := mustManifest(t, fixtureManifest)
+	pluginDir := t.TempDir()
+	writeStubPython(t, filepath.Join(pluginDir, ".venv"))
+	cmd, err := DefaultCommandBuilder(LaunchSpec{PluginDir: pluginDir, Manifest: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := map[string]bool{}
+	for _, kv := range cmd.Env {
+		k, v, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(k, "PYTHONDONTWRITEBYTECODE") && v != "1" {
+			t.Errorf("子进程环境含非 1 的 %q", kv)
+		}
+		has[kv] = true
+	}
+	for _, want := range []string{"PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1", "PYTHONUTF8=1"} {
+		if !has[want] {
+			t.Errorf("子进程环境缺少 %q", want)
+		}
+	}
+}

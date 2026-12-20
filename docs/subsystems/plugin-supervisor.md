@@ -85,7 +85,7 @@
 ## 主运行时路径
 
 1. `Start`：`manifest.Load` → `SupportsPlatform` → `CheckCompatibility`，三者任一失败都在**拉起进程之前**落到终态并返回包装了 `ErrNotStarted` 的错误；通过后进入 `starting` 并启动运行协程，立即返回。
-2. 每次尝试（`attempt`）：创建 `pluginipc.Session`（轮换的一次性 Token）→ `CommandBuilder` 构建命令（默认 `cmd.Dir=pluginDir`，环境目录 `VenvDir`（空则 `.venv`）的 python `-m <entrypoint>`）→ `proctree.Start`（以 `context.Background()` 启动，使 `Stop` 能先走优雅关闭）→ 并发消费两条管道 → 等待就绪文件 → 建连 → `Handshake` 并校验。握手时限从 `CommandBuilder` 返回、进程拉起之后起算（环境准备不计入），覆盖就绪等待、建连与 RPC。
+2. 每次尝试（`attempt`）：创建 `pluginipc.Session`（轮换的一次性 Token）→ `CommandBuilder` 构建命令（默认 `cmd.Dir=pluginDir`，环境目录 `VenvDir`（空则 `.venv`）的 python `-m <entrypoint>`；子进程环境经 `pluginipc.InterpreterEnv` 强制 `PYTHONUNBUFFERED=1`、`PYTHONUTF8=1` 与 `PYTHONDONTWRITEBYTECODE=1`，后者让安装目录保持只读、不破坏 macOS `.app` 签名封印，Issue #151 U0，与网关 host 共用同一处）→ `proctree.Start`（以 `context.Background()` 启动，使 `Stop` 能先走优雅关闭）→ 并发消费两条管道 → 等待就绪文件 → 建连 → `Handshake` 并校验。握手时限从 `CommandBuilder` 返回、进程拉起之后起算（环境准备不计入），覆盖就绪等待、建连与 RPC。
 3. 握手通过进入 `active`：按 `HealthInterval` 周期 `Health`，连续 `HealthFailureThreshold` 次失败或进程退出即结束本次运行；持续 active 满 `StableWindow` 后连续失败计数清零。
 4. 结束一次运行（`finish`）：仅当已握手且为优雅停用时发 Shutdown RPC；超时或不适用则 `Terminate` 强杀进程树；等待进程退出、关闭连接、在 `DrainTimeout` 内收尽日志协程、关闭会话。
 5. 瞬态失败（拉起失败、握手超时、运行期崩溃、探活失败）计入连续失败并退避重启；达到 `MaxConsecutiveFailures` 转 `paused`（`AutoPaused=true`）。永久错误直接转 `failed`。`Stop` / `Pause` 在任何阶段（含退避等待）立即取消并等待运行协程退出。
@@ -142,7 +142,7 @@
 
 独立网关（`duohelm-gateway serve --plugin-dir <插件目录>`）需要在没有内核的主机上托管真实插件进程。`kernel/internal/supervisor` 与 `kernel/internal/manifest` 受 archtest R2 约束网关不得导入，所以网关复用的只是已下沉到根 `internal/` 的两个原语（`pluginipc`、`proctree`），宿主本身是 [`gateway/internal/host`](../../gateway/internal/host) 里一份**最小实现**，不是 supervisor 的复制：
 
-- **复用的契约不变**：会话私有目录、一次性会话 Token、环境变量注入、就绪文件、回环 TCP 与 Token 鉴权拦截器（见上文“本机 IPC 与鉴权”）；`proctree` 的进程树清理与已知边界（见“进程树清理”）。宿主以 `cmd.Dir = 插件目录` 拉起 `<插件目录>/.venv` 内的解释器 `python -m <entrypoint>`，`.venv` 必须由人预先 `uv sync --frozen` 准备好，缺失返回 `host.ErrVenvMissing`（提示准备命令），不创建环境、不联网。
+- **复用的契约不变**：会话私有目录、一次性会话 Token、环境变量注入、就绪文件、回环 TCP 与 Token 鉴权拦截器（见上文“本机 IPC 与鉴权”）；`proctree` 的进程树清理与已知边界（见“进程树清理”）。宿主以 `cmd.Dir = 插件目录` 拉起 `<插件目录>/.venv` 内的解释器 `python -m <entrypoint>`（子进程环境与 supervisor 共用 `pluginipc.InterpreterEnv`，含 `PYTHONDONTWRITEBYTECODE=1`），`.venv` 必须由人预先 `uv sync --frozen` 准备好，缺失返回 `host.ErrVenvMissing`（提示准备命令），不创建环境、不联网。
 - **清单只解析所需字段**：`plugin.id` / `version` / `runtime`（只允许 `python`）/ `entrypoint`（与 `manifest` 同一受限模块名格式，不得是命令行参数）/ `contracts`（只支持 `^M.m` 范围）；缺失或非法一律拒绝，清单必须是不超过 1 MiB 的普通文件（符号链接被拒绝）。宿主不读取的键（`permissions`、`timeouts` 等）被忽略，其完整校验仍属内核清单层，网关侧不对其作任何承诺；宿主也不做平台兼容判定。
 - **握手校验同口径**：`plugin_id`、`plugin_version` 必须与清单逐字相等，`contract_version` 必须是主生命周期契约，清单声明的每份契约都必须被网关登记（目前 `duohelm.plugin.v1` 与 `duohelm.echo.v1`，均 1.0）且插件报告的版本大版本相符、次版本不低于需求；握手后还要一次就绪的 Health 才算启动成功。启动失败（任一环节）返回的错误已脱敏 Token，且没有进程、会话目录或连接残留。
 - **与 supervisor 的差异**：没有六状态机、退避重启与自动暂停——`Host` 只有 Starting / Active / Failed / Stopped；运行期进程退出或连续 3 次 Health 失败转 Failed 并回收进程树，之后 `Conn` 返回错误（转发层对内核只报告固定的 `Unavailable`），**不自动重启**，恢复需重启网关。停机顺序同 supervisor：Shutdown RPC → `proctree.Terminate` 强杀整棵树 → 关闭连接 → 收尽日志 → 删除会话目录。

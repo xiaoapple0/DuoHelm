@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+
+	"github.com/xiaoapple0/duohelm/internal/pluginipc"
 )
 
 // ErrVenvMissing 表示插件目录里没有可用的 .venv 解释器：宿主不创建环境，必须先在插件目录执行 uv sync --frozen。
@@ -45,7 +47,8 @@ func defaultCommandBuilder(spec LaunchSpec) (*exec.Cmd, error) {
 	}
 	cmd := exec.Command(py, "-m", spec.Manifest.Entrypoint)
 	cmd.Dir = spec.PluginDir
-	// 解释器的 stdout 经管道时默认块缓冲，日志会迟迟不出现；强制无缓冲与 UTF-8，便于逐行转发。
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
+	// 强制无缓冲与 UTF-8（stdout 经管道时默认块缓冲，日志会迟迟不出现），并禁写字节码缓存（安装目录只读、.app 签名封印不被破坏）；
+	// 与内核 supervisor 共用 pluginipc.InterpreterEnv，不各写一遍。
+	cmd.Env = pluginipc.InterpreterEnv(os.Environ())
 	return cmd, nil
 }

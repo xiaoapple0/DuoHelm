@@ -26,6 +26,11 @@
 //   - DUOHELM_SESSION_TOKEN：crypto/rand 生成的 32 字节（256-bit）随机 Token（Base64URL 无填充），每次启动轮换，
 //     严禁写入任何日志或错误信息（见 [Token]）。
 //
+// # 解释器环境变量
+//
+// 拉起插件的 Python 解释器进程时，内核 supervisor 与网关 host 统一经 [InterpreterEnv] 设置 PYTHONUNBUFFERED=1、PYTHONUTF8=1 与
+// PYTHONDONTWRITEBYTECODE=1（禁写 __pycache__：安装目录可保持只读，macOS .app 的代码签名封印不被运行期写入破坏）。
+//
 // # 安全边界与已知限制
 //
 //   - 内核读取就绪文件后先严格校验端点（UDS 必须严格等于内核分配的路径；TCP 必须严格是 127.0.0.1:<1..65535>），

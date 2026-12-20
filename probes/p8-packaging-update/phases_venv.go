@@ -72,13 +72,19 @@ func (p *probe) runVenv(ctx context.Context) {
 	} else {
 		p.rep.add("venv.readonly", "环境准备与插件运行不改动安装目录里的插件 / wheels / python（字节码缓存除外）", pass, how+"三次 daemon 启动（离线、常规、常规无 wheels）之后快照一致")
 	}
-	// Python 运行期默认把 .pyc 写进源码所在的 __pycache__：安装目录可写时会被改动（.app 包内会破坏代码签名封印，root 属主的 deb 目录里则静默写不进去）。如实记录，不判失败。
+	p.checkBytecode(pycs, how)
+}
+
+// checkBytecode 判定 Python 运行期没有往安装目录写字节码缓存（必需项）。supervisor 与网关 host 拉起插件时统一设置 PYTHONDONTWRITEBYTECODE=1
+// （internal/pluginipc.InterpreterEnv），所以哪怕安装目录可写，也不应出现新增或变化的 __pycache__：写了就是 FAIL
+// （macOS 已签名 .app 包内这会改动包内容、破坏代码签名封印；root 属主的 deb 目录里则静默写不进去）。
+func (p *probe) checkBytecode(pycs []snapDiff, how string) {
+	const id, title = "venv.bytecode", "Python 运行期没有往安装目录写字节码缓存（__pycache__）"
 	if len(pycs) > 0 {
-		p.rep.add("venv.bytecode", "Python 运行期没有往安装目录写字节码缓存（__pycache__）", warn,
-			fmt.Sprintf("安装目录可写时写入了 %d 处字节码缓存（%s）。macOS 的已签名 .app 包内这会改动包内容、可能破坏签名封印；建议 supervisor 给插件进程设 PYTHONDONTWRITEBYTECODE=1 或 PYTHONPYCACHEPREFIX 指向数据目录", len(pycs), joinDiffs(pycs)))
-	} else {
-		p.rep.add("venv.bytecode", "Python 运行期没有往安装目录写字节码缓存（__pycache__）", pass, how+"没有新增或变化的 __pycache__")
+		p.rep.add(id, title, fail, fmt.Sprintf("写入了 %d 处字节码缓存（%s）：插件进程应带 PYTHONDONTWRITEBYTECODE=1（pluginipc.InterpreterEnv），否则安装目录可写时会改动包内容、破坏 macOS 已签名 .app 的签名封印", len(pycs), joinDiffs(pycs)))
+		return
 	}
+	p.rep.add(id, title, pass, how+"没有新增或变化的 __pycache__")
 }
 
 // checkLockRelocatable 核对发布包里的 uv.lock 是脱离开发路径的：来源只有相对路径的本地 wheels 目录，没有 PyPI 或绝对路径。
