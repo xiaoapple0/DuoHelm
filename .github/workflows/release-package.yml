@@ -1,0 +1,284 @@
+name: Release Package
+
+# 发布打包流水线（Issue #87 P8.3b）：在三平台原生 runner 上构建正式产物（duohelm / duohelm-desktop / duohelm-gateway 的压缩包、
+# NSIS、DMG、deb、AppImage），运行安装验包脚本与“不含 probes/”机械校验，再生成校验和与用【临时测试密钥】签名的更新清单并上传制品。
+# 只由 workflow_dispatch 与 v* tag 触发：不挂 pull_request，也不挂分支 push，不进入常规 PR CI（约定见 packaging/README.md）。
+# 本工作流只产出制品，不创建 GitHub Release，也不接触任何发布凭证：
+#   - 签名清单用本次运行里现场生成的临时 Ed25519 密钥（key_id=test-release）签名，只用于验证“清单契约 + 签名工具”整条链路；
+#     私钥留在 RUNNER_TEMP，绝不进入上传目录，客户端的信任集合里也没有对应公钥，所以它不能被当作正式更新源；
+#   - Windows 代码签名与 macOS 签名 / 公证由环境变量门控（DUOHELM_SIGN_HOOK、DUOHELM_MACOS_*，见 packaging/README.md），这里一概不设置，产出未签名产物。
+# 完整构建要运行目标平台的 uv 与 pip，所以每个平台都在原生 runner 上构建；Linux 在 ubuntu:22.04 基线容器里构建（glibc 取最老的目标发行版）。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "发布版本号（严格 SemVer，如 1.2.3 或 1.2.3-rc.1；不带 v 前缀）"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+# 同一 ref 的打包串行，不取消进行中的运行（发布锚点不能被半路取消）。
+concurrency:
+  group: release-package-${{ github.ref }}
+  cancel-in-progress: false
+
+# 第三方 action 固定到完整 commit SHA（注释为对应 tag），升级时同时更新两者。
+jobs:
+  # 统一版本号：tag 触发取 v 之后的部分，手动触发取输入；两者都必须是 packaging 接受的严格 SemVer（拒绝 dev、v 前缀、前导零、构建元数据）。
+  meta:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # 输入与 ref 名只经环境变量传入脚本，不拼进脚本文本。
+      - id: v
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            raw="${REF_NAME#v}"
+            [ "$raw" != "$REF_NAME" ] || { echo "tag $REF_NAME 不以 v 开头" >&2; exit 1; }
+          else
+            raw="$INPUT_VERSION"
+          fi
+          VERSION_RAW="$raw" node -e "import('./packaging/lib/validate.mjs').then((m) => m.validateVersion(process.env.VERSION_RAW))"
+          echo "版本号: $raw"
+          echo "version=$raw" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-amd64, os: ubuntu-latest, kind: linux, goarch: amd64 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, kind: linux, goarch: arm64 }
+          - { name: windows-amd64, os: windows-latest, kind: windows, goarch: amd64 }
+          - { name: macos-arm64, os: macos-latest, kind: macos, goarch: arm64 }
+          - { name: macos-amd64, os: macos-15-intel, kind: macos, goarch: amd64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # 版本从 go.mod 读取，不另写一份。
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # uv 版本全仓唯一真源是 Taskfile.yml 的 UV_VERSION（build.mjs 也会核对随附 uv 的版本）。
+      - name: Read uv version from Taskfile.yml
+        run: |
+          v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 UV_VERSION" >&2; exit 1; }
+          echo "UV_VERSION=$v" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: Prepare output directory
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then out="$(cygpath -m "$RUNNER_TEMP")/out"; else out="$RUNNER_TEMP/out"; fi
+          mkdir -p "$out"
+          echo "OUT=$out" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------ Linux：基线容器构建 + 三个发行版容器验装
+      - name: Build Linux artifacts in the Ubuntu 22.04 baseline container
+        if: matrix.kind == 'linux'
+        run: |
+          bash packaging/linux/baseline-build.sh --repo "$GITHUB_WORKSPACE" --out "$OUT" --version "$VERSION" \
+            --goroot "$(go env GOROOT)" --node "$(dirname "$(dirname "$(command -v node)")")" --uv-bin "$(command -v uv)"
+          ls -l "$OUT"
+
+      - name: Verify Linux artifacts contain no probes
+        if: matrix.kind == 'linux'
+        run: |
+          node packaging/verify-no-probes.mjs "$OUT"
+          # AppImage 的 squashfs 由 AppImage 自己解出再扫描（Node 读不了）
+          for img in "$OUT"/*.AppImage; do
+            [ -e "$img" ] || continue
+            tmp="$(mktemp -d)"
+            chmod +x "$img"
+            (cd "$tmp" && "$img" --appimage-extract > /dev/null)
+            node packaging/verify-no-probes.mjs "$tmp/squashfs-root"
+          done
+
+      # 在 Ubuntu 22.04 / 24.04 / Debian 12 的干净容器里 apt 安装、校验、离线建插件环境并卸载（verify-linux.sh 要求 root，容器内即 root）。
+      - name: Verify deb packages in Ubuntu 22.04 / 24.04 / Debian 12 containers
+        if: matrix.kind == 'linux'
+        run: |
+          set -euo pipefail
+          for image in ubuntu:22.04 ubuntu:24.04 debian:12; do
+            for spec in "cli:duohelm-${VERSION}-linux-${{ matrix.goarch }}.deb" "desktop:duohelm-desktop-${VERSION}-linux-${{ matrix.goarch }}.deb"; do
+              echo "=== $image ${spec%%:*}"
+              docker run --rm -v "$GITHUB_WORKSPACE/packaging/linux:/verify:ro" -v "$OUT:/pkg:ro" "$image" \
+                bash /verify/verify-linux.sh deb "/pkg/${spec#*:}" "${spec%%:*}" "$VERSION"
+            done
+          done
+
+      - name: Verify AppImage (amd64 only)
+        if: matrix.kind == 'linux' && matrix.goarch == 'amd64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0t64 libayatana-appindicator3-1
+          bash packaging/linux/verify-linux.sh appimage "$OUT/duohelm-desktop-${VERSION}-linux-amd64.AppImage" desktop "$VERSION"
+
+      # ------------------------------------------------------------ Windows：压缩包 + NSIS，静默安装 / 卸载验包
+      - name: Build Windows artifacts
+        if: matrix.kind == 'windows'
+        run: |
+          MAKENSIS="C:/Program Files (x86)/NSIS/makensis.exe"
+          if [ ! -x "/c/Program Files (x86)/NSIS/makensis.exe" ]; then
+            choco install nsis -y --no-progress > "$RUNNER_TEMP/choco.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/choco.log"; exit 1; }
+          fi
+          uv_bin="$(cygpath -m "$(command -v uv)")"
+          for spec in cli:archive gateway:archive gateway:nsis desktop:nsis; do
+            node packaging/build.mjs --product "${spec%%:*}" --format "${spec##*:}" --version "$VERSION" --out "$OUT" --uv-bin "$uv_bin" --makensis "$MAKENSIS"
+          done
+          ls -l "$OUT"
+
+      # 安装包由暂存目录编译而来：扫描暂存树（含 wheel 展开）与全部压缩包；安装包本身 Node 读不了，由下面的静默安装验包覆盖其行为。
+      - name: Verify Windows artifacts contain no probes
+        if: matrix.kind == 'windows'
+        run: node packaging/verify-no-probes.mjs "$OUT/stage" "$OUT"/*.zip
+
+      - name: Verify NSIS installers (silent install and uninstall)
+        if: matrix.kind == 'windows'
+        run: |
+          set -euo pipefail
+          for product in gateway desktop; do
+            bash packaging/windows/verify-nsis.sh "$product" "$OUT/duohelm-${product}-${VERSION}-windows-amd64-setup.exe" "C:/duohelm-verify/$product" "$VERSION"
+          done
+
+      # ------------------------------------------------------------ macOS：压缩包 + DMG（未签名）
+      - name: Build macOS artifacts (unsigned)
+        if: matrix.kind == 'macos'
+        run: |
+          for spec in cli:archive desktop:dmg; do
+            node packaging/build.mjs --product "${spec%%:*}" --format "${spec##*:}" --version "$VERSION" --out "$OUT" --uv-bin "$(command -v uv)"
+          done
+          ls -l "$OUT"
+
+      - name: Verify macOS artifacts contain no probes
+        if: matrix.kind == 'macos'
+        run: |
+          dmg="$OUT/duohelm-desktop-${VERSION}-darwin-${{ matrix.goarch }}.dmg"
+          node packaging/verify-no-probes.mjs "$OUT/stage" "$OUT"/*.tar.gz
+          mnt="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -noverify -mountpoint "$mnt" "$dmg" > /dev/null
+          rc=0
+          node packaging/verify-no-probes.mjs "$mnt" || rc=$?
+          hdiutil detach "$mnt" -quiet || true
+          exit "$rc"
+
+      - name: Verify DMG (unsigned mode)
+        if: matrix.kind == 'macos'
+        run: bash packaging/macos/verify-dmg.sh "$OUT/duohelm-desktop-${VERSION}-darwin-${{ matrix.goarch }}.dmg" "$RUNNER_TEMP/dmg-verify" "$VERSION" unsigned
+
+      # ------------------------------------------------------------ 上传：只上传顶层制品与 .sha256，不含 stage / work
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.name }}
+          path: ${{ runner.temp }}/out/duohelm-*
+          if-no-files-found: error
+          retention-days: 14
+
+  # 汇总：合并全部平台制品，对最终发布集合再扫描一遍，生成 SHA256SUMS 与更新清单，用本次运行的临时测试密钥签名并自检。
+  release:
+    name: Checksums and test-signed manifest
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify the final release set contains no probes
+        run: |
+          ls -l dist
+          node packaging/verify-no-probes.mjs dist
+
+      # 清单只收 build.mjs 产出的制品（文件名与旁路摘要都核对）；URL 指向将来的 GitHub Release 下载地址，本工作流不创建 Release。
+      - name: Generate checksums and manifest
+        env:
+          BASE_URL: https://github.com/${{ github.repository }}/releases/download/v${{ needs.meta.outputs.version }}
+        run: |
+          mkdir -p signed
+          node packaging/release-manifest.mjs --dir dist --version "$VERSION" --base-url "$BASE_URL" --manifest signed/manifest.json --checksums signed/SHA256SUMS
+          cat signed/SHA256SUMS
+
+      # 临时测试密钥：私钥只存在于 RUNNER_TEMP，上传目录 signed/ 里只放公钥。duohelm-sign 编译到 RUNNER_TEMP，不进入任何上传目录。
+      - name: Sign the manifest with an ephemeral test key and self-check
+        run: |
+          set -euo pipefail
+          keys="$RUNNER_TEMP/test-keys"
+          mkdir -p "$keys"
+          go build -o "$RUNNER_TEMP/duohelm-sign" ./internal/update/cmd/duohelm-sign
+          sign="$RUNNER_TEMP/duohelm-sign"
+          "$sign" genkey -id test-release -out-dir "$keys"
+          "$sign" sign -key "$keys/test-release.key" -id test-release -manifest signed/manifest.json -out signed/manifest.json.sig
+          cp "$keys/test-release.pub" signed/test-release.pub
+          "$sign" verify -pub signed/test-release.pub -manifest signed/manifest.json
+          # 负向自检：清单被改动一个字节后必须验签失败
+          cp signed/manifest.json "$RUNNER_TEMP/tampered.json"
+          cp signed/manifest.json.sig "$RUNNER_TEMP/tampered.json.sig"
+          printf ' ' >> "$RUNNER_TEMP/tampered.json"
+          if "$sign" verify -pub signed/test-release.pub -manifest "$RUNNER_TEMP/tampered.json"; then
+            echo "被篡改的清单居然通过了验签" >&2
+            exit 1
+          fi
+          # 上传目录里不得有私钥或签名工具
+          if ls signed | grep -E '\.key$|duohelm-sign'; then
+            echo "signed/ 里出现了私钥或签名工具" >&2
+            exit 1
+          fi
+          ls -l signed
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-signed-manifest
+          path: signed/*
+          if-no-files-found: error
+          retention-days: 14
