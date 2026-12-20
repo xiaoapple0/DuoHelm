@@ -1,0 +1,95 @@
+#!/bin/sh
+# DuoHelm AppImage 的入口（Issue #87 P8.3a-2）。
+#
+# AppImage 的挂载点（/tmp/.mount_*）随外壳退出而卸载，而 duohelm daemon 脱离外壳独立常驻、其插件进程又要用内置 Python：
+# 它们都不能从挂载点运行，否则外壳一退出就被抽走可执行文件。所以首次运行（或换了新版本的 AppImage）时，AppRun 把常驻部分——
+# duohelm、uv、plugins、wheels、python 与渠道标记——复制到固定的用户数据目录，内核与插件都从那里运行；只有桌面外壳
+# duohelm-desktop 留在挂载点里运行（它随窗口退出，不常驻）。落地目录里的渠道标记是 archive：它是用户可写的压缩包式安装，
+# 更新器可以原地替换其中的 duohelm。
+#
+# 落地目录：${XDG_DATA_HOME:-$HOME/.local/share}/duohelm/appimage-runtime
+# 重装判据：目录里的 .duohelm-installed-from 与本 AppImage 的 .duohelm-bundle-version 不同才重装（旧版 AppImage 不会把更新器已升级的
+#   内核降级回去；新版 AppImage 会覆盖）。重装前先请旧内核有序停机（失败也继续），复制到 <目录>.new 后再原子改名，复制失败不会留下半成品。
+# 并发：用 <目录>.lock（mkdir 原子）串行化，最多等待 DUOHELM_APPIMAGE_LOCK_WAIT 秒（默认 120）。
+# 只用 POSIX sh；变量一律加花括号。
+set -eu
+
+die() { echo "AppRun: $*" >&2; exit 1; }
+
+here="$(dirname "$(readlink -f "$0")")"
+src="${here}/usr/lib/duohelm"
+[ -f "${src}/.duohelm-bundle-version" ] || die "AppImage 内容不完整：缺少 .duohelm-bundle-version"
+want="$(cat "${src}/.duohelm-bundle-version")"
+case "${want}" in
+  "" | *[!0-9A-Za-z.~-]*) die "版本标记不合法: ${want}" ;;
+esac
+
+data_home="${XDG_DATA_HOME:-}"
+if [ -z "${data_home}" ]; then
+  [ -n "${HOME:-}" ] || die "既没有 XDG_DATA_HOME 也没有 HOME，无法确定落地目录"
+  data_home="${HOME}/.local/share"
+fi
+case "${data_home}" in
+  /*) ;;
+  *) die "XDG_DATA_HOME 必须是绝对路径: ${data_home}" ;;
+esac
+
+dest="${data_home}/duohelm/appimage-runtime"
+stamp="${dest}/.duohelm-installed-from"
+installed_version() { cat "${stamp}" 2> /dev/null || true; }
+
+install_runtime() {
+  lock="${dest}.lock"
+  new="${dest}.new"
+  old="${dest}.old"
+  mkdir -p "$(dirname "${dest}")" || die "无法创建 $(dirname "${dest}")"
+  waited=0
+  limit="${DUOHELM_APPIMAGE_LOCK_WAIT:-120}"
+  until mkdir "${lock}" 2> /dev/null; do
+    # 另一个实例正在安装：等它装完；装好的版本就是我们要的则直接返回。
+    if [ "$(installed_version)" = "${want}" ]; then return 0; fi
+    [ "${waited}" -lt "${limit}" ] || die "安装锁 ${lock} 超过 ${limit} 秒没有释放。确认没有其他 DuoHelm AppImage 在运行后，手工删除该目录再重试"
+    waited=$((waited + 1))
+    sleep 1
+  done
+  if [ "$(installed_version)" = "${want}" ]; then rmdir "${lock}"; return 0; fi
+
+  # 旧内核可能正从旧目录运行：先请它有序退出（没有在运行或不是同一数据目录都无所谓）。
+  if [ -x "${dest}/duohelm" ]; then "${dest}/duohelm" shutdown --wait 30s > /dev/null 2>&1 || true; fi
+
+  rm -rf "${new}" "${old}"
+  if mkdir -p "${new}" \
+    && cp -Rp "${src}/duohelm" "${src}/uv" "${src}/plugins" "${src}/wheels" "${src}/python" \
+      "${src}/.duohelm-install-channel" "${src}/LICENSE" "${src}/README.txt" "${new}/" \
+    && printf '%s\n' "${want}" > "${new}/.duohelm-installed-from"; then
+    :
+  else
+    rm -rf "${new}"
+    rmdir "${lock}" || true
+    die "复制内核与运行时到 ${dest} 失败（磁盘空间不足或目录不可写？）"
+  fi
+  if [ -e "${dest}" ] && ! mv "${dest}" "${old}"; then
+    rm -rf "${new}"
+    rmdir "${lock}" || true
+    die "无法移开旧的落地目录 ${dest}"
+  fi
+  if ! mv "${new}" "${dest}"; then
+    if [ -e "${old}" ]; then mv "${old}" "${dest}" || true; fi
+    rm -rf "${new}"
+    rmdir "${lock}" || true
+    die "无法就位新的落地目录 ${dest}"
+  fi
+  rm -rf "${old}"
+  rmdir "${lock}" || true
+}
+
+if [ "$(installed_version)" != "${want}" ]; then install_runtime; fi
+
+exec "${src}/duohelm-desktop" \
+  --daemon-bin "${dest}/duohelm" \
+  --plugins-dir "${dest}/plugins" \
+  "--daemon-arg=--auto-setup-venv" \
+  "--daemon-arg=--offline-venv" \
+  "--daemon-arg=--wheel-dir=${dest}/wheels" \
+  "--daemon-arg=--python-dir=${dest}/python" \
+  "$@"

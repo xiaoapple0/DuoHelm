@@ -1,17 +1,20 @@
 /**
- * 发布产物的暂存目录（Issue #87 P8.3a-1）：三平台、压缩包与 NSIS 共用同一套布局，这里是它的单一真相源。
+ * 发布产物的暂存目录（Issue #87 P8.3a-1，P8.3a-2 起 DMG / deb / AppImage 也从这里取料）：三平台、各种格式共用同一套布局，这里是它的单一真相源。
  *
  *   <暂存目录>/
  *     duohelm[.exe]                 内核 / CLI（cli、desktop 产品）
- *     duohelm-desktop.exe           桌面外壳（desktop 产品）
+ *     duohelm-desktop[.exe]         桌面外壳（desktop 产品）
  *     duohelm-gateway[.exe]         独立网关宿主（gateway 产品）
  *     uv[.exe]                      随附 uv（版本与 Taskfile.yml 的 UV_VERSION 一致）；与 duohelm 同目录，pyenv.ResolveUV 据此找到它
- *     .duohelm-install-channel      安装渠道标记（archive 或 nsis），更新器 internal/update.DetectChannel 据此选替换策略
+ *     .duohelm-install-channel      安装渠道标记（archive / nsis / macos-app / deb），更新器 internal/update.DetectChannel 据此选替换策略
  *     setup-plugin.cmd              仅 gateway：安装时离线建插件 .venv（网关宿主没有内置环境准备）
  *     plugins/sim-echo/             插件源码 + 脱离相对路径的 pyproject.toml 与 uv.lock
  *     wheels/                       duohelm-sdk、duohelm-proto 与第三方运行期依赖的 wheel（门禁 PKG_DEPS 方案 b）
  *     python/cpython-<版本>-…/      随包内置的 python-build-standalone（门禁 PY_RUNTIME）；运行时 UV_PYTHON_INSTALL_DIR 指向 python/
  *     LICENSE、README.txt
+ *
+ * macOS .app、Linux deb、AppImage 在各自的 packaging/macos、packaging/linux 里把这套暂存树重排成平台约定的目录（不改变其中的相对关系：
+ * uv 始终与 duohelm 同目录，plugins / wheels / python 始终是同一个根下的三个兄弟目录）。
  *
  * 构建只编译白名单里的三个包（见 [GO_PACKAGES]），从不使用 ./...，因此 probes/ 下的独立模块不可能被编进来；
  * 暂存完成后再对整棵树做一次“不含 probes/ 路径段”的断言。
@@ -30,6 +33,9 @@ export const BUNDLED_PLUGINS = Object.freeze(['sim-echo']);
  * 必须满足插件的 requires-python，并且与下载第三方 wheel 时使用的解释器同一个版本。
  */
 export const PYTHON_VERSION = '3.12.16';
+
+/** 随包 macOS 应用支持的最低系统版本：Go 构建的 MACOSX_DEPLOYMENT_TARGET 与 Info.plist 的 LSMinimumSystemVersion 共用（探针 P7c 的 macOS 12 基线）。 */
+export const MACOS_MIN_VERSION = '12.0';
 
 /** 白名单：可执行文件名（不含 .exe）→ 要编译的包、工作目录（相对仓库根）与是否需要 CGO。 */
 export const GO_PACKAGES = Object.freeze({
@@ -60,12 +66,18 @@ export function goBuildCommand(req, exeName, repoRoot, outFile) {
   const spec = GO_PACKAGES[base];
   if (/probes/i.test(spec.pkg) || /probes/i.test(spec.dir)) throw new Error(`构建目标不得位于 probes/ 下: ${spec.pkg}`);
   const cgo = spec.gui && req.goos !== 'windows' ? '1' : '0';
+  // Wails v3.1.0 在 Linux 默认是 GTK4 / WebKitGTK 6.0，目标发行版基线（Ubuntu 22.04 / Debian 12）提供的是 WebKit2GTK 4.1，所以必须 -tags gtk3
+  // （见 docs/subsystems/desktop-shell.md）。GOFLAGS 被清空，标签只能经命令行参数传入。
+  const tags = spec.gui && req.goos === 'linux' ? ['-tags', 'gtk3'] : [];
+  const env = { ...process.env, GOOS: req.goos, GOARCH: req.goarch, CGO_ENABLED: cgo, GOFLAGS: '' };
+  // 与 Info.plist 的 LSMinimumSystemVersion 一致，cgo 的 clang 据此设置最低系统版本。
+  if (req.goos === 'darwin') env.MACOSX_DEPLOYMENT_TARGET = MACOS_MIN_VERSION;
   return {
     cmd: 'go',
-    args: ['build', '-trimpath', '-ldflags', ldflags(req.version, { gui: spec.gui, goos: req.goos }), '-o', outFile, spec.pkg],
+    args: ['build', '-trimpath', ...tags, '-ldflags', ldflags(req.version, { gui: spec.gui, goos: req.goos }), '-o', outFile, spec.pkg],
     cwd: path.join(repoRoot, spec.dir),
     // GOFLAGS 显式清空：继承来的 -tags / -mod 之类会改变产物，发布构建不接受宿主环境的影响。
-    env: { ...process.env, GOOS: req.goos, GOARCH: req.goarch, CGO_ENABLED: cgo, GOFLAGS: '' },
+    env,
   };
 }
 
@@ -118,16 +130,55 @@ export function renderReadme(req) {
       '',
     ].join('\n');
   }
-  return [
-    ...common,
-    '启动内核（首次启动时在用户数据目录离线准备插件环境，不需要预装 Python，不联网）：',
-    `  duohelm${e} daemon --plugins-dir plugins --auto-setup-venv --offline-venv --wheel-dir wheels --python-dir python`,
-    '',
+  const daemonCmd = (root) => `duohelm${e} daemon --plugins-dir ${root}plugins --auto-setup-venv --offline-venv --wheel-dir ${root}wheels --python-dir ${root}python`;
+  const tail = [
     '查看插件：',
     `  duohelm${e} plugin list`,
     '',
     '更新：duohelm update check|apply（更新器依据本目录的 .duohelm-install-channel 选择替换策略，请不要删除该文件）。',
     '',
+  ];
+  if (req.format === 'deb') {
+    // deb 里的文件归 root 且受 dpkg 管理：只读安装，环境在用户数据目录；升级靠 apt 或手动安装新 deb，更新器只提示。
+    const lib = '/usr/lib/duohelm';
+    return [
+      ...common,
+      `安装位置：${lib}（只读；插件环境在各用户的数据目录里离线准备，不需要预装 Python，不联网）。升级请安装新的 deb，更新器对 deb 渠道只提示、不替换。`,
+      '',
+      req.product === 'cli'
+        ? '后台常驻：systemctl --user enable --now duohelm（单元文件 /usr/lib/systemd/user/duohelm.service；无人登录时常驻需要 loginctl enable-linger <用户>）'
+        : '启动：从应用菜单打开 DuoHelm，或运行 duohelm-desktop。',
+      `手工启动内核：${daemonCmd(`${lib}/`)}`,
+      '',
+      ...tail,
+    ].join('\n');
+  }
+  if (req.format === 'dmg') {
+    return [
+      ...common,
+      '把 DuoHelm.app 拖进“应用程序”即安装。首次启动时内核在用户数据目录离线准备插件环境（不需要预装 Python，不联网）。',
+      'App 内布局：Contents/MacOS 放 duohelm-desktop、duohelm 与 uv，Contents/Resources 放 plugins、wheels、python 与渠道标记。',
+      '没有经过 Apple 公证的构建（发布环境未配置证书）首次打开会被 Gatekeeper 拦截，需要在“系统设置 → 隐私与安全性”里手工放行。',
+      '',
+      ...tail,
+    ].join('\n');
+  }
+  if (req.format === 'appimage') {
+    return [
+      ...common,
+      'AppImage 的挂载点会随外壳退出而卸载，所以常驻的内核不能从挂载点运行：首次运行时 AppRun 把 duohelm、uv、插件与内置 Python',
+      '复制到 $XDG_DATA_HOME/duohelm/appimage-runtime（默认 ~/.local/share/duohelm/appimage-runtime），内核与插件都从那里运行。',
+      '系统需要自带 libwebkit2gtk-4.1-0、libgtk-3-0 与 libayatana-appindicator3-1（AppImage 不捆绑它们）。',
+      '',
+      ...tail,
+    ].join('\n');
+  }
+  return [
+    ...common,
+    '启动内核（首次启动时在用户数据目录离线准备插件环境，不需要预装 Python，不联网）：',
+    `  ${daemonCmd('')}`,
+    '',
+    ...tail,
   ].join('\n');
 }
 
