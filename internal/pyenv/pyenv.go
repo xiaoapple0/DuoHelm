@@ -29,8 +29,9 @@
 //   - 超时或取消时只强杀 uv 进程本身，不做进程树回收（R8 把 proctree 收口在 supervisor）；uv 为构建 sdist 临时派生的 Python
 //     子进程可能短暂残留；若它们仍占用环境目录里的文件（Windows 上会阻止删除），失败清理的 RemoveAll 可能不完整，
 //     这时没有完成标记，下次 EnsureEnv 一律重新同步，不会把半成品当作就绪。
-//   - 离线组合 --frozen + --offline + --no-index + --find-links 能否按锁文件哈希装上本地 wheel 由 P8.4a 实测给出结论；
-//     本包只固定参数拼装，并有“已有本地 uv 缓存”时的真实 uv 测试。
+//   - 离线组合 --frozen + --offline + --no-index + --find-links 能否按锁文件哈希装上本地 wheel 由探针 P8（probes/p8-packaging-update，
+//     P8.4a）实测：Windows 本机上发布包（锁文件来源是相对路径 ../../wheels）装上，wheel 被改 1 字节被哈希拒绝；
+//     Linux 与 macOS 尚未实测。本包只固定参数拼装，并有“已有本地 uv 缓存”时的真实 uv 测试。
 package pyenv
 
 import (
