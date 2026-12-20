@@ -462,3 +462,75 @@ test('verify-dmg.sh 与 make-dmg.sh：参数不合法时以 2 退出（不会因
     assert.equal(r.status, 2, `make-dmg 参数 ${JSON.stringify(args)} 应以 2 退出: ${r.stdout}${r.stderr}`);
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------- make-dmg.sh 的 hdiutil 重试与错误可见性
+
+/**
+ * 在同一个 bash 里定义假的 hdiutil / ditto / sleep 函数后 source make-dmg.sh（函数优先于 PATH，不碰真实 hdiutil 与宿主机磁盘镜像）。
+ * 假 hdiutil 前 failFirst 次以 1 退出并向 stderr 打 “Resource busy”（先留下半成品，像真实失败那样；已存在输出时按真实行为拒绝，因为没有 -ov）。
+ */
+function runMakeDmg(t, tools, failFirst) {
+  const d = tmp(t);
+  const app = path.join(d, 'DuoHelm.app');
+  fs.mkdirSync(path.join(app, 'Contents'), { recursive: true });
+  const dmg = path.join(d, 'out', 'o.dmg');
+  const state = path.join(d, 'state');
+  fs.mkdirSync(state);
+  const prelude = [
+    'hdiutil() {',
+    '  echo "$*" >> "${STATE}/hdiutil.log"',
+    '  n="$(wc -l < "${STATE}/hdiutil.log" | tr -d " ")"',
+    '  eval "out=\\"\\${$#}\\""',
+    '  if [ -e "${out}" ]; then echo "hdiutil: create failed - File exists" >&2; return 1; fi',
+    '  if [ "${n}" -le "${FAIL_FIRST}" ]; then : > "${out}"; echo "hdiutil: create failed - Resource busy" >&2; return 1; fi',
+    '  echo "created: ${out}"; : > "${out}"',
+    '}',
+    'ditto() { mkdir -p "$2" && cp -R "$1/." "$2/"; }',
+    // Windows 的 Git Bash 默认不能建符号链接；链接只影响镜像内容，不影响这里要测的重试逻辑。
+    'ln() { :; }',
+    'sleep() { echo "$*" >> "${STATE}/sleep.log"; }',
+    '. "$0" "$@"',
+  ].join('\n');
+  const r = spawnSync('bash', ['-c', prelude, tools.posix(path.join(MAC, 'make-dmg.sh')), tools.posix(app), tools.posix(dmg), 'DuoHelm 1.2.3'],
+    { encoding: 'utf8', env: isolatedEnv({ STATE: tools.posix(state), FAIL_FIRST: String(failFirst) }), timeout: 60000 });
+  const lines = (name) => (fs.existsSync(path.join(state, name)) ? fs.readFileSync(path.join(state, name), 'utf8').split('\n').filter(Boolean) : []);
+  return { r, dmg, hdiutil: lines('hdiutil.log'), sleeps: lines('sleep.log') };
+}
+
+test('make-dmg.sh：hdiutil create 偶发失败时先清掉半成品再有限重试，最终成功；真实报错不被吞（不加 -quiet）', (t) => {
+  const tools = shellTools();
+  if (!tools) { t.skip('没有 bash（或 Windows 上没有 cygpath）'); return; }
+  const x = runMakeDmg(t, tools, 2);
+  assert.equal(x.r.status, 0, `${x.r.stdout}${x.r.stderr}`);
+  assert.equal(x.hdiutil.length, 3, '前两次失败、第三次成功');
+  assert.ok(fs.existsSync(x.dmg), '成功后必须有 DMG');
+  assert.equal(x.sleeps.length, 2, '每次失败后退避一次');
+  assert.match(x.r.stderr, /Resource busy/, 'hdiutil 的真实报错必须出现在 stderr');
+  for (const call of x.hdiutil) {
+    assert.match(call, /^create /);
+    assert.ok(!/(^|\s)-quiet(\s|$)/.test(call), `hdiutil create 不得带 -quiet（它会关掉 stderr，失败原因丢失）: ${call}`);
+    assert.match(call, /-format UDZO/);
+  }
+  assert.match(x.r.stdout, /已生成/);
+});
+
+test('make-dmg.sh：hdiutil create 持续失败时重试次数有上限，以非零（且不是参数错误的 2）退出、stderr 带着真实报错、不留下半成品', (t) => {
+  const tools = shellTools();
+  if (!tools) { t.skip('没有 bash（或 Windows 上没有 cygpath）'); return; }
+  const x = runMakeDmg(t, tools, 1000);
+  assert.equal(x.r.status, 1, `${x.r.stdout}${x.r.stderr}`);
+  assert.equal(x.hdiutil.length, 4, '最多尝试 4 次');
+  assert.equal(x.sleeps.length, 3, '最后一次失败后不再退避');
+  assert.match(x.r.stderr, /Resource busy/);
+  assert.match(x.r.stderr, /make-dmg\.sh.*4/, '报错要说明已尝试的次数');
+  assert.ok(!fs.existsSync(x.dmg), '失败后不得留下半成品 DMG（build-dmg 会把存在的文件当成产物）');
+  assert.ok(!/已生成/.test(x.r.stdout));
+});
+
+test('verify-dmg.sh：挂载与卸载镜像的 hdiutil 不加 -quiet（失败原因要能在 CI 日志里看到）；只有清理里尽力而为的 detach 可以静默', () => {
+  const text = fs.readFileSync(path.join(MAC, 'verify-dmg.sh'), 'utf8');
+  const code = text.split('\n').filter((l) => !/^\s*#/.test(l));
+  const checked = code.filter((l) => /\bhdiutil\s+(attach|detach)\b/.test(l) && !/^cleanup\(\)/.test(l));
+  assert.equal(checked.length, 2, '应有一次挂载和一次受检的卸载');
+  for (const l of checked) assert.ok(!/-quiet/.test(l), `不得静默: ${l}`);
+});

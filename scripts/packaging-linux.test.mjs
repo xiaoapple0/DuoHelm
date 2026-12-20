@@ -576,6 +576,20 @@ test('verify-linux.sh：预发布版本号的 deb 版本转换与 build-deb 的 
   }
 });
 
+test('baseline-build.sh：容器装了 appimagetool 依赖的 file 命令（缺它则 x86_64 的 AppImage 步骤必现失败）', (t) => {
+  const tools = shellTools();
+  if (!tools) { t.skip('没有 bash（或 Windows 上没有 cygpath）'); return; }
+  const f = baselineFixture(t, tools);
+  const r = runScript(tools, 'baseline-build.sh', [...f.args(), '--print-only']);
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.split('\n');
+  const inner = lines.slice(lines.indexOf('ubuntu:22.04') + 3).join('\n');
+  const install = inner.split('\n').filter((l) => /^apt-get install\b/.test(l));
+  assert.equal(install.length, 1, '容器脚本里应恰有一条 apt-get install');
+  // 按空白拆成包名逐个比对：不能让 profile、file-roller 之类含 file 的子串蒙混过关。
+  assert.ok(install[0].split(/\s+/).includes('file'), 'appimagetool 运行时要用 file 命令检测 ELF 架构，容器必须安装 file 包');
+});
+
 test('baseline-build.sh：AppImage 只在 x86_64 容器里构建，产物按实际存在的文件复制（arm64 不因缺 AppImage 失败）', (t) => {
   const tools = shellTools();
   if (!tools) { t.skip('没有 bash（或 Windows 上没有 cygpath）'); return; }

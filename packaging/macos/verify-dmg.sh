@@ -31,12 +31,12 @@ fail() { echo "FAIL: $*" >&2; rc=1; }
 mnt="$(mktemp -d)"
 cleanup() { hdiutil detach -quiet "${mnt}" > /dev/null 2>&1 || true; rmdir "${mnt}" 2> /dev/null || true; }
 trap cleanup EXIT
-hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "${mnt}" "${dmg}" || { echo "FAIL: 挂载 DMG 失败" >&2; exit 1; }
+hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "${mnt}" "${dmg}" || { echo "FAIL: 挂载 DMG 失败" >&2; exit 1; }
 [ -d "${mnt}/DuoHelm.app" ] || fail "镜像里没有 DuoHelm.app"
 [ -L "${mnt}/Applications" ] || fail "镜像里没有指向 /Applications 的链接"
 mkdir -p "${dest}"
 ditto "${mnt}/DuoHelm.app" "${dest}/DuoHelm.app" || fail "拷出 .app 失败"
-hdiutil detach -quiet "${mnt}" || fail "卸载镜像失败"
+hdiutil detach "${mnt}" || fail "卸载镜像失败"
 
 app="${dest}/DuoHelm.app"
 macos="${app}/Contents/MacOS"
