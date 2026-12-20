@@ -207,6 +207,41 @@ test('copyPythonRuntime：只取唯一的真实 cpython 目录，跳过小版本
   assert.throws(() => copyPythonRuntime(inst, path.join(d, 'dest3')), /恰好有一个/);
 });
 
+test('copyPythonRuntime：不随包 share/terminfo（Linux 上有仅大小写不同的条目，归档与更新器解压器按大小写折叠拒绝），其余 share 与同名的非根目录原样保留', (t) => {
+  const d = tmp(t);
+  const inst = path.join(d, 'inst');
+  const real = 'cpython-3.12.16-linux-x86_64-gnu';
+  const root = path.join(inst, real);
+  const files = {
+    'bin/python3': 'py',
+    'share/terminfo/2/2621a': 'terminfo',
+    'share/terminfo/x/xterm': 'terminfo',
+    'share/doc/README': 'doc',
+    'lib/python3.12/share/terminfo/keep': 'not-the-root-share-terminfo',
+  };
+  for (const [rel, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), content);
+  }
+  assert.equal(copyPythonRuntime(inst, path.join(d, 'dest')), real);
+  const copied = listTree(path.join(d, 'dest', real));
+  assert.ok(!copied.some((p) => p === 'share/terminfo' || p.startsWith('share/terminfo/')), `share/terminfo 不应随包: ${JSON.stringify(copied)}`);
+  for (const rel of ['bin/python3', 'share/doc/README', 'lib/python3.12/share/terminfo/keep']) assert.ok(copied.includes(rel), `${rel} 应保留`);
+});
+
+test('copyTree skipPath：按完整路径整棵略过且不读取该子树；未给出时行为不变', (t) => {
+  const d = tmp(t);
+  const src = path.join(d, 'src');
+  fs.mkdirSync(path.join(src, 'a', 'x'), { recursive: true });
+  fs.mkdirSync(path.join(src, 'b', 'x'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'a', 'x', 'f'), '1');
+  fs.writeFileSync(path.join(src, 'b', 'x', 'f'), '2');
+  copyTree(src, path.join(d, 'all'));
+  assert.deepEqual(listTree(path.join(d, 'all')).filter((p) => p.endsWith('/f')), ['a/x/f', 'b/x/f']);
+  copyTree(src, path.join(d, 'cut'), () => false, { skipPath: (p) => p === path.join(src, 'a', 'x') });
+  assert.deepEqual(listTree(path.join(d, 'cut')).filter((p) => p.endsWith('/f')), ['b/x/f']);
+});
+
 /**
  * 符号链接夹具。mode='real' 用真实符号链接（Windows 无权限时返回 undefined，调用方带原因跳过，由 POSIX CI 覆盖）；
  * mode='stub' 在任何平台都能跑：链接位置放一个占位普通文件，再用可注入的 fs 把它“伪装”成符号链接（lstat 报符号链接，realpath / stat 跟随到目标）。

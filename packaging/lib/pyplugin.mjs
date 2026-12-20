@@ -28,8 +28,9 @@ import { assertNoForbidden } from './validate.mjs';
  * 默认对符号链接 Fail-Closed。仅当调用方显式传入 `opts.dereferenceInside`（一个根目录）时，才对符号链接做受限解引用：
  * 链接经 realpath 解析后必须严格落在该根目录之内、且最终是普通文件（越界、悬空、指向目录或根目录自身一律抛错），
  * 然后把目标文件内容复制成 dst 里的普通文件并保留权限位（归档写入器与更新器的解压器都不允许归档内出现符号链接）。
+ * `opts.skipPath(绝对源路径)` 返回 true 的条目整棵略过（按完整路径而非名字判定，用于排除某个特定子树；在读取该条目之前判定，因此不会触碰其内容）。
  * `opts.fs` 仅供测试注入（在没有符号链接权限的宿主上用桩构造链接）。
- * @param {{dereferenceInside?:string, fs?:object}} [opts]
+ * @param {{dereferenceInside?:string, skipPath?:(srcPath:string)=>boolean, fs?:object}} [opts]
  */
 export function copyTree(src, dst, skip = () => false, opts = {}) {
   const f = opts.fs ?? fs;
@@ -37,6 +38,7 @@ export function copyTree(src, dst, skip = () => false, opts = {}) {
   for (const name of f.readdirSync(src).sort()) {
     if (skip(name)) continue;
     const s = path.join(src, name);
+    if (opts.skipPath?.(s)) continue;
     const d = path.join(dst, name);
     const st = f.lstatSync(s);
     if (st.isSymbolicLink()) {
