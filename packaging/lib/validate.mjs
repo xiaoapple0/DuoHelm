@@ -27,7 +27,7 @@ export function validateVersion(version) {
 
 /**
  * 发布渠道（Issue #151 U1）：版本号带预发布标识（`-alpha.1`、`-rc.1`）为预发布渠道，否则为正式渠道。
- * 渠道名与 internal/updatecli/builtin 的 ChannelStable / ChannelPrerelease 逐字一致（scripts/packaging-validate.test.mjs 锁定），
+ * 渠道名与 internal/updatecli/builtin 的 ChannelStable / ChannelPrerelease 逐字一致（scripts/packaging-channel.test.mjs 锁定），
  * 决定编进二进制的内置更新源、默认清单地址与信任公钥集合；它与 FORMAT_CHANNEL 的“安装渠道”无关。
  */
 export const RELEASE_CHANNELS = Object.freeze(['stable', 'prerelease']);

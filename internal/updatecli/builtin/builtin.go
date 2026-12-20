@@ -28,7 +28,7 @@ import (
 	"github.com/xiaoapple0/duohelm/internal/updatecli"
 )
 
-// 渠道名。它们也是 `-X` 注入值与 packaging/lib/validate.mjs 的 RELEASE_CHANNELS，两边必须一致（scripts/packaging-validate.test.mjs 锁定）。
+// 渠道名。它们也是 `-X` 注入值与 packaging/lib/validate.mjs 的 RELEASE_CHANNELS，两边必须一致（scripts/packaging-channel.test.mjs 锁定）。
 const (
 	ChannelStable     = "stable"
 	ChannelPrerelease = "prerelease"

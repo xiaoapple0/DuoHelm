@@ -11,7 +11,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { main, parseCli } from '../packaging/build.mjs';
-import { CHANNEL_VAR, GO_PACKAGES, goBuildCommand, ldflags } from '../packaging/lib/stage.mjs';
+import { CHANNEL_VAR, GO_PACKAGES, goBuildCommand, ldflags, readUvVersion } from '../packaging/lib/stage.mjs';
 import { PRODUCTS, RELEASE_CHANNELS, releaseChannelOf, validateRequest } from '../packaging/lib/validate.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -99,8 +99,12 @@ test('main：--channel 与版本号经假执行器真正进入 go build 的 -ldf
   const d = tmp(t);
   const uv = path.join(d, 'uv-fake');
   fs.writeFileSync(uv, 'fake-uv');
+  // 目标平台等于宿主（如 Linux x64 CI）时 main 会运行 uv --version 核对 Taskfile 的 UV_VERSION，假执行器必须应答，
+  // 否则测试只在“目标与宿主不同”的开发机上为绿。
+  const uvVersion = readUvVersion(fs.readFileSync(path.join(REPO, 'Taskfile.yml'), 'utf8'));
   const run = (calls) => (cmd, args, opts = {}) => {
     calls.push({ cmd, args, opts });
+    if (cmd === uv && args[0] === '--version') return { status: 0, stdout: `uv ${uvVersion} (fake)\n`, stderr: '' };
     if (cmd === 'go') fs.writeFileSync(args[args.indexOf('-o') + 1], 'fake-binary');
     return { status: 0, stdout: '', stderr: '' };
   };
