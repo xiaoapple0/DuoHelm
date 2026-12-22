@@ -31,7 +31,7 @@
 | 提交信息审计账本守卫 | [scripts/check-commit-messages.mjs](../../scripts/check-commit-messages.mjs)、[scripts/check-commit-messages.test.mjs](../../scripts/check-commit-messages.test.mjs) |
 | 助手脚本行为测试 | [scripts/helper-scripts.test.mjs](../../scripts/helper-scripts.test.mjs) |
 | 多 Agent Worktree 与测试锁脚本 | [scripts/new-worktree.sh](../../scripts/new-worktree.sh)、[scripts/new-worktree.ps1](../../scripts/new-worktree.ps1)、[scripts/with-suite-lock.sh](../../scripts/with-suite-lock.sh)、[scripts/with-suite-lock.ps1](../../scripts/with-suite-lock.ps1) |
-| GitHub 协作模板与守卫 CI | [.github/pull_request_template.md](../../.github/pull_request_template.md)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml)、[.github/workflows/pr-title.yml](../../.github/workflows/pr-title.yml) |
+| GitHub 协作模板、Code Owners 与守卫 CI | [.github/CODEOWNERS](../../.github/CODEOWNERS)、[.github/pull_request_template.md](../../.github/pull_request_template.md)、[.github/workflows/ci.yml](../../.github/workflows/ci.yml)、[.github/workflows/pr-title.yml](../../.github/workflows/pr-title.yml) |
 | 夜间复盘审计自动化 | [.github/workflows/nightly-audit.yml](../../.github/workflows/nightly-audit.yml)、[scripts/nightly-audit.mjs](../../scripts/nightly-audit.mjs)、[scripts/nightly-audit.test.mjs](../../scripts/nightly-audit.test.mjs) |
 
 ## 主运行时路径
