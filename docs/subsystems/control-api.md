@@ -71,7 +71,7 @@
 | `pid` | 内核进程 ID，必须为正，仅供诊断 |
 | `started_at_ns` | 内核启动时刻（Unix 纳秒），必须为正 |
 
-- **`Write`**：先校验 `State`（与 `Read` 同一套），再在同目录用 `os.CreateTemp` 创建临时文件（POSIX `0600`；Windows 上在写入 Token 之前先给这个新文件设置受保护的仅本人 + `SYSTEM` DACL，再用同一个句柄经 `winacl.CheckPrivateHandle` 复核，复核失败即返回错误、Token 不落盘，所以数据目录被放宽时文件也不会继承过宽的 ACE），写入、`fsync`、关闭后原子重命名为 `api.json`（文件保留这份 DACL），最后尽力 `fsync` 目录；任一步失败都会删除临时文件，原有 `api.json` 保持不变。读者因此不会读到半截文件。
+- **`Write`**：先校验 `State`（与 `Read` 同一套），再在同目录用 `os.CreateTemp` 创建临时文件（POSIX `0600`；Windows 上在写入 Token 之前先给这个新文件设置受保护的仅本人 + `SYSTEM` DACL，再用同一个句柄经 `winacl.CheckPrivateHandle` 复核，复核失败即返回错误、Token 不落盘，所以数据目录被放宽时文件也不会继承过宽的 ACE），写入、`fsync`、关闭后原子重命名为 `api.json`（文件保留这份 DACL），最后尽力 `fsync` 目录；任一步失败都会删除临时文件，原有 `api.json` 保持不变。读者因此不会读到半截文件。Windows 上目标正被别的进程读取时（例如内核崩溃后残留的 `api.json` 正被桌面外壳轮询），重命名会遇到共享冲突，`Write` 以 10ms 间隔重试、最多 5 秒，仍失败才返回错误。
 - **`Read`（Fail-Closed）**：
   - 文件不存在 → `ErrNotRunning`，这是**唯一**表示“内核未运行”的结果；
   - `api.json` 不是普通文件（目录、符号链接，含悬空链接；先 `Lstat` 拒绝链接，再对已打开的句柄复查是普通文件与权限，不比较两次检查是否同一文件——`Write` 的原子重命名随时可能合法地替换它）、超过 4096 字节、POSIX 上权限比 `0600` 宽（任何组 / 其他用户权限位）、Windows 上已打开句柄的实际生效 DACL 允许了当前用户、`SYSTEM`、`Administrators` 之外的主体（如 `Users`、`Everyone`）或所有者不是当前用户 / `Administrators`（经 `winacl.CheckPrivateHandle` 校验同一个已打开的句柄，不按路径重查，无 TOCTOU；错误同时满足 `errors.Is(err, ErrInvalid)` 与 `errors.Is(err, winacl.ErrInsecure)`，含真实路径与可复制的 `icacls` 修复指引，不自动修改权限；读不到安全描述符、遇到无法解析的 ACE 同样拒绝）、JSON 不是单个对象、字段缺失 / 多余 / 重复 / 键名大小写不符、类型不符、`version` 不认识、`addr` 不是规范的回环地址、`token` 不是 32 字节 Base64URL、`pid` 或 `started_at_ns` 非正 → `ErrInvalid`；
@@ -392,7 +392,8 @@ daemon 此前只响应 `os.Interrupt` / `SIGTERM`。桌面外壳在 Windows 上�
 ## 已知限制
 
 - 只有一个会话 Token，没有按客户端区分的凭据；同机其他能读取状态文件的同用户进程都能调用 API。POSIX 靠 `0600` 的状态文件与 `0700` 的数据目录；Windows 靠 NTFS DACL：`Write` 给状态文件设置仅本人 + `SYSTEM` 的受保护 DACL，`Read` 对已打开的句柄校验实际生效的 DACL，过宽即 `ErrInvalid`（数据目录自身的私有化由 `store` 负责）。
-- Windows 上读者打开 `api.json` 期间，`Write` / `Remove` 可能因共享冲突失败并返回错误，不会静默覆盖。
+- Windows 上读者打开 `api.json` 期间，`Write` 的重命名与 `Remove` 的删除会遇到共享冲突：两者都有界重试（5 秒），读者一直不放手才返回错误，不会静默覆盖。真正的权限错误与共享冲突同为 `ERROR_ACCESS_DENIED`，因此也要等满上限才报出。
+- Windows 上重命名或删除 `api.json` 的瞬间，单次 `Read` 仍可能偶发共享冲突并返回普通错误（不是 `ErrNotRunning` / `ErrInvalid`），`Read` 自身不重试：`daemonctl` 等待就绪时会继续轮询，但它的首次探测会返回“内核状态未知”，CLI 会直接报错，重新执行即可。
 - 不提供 TLS（监听只在回环上）；h2c 只支持先验知识方式，不支持 HTTP/1.1 `Upgrade: h2c`。
 - 不限制并发连接数与单个客户端的请求速率。
 - `WatchEvents` 的真实事件源（`eventAdapter`）在总线订阅之外多一层缓冲（转发协程加一个容量 256 的通道），所以订阅者来不及读时先在这一层积压，积压满之后总线才开始丢弃；丢弃计数仍取自总线订阅，`EventsDropped` 因此可能晚于“实际开始积压”出现。

@@ -494,7 +494,7 @@ func TestBackupInvalidLeavesValidFileAlone(t *testing.T) {
 	fk := startFakeKernel(t, "ok")
 	st := writeState(t, dir, fk.addr, testToken, os.Getpid())
 
-	moved, err := backupInvalid(dir, time.Now(), apistate.Read)
+	moved, err := backupInvalid(context.Background(), dir, time.Now(), apistate.Read)
 	if !errors.Is(err, errStateReplaced) || moved != "" {
 		t.Fatalf("backupInvalid = %q, %v；有效文件不应被备份，且应报告已被替换", moved, err)
 	}
@@ -510,7 +510,7 @@ func TestBackupInvalidNeverOverwritesExistingBackup(t *testing.T) {
 	if err := os.WriteFile(apistate.Path(dir), first, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p1, err := backupInvalid(dir, now, apistate.Read)
+	p1, err := backupInvalid(context.Background(), dir, now, apistate.Read)
 	if err != nil || p1 == "" {
 		t.Fatalf("第一次备份: %q %v", p1, err)
 	}
@@ -518,7 +518,7 @@ func TestBackupInvalidNeverOverwritesExistingBackup(t *testing.T) {
 	if err := os.WriteFile(apistate.Path(dir), second, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p2, err := backupInvalid(dir, now, apistate.Read) // 同一时刻：文件名冲突
+	p2, err := backupInvalid(context.Background(), dir, now, apistate.Read) // 同一时刻：文件名冲突
 	if err != nil || p2 == "" || p2 == p1 {
 		t.Fatalf("第二次备份: %q %v（第一次 %q）", p2, err, p1)
 	}
@@ -531,7 +531,7 @@ func TestBackupInvalidNeverOverwritesExistingBackup(t *testing.T) {
 		t.Errorf("备份文件名 = %q", filepath.Base(p1))
 	}
 	// 文件不存在：什么都不做。
-	if p, err := backupInvalid(dir, now, apistate.Read); p != "" || err != nil {
+	if p, err := backupInvalid(context.Background(), dir, now, apistate.Read); p != "" || err != nil {
 		t.Errorf("没有状态文件时 backupInvalid = %q, %v，期望空与 nil", p, err)
 	}
 }
