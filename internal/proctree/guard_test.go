@@ -18,8 +18,9 @@ var jobInfoWrappers = map[string]string{
 }
 
 // jobInfoViolations 按标识符名查找，不看限定名，所以导入别名、点导入与取函数值都算使用；字符串与注释不算。
-// 封装内还必须有对 Pin 的调用：设置路径读到旧栈时内容往往还在，行为测试不一定能发现漏掉固定。
-// 它不检查 Pin 的参数与先后顺序，也不检查经 LazyProc.Call 的调用（Call 带 //go:uintptrescapes，参数会逃逸到堆上）。
+// 封装内每个 unsafe.Pointer(x) 的 x 都必须是此前已用 Pin(x) 固定的同名变量，且至少有一个：行为测试兜不住这一点——
+// 设置路径读到旧栈时内容往往还在，固定错对象时查询也可能碰巧正确。
+// 只按变量名与源码先后判断，不分析遮蔽、分支与提前 Unpin；也不检查经 LazyProc.Call 的调用（Call 带 //go:uintptrescapes，参数会逃逸到堆上）。
 func jobInfoViolations(fset *token.FileSet, af *ast.File) (violations, wrapped []string) {
 	for _, decl := range af.Decls {
 		owner := ""
@@ -27,12 +28,24 @@ func jobInfoViolations(fset *token.FileSet, af *ast.File) (violations, wrapped [
 			owner = fn.Name.Name
 		}
 		var used []string
-		pins := false
+		pinned := map[string]bool{}
+		pointers, unpinned := 0, false
 		ast.Inspect(decl, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.CallExpr:
-				if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Pin" {
-					pins = true
+				sel, ok := n.Fun.(*ast.SelectorExpr)
+				if !ok || len(n.Args) != 1 {
+					return true
+				}
+				arg, isIdent := n.Args[0].(*ast.Ident)
+				switch sel.Sel.Name {
+				case "Pin":
+					if isIdent {
+						pinned[arg.Name] = true
+					}
+				case "Pointer":
+					pointers++
+					unpinned = unpinned || !isIdent || !pinned[arg.Name]
 				}
 			case *ast.Ident:
 				wrapper, ok := jobInfoWrappers[n.Name]
@@ -46,7 +59,7 @@ func jobInfoViolations(fset *token.FileSet, af *ast.File) (violations, wrapped [
 			}
 			return true
 		})
-		if len(used) > 0 && !pins {
+		if len(used) > 0 && (pointers == 0 || unpinned) {
 			violations = append(violations, fmt.Sprintf("%s: %s 没有用 runtime.Pinner 固定缓冲区", fset.Position(decl.Pos()), owner))
 		}
 		wrapped = append(wrapped, used...)
@@ -79,7 +92,7 @@ func TestJobInfoOnlyThroughPinnedWrappers(t *testing.T) {
 }
 
 func TestJobInfoGuardDetectsBypasses(t *testing.T) {
-	const pinned = "func queryJobInfo() { var p runtime.Pinner; p.Pin(x); windows.QueryInformationJobObject() }"
+	const pinned = "func queryJobInfo() { var p runtime.Pinner; p.Pin(x); windows.QueryInformationJobObject(uintptr(unsafe.Pointer(x))) }"
 	cases := map[string]struct {
 		src  string
 		want string // 空表示应当放行
@@ -92,8 +105,12 @@ func TestJobInfoGuardDetectsBypasses(t *testing.T) {
 		"取函数值":        {"var q = windows.QueryInformationJobObject", "必须经 queryJobInfo"},
 		"同名方法不是封装":    {"func (t *tree) queryJobInfo() { p.Pin(x); windows.QueryInformationJobObject() }", "必须经 queryJobInfo"},
 		"用错封装":        {"func setJobInfo() { p.Pin(x); windows.QueryInformationJobObject() }", "必须经 queryJobInfo"},
-		"封装内漏掉固定":     {"func setJobInfo() { windows.SetInformationJobObject() }", "没有用 runtime.Pinner"},
-		"只提到 Pin 不调用": {"func setJobInfo() { _ = p.Pin; windows.SetInformationJobObject() }", "没有用 runtime.Pinner"},
+		"封装内漏掉固定":     {"func setJobInfo() { windows.SetInformationJobObject(uintptr(unsafe.Pointer(x))) }", "没有用 runtime.Pinner"},
+		"只提到 Pin 不调用": {"func setJobInfo() { _ = p.Pin; windows.SetInformationJobObject(uintptr(unsafe.Pointer(x))) }", "没有用 runtime.Pinner"},
+		"固定了别的对象":     {"func setJobInfo() { p.Pin(new(int)); windows.SetInformationJobObject(uintptr(unsafe.Pointer(x))) }", "没有用 runtime.Pinner"},
+		"固定了别的变量":     {"func setJobInfo() { p.Pin(y); windows.SetInformationJobObject(uintptr(unsafe.Pointer(x))) }", "没有用 runtime.Pinner"},
+		"调用之后才固定":     {"func setJobInfo() { windows.SetInformationJobObject(uintptr(unsafe.Pointer(x))); p.Pin(x) }", "没有用 runtime.Pinner"},
+		"看不出缓冲区":      {"func setJobInfo() { p.Pin(x); windows.SetInformationJobObject(addr) }", "没有用 runtime.Pinner"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
