@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
@@ -33,6 +34,10 @@ func newJob(breakawayOK, silentBreakaway bool) (windows.Handle, error) {
 	}
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = flags
+	// x/sys/windows 以 uintptr 接收缓冲区地址，栈增长会让它指向旧栈，所以调用期间固定缓冲区（Issue #175）。
+	var pin runtime.Pinner
+	pin.Pin(&info)
+	defer pin.Unpin()
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		_ = windows.CloseHandle(job)
@@ -94,6 +99,10 @@ type jobBasicAccounting struct {
 
 func jobActive(job windows.Handle) (int, error) {
 	var acct jobBasicAccounting
+	// x/sys/windows 以 uintptr 接收缓冲区地址，栈增长会让它指向旧栈，所以调用期间固定缓冲区（Issue #175）。
+	var pin runtime.Pinner
+	pin.Pin(&acct)
+	defer pin.Unpin()
 	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
 		uintptr(unsafe.Pointer(&acct)), uint32(unsafe.Sizeof(acct)), nil); err != nil {
 		return -1, err

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -37,8 +38,7 @@ func newTree() (*tree, error) {
 	}
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+	if err := setJobInfo(job, windows.JobObjectExtendedLimitInformation, &info); err != nil {
 		_ = windows.CloseHandle(job)
 		return nil, fmt.Errorf("SetInformationJobObject: %w", err)
 	}
@@ -203,6 +203,25 @@ func resumeThreads(pid int) error {
 	return nil
 }
 
+// setJobInfo 与 queryJobInfo 是本包读写 Job 信息的唯一入口（guard_test.go 机械检查）。
+//
+// x/sys/windows 的这两个函数以 uintptr 接收缓冲区地址，又是普通 Go 函数：缓冲区若在 goroutine 栈上，进入函数时发生的栈增长会把它搬走，
+// 而 uintptr 不会随之更新，系统就会读写旧栈——查询“成功”但缓冲区仍是全零（Issue #175）。所以调用期间必须用 runtime.Pinner 固定缓冲区。
+func setJobInfo[T any](job windows.Handle, class uint32, info *T) error {
+	var pin runtime.Pinner
+	pin.Pin(info)
+	defer pin.Unpin()
+	_, err := windows.SetInformationJobObject(job, class, uintptr(unsafe.Pointer(info)), uint32(unsafe.Sizeof(*info)))
+	return err
+}
+
+func queryJobInfo[T any](job windows.Handle, class int32, info *T) error {
+	var pin runtime.Pinner
+	pin.Pin(info)
+	defer pin.Unpin()
+	return windows.QueryInformationJobObject(job, class, uintptr(unsafe.Pointer(info)), uint32(unsafe.Sizeof(*info)), nil)
+}
+
 type jobBasicAccounting struct {
 	TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime int64
 	TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses     uint32
@@ -210,8 +229,7 @@ type jobBasicAccounting struct {
 
 func jobActive(job windows.Handle) (int, error) {
 	var acct jobBasicAccounting
-	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
-		uintptr(unsafe.Pointer(&acct)), uint32(unsafe.Sizeof(acct)), nil); err != nil {
+	if err := queryJobInfo(job, windows.JobObjectBasicAccountingInformation, &acct); err != nil {
 		return -1, err
 	}
 	return int(acct.ActiveProcesses), nil
