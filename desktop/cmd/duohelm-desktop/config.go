@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -34,7 +35,7 @@ var version = "dev"
 type config struct {
 	DataDir     string
 	DaemonBin   string
-	PluginsDir  string   // 空表示不传给 daemon（复用已有内核时用不到；需要拉起时 daemon 会因缺少它而退出）
+	PluginsDir  string   // 空表示不传给 daemon（复用已有内核时用不到；需要拉起时 daemon 会因缺少它而退出）。见 [discoverLayout]
 	DaemonExtra []string // --daemon-arg（可重复）：原样追加在 daemon 子命令之后，例如安装包的快捷方式用它开启 --auto-setup-venv
 	ProxyMode   string   // 已解析：proxyWails 或 proxyLoopback
 	CloseMode   string
@@ -94,7 +95,8 @@ func resolveCloseMode(value string) (string, error) {
 	return "", fmt.Errorf("--close-mode 只能是 destroy 或 hide，得到 %q", value)
 }
 
-// parseConfig 解析命令行。exeDir 是外壳可执行文件所在目录（--daemon-bin 的默认值取它下面的 duohelm）。
+// parseConfig 解析命令行。exeDir 是外壳可执行文件所在目录（--daemon-bin 的默认值取它下面的 duohelm，
+// 没有显式参数时的发行布局发现也以它为准，见 [discoverLayout]）。
 // 显式给出的路径参数不得为空串或纯空白：它们不会被当作“未设置”而悄悄回退到默认值。
 // 返回 [flag.ErrHelp] 表示用户请求了帮助（用法已写入 out）。
 func parseConfig(args []string, goos, exeDir string, out io.Writer) (config, error) {
@@ -103,7 +105,7 @@ func parseConfig(args []string, goos, exeDir string, out io.Writer) (config, err
 	var (
 		dataDir    = fs.String("data-dir", "", "数据目录（默认与 duohelm CLI 相同的用户配置目录）")
 		daemonBin  = fs.String("daemon-bin", "", "duohelm 可执行文件（默认：本程序同目录下的 duohelm）")
-		pluginsDir = fs.String("plugins-dir", "", "插件根目录，拉起 daemon 时传给它的 --plugins-dir")
+		pluginsDir = fs.String("plugins-dir", "", "插件根目录，拉起 daemon 时传给它的 --plugins-dir（默认：本程序同目录下的 plugins）")
 		proxyMode  = fs.String("proxy-mode", proxyAuto, "页面与 /api/ 的承载方式：auto（Windows 用 loopback，其余用 wails）、wails、loopback")
 		closeMode  = fs.String("close-mode", closeDestroy, "关窗驻留托盘的做法：destroy（销毁窗口与 WebView）或 hide")
 		daemonArgs stringList
@@ -162,6 +164,12 @@ func parseConfig(args []string, goos, exeDir string, out io.Writer) (config, err
 		return config{}, err
 	}
 	cfg.DaemonExtra = daemonArgs
+	// 直接双击 exe 时没有任何参数：从同级发行目录补齐。只要显式给了 --plugins-dir 或 --daemon-arg 就完全不发现。
+	if !set["plugins-dir"] && !set["daemon-arg"] {
+		if cfg.PluginsDir, cfg.DaemonExtra, err = discoverLayout(exeDir, os.Lstat, os.Stat); err != nil {
+			return config{}, err
+		}
+	}
 	if cfg.ProxyMode, err = resolveProxyMode(*proxyMode, goos); err != nil {
 		return config{}, err
 	}
