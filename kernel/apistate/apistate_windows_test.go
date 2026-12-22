@@ -214,9 +214,9 @@ func TestRemoveRetriesWhileFileHeldOpen(t *testing.T) {
 
 // 读取方一直不放手时，重试有界：超过上限返回错误（不吞），文件仍在。
 func TestRemoveRetryIsBounded(t *testing.T) {
-	old := removeRetryWindow
-	removeRetryWindow = 200 * time.Millisecond
-	t.Cleanup(func() { removeRetryWindow = old })
+	old := sharingRetryWindow
+	sharingRetryWindow = 200 * time.Millisecond
+	t.Cleanup(func() { sharingRetryWindow = old })
 	dir := newDir(t)
 	s := goodState()
 	if err := Write(dir, s); err != nil {
@@ -232,5 +232,73 @@ func TestRemoveRetryIsBounded(t *testing.T) {
 	}
 	if _, err := os.Stat(Path(dir)); err != nil {
 		t.Fatalf("文件应仍在: %v", err)
+	}
+}
+
+// 内核崩溃后残留的 api.json 正被别的进程读取（如 desktop 的 daemonctl 在拉起新内核期间轮询 [Read]）时，
+// Windows 不允许重命名覆盖它；Write 必须有界重试，等对方放手后写入成功，而不是让新内核启动失败退出。
+func TestWriteRetriesWhileFileHeldOpen(t *testing.T) {
+	dir := newDir(t)
+	if err := Write(dir, goodState()); err != nil {
+		t.Fatal(err)
+	}
+	next := goodState()
+	next.PID++
+	f, err := os.Open(Path(dir)) // 不带 FILE_SHARE_DELETE，与 Read 打开状态文件的方式一致
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		time.Sleep(300 * time.Millisecond)
+		_ = f.Close()
+	}()
+	t.Cleanup(func() { <-released })
+	if err := Write(dir, next); err != nil {
+		t.Fatalf("Write 应在读取方放手后成功: %v", err)
+	}
+	got, err := Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != next {
+		t.Fatalf("读回 %v，期望新写入的 %v", got, next)
+	}
+}
+
+// 读取方一直不放手时，重试有界：超过上限返回错误（不吞），原文件保持不变，且不残留含 Token 的临时文件。
+func TestWriteRetryIsBounded(t *testing.T) {
+	old := sharingRetryWindow
+	sharingRetryWindow = 200 * time.Millisecond
+	t.Cleanup(func() { sharingRetryWindow = old })
+	dir := newDir(t)
+	s := goodState()
+	if err := Write(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	next := goodState()
+	next.PID++
+	if err := Write(dir, next); !IsSharingConflict(err) {
+		t.Fatalf("err = %v，读取方一直持有句柄时 Write 应返回共享冲突错误", err)
+	}
+	got, err := Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != s {
+		t.Fatalf("原文件应保持不变: 读回 %v，期望 %v", got, s)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != FileName {
+		t.Fatalf("目录应只剩 %s，实际 %v", FileName, entries)
 	}
 }
