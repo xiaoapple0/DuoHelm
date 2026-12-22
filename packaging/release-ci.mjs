@@ -44,6 +44,7 @@ export const RELEASE_MATRIX = Object.freeze([
   { product: 'cli', format: 'archive', goos: 'windows', goarch: 'amd64' },
   { product: 'gateway', format: 'archive', goos: 'windows', goarch: 'amd64' },
   { product: 'gateway', format: 'nsis', goos: 'windows', goarch: 'amd64' },
+  { product: 'desktop', format: 'archive', goos: 'windows', goarch: 'amd64' },
   { product: 'desktop', format: 'nsis', goos: 'windows', goarch: 'amd64' },
   { product: 'cli', format: 'archive', goos: 'darwin', goarch: 'arm64' },
   { product: 'desktop', format: 'dmg', goos: 'darwin', goarch: 'arm64' },

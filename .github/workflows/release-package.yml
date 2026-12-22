@@ -203,7 +203,7 @@ jobs:
             choco install nsis -y --no-progress > "$RUNNER_TEMP/choco.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/choco.log"; exit 1; }
           fi
           uv_bin="$(cygpath -m "$(command -v uv)")"
-          for spec in cli:archive gateway:archive gateway:nsis desktop:nsis; do
+          for spec in cli:archive gateway:archive gateway:nsis desktop:archive desktop:nsis; do
             node packaging/build.mjs --product "${spec%%:*}" --format "${spec##*:}" --version "$VERSION" --out "$OUT" --uv-bin "$uv_bin" --makensis "$MAKENSIS"
           done
           ls -l "$OUT"
@@ -220,6 +220,10 @@ jobs:
           for product in gateway desktop; do
             bash packaging/windows/verify-nsis.sh "$product" "$OUT/duohelm-${product}-${VERSION}-windows-amd64-setup.exe" "C:/duohelm-verify/$product" "$VERSION"
           done
+
+      - name: Verify desktop zip (extract and check)
+        if: matrix.kind == 'windows'
+        run: bash packaging/windows/verify-zip.sh "$OUT/duohelm-desktop-${VERSION}-windows-amd64.zip" "C:/duohelm-verify/desktop-zip" "$VERSION"
 
       # ------------------------------------------------------------ macOS：压缩包 + DMG（未签名）
       - name: Build macOS artifacts (unsigned)

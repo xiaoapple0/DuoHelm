@@ -64,6 +64,7 @@ test('go build：只有 duohelm 与 duohelm-gateway 注入渠道，桌面外壳�
     ['cli', 'archive', 'linux', ['duohelm']],
     ['gateway', 'nsis', 'windows', ['duohelm-gateway.exe']],
     ['desktop', 'nsis', 'windows', ['duohelm-desktop.exe', 'duohelm.exe']],
+    ['desktop', 'archive', 'windows', ['duohelm-desktop.exe', 'duohelm.exe']],
   ];
   for (const [version, want] of [['0.1.0-alpha.1', 'prerelease'], ['1.0.0-rc.1', 'prerelease'], ['0.1.0', 'stable'], ['1.2.3', 'stable']]) {
     for (const [product, format, goos, exes] of combos) {

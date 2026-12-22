@@ -15,7 +15,7 @@
 | 更新命令 `internal/updatecli` + `kernel/cli`、`gateway/cmd/duohelm-gateway` | `update check` / `update apply`：来源（镜像站 URL 或离线目录）、信任公钥、确认提示、退出码；经 `kernel/client` 调 `Shutdown` 停内核 | 签名、解压、下载（都在 `internal/update`）；写审计（CLI 受 R1 约束不持有数据库） |
 | 打包 `packaging/` 与发布工作流 | 三平台共用的构建入口、统一产物布局、随附 `uv` 与内置 Python 与预构建 wheel、NSIS / DMG / deb / AppImage / 压缩包、`systemd --user` 单元、发布物“不含 `probes/`”校验、签名清单生成与发布流水线（签名、Draft 发布、发布后自检） | 真实证书与私钥（仓库不保管，签名与公证由环境变量门控）；签名私钥（正式私钥离线保管，测试私钥只在 CI 的 Environment Secret 里） |
 
-不在范围内：deb 渠道的自动替换（只做“检查与提示”）、Windows MSI（P7 选定 NSIS）、Fedora RPM / Flatpak / Snap、交易日历在线更新、任何业务插件。
+不在范围内：deb 渠道与 Windows 桌面绿色版的自动替换（只做“检查与提示”）、把数据放在程序目录里的“便携模式”、Windows MSI（P7 选定 NSIS）、Fedora RPM / Flatpak / Snap、交易日历在线更新、任何业务插件。
 
 ## 单一真相源
 
@@ -64,7 +64,8 @@
 
 | 渠道 | 行为 |
 | --- | --- |
-| `archive`（无桌面压缩包、AppImage 落地目录；目录用户可写） | 安全解压到暂存 → 旧二进制改名 `.bak` → 新二进制就位（POSIX `0755`）→ `--version` 冒烟 → 通过才清理 `.bak`；任一步失败还原 `.bak`。Windows 上正在运行的旧 exe 无法立即删除，`.bak` 留到下次更新清理 |
+| `archive`（无桌面压缩包、AppImage 落地目录；目录用户可写。Windows 桌面绿色版见下一行） | 安全解压到暂存 → 旧二进制改名 `.bak` → 新二进制就位（POSIX `0755`）→ `--version` 冒烟 → 通过才清理 `.bak`；任一步失败还原 `.bak`。Windows 上正在运行的旧 exe 无法立即删除，`.bak` 留到下次更新清理 |
+| `archive` 且可执行文件旁有 `duohelm-desktop.exe`（Windows 桌面绿色版，Issue #160） | **只做“检查与提示”**：`ArchiveInstaller.Preflight` 在下载与停 daemon 之前返回 `DesktopManualUpgradeError`（`ErrManualUpgrade`），给出要下载的文件名与步骤。原因：制品固定按组件 `duohelm` 选择，会下到命令行版压缩包，而本安装器只替换主二进制，桌面外壳、插件与 wheels 会留在旧版本却报告成功；提示因此也不引用清单里的下载地址。查询该文件时出现“不存在”以外的错误按未知处理并拒绝，`update check` 经 `channel_error` 报告 |
 | `macos-app` | **整体替换 `.app` 包**（替换包内单个文件会破坏代码签名与公证），替换前后 `codesign --verify`，失败还原旧 `.app` |
 | `nsis`（Windows） | 有序停机后静默执行经验签的新安装包，安装包自己负责替换，更新器校验安装后版本；执行之后无法回滚 |
 | `deb` | **只做“检查与提示”**（新版本与下载地址 / apt 命令），在下载之前返回 `ManualUpgradeError`，绝不自行替换，避免与 `dpkg` 数据库不一致 |
@@ -87,7 +88,7 @@
 - **`packaging/build.mjs --channel`**：可省略，缺省按版本号推导；显式给出时必须是 `RELEASE_CHANNELS` 之一且与版本号推导的渠道一致，否则在编译之前拒绝（正式渠道配预发布版本号会信任错误的公钥集合）。
 - **Fail-Closed 的空配置**：`dev` 构建、没有注入渠道（直接 `go build`）、渠道名不认识、版本号不是严格 SemVer、渠道与版本号不一致、公钥常量损坏，一律得到空配置：没有白名单项、没有信任公钥、没有默认清单地址，`--manifest-url` 被拒绝，只剩 `--offline-dir` + `--pubkey-file`。`--pubkey-file` 给出时仍取代内置公钥。
 - **私钥**：正式私钥离线保管、不进入任何 CI；测试私钥只在 CI 的 `release-prerelease` Environment Secret `UPDATE_SIGNING_KEY_PRERELEASE` 里，签名使用 `key_id` `prerelease-2026`（签名与自动发布见下一节“发布流水线”，正式版离线签名与密钥轮换手册见“发布流程与正式版离线签名”）。
-- **验包**：`verify-nsis.sh`、`verify-dmg.sh`、`verify-linux.sh` 逐个检查随包可执行文件（`duohelm`、`duohelm-desktop`、`duohelm-gateway`）的 `--version` 等于安装的版本（缺注入的二进制会报 `dev`）；`scripts/packaging-channel.test.mjs` 静态锁定每个产品的检查清单与 `PRODUCTS` 一致。
+- **验包**：`verify-nsis.sh`、`verify-zip.sh`（Windows 桌面绿色版）、`verify-dmg.sh`、`verify-linux.sh` 逐个检查随包可执行文件（`duohelm`、`duohelm-desktop`、`duohelm-gateway`）的 `--version` 等于安装的版本（缺注入的二进制会报 `dev`）；`scripts/packaging-channel.test.mjs` 静态锁定每个产品的检查清单与 `PRODUCTS` 一致。
 
 ## 发布流水线（Issue #151 U2）
 
@@ -96,7 +97,7 @@
 | job | 何时运行 | 做什么 |
 | --- | --- | --- |
 | `meta` | 总是 | 版本号与 Tag 必须是严格 SemVer（Tag 正则取自 `validate.mjs` 的 `SEMVER_RE`，与 `internal/update` 同口径）；输出 `version`、`tag`、`release_channel`（`stable` / `prerelease`）与 `publish`。发布时另检查：被打 Tag 的提交在 `origin/main` 的祖先链上、没有同名 Release、仓库是 `xiaoapple0/DuoHelm` |
-| `build` | 总是 | 五个原生 runner 构建并验包（linux-amd64、linux-arm64、windows-amd64、macos-arm64、macos-amd64；macOS 不做 Universal，AppImage 只有 amd64，共 15 个制品） |
+| `build` | 总是 | 五个原生 runner 构建并验包（linux-amd64、linux-arm64、windows-amd64、macos-arm64、macos-amd64；macOS 不做 Universal，AppImage 只有 amd64，共 16 个制品） |
 | `release` | 总是 | 汇总、再扫描“不含 `probes/`”、生成 `SHA256SUMS` 与未签名的 `manifest.json`（上传为 `manifest-unsigned`），再用本次运行里现场生成的临时测试密钥（`key_id=test-release`）签名并自检；**`dry_run` 到此为止** |
 | `sign` | 仅发布且渠道为 `prerelease` | 绑定 Environment `release-prerelease`，用 Secret `UPDATE_SIGNING_KEY_PRERELEASE` 对 `manifest.json` 签名（`key_id` 与公钥取自 `builtin.go`）；反向自检：公钥验签通过、篡改 1 字节必须失败、新构建的 `duohelm update check --offline-dir --pubkey-file`（以及只用内置信任集）接受清单且拒绝被篡改的清单、上传目录里只有 `SHA256SUMS`、`manifest.json`、`manifest.json.sig`（没有私钥、公钥文件与 `duohelm-sign`） |
 | `publish` | 仅发布 | **唯一持有 `contents: write` 的 job**。再次核对发布集合（五平台制品齐全、摘要与 `SHA256SUMS` 一致、清单里的 URL / 摘要 / 大小与制品对应），写权限令牌下再查一次同名 Release（含草稿），`gh release create --draft --verify-tag` 上传全部制品与清单文件并核对资产名集合恰好相等。预发布：自动公开，再把 `manifest.json` 与 `manifest.json.sig` `--clobber` 到固定 Tag `channel-prerelease`（已公开的预发布 Release，只放这两个文件）；正式版：只上传未签名的 `manifest.json`、不上传 `.sig`，停在 Draft，由 Maintainer 离线签名、上传 `manifest.json.sig` 后手动公开（操作手册见“发布流程与正式版离线签名”） |
@@ -231,6 +232,7 @@
 - **代码签名 / 公证 / GPG 仓库**：三项都是 `NOT RUN`（没有凭证），探针只记录前置、流程与未签名状态；未签名的 macOS `.app` 会被 Gatekeeper 拒绝，Windows 未签名安装包会触发 SmartScreen。NSIS 内嵌的 `uninstall.exe` 不在签名范围内（需要 `!uninstfinalize` 两遍构建）。
 - **Python 字节码缓存（Issue #151 U0 已处理）**：Python 默认会往源码所在的 `__pycache__` 写字节码缓存（P8 实测 Windows 安装目录可写时写了 6 处）；对已签名、公证的 macOS `.app` 包，往包内写文件会破坏代码签名的封印，root 属主的 deb 目录里则会留下卸载清理不到的缓存。决策：**不做预编译，拉起插件进程时统一设置 `PYTHONDONTWRITEBYTECODE=1`**，安装目录因此可以保持只读。内核 `supervisor` 与网关 `host` 共用 [`pluginipc.InterpreterEnv`](../../internal/pluginipc/interpreter_env.go)（同时设置 `PYTHONUNBUFFERED=1`、`PYTHONUTF8=1`），宿主环境里已有的同名变量（含 `=0` 与大小写不同的写法）会被剔除，不能让它失效；两处的单测都断言子进程环境含该变量。探针 `venv.bytecode` 因此从 WARN 改为必需项：插件运行后安装目录里出现任何新增或变化的 `__pycache__` 即 FAIL。下方“实测结论”的数字是该决策之前的历史运行，Windows 那 1 条 WARN 即此项；`postrm` 对 `__pycache__` 的清理保留，只作为用户手动运行 Python 或旧版本遗留缓存的兜底。
 - **Windows 的 `.bak` 残留**：更新后顶层多一个 `duohelm.exe.bak`（旧 exe 被占用无法立即删除，探针 `update.leftover` INFO），到下次更新才清理。
+- **移动程序目录或内置 Python 换版本后，旧插件环境会失效**：数据目录里的 `.venv` 记着内置 Python 的绝对路径，而 `pyenv` 判断环境可用时只核对 `uv.lock` 摘要与环境里解释器文件的存在，不核对它指向的 Python 是否还在，插件会启动失败。NSIS 安装版（内置 Python 升版本、换安装目录）与压缩包都受影响，Windows 桌面绿色版最容易遇到：压缩包的顶层目录名带版本号，直接解压新版路径必然改变，所以手动升级步骤要求把新文件夹改成原来的名字。处理办法：停止内核，删除 `<数据目录>/venvs` 后重新启动，环境会离线重建。自动识别并重建尚未实现。
 - **跨进程没有环境锁**：daemon 与 CLI 同时为同一插件准备环境时没有文件锁，依赖 `uv` 自身对环境与缓存的加锁。
 - **清理旧环境、在线更新的重启 daemon**：都不在本期范围。
 - **三平台原生 runner 之外的覆盖**：Windows 与 macOS 的探针与发布验包在 GitHub Actions 托管 runner 上运行，Linux 在最小容器 `debian:12-slim` 与 `ubuntu:22.04 / 24.04`、`debian:12` 的 deb 验包容器里运行；Fedora / RPM、真机（带 GPU 与真实桌面）上的安装体验、AppImage 在非 x86_64 与非 FUSE 环境、真实的证书签名链都没有覆盖。

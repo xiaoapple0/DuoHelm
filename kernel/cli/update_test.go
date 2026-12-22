@@ -536,3 +536,61 @@ func TestUpdateApplyRefusesUnknownChannel(t *testing.T) {
 		t.Errorf("check 在渠道未知时的输出: code=%d err=%v stdout=%q", r.code, r.err, r.stdout)
 	}
 }
+
+// Windows 桌面绿色版（archive 渠道、旁边有 duohelm-desktop.exe，Issue #160）：check 给出手动升级提示且不给制品；
+// apply 拒绝，不下载、不停机、目录不变。只替换 duohelm.exe 会让外壳与插件留在旧版本却报告更新成功。
+func TestUpdateDesktopArchiveOnlyAdvisesManualUpgrade(t *testing.T) {
+	f := newUpdFixture(t, "1.2.0")
+	f.publish(release{version: "1.3.0"})
+	shell := filepath.Join(f.dir, "duohelm-desktop.exe")
+	if err := os.WriteFile(shell, []byte("OLD-SHELL"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := exec(t, f.env(), "--json", "update", "check", "--manifest-url", f.manifestURL())
+	if r.code != 0 || strings.Contains(r.stdout, `"artifact"`) || !strings.Contains(r.stdout, `"manual_upgrade"`) || !strings.Contains(r.stdout, "duohelm-desktop-1.3.0-windows-amd64.zip") {
+		t.Errorf("check: code=%d err=%v stdout=%q", r.code, r.err, r.stdout)
+	}
+	dir, fk := stateDir(t)
+	r = exec(t, f.env(), "--data-dir", dir, "update", "apply", "--yes", "--manifest-url", f.manifestURL())
+	if r.code != 1 || r.stdout != "" || !errors.Is(r.err, update.ErrManualUpgrade) {
+		t.Errorf("apply: code=%d stdout=%q err=%v", r.code, r.stdout, r.err)
+	}
+	if n := f.hitCount("/duohelm-1.3.0.tar.gz"); n != 0 {
+		t.Errorf("不应下载制品，实际请求 %d 次", n)
+	}
+	if reqs := fk.requests(); len(reqs) != 0 {
+		t.Errorf("不应请求内核停机，实际 %v", reqs)
+	}
+	if _, err := apistate.Read(dir); err != nil {
+		t.Errorf("内核状态文件应保持不变: %v", err)
+	}
+	if got := f.exeContent(); got != fakeBinaryPrefix+"1.2.0\n" {
+		t.Errorf("可执行文件被改动: %q", got)
+	}
+	if b, err := os.ReadFile(shell); err != nil || string(b) != "OLD-SHELL" {
+		t.Errorf("桌面外壳被改动: %q %v", b, err)
+	}
+	if err := os.Remove(shell); err != nil {
+		t.Fatal(err)
+	}
+	f.assertInstallDirClean()
+}
+
+// 渠道已知、但确认不了是不是桌面版：check 如实报告原因，不得给出制品并提示“用 update apply 应用更新”。
+func TestUpdateCheckReportsPreflightFailure(t *testing.T) {
+	f := newUpdFixture(t, "1.2.0")
+	f.publish(release{version: "1.3.0"})
+	env := f.env()
+	env.Update.Detect = func() (update.Detection, error) {
+		// 含 NUL 的路径在三个平台上 Lstat 都返回“不存在”以外的错误。
+		return update.Detection{Channel: update.ChannelArchive, ExePath: f.dir + "\x00" + string(filepath.Separator) + "duohelm"}, nil
+	}
+	r := exec(t, env, "--json", "update", "check", "--manifest-url", f.manifestURL())
+	if r.code != 0 || !strings.Contains(r.stdout, `"channel_error"`) || strings.Contains(r.stdout, `"artifact"`) {
+		t.Errorf("code=%d err=%v stdout=%q", r.code, r.err, r.stdout)
+	}
+	r = exec(t, env, "update", "check", "--manifest-url", f.manifestURL())
+	if r.code != 0 || !strings.Contains(r.stdout, "不能应用更新") || strings.Contains(r.stdout, "用 update apply") {
+		t.Errorf("code=%d err=%v stdout=%q", r.code, r.err, r.stdout)
+	}
+}

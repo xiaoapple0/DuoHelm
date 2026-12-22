@@ -186,6 +186,28 @@ export function renderReadme(req) {
       ...tail,
     ].join('\n');
   }
+  if (req.product === 'desktop') {
+    // 桌面压缩包只有 Windows（绿色版）。更新器不替换它（internal/update 的 ArchiveInstaller.Preflight），所以不用通用的更新说明。
+    return [
+      ...common,
+      `启动：把整个文件夹解压出来，双击 duohelm-desktop${e}。不要在压缩包里直接运行，也不要只拿出单个 exe。`,
+      '首次启动时在用户数据目录离线准备插件环境（不需要预装 Python，不联网）。',
+      '需要 Microsoft Edge WebView2 运行时：Windows 11 自带；Windows 10 若没有，请从微软官网安装。',
+      '',
+      '数据：设置与数据在 %APPDATA%\\duohelm，不在本文件夹里；删除本文件夹不会删除它们，把本文件夹拷到别的电脑也不会带走它们。',
+      '',
+      `更新（绿色版需手动升级；duohelm${e} update check 可查看有没有新版本，update apply 不会替换绿色版）：`,
+      '  1. 从托盘图标退出 DuoHelm；',
+      `  2. 在本文件夹里运行 duohelm${e} shutdown，停止后台内核；`,
+      '  3. 把本文件夹改名留作备份，解压新版，再把解压出来的文件夹改成本文件夹原来的名字（完整路径不变，插件环境才能继续使用）；',
+      `  4. 双击新版的 duohelm-desktop${e}，确认正常后再删除备份。`,
+      '  若文件夹换了位置或名字、或升级后插件启动失败，请停止内核，删除 %APPDATA%\\duohelm\\venvs 后重新启动（只是插件环境，会自动重建）。',
+      '',
+      '查看插件：',
+      `  duohelm${e} plugin list`,
+      '',
+    ].join('\n');
+  }
   return [
     ...common,
     '启动内核（首次启动时在用户数据目录离线准备插件环境，不需要预装 Python，不联网）：',

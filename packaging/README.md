@@ -1,6 +1,6 @@
 # 打包（packaging）
 
-Issue #87 P8.3a-1：三平台共用的构建入口、无桌面包（CLI / 网关）的 `.tar.gz` / `.zip`，以及 Windows NSIS 安装包。
+Issue #87 P8.3a-1：三平台共用的构建入口、无桌面包（CLI / 网关）的 `.tar.gz` / `.zip`、Windows 桌面绿色版 `.zip`，以及 Windows NSIS 安装包。
 Issue #87 P8.3a-2：macOS `.app` / DMG（`macos/`）与 Linux deb / AppImage / systemd 单元（`linux/`），复用同一个构建入口与暂存布局。
 Issue #87 P8.3b：发布打包工作流 `.github/workflows/release-package.yml`、发布物“不含 probes/”机械校验 `verify-no-probes.mjs` 与更新清单生成 `release-manifest.mjs`（见文末“发布流水线与验包”）。
 Issue #151 U1 / U2 / U3：按渠道编译期注入内置更新配置、预发布签名与自动发布，以及发布流程、正式版离线签名手册与密钥轮换文档（见文末“发布流水线与验包”与“发布与正式版离线签名”）。
@@ -18,7 +18,7 @@ node packaging/build.mjs --product <cli|gateway|desktop> --format <archive|nsis|
 | `cli`（`duohelm`：内核 / CLI / TUI） | `archive` | windows/amd64、linux/amd64、linux/arm64、darwin/amd64、darwin/arm64 | `duohelm-<版本>-<os>-<arch>.tar.gz`（Windows 为 `.zip`） |
 | `gateway`（`duohelm-gateway`） | `archive`、`nsis` | windows/amd64 | `duohelm-gateway-<版本>-windows-amd64.zip` / `…-setup.exe` |
 | `cli` | `deb` | linux/amd64、linux/arm64 | `duohelm-<版本>-linux-<arch>.deb`（包名 `duohelm`，无桌面服务端版，带 `systemd --user` 单元） |
-| `desktop`（`duohelm-desktop.exe` + `duohelm.exe`） | `nsis` | windows/amd64 | `duohelm-desktop-<版本>-windows-amd64-setup.exe` |
+| `desktop`（`duohelm-desktop.exe` + `duohelm.exe`） | `archive`、`nsis` | windows/amd64 | `duohelm-desktop-<版本>-windows-amd64.zip`（绿色版） / `…-setup.exe` |
 | `desktop` | `dmg` | darwin/amd64、darwin/arm64 | `duohelm-desktop-<版本>-darwin-<arch>.dmg`（内含 `DuoHelm.app`，只能在 macOS 上构建） |
 | `desktop` | `deb` | linux/amd64、linux/arm64 | `duohelm-desktop-<版本>-linux-<arch>.deb`（包名 `duohelm-desktop`，与 `duohelm` 互相 Conflicts） |
 | `desktop` | `appimage` | linux/amd64 | `duohelm-desktop-<版本>-linux-amd64.AppImage`（仅 x86_64） |
@@ -72,6 +72,14 @@ LICENSE、README.txt
 - 桌面版开始菜单快捷方式带 `--plugins-dir "$INSTDIR\plugins" --daemon-arg=--auto-setup-venv --daemon-arg=--offline-venv --daemon-arg=--wheel-dir=… --daemon-arg=--python-dir=…`，所以首次启动时内核在用户数据目录离线建插件环境。
 - `verify-nsis.sh <desktop|gateway> <安装包> <安装目录> <SemVer>`（Git Bash，需要管理员权限）：静默安装 → 校验文件、渠道标记、64 位视图里的卸载项与每个随包可执行文件的 `--version`（desktop 含 `duohelm.exe` 与 `duohelm-desktop.exe`，gateway 是 `duohelm-gateway.exe`；网关另校验 `.venv`）→ 在安装目录放一个“别人的文件” → `uninstall.exe /S _?=<目录>` 静默卸载 → 校验自有文件与注册表项都已清理、“别人的文件”还在。安装目录含空白或引号时以退出码 2 拒绝（Git Bash 会给这类参数自动补引号，NSIS 的 `/D=` 与 `_?=` 遇到引号会静默忽略而装进默认的 Program Files 目录）。由 P8.3b 的发布流水线调用。
 
+### Windows 桌面绿色版（Issue #160）
+
+`--product desktop --format archive`（仅 windows/amd64）产出的 `.zip` 与安装包内容相同，只是渠道标记为 `archive`、没有快捷方式与注册表项。解压后双击 `duohelm-desktop.exe` 即可启动（外壳按自己所在目录补齐插件与离线环境参数）；需要系统已有 WebView2 运行时，包内不带也不检测安装。数据仍在 `%APPDATA%\duohelm`，不是把数据放在程序目录里的便携版。
+
+更新器不替换绿色版，`duohelm update check` / `apply` 只给出手动升级步骤（见 [打包、uv 引导与自动更新](../docs/subsystems/packaging-update.md) 的渠道表）；同样的步骤写在包内 `README.txt`。
+
+`verify-zip.sh <桌面版.zip> <解压目录> <SemVer>`（Git Bash，不需要管理员权限）：解压 → 校验唯一顶层目录、随包文件、渠道标记与两个可执行文件的 `--version`。由发布流水线调用；不启动界面。
+
 ### 代码签名（可选）
 
 仓库不保管证书与私钥。发布环境设置 `DUOHELM_SIGN_HOOK`（绝对路径的 `.exe` 或 `.mjs`；`.cmd` / `.bat` 被拒绝，不存在或为空即报错）后，构建在“打包前”对自己编译的可执行文件（`duohelm.exe`、`duohelm-desktop.exe`、`duohelm-gateway.exe`）与“生成后”对 NSIS 安装包各调用一次 `<钩子> <文件>`；钩子非零退出即整个构建失败（Fail-Closed）。不签随附的 `uv.exe` 与 Python（保留上游签名）。未设置时只提示并产出未签名产物。
@@ -96,11 +104,11 @@ LICENSE、README.txt
 
 ## 测试
 
-离线测试放在 `scripts/packaging-*.test.mjs`（被 `node --test "scripts/*.test.mjs"` 与 CI 覆盖）：版本号与矩阵校验、tar.gz / zip 写入器的独立读回与确定性、pyproject 改写与锁文件可迁移断言、构建白名单与版本注入、暂存布局、签名钩子、`installer.nsi` 的静态约束（`SetRegView 64`、不整体递归删除安装目录、`File` 清单与暂存布局一致、卸载覆盖全部根文件、注册表项成对）、`verify-nsis.sh` 的参数校验。外部命令（go、uv、makensis、签名钩子）一律用注入的假执行器，不联网、不读宿主机配置。
+离线测试放在 `scripts/packaging-*.test.mjs`（被 `node --test "scripts/*.test.mjs"` 与 CI 覆盖）：版本号与矩阵校验、tar.gz / zip 写入器的独立读回与确定性、pyproject 改写与锁文件可迁移断言、构建白名单与版本注入、暂存布局、签名钩子、`installer.nsi` 的静态约束（`SetRegView 64`、不整体递归删除安装目录、`File` 清单与暂存布局一致、卸载覆盖全部根文件、注册表项成对）、`verify-nsis.sh` 与 `verify-zip.sh` 的参数校验。外部命令（go、uv、makensis、签名钩子）一律用注入的假执行器，不联网、不读宿主机配置。
 
 `scripts/packaging-macos.test.mjs` 与 `scripts/packaging-linux.test.mjs`（P8.3a-2）覆盖：`Info.plist`、Mach-O 判定、签名 / 公证环境变量门控与调用顺序（假执行器）、`assemble-app.sh` / `launcher.sh` / `AppRun` 在沙箱里的真实运行、bash 3.2 与 BSD `install` 的静态守卫、deb 的 control / Depends / 版本转换 / 文件树 / `postrm`、systemd 单元与 `.desktop` 渲染、`baseline-build.sh --print-only` 与各验包脚本的参数校验。
 
-`makensis` 编译、静默安装 / 卸载、真实的 hdiutil / codesign / notarytool / stapler、dpkg-deb、appimagetool、docker 基线容器构建与 `apt` 安装的实跑需要对应的原生 runner 与工具链（也不能离线，部分需要苹果证书），不在这些离线测试里，由 P8.3b 的发布流水线用 `verify-nsis.sh`、`verify-dmg.sh` 与 `verify-linux.sh` 覆盖。
+`makensis` 编译、静默安装 / 卸载、真实的 hdiutil / codesign / notarytool / stapler、dpkg-deb、appimagetool、docker 基线容器构建与 `apt` 安装的实跑需要对应的原生 runner 与工具链（也不能离线，部分需要苹果证书），不在这些离线测试里，由 P8.3b 的发布流水线用 `verify-nsis.sh`、`verify-zip.sh`、`verify-dmg.sh` 与 `verify-linux.sh` 覆盖。
 
 ## 发布流水线与验包（P8.3b）
 
@@ -128,7 +136,7 @@ node packaging/verify-no-probes.mjs <目录|.zip|.tar.gz|.tgz|.tar|.deb>...
 | 平台 | 构建 | 验包 |
 | --- | --- | --- |
 | Linux（`ubuntu-latest`、`ubuntu-24.04-arm`） | `linux/baseline-build.sh`（ubuntu:22.04 容器）：cli 压缩包、cli / desktop deb、desktop AppImage（仅 amd64） | `verify-no-probes.mjs`；在 ubuntu:22.04 / ubuntu:24.04 / debian:12 容器里 `verify-linux.sh deb`；amd64 上 `verify-linux.sh appimage`，并 `--appimage-extract` 后再扫描 |
-| Windows（`windows-latest`） | cli / gateway 压缩包、gateway / desktop NSIS | 扫描暂存目录与 zip；`windows/verify-nsis.sh` 静默安装 / 卸载 |
+| Windows（`windows-latest`） | cli / gateway / desktop 压缩包、gateway / desktop NSIS | 扫描暂存目录与 zip；`windows/verify-nsis.sh` 静默安装 / 卸载；`windows/verify-zip.sh` 解压校验桌面绿色版 |
 | macOS（`macos-latest`、`macos-15-intel`） | cli 压缩包、desktop DMG（未签名） | 扫描暂存目录、tar.gz 与挂载后的 DMG；`macos/verify-dmg.sh … unsigned` |
 
 `release` job 的临时测试密钥（`key_id=test-release`）只用来验证“清单契约 + 签名工具”整条链路：私钥与 `duohelm-sign` 都在 `RUNNER_TEMP`，上传目录只有 `manifest.json`、`manifest.json.sig`、`SHA256SUMS` 与公钥，任何渠道的信任集里都没有这把公钥，它不是更新源。真正随 Release 发布的清单由 `sign` job 用 `prerelease-2026` 签名（预发布），正式版由 Maintainer 离线签名。Windows 代码签名与 macOS 签名 / 公证保持环境变量门控且这里不设置（产出未签名产物），启用方式见上文各节。`scripts/packaging-release.test.mjs` 静态守住触发器、权限（唯一写权限在 `publish`）、SHA 固定、Secret 与 Environment 的位置、`dry_run` 默认值、不上传暂存目录与私钥、每个平台都调用验包与 `verify-no-probes.mjs`、构建矩阵与发布集合一致等结构约束（`release-package.yml` 平时不会在 PR CI 里运行）。

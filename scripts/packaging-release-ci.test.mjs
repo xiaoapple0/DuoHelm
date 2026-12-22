@@ -99,9 +99,9 @@ test('CLI meta：从环境变量读入，输出 key=value 行', () => {
 
 // ---------------------------------------------------------------- 发布集合
 
-test('RELEASE_MATRIX：五个平台共 15 个制品，macOS 不做 Universal，AppImage 只有 amd64', () => {
-  assert.equal(RELEASE_MATRIX.length, 15);
-  assert.equal(expectedArtifacts('0.1.0-alpha.1').length, 15);
+test('RELEASE_MATRIX：五个平台共 16 个制品，macOS 不做 Universal，AppImage 只有 amd64', () => {
+  assert.equal(RELEASE_MATRIX.length, 16);
+  assert.equal(expectedArtifacts('0.1.0-alpha.1').length, 16);
   const platforms = new Set(RELEASE_MATRIX.map((m) => `${m.goos}/${m.goarch}`));
   assert.deepEqual([...platforms].sort(), ['darwin/amd64', 'darwin/arm64', 'linux/amd64', 'linux/arm64', 'windows/amd64']);
   assert.deepEqual(RELEASE_MATRIX.filter((m) => m.format === 'appimage').map((m) => m.goarch), ['amd64']);
@@ -114,8 +114,8 @@ test('bundleFiles：预发布带 .sig，正式版只有未签名清单', () => {
   assert.throws(() => bundleFiles('beta'), /未知发布渠道/);
 });
 
-test('verifyBundle：完整集合通过，返回 15 个制品加清单文件', (t) => {
-  for (const [version, channel, count] of [['0.1.0-alpha.1', 'prerelease', 18], ['1.0.0', 'stable', 17]]) {
+test('verifyBundle：完整集合通过，返回 16 个制品加清单文件', (t) => {
+  for (const [version, channel, count] of [['0.1.0-alpha.1', 'prerelease', 19], ['1.0.0', 'stable', 18]]) {
     const f = fixture(t, version, channel);
     const r = verifyBundle(f.args);
     assert.equal(r.names.length, count, channel);
