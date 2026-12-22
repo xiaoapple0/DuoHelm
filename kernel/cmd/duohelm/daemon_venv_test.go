@@ -371,6 +371,11 @@ func dirListing(t *testing.T, dir string) string {
 			return err
 		}
 		rel, _ := filepath.Rel(dir, p)
+		if d.IsDir() {
+			// 不记目录的时间与大小：Windows 可能延迟刷新目录的修改时间，没有新写入时两次读到的值也会不同。
+			lines = append(lines, rel+" dir")
+			return nil
+		}
 		lines = append(lines, fmt.Sprintf("%s|%d|%d", rel, fi.Size(), fi.ModTime().UnixNano()))
 		return nil
 	})
@@ -552,5 +557,39 @@ func TestDaemonAutoSetupVenvStopCancelsSync(t *testing.T) {
 	}
 	if _, err := os.Stat(apistate.Path(dataDir)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("daemon 退出后状态文件应已删除: %v", err)
+	}
+}
+
+// Windows 可能延迟刷新目录的修改时间：目录时间变化不算改动，文件变化与条目增减仍要能看出来。
+func TestDirListingIgnoresDirTimes(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	file := filepath.Join(sub, "f")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := dirListing(t, root)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(sub, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if after := dirListing(t, root); after != before {
+		t.Fatalf("只有目录时间变化，快照不应改变:\n前:\n%s\n后:\n%s", before, after)
+	}
+	if err := os.Chtimes(file, later, later); err != nil {
+		t.Fatal(err)
+	}
+	changed := dirListing(t, root)
+	if changed == before {
+		t.Fatal("文件被改写，快照应改变")
+	}
+	if err := os.Mkdir(filepath.Join(sub, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if dirListing(t, root) == changed {
+		t.Fatal("新增空目录，快照应改变")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiaoapple0/duohelm/internal/pyenv"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
@@ -191,6 +192,11 @@ func listing(t *testing.T, dir string) string {
 			return err
 		}
 		rel, _ := filepath.Rel(dir, p)
+		if d.IsDir() {
+			// 不记目录的时间与大小：Windows 可能延迟刷新目录的修改时间，没有新写入时两次读到的值也会不同。
+			lines = append(lines, rel+" dir")
+			return nil
+		}
 		lines = append(lines, fmt.Sprintf("%s|%d|%d", rel, fi.Size(), fi.ModTime().UnixNano()))
 		return nil
 	}); err != nil {
@@ -483,5 +489,39 @@ func TestPluginSetupUVResolution(t *testing.T) {
 	}
 	if n := len(f.calls()); n != 1 {
 		t.Errorf("随附 uv 应被调用 1 次，实际 %d", n)
+	}
+}
+
+// Windows 可能延迟刷新目录的修改时间：目录时间变化不算改动，文件变化与条目增减仍要能看出来。
+func TestListingIgnoresDirTimes(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	file := filepath.Join(sub, "f")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := listing(t, root)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(sub, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if after := listing(t, root); after != before {
+		t.Fatalf("只有目录时间变化，快照不应改变:\n前:\n%s\n后:\n%s", before, after)
+	}
+	if err := os.Chtimes(file, later, later); err != nil {
+		t.Fatal(err)
+	}
+	changed := listing(t, root)
+	if changed == before {
+		t.Fatal("文件被改写，快照应改变")
+	}
+	if err := os.Mkdir(filepath.Join(sub, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if listing(t, root) == changed {
+		t.Fatal("新增空目录，快照应改变")
 	}
 }

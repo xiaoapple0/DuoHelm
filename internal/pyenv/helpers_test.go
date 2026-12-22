@@ -222,7 +222,7 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-// snapshotTree 返回目录下全部条目的 “相对路径 大小 修改时间” 清单，用来断言插件目录没有被写入。
+// snapshotTree 返回目录下全部条目的清单（文件记相对路径、大小与修改时间，目录只记相对路径），用来断言目录没有被写入。
 func snapshotTree(t *testing.T, root string) string {
 	t.Helper()
 	var lines []string
@@ -235,6 +235,11 @@ func snapshotTree(t *testing.T, root string) string {
 			return err
 		}
 		rel, _ := filepath.Rel(root, p)
+		if d.IsDir() {
+			// 不记目录的时间与大小：Windows 可能延迟刷新目录的修改时间，没有新写入时两次读到的值也会不同。
+			lines = append(lines, rel+" dir")
+			return nil
+		}
 		lines = append(lines, fmt.Sprintf("%s %d %d", rel, fi.Size(), fi.ModTime().UnixNano()))
 		return nil
 	})
@@ -262,5 +267,39 @@ func copyFile(t *testing.T, dst, src string, mode os.FileMode) {
 	}
 	if err := out.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Windows 可能延迟刷新目录的修改时间：目录时间变化不算改动，文件变化与条目增减仍要能看出来。
+func TestSnapshotTreeIgnoresDirTimes(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	file := filepath.Join(sub, "f")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotTree(t, root)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(sub, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if after := snapshotTree(t, root); after != before {
+		t.Fatalf("只有目录时间变化，快照不应改变:\n前:\n%s\n后:\n%s", before, after)
+	}
+	if err := os.Chtimes(file, later, later); err != nil {
+		t.Fatal(err)
+	}
+	changed := snapshotTree(t, root)
+	if changed == before {
+		t.Fatal("文件被改写，快照应改变")
+	}
+	if err := os.Mkdir(filepath.Join(sub, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if snapshotTree(t, root) == changed {
+		t.Fatal("新增空目录，快照应改变")
 	}
 }
