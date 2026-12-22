@@ -88,6 +88,25 @@ func TestOfflineDownloadRejectsTamperedAndCleans(t *testing.T) {
 	}
 }
 
+// 离线模式同样遵守 ctx：已取消时即使文件完整且摘要正确也不返回成功，偏短时不误报 ErrSizeMismatch。
+func TestOfflineDownloadHonorsCanceledCtx(t *testing.T) {
+	for _, n := range []int{len(payload), 1024} {
+		d, art, dir := offlineDownloader(t, payload, "duohelm.tar.gz")
+		if err := os.WriteFile(filepath.Join(dir, "duohelm.tar.gz"), payload[:n], 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		stage := t.TempDir()
+		if got, err := d.Download(ctx, art, stage); got != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("文件 %d 字节: Download = %v, %v；期望 context.Canceled", n, got, err)
+		}
+		if left := entries(t, stage); len(left) != 0 {
+			t.Errorf("文件 %d 字节: 暂存目录残留 %v", n, left)
+		}
+	}
+}
+
 func TestOfflineDownloadSizeAndLimit(t *testing.T) {
 	d, art, dir := offlineDownloader(t, payload, "duohelm.tar.gz")
 	// 文件比声明的短：ErrSizeMismatch。
