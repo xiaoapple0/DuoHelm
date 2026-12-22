@@ -13,6 +13,7 @@
 # 宿主需要 docker 与已安装的 Go、Node.js（≥ 22）、与 Taskfile.yml 的 UV_VERSION 同版本的 uv（Linux 版）；Go 与 Node 以只读方式挂进容器，
 # 仓库也以只读挂载并复制一份（构建不污染工作区）；容器内联网（apt、uv、pip、appimagetool 与 AppImage 运行时都要下载）。
 # --print-only 只打印将要执行的 docker 命令（测试与审阅用），不运行。
+# 环境变量 SOURCE_DATE_EPOCH（可选，整数秒）非空时校验后传进容器，作为归档条目时间；未设置或为空则不传，沿用 archive.mjs 的默认值。
 # 参数值经环境变量传给容器里的脚本，从不拼进脚本文本（路径与版本里的特殊字符不能逃逸成命令）。
 set -euo pipefail
 
@@ -36,6 +37,13 @@ for pair in "repo:${repo}" "out:${out}" "version:${version}" "goroot:${goroot}" 
 done
 case "${version}" in *$'\n'* | *$'\r'*) fail "版本号含换行或回车" ;; esac
 [[ "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || fail "版本号不是严格 SemVer: ${version}"
+# 与 archive.mjs 的 entryTime 同一范围（1980–2107）；先限定位数再比较大小，避免前导零被当成八进制或整数溢出。
+source_date_epoch="${SOURCE_DATE_EPOCH:-}"
+if [ -n "${source_date_epoch}" ]; then
+  if ! [[ "${source_date_epoch}" =~ ^[1-9][0-9]{8,9}$ ]] || [ "${source_date_epoch}" -lt 315532800 ] || [ "${source_date_epoch}" -gt 4354819199 ]; then
+    fail "SOURCE_DATE_EPOCH 必须是 1980–2107 范围内的整数秒: ${source_date_epoch}"
+  fi
+fi
 # docker -v 用冒号分隔，路径里的冒号、逗号、空白与引号会改变挂载语义。
 for pair in "repo:${repo}" "out:${out}" "goroot:${goroot}" "node:${node}" "uv-bin:${uv_bin}"; do
   case "${pair#*:}" in *[[:space:]:,\"\'\\]*) fail "--${pair%%:*} 的路径不得含空白、冒号、逗号、引号或反斜杠: ${pair#*:}" ;; esac
@@ -78,8 +86,9 @@ INNER
 
 cmd=(docker run --rm
   -v "${repo}:/src:ro" -v "${goroot}:/goroot:ro" -v "${node}:/node:ro" -v "${uv_dir}:/uvbin:ro" -v "${out}:/out"
-  -e "DUOHELM_VERSION=${version}" -e "DUOHELM_UV_NAME=${uv_name}" -e "HOST_UID=$(id -u)" -e "HOST_GID=$(id -g)"
-  ubuntu:22.04 bash -c "${inner}")
+  -e "DUOHELM_VERSION=${version}" -e "DUOHELM_UV_NAME=${uv_name}" -e "HOST_UID=$(id -u)" -e "HOST_GID=$(id -g)")
+if [ -n "${source_date_epoch}" ]; then cmd+=(-e "SOURCE_DATE_EPOCH=${source_date_epoch}"); fi
+cmd+=(ubuntu:22.04 bash -c "${inner}")
 if [ "${print_only}" -eq 1 ]; then
   printf '%s\n' "${cmd[@]}"
   exit 0

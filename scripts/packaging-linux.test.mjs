@@ -500,7 +500,7 @@ function baselineFixture(t, tools) {
   };
   return { d, args, repo, out };
 }
-const runScript = (tools, name, args) => spawnSync('bash', [tools.posix(path.join(LINUX, name)), ...args], { encoding: 'utf8', env: isolatedEnv(), timeout: 60000 });
+const runScript = (tools, name, args, env = {}) => spawnSync('bash', [tools.posix(path.join(LINUX, name)), ...args], { encoding: 'utf8', env: isolatedEnv({ SOURCE_DATE_EPOCH: undefined, ...env }), timeout: 60000 });
 
 test('baseline-build.sh --print-only：22.04 基线镜像、只读挂载、版本与 uid 经 -e 传入、不运行 docker；参数不合法以 2 退出', (t) => {
   const tools = shellTools();
@@ -544,6 +544,32 @@ test('baseline-build.sh --print-only：22.04 基线镜像、只读挂载、版�
   assert.equal(unknown.status, 2);
   const missingValue = runScript(tools, 'baseline-build.sh', ['--repo']);
   assert.equal(missingValue.status, 2);
+});
+
+test('baseline-build.sh：SOURCE_DATE_EPOCH 合法时经 -e 传进容器，未设置或为空不传，非法以 2 退出', (t) => {
+  const tools = shellTools();
+  if (!tools) { t.skip('没有 bash（或 Windows 上没有 cygpath）'); return; }
+  const f = baselineFixture(t, tools);
+  const run = (v) => runScript(tools, 'baseline-build.sh', [...f.args(), '--print-only'], { SOURCE_DATE_EPOCH: v });
+  for (const v of ['1760000000', '315532800', '4354819199']) {
+    const r = run(v);
+    assert.equal(r.status, 0, r.stderr);
+    const lines = r.stdout.split('\n');
+    const i = lines.indexOf(`SOURCE_DATE_EPOCH=${v}`);
+    assert.ok(i > 0, r.stdout);
+    assert.equal(lines[i - 1], '-e');
+    assert.ok(i < lines.indexOf('ubuntu:22.04'), '必须是 docker run 的选项，不能落到镜像名之后');
+  }
+  for (const v of [undefined, '']) {
+    const r = run(v);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!r.stdout.includes('SOURCE_DATE_EPOCH'), r.stdout);
+  }
+  for (const v of ['abc', '-1', '1.5', ' 1760000000', '1760000000\n', '01760000000', '0', '315532799', '4354819200', '99999999999999999999', '$(id)']) {
+    const r = run(v);
+    assert.equal(r.status, 2, `${JSON.stringify(v)}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /SOURCE_DATE_EPOCH/);
+  }
 });
 
 test('verify-linux.sh：参数不合法时以 2 退出（不会因为缺参数而“空跑通过”）', (t) => {

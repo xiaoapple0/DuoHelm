@@ -1,9 +1,10 @@
 /**
  * packaging/release-ci.mjs 的离线测试（Issue #151 U2）：发布流水线里“判断对不对”的逻辑——Tag 与触发上下文、发布集合与摘要校验、
  * 资产核对、Release Notes、发布后自检结果与跳转链白名单。工作流本身的结构约束在 scripts/packaging-release.test.mjs。
- * 全部在临时目录里用假制品运行，不联网，不启动子进程。
+ * 全部在临时目录里用假制品运行，不联网；子进程只有 git（时间戳用例，操作临时目录里的本地仓库，环境经 isolatedEnv 隔离）。
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +12,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { isolatedEnv } from './test-support.mjs';
 import {
   CHANNEL_RELEASE_TAG,
   EXPECTED_REPOSITORY,
@@ -19,12 +21,14 @@ import {
   assertChannelRelease,
   assertCheckResult,
   assertRedirectChain,
+  assertReleaseEpoch,
   bundleFiles,
   builtinHosts,
   expectedArtifacts,
   main,
   renderNotes,
   resolveMeta,
+  resolveSourceDateEpoch,
   verifyBundle,
 } from '../packaging/release-ci.mjs';
 import { RELEASE_TAG_RE, versionFromTag } from '../packaging/lib/validate.mjs';
@@ -95,6 +99,82 @@ test('resolveMeta：手动触发默认 dry_run 不发布，也不要求 Tag 或�
 test('CLI meta：从环境变量读入，输出 key=value 行', () => {
   const out = main(['meta'], { EVENT_NAME: 'push', REF_TYPE: 'tag', REF_NAME: 'v0.1.0-alpha.1', INPUT_VERSION: '', INPUT_DRY_RUN: '', REPOSITORY: EXPECTED_REPOSITORY });
   assert.equal(out, 'version=0.1.0-alpha.1\ntag=v0.1.0-alpha.1\nrelease_channel=prerelease\npublish=true\n');
+});
+
+// ---------------------------------------------------------------- 归档时间戳（SOURCE_DATE_EPOCH，Issue #174）
+
+const COMMIT_TIME = 1750000000;
+const TAG_TIME = 1760000000;
+
+/** 上游仓库（一个提交、一个附注 Tag、一个轻量 Tag）与它的克隆；提交时间与打 Tag 时间刻意不同。 */
+function gitFixture(t) {
+  const root = tmp(t);
+  const origin = path.join(root, 'origin');
+  const clone = path.join(root, 'clone');
+  const env = isolatedEnv({ GIT_AUTHOR_DATE: `${COMMIT_TIME} +0800`, GIT_COMMITTER_DATE: `${COMMIT_TIME} +0800` });
+  const git = (cwd, args, extra = {}) => {
+    const r = spawnSync('git', args, { cwd, env: { ...env, ...extra }, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  fs.mkdirSync(origin);
+  git(origin, ['init', '-q']);
+  git(origin, ['commit', '-q', '--allow-empty', '-m', 'one']);
+  git(origin, ['tag', '-a', 'v1.0.0', '-m', 'annotated'], { GIT_COMMITTER_DATE: `${TAG_TIME} +0800` });
+  git(origin, ['tag', 'v1.0.1']);
+  git(root, ['clone', '-q', origin, clone]);
+  const sha = git(clone, ['rev-parse', 'HEAD']);
+  return { origin, clone, sha, git, args: { refType: 'tag', refName: 'v1.0.0', sha, cwd: clone, env } };
+}
+
+test('assertReleaseEpoch：只接受 1980–2107 的非负整数秒；空值不得回退到 2020-01-01', () => {
+  assert.equal(assertReleaseEpoch('1760000000'), '1760000000');
+  assert.equal(assertReleaseEpoch('315532800'), '315532800');
+  assert.equal(assertReleaseEpoch('4354819199'), '4354819199');
+  for (const bad of [undefined, null, '', ' ', 'abc', '-1', '1.5', '1e9', '1760000000\n', ' 1760000000', '0', '315532799', '4354819200', '99999999999999999999']) {
+    assert.throws(() => assertReleaseEpoch(bad), /SOURCE_DATE_EPOCH/, JSON.stringify(bad));
+  }
+});
+
+test('resolveSourceDateEpoch：附注 Tag 被 actions/checkout 覆盖成轻量引用后，仍取到打 Tag 时间而不是提交时间', (t) => {
+  const f = gitFixture(t);
+  f.git(f.clone, ['update-ref', 'refs/tags/v1.0.0', f.sha]);
+  // 前提：覆盖后直接读本地 Tag 只能得到提交时间
+  assert.equal(f.git(f.clone, ['for-each-ref', '--format=%(creatordate:unix)', 'refs/tags/v1.0.0']), String(COMMIT_TIME));
+  assert.equal(resolveSourceDateEpoch(f.args), String(TAG_TIME));
+});
+
+test('resolveSourceDateEpoch：轻量 Tag 与分支取提交时间', (t) => {
+  const f = gitFixture(t);
+  assert.equal(resolveSourceDateEpoch({ ...f.args, refName: 'v1.0.1' }), String(COMMIT_TIME));
+  assert.equal(resolveSourceDateEpoch({ ...f.args, refType: 'branch', refName: 'feature/x' }), String(COMMIT_TIME));
+});
+
+test('resolveSourceDateEpoch：Tag 已移动、已删除、上游不可达或输入不合法一律失败', (t) => {
+  const f = gitFixture(t);
+  for (const refName of ['', undefined, 'v1.0.0:refs/heads/x', 'v1.0.*', 'v1 0', 'v1.0.0\nx']) {
+    assert.throws(() => resolveSourceDateEpoch({ ...f.args, refName }), /Tag 名不合法/, JSON.stringify(refName));
+  }
+  for (const sha of ['', undefined, 'HEAD', f.sha.slice(0, 12)]) assert.throws(() => resolveSourceDateEpoch({ ...f.args, sha }), /提交哈希/, String(sha));
+  for (const refType of ['', undefined, 'TAG']) assert.throws(() => resolveSourceDateEpoch({ ...f.args, refType }), /ref 类型/, String(refType));
+  f.git(f.origin, ['commit', '-q', '--allow-empty', '-m', 'two']);
+  f.git(f.origin, ['tag', '-f', '-a', 'v1.0.0', '-m', 'moved']);
+  assert.throws(() => resolveSourceDateEpoch(f.args), /不是触发本次运行的提交/);
+  f.git(f.origin, ['tag', '-d', 'v1.0.1']);
+  assert.throws(() => resolveSourceDateEpoch({ ...f.args, refName: 'v1.0.1' }), /git fetch/, '本地还有同名 Tag 也不能沿用');
+  f.git(f.clone, ['remote', 'set-url', 'origin', path.join(f.origin, 'gone')]);
+  assert.throws(() => resolveSourceDateEpoch(f.args), /git fetch/);
+});
+
+test('CLI epoch / check-epoch：输出 source_date_epoch 行；空值以失败告终', (t) => {
+  const f = gitFixture(t);
+  const env = { ...f.args.env, REF_TYPE: 'tag', REF_NAME: 'v1.0.0', GITHUB_SHA: f.sha };
+  const r = spawnSync(process.execPath, [path.join(REPO, 'packaging', 'release-ci.mjs'), 'epoch'], { cwd: f.clone, env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, `source_date_epoch=${TAG_TIME}\n`);
+  assert.match(main(['check-epoch'], { SOURCE_DATE_EPOCH: String(TAG_TIME) }), /2025-10-09T08:53:20/);
+  assert.throws(() => main(['check-epoch'], { SOURCE_DATE_EPOCH: '' }), /SOURCE_DATE_EPOCH/);
+  assert.throws(() => main(['check-epoch'], {}), /SOURCE_DATE_EPOCH/);
 });
 
 // ---------------------------------------------------------------- 发布集合

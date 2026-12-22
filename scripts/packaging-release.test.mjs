@@ -259,6 +259,21 @@ test('release-package.yml：不可信输入只经 env 传入脚本，不拼进 r
   assert.match(WORKFLOW, /VERSION: \$\{\{ needs\.meta\.outputs\.version \}\}/);
 });
 
+test('release-package.yml：归档时间戳由 meta 统一计算并下发，build 在构建前拒绝空值', () => {
+  const meta = jobBlock('meta');
+  assert.match(meta, /\n {6}source_date_epoch: \$\{\{ steps\.epoch\.outputs\.source_date_epoch \}\}\n/);
+  assert.match(meta, /- id: epoch\n(?: {8}.*\n)*? {10}set -euo pipefail\n {10}node packaging\/release-ci\.mjs epoch \| tee -a "\$GITHUB_OUTPUT"\n/);
+  assert.match(meta, /fetch-depth: 0/);
+  const build = jobBlock('build');
+  const head = build.slice(0, build.indexOf('\n    steps:\n'));
+  assert.match(head, /\n {6}SOURCE_DATE_EPOCH: \$\{\{ needs\.meta\.outputs\.source_date_epoch \}\}\n/, '必须在 job 级 env，五个平台共用');
+  assert.equal((WORKFLOW.match(/SOURCE_DATE_EPOCH:/g) ?? []).length, 1, '不得在步骤里另行覆盖');
+  assert.ok(!/SOURCE_DATE_EPOCH=/.test(WORKFLOW), '不得经 GITHUB_ENV 或命令前缀覆盖');
+  const check = build.indexOf('run: node packaging/release-ci.mjs check-epoch\n');
+  assert.ok(check > 0, '缺少 check-epoch');
+  for (const s of ['packaging/linux/baseline-build.sh', 'node packaging/build.mjs']) assert.ok(check < build.indexOf(s), `check-epoch 必须早于 ${s}`);
+});
+
 test('release-package.yml：三个平台都构建并调用验包与 verify-no-probes，Linux 在三个发行版容器里验装', () => {
   for (const s of ['packaging/linux/baseline-build.sh', 'verify-linux.sh deb', 'verify-linux.sh appimage', 'ubuntu:22.04 ubuntu:24.04 debian:12', 'packaging/windows/verify-nsis.sh', 'packaging/windows/verify-zip.sh', 'packaging/macos/verify-dmg.sh', 'node packaging/build.mjs']) {
     assert.ok(WORKFLOW.includes(s), `缺少 ${s}`);
