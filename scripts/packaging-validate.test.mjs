@@ -29,11 +29,16 @@ test('产品 / 格式 / 平台矩阵白名单，不在其中一律拒绝', () =>
   assert.equal(gw.channel, 'nsis');
   const desk = validateRequest({ product: 'desktop', format: 'nsis', version: '1.2.3', goos: 'windows', goarch: 'amd64' });
   assert.deepEqual(desk.binaries, ['duohelm-desktop.exe', 'duohelm.exe']);
+  const green = validateRequest({ product: 'desktop', format: 'archive', version: '1.2.3', goos: 'windows', goarch: 'amd64' });
+  assert.equal(green.artifactName, 'duohelm-desktop-1.2.3-windows-amd64.zip');
+  assert.equal(green.channel, 'archive');
+  assert.deepEqual(green.binaries, ['duohelm-desktop.exe', 'duohelm.exe']);
 
   for (const bad of [
     { product: 'probe' }, { product: '__proto__' }, { product: 'constructor' }, { format: 'dmg' }, { format: 'toString' },
     { goos: 'freebsd' }, { goarch: '386' }, { goos: 'windows', goarch: 'arm64' },
-    { product: 'desktop', format: 'archive', goos: 'windows' }, // 桌面版只有安装包
+    { product: 'desktop', format: 'archive', goos: 'linux' }, // 桌面压缩包（绿色版）只有 Windows
+    { product: 'desktop', format: 'archive', goos: 'darwin' },
     { product: 'desktop', format: 'nsis', goos: 'linux' }, // NSIS 只在 Windows
     { product: 'gateway', format: 'archive', goos: 'linux' }, // 网关本阶段只有 Windows
     { product: 'cli', format: 'nsis', goos: 'windows' }, // 无桌面版没有安装包

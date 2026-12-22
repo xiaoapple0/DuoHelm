@@ -127,7 +127,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 
 ## 更新命令（Issue #87 P8.2c）
 
-- **`duohelm update check`**：读清单与签名（`--manifest-url`，或离线的 `--offline-dir`，二者互斥且必须给一个），用 `--pubkey-file`（duohelm-sign 生成的公钥文件，给出时只信任其中的公钥）或内置公钥验签，再判定防冻结（`ErrManifestExpired`）、防降级（`ErrDowngrade`）、最低可升级版本（`ErrBelowMinFrom`）；`dev` 构建恒返回 `ErrDevVersion`，已是最新不是错误。人类输出给出当前 / 最新版本、渠道与制品摘要，`--json` 输出结构化文档。渠道判不出时只报告版本信息与 `channel_error`，不给制品。
+- **`duohelm update check`**：读清单与签名（`--manifest-url`，或离线的 `--offline-dir`，二者互斥且必须给一个），用 `--pubkey-file`（duohelm-sign 生成的公钥文件，给出时只信任其中的公钥）或内置公钥验签，再判定防冻结（`ErrManifestExpired`）、防降级（`ErrDowngrade`）、最低可升级版本（`ErrBelowMinFrom`）；`dev` 构建恒返回 `ErrDevVersion`，已是最新不是错误。人类输出给出当前 / 最新版本、渠道与制品摘要，`--json` 输出结构化文档。渠道判不出、或确认不了能否替换时，只报告版本信息与 `channel_error`，不给制品；deb 与 Windows 桌面绿色版只给出 `manual_upgrade` 提示，`update apply` 在下载与停内核之前以同样的提示拒绝。
 - **`duohelm update apply`**：先检查 `--yes` 或“标准输入是终端并输入 `update`”，不满足在**任何网络请求之前**返回用法错误（退出码 2）；然后按 `update.Updater.Apply` 的固定顺序“验签清单 → 下载校验 → 安全门禁 → 停内核 → 替换 → 失败回滚”执行。停内核的步骤：先 `checkDataDir`，经 `kernel/client` 拨号——内核未运行（`ErrNotRunning`，含过期状态文件）视为没有可停的 daemon；内核在运行就发 `RequestShutdown`，**`update_to_version` 为目标版本、`artifact_sha256` 为制品摘要**，再 `WaitStopped` 等它退出；内核拒绝停机或没在时限内退出则中止，旧二进制保持不动。`--api=false` 的 daemon 没有状态文件，CLI 无法发现也无法停它：更新照常替换磁盘上的二进制，那个旧进程继续运行旧版本，直到用户手动重启（已知边界）。
 - **审计**：CLI 不导入 `audit`、不持有数据库（R1）。内核在运行时由 daemon 写 `kernel.shutdown`（payload 含 `client`、`reason`、`update_to_version`、`artifact_sha256`），新版本启动后由 `runver` 写 `kernel.updated`（`from_version`、`to_version`，见 [本地存储](storage.md) 的“内核版本记录”）。
 - **来源与信任**：更新源白名单（`Env.Sources`）与内置公钥（`Env.TrustKeys`）是 `kernel/cmd/duohelm` 经 `internal/updatecli/builtin` 按发布渠道装配的编译期常量（Issue #151 U1），绝不取自命令行 / 环境变量 / 清单；`dev` 构建与未注入渠道的构建为空，此时只有 `--offline-dir` + `--pubkey-file` 可用，`--manifest-url` 会被白名单拒绝且不发出请求。`--offline-dir` 里的制品文件名取清单 URL 路径的最后一段，只放行目录内的普通文件（不跟随符号链接），验证口径与网络下载一致。
@@ -230,7 +230,7 @@ CLI 发送的 `DuoHelm-Client` 固定为 `cli`（TUI 为 `tui`：`tui.Run` 无�
 - `events` 不自动重连，断开后需用户重新运行；它也不补发断线期间错过的事件（`EventsDropped` 之后同理，需重新查询快照）。
 - TUI（M3.5b）的事件流没有“从某序号续传”：重连靠“快照 + 重新订阅”，取到快照与订阅建立之间发生的变化可能漏掉，直到下一个事件或下一次重连才补上；断线期间界面显示的是旧数据，旧数据里的急停状态可能已过时（状态栏同时显示“正在重连”）。内核挂起而连接不断时，最长要等 90 秒（看门狗，服务端每 30 秒发一次心跳）才会进入“正在重连”。卡片按显示宽度截断，但终端对少数 Unicode 字符宽度的判定不一致时边框可能错位。
 - TUI 的颜色仅是辅助：无色终端（如 `TERM=dumb`）下状态靠文字、选中靠 `> ` 标记；无桌面 Linux 的 SSH + tmux 下的实际渲染（含 `TERM=xterm-256color`、`vt100`、`dumb`）由探针 P9（[probes/p9-cli-tui](../../probes/p9-cli-tui/README.md)，手动工作流 `probe-p9.yml`）验证，2026-12-13 的实测在三种 `TERM` 下全部通过（结果与数值见该探针 README 的“实测结论”，结论已经 Maintainer 确认）；Windows 与 macOS 终端下的渲染目前没有探针覆盖。
-- `update apply` 在内核停止之后、新版本启动之前没有任何守护：它不负责重启 daemon，需要用户手动运行 `duohelm daemon`（服务端版 deb 随附的 systemd --user 单元用 `Restart=on-failure`，有序停机的退出码为 0 不会被拉回来，用 `systemctl --user restart duohelm` 启动；deb 渠道本身只提示、不替换，Issue #87 P8.3a-2）；macOS `.app` 与 NSIS 安装包的真实替换不在 CI 里覆盖（探针 P8.4a）。
+- `update apply` 在内核停止之后、新版本启动之前没有任何守护：它不负责重启 daemon，需要用户手动运行 `duohelm daemon`（服务端版 deb 随附的 systemd --user 单元用 `Restart=on-failure`，有序停机的退出码为 0 不会被拉回来，用 `systemctl --user restart duohelm` 启动；deb 渠道与 Windows 桌面绿色版（Issue #160）本身只提示、不替换，Issue #87 P8.3a-2）；macOS `.app` 与 NSIS 安装包的真实替换不在 CI 里覆盖（探针 P8.4a）。
 - `resume` 的终端检测只看标准输入：标准输入是终端而 stdout 被重定向时仍会提示并等待输入（提示写在 stderr）。
 - 表格按字符个数而不是显示宽度对齐，含中文的列在终端里可能略有错位（文本列都放在最后一列以减小影响）；人类输出不保证稳定，脚本请用 `--json`。
 - Windows 上读取状态文件时校验其 NTFS DACL 仅本人（含 `SYSTEM`、`Administrators`）可访问，过宽即按“状态文件无效”处理且不连接（见 [控制 API](control-api.md) 的 `Read` 与已知限制）；不会自动修改权限，错误信息带 `icacls` 修复指引。

@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// archive 渠道（Issue #87 P8.2b-2）：无桌面压缩包，安装目录用户可写。固定步骤：
+// archive 渠道（Issue #87 P8.2b-2）：压缩包安装，安装目录用户可写。固定步骤：
 //
 //	解压更新包到暂存目录 → 找到新二进制（压缩包根或唯一的顶层目录里与旧二进制同名的普通文件）→ 复制为 <exe>.new（同目录、POSIX 0755）
 //	→ 旧二进制重命名为 <exe>.bak → <exe>.new 重命名为 <exe> → 运行新二进制 --version，输出里必须有清单声明的版本
@@ -29,7 +29,7 @@ import (
 // 上一次遗留的 .bak 是陈旧版本，被还原回去会把一份好的安装覆盖掉。
 //
 // 已知边界：
-//   - 只替换主二进制，不替换同一压缩包里的其他文件（插件、uv 等）；
+//   - 只替换主二进制，不替换同一压缩包里的其他文件（插件、uv 等）；Windows 桌面绿色版因此不走替换，只提示手动升级（见 [ArchiveInstaller.Preflight]）；
 //   - 上一次更新在“旧二进制已改名、新二进制未就位”之间被强杀会留下缺失的 <exe>，本包不负责自动恢复（此时 DetectChannel 也无法工作）；
 //     之前遗留的 .bak 在下一次 Install 开头被视为过期直接清除；
 //   - 冒烟只证明新二进制能启动并自报声明的版本，不证明它功能完好。
@@ -48,6 +48,9 @@ type ArchiveInstaller struct {
 	// SmokeTimeout 是冒烟的时限，0 表示 30 秒。
 	SmokeTimeout time.Duration
 
+	// lstat 查询同目录的桌面外壳，nil 表示 os.Lstat（仅测试注入）。
+	lstat func(string) (os.FileInfo, error)
+
 	mu sync.Mutex
 	st archiveState
 }
@@ -60,6 +63,46 @@ type archiveState struct {
 
 // Channel 实现 [Installer]。
 func (*ArchiveInstaller) Channel() string { return ChannelArchive }
+
+// desktopShellName 是 Windows 桌面外壳的文件名：它与 duohelm.exe 同目录就说明这是桌面绿色版（packaging 的 desktop:archive）。
+// 其他平台的桌面外壳没有 .exe 后缀，所以不必判断操作系统，AppImage 落地目录等布局也不受影响。
+const desktopShellName = "duohelm-desktop.exe"
+
+// DesktopManualUpgradeError 是 Windows 桌面绿色版的手动升级提示，满足 errors.Is(err, [ErrManualUpgrade])。
+// 它不带清单里的下载地址：更新按组件 duohelm 选制品，那是命令行版压缩包，不含桌面外壳。
+type DesktopManualUpgradeError struct {
+	CurrentVersion string
+	TargetVersion  string
+	// Dir 是程序所在目录。
+	Dir string
+}
+
+func (e *DesktopManualUpgradeError) Error() string {
+	return fmt.Sprintf("%v：有新版本 %s（当前 %s）。桌面绿色版不会自动替换自己；请从 DuoHelm 的发布页下载 duohelm-desktop-%s-windows-amd64.zip，"+
+		"从托盘退出 DuoHelm 并运行 duohelm shutdown，把 %s 改名留作备份，再把解压出来的新文件夹改成原来的名字后启动（详见包内 README.txt）。设置与数据在用户数据目录里，不受影响",
+		ErrManualUpgrade, stripControl(e.TargetVersion), e.CurrentVersion, stripControl(e.TargetVersion), e.Dir)
+}
+
+// Is 让 errors.Is(err, ErrManualUpgrade) 成立。
+func (e *DesktopManualUpgradeError) Is(target error) bool { return target == ErrManualUpgrade }
+
+// Preflight 实现 [Preflighter]：桌面绿色版返回 [DesktopManualUpgradeError]。本安装器只替换主二进制，而桌面外壳、插件与 wheels
+// 必须与它同版本，只换一个会得到新旧混用的安装却报告成功。“不存在”以外的查询错误按未知处理，同样拒绝，不当成命令行版放行。
+func (a *ArchiveInstaller) Preflight(_ context.Context, p Plan) error {
+	lstat := a.lstat
+	if lstat == nil {
+		lstat = os.Lstat
+	}
+	dir := filepath.Dir(a.ExePath)
+	_, err := lstat(filepath.Join(dir, desktopShellName))
+	switch {
+	case err == nil:
+		return &DesktopManualUpgradeError{CurrentVersion: p.CurrentVersion, TargetVersion: p.TargetVersion, Dir: dir}
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	}
+	return fmt.Errorf("无法确认是否为桌面绿色版，拒绝更新: %w", err)
+}
 
 // Install 实现 [Installer]。
 func (a *ArchiveInstaller) Install(ctx context.Context, req InstallRequest) (err error) {
@@ -75,6 +118,10 @@ func (a *ArchiveInstaller) Install(ctx context.Context, req InstallRequest) (err
 	}
 	if !st.Mode().IsRegular() {
 		return fmt.Errorf("%w: %s 不是普通文件", ErrInvalidUpdater, a.ExePath)
+	}
+	// 防御：绕过 [Updater.Apply] 直接调用时同样拒绝桌面绿色版。
+	if err := a.Preflight(ctx, req.Plan); err != nil {
+		return err
 	}
 	if f := req.Artifact.Format; f != "tar.gz" && f != "zip" {
 		return fmt.Errorf("%w: archive 渠道只支持 tar.gz 与 zip，实际 %q", ErrBadPackage, f)

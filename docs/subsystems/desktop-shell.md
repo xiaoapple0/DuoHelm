@@ -22,7 +22,7 @@
   - 任何业务功能（行情、交易、通知、日报、配置表单、网关配对、iframe UI 插件宿主——主壳只在插件页预留插槽的占位注释）；
   - 服务端、鉴权与状态文件写入（[控制 API](control-api.md)）；
   - 网页远程管理的服务端（HTTPS、设备配对、角色授权、二次验证，属 `kernel/internal/remote`，见 [本地存储](storage.md)）：本文档只描述 `web/` 里的前端部分；桌面外壳的反向代理不转发 `RemoteAdminService` 与 `duohelm.remote.v1`，桌面里的页面按本机模式运行；
-  - 开机自启（平台后续阶段）；桌面外壳目前没有接入自动更新入口（更新能力在 `duohelm update` 与 `duohelm-gateway update`，契约见 [打包、uv 引导与自动更新](packaging-update.md)）；Windows NSIS 安装包与可选的 Authenticode 签名钩子（Issue #87 P8.3a-1）、macOS DMG（内含 `.app`，环境变量门控的签名与公证）与 Linux deb / AppImage（Issue #87 P8.3a-2）由 `packaging/` 构建，见 [packaging/README.md](../../packaging/README.md)，本子系统只提供外壳参数（`--daemon-arg`）；
+  - 开机自启（平台后续阶段）；桌面外壳目前没有接入自动更新入口（更新能力在 `duohelm update` 与 `duohelm-gateway update`，契约见 [打包、uv 引导与自动更新](packaging-update.md)）；Windows NSIS 安装包与可选的 Authenticode 签名钩子（Issue #87 P8.3a-1）、Windows 桌面绿色版 `.zip`（Issue #160；解压后双击即用，参数由下文“发行布局发现”补齐，数据仍在用户数据目录，更新只提示手动升级）、macOS DMG（内含 `.app`，环境变量门控的签名与公证）与 Linux deb / AppImage（Issue #87 P8.3a-2）由 `packaging/` 构建，见 [packaging/README.md](../../packaging/README.md)，本子系统只提供外壳参数（`--daemon-arg`）；
   - 删除 `probes/p7-desktop-shell/`。
 
 ## 单一真相源（Source of Truth）
