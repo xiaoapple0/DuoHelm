@@ -78,7 +78,7 @@ LICENSE、README.txt
 
 更新器不替换绿色版，`duohelm update check` / `apply` 只给出手动升级步骤（见 [打包、uv 引导与自动更新](../docs/subsystems/packaging-update.md) 的渠道表）；同样的步骤写在包内 `README.txt`。
 
-`verify-zip.sh <桌面版.zip> <解压目录> <SemVer>`（Git Bash，不需要管理员权限）：解压 → 校验唯一顶层目录、随包文件、渠道标记与两个可执行文件的 `--version`。由发布流水线调用；不启动界面。
+`verify-zip.sh <桌面版.zip> <解压目录> <SemVer>`（Git Bash，不需要管理员权限）：用 Windows 自带的 `System32\tar.exe` 解压（校验 CRC；条目名含非 ASCII 字符时会失败）→ 校验唯一顶层目录、随包文件、渠道标记与两个可执行文件的 `--version`。压缩包不合格以 1 退出，参数错误或解压工具缺失以 2 退出。由发布流水线调用；不启动界面。
 
 ### 代码签名（可选）
 

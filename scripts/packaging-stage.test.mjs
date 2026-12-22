@@ -606,7 +606,7 @@ test('verify-nsis.sh：语法正确，参数不合法时以 2 退出（不会因
   }
 });
 
-test('verify-zip.sh：语法正确，参数不合法时以 2 退出，坏压缩包以 1 退出，且检查桌面绿色版的两个可执行文件', (t) => {
+test('verify-zip.sh：语法正确，参数不合法或解压工具缺失时以 2 退出，坏压缩包以 1 退出，且检查桌面绿色版的两个可执行文件', (t) => {
   const script = path.join(REPO, 'packaging', 'windows', 'verify-zip.sh');
   const probe = spawnSync('bash', ['-n', script], { encoding: 'utf8' });
   if (probe.error) { t.skip(`没有 bash: ${probe.error.code}`); return; }
@@ -615,14 +615,28 @@ test('verify-zip.sh：语法正确，参数不合法时以 2 退出，坏压缩�
   const zip = path.join(d, 'bad.zip');
   fs.writeFileSync(zip, 'not a zip');
   fs.mkdirSync(path.join(d, 'busy'));
-  const run = (args) => spawnSync('bash', [script, ...args], { encoding: 'utf8', env: isolatedEnv() });
+  const run = (args, { SYSTEMROOT } = {}) => {
+    const env = isolatedEnv();
+    if (SYSTEMROOT) {
+      for (const k of Object.keys(env)) if (k.toUpperCase() === 'SYSTEMROOT') delete env[k];
+      env.SYSTEMROOT = SYSTEMROOT;
+    }
+    return spawnSync('bash', [script, ...args], { encoding: 'utf8', env });
+  };
   for (const args of [[], [zip, path.join(d, 'i')], [path.join(d, 'none.zip'), path.join(d, 'i'), '1.0.0'], [zip, path.join(d, 'i'), 'dev'], [zip, path.join(d, 'i'), '1.0.0+x'], [zip, path.join(d, 'busy'), '1.0.0']]) {
     const r = run(args);
     assert.equal(r.status, 2, `参数 ${JSON.stringify(args)} 应以 2 退出: ${r.stdout}${r.stderr}`);
   }
-  const bad = run([zip, path.join(d, 'i'), '1.0.0']);
-  assert.equal(bad.status, 1, bad.stdout + bad.stderr);
-  assert.ok(!bad.stdout.includes('PASS'));
+  // 解压用 Windows 自带的 System32/tar.exe：SYSTEMROOT 指向空目录即“工具缺失”，不能与“压缩包损坏”混为一谈（#169）。
+  const missing = run([zip, path.join(d, 'm'), '1.0.0'], { SYSTEMROOT: path.join(d, 'busy') });
+  assert.equal(missing.status, 2, missing.stdout + missing.stderr);
+  assert.match(missing.stderr, /解压工具缺失/);
+  if (process.platform === 'win32') {
+    const bad = run([zip, path.join(d, 'i'), '1.0.0']);
+    assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+    assert.match(bad.stderr, /解压失败/);
+    assert.ok(!bad.stdout.includes('PASS'));
+  }
   const sh = fs.readFileSync(script, 'utf8');
   for (const exe of req({ product: 'desktop', format: 'archive', goos: 'windows' }).binaries) assert.ok(/for exe in ([^;]+);/.exec(sh)[1].split(' ').includes(exe), `没有检查 ${exe} 的 --version`);
 });
