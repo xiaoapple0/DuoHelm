@@ -138,6 +138,7 @@ func ValidateFileName(name string) error {
 
 // Write 校验 s 后把它原子地写成 <dataDir>/api.json：先在同目录创建临时文件（权限 0600）并写入、fsync，
 // 再重命名覆盖目标；任一步失败都会删除临时文件，原有的 api.json 保持不变。
+// Windows 上目标正被别的进程读取时，重命名会遇到共享冲突，此时有界重试（见 [IsSharingConflict]），超过上限才返回错误。
 // 写入 Token 之前临时文件已被收紧到仅本人可访问（POSIX 0600；Windows 是受保护的私有 DACL，并经同一个句柄复核，复核失败则不写入）。
 // 写入的版本固定为 [Version]。dataDir 必须已存在。
 func Write(dataDir string, s State) error { return WriteFile(dataDir, FileName, s) }
@@ -181,7 +182,7 @@ func WriteFile(dataDir, name string, s State) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("apistate: 关闭临时文件: %w", err)
 	}
-	if err := os.Rename(tmpName, filepath.Join(dataDir, name)); err != nil {
+	if err := replaceStateFile(tmpName, filepath.Join(dataDir, name)); err != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("apistate: 重命名为 %s: %w", name, err)
 	}

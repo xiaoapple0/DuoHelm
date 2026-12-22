@@ -40,7 +40,9 @@
 //     winacl.CheckPrivateHandle（先打开、再校验同一个句柄，无 TOCTOU），过宽时返回的错误同时满足 errors.Is(err, ErrInvalid) 与
 //     errors.Is(err, winacl.ErrInsecure)，含真实路径与可复制的 icacls 修复指引；本包不自动修改已存在对象的权限，
 //     只对 Write 自己刚创建的临时文件设权。数据目录自身的私有化由 store 负责；
-//     Windows 上读者打开文件期间，Write / Remove 可能因共享冲突失败并返回错误，不会静默覆盖；
+//     Windows 上读者打开文件期间，Write 的重命名与 Remove 的删除会遇到共享冲突：两者都做有界重试（5 秒），读者一直不放手才返回错误，
+//     不会静默覆盖（真正的权限错误与共享冲突同为 ERROR_ACCESS_DENIED，因此也要等满上限才报出）；
+//     反过来，重命名或删除的瞬间，单次 [Read] 仍可能偶发共享冲突并返回普通错误（不是 ErrNotRunning / ErrInvalid），Read 自身不重试；
 //   - 本包不处理并发写入者：同一数据目录同一时刻只有一个内核实例（store 的数据目录单实例锁保证）；
 //   - Read 不检查 pid 是否存活：内核崩溃后遗留的 api.json 会读成功，连接失败时由调用方报“内核未响应”。
 package apistate

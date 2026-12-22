@@ -102,7 +102,7 @@
 | 不存在（`ErrNotRunning`） | 拉起新 daemon，等待新 `api.json` 就绪 → `Started` |
 | 有效且 `GetStatus` 成功 | 复用 → `Reused` |
 | 有效但连接被拒（`ECONNREFUSED` / `WSAECONNREFUSED`） | 视为残留，拉起新 daemon → `Started` |
-| 无效（`ErrInvalid`） | 备份为 `api.json.corrupt-<时间戳>` 后拉起 → `Started` |
+| 无效（`ErrInvalid`） | 备份为 `api.json.corrupt-<时间戳>` 后拉起 → `Started`；Windows 上文件正被别的进程读取时有界重试（5 秒），每次重试前重新确认它仍然无效 |
 | 有效但超时、非 200、鉴权失败等其他错误 | 报“内核状态未知”，**不拉起** |
 
 **等待就绪时子进程提前退出（Issue #159）**：按子进程的退出码区分，不靠时间窗口猜测。

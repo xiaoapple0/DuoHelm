@@ -157,7 +157,7 @@ func Ensure(ctx context.Context, opts Options) (Result, error) {
 		if o.beforeBackup != nil {
 			o.beforeBackup()
 		}
-		moved, err := backupInvalid(o.DataDir, time.Now(), o.readState)
+		moved, err := backupInvalid(ctx, o.DataDir, time.Now(), o.readState)
 		switch {
 		case errors.Is(err, errStateReplaced):
 			// 并发的另一个 Ensure 已经换上了有效的状态文件：重新探测，能复用就不再拉起一个注定抢不到数据目录锁的进程。
@@ -170,9 +170,11 @@ func Ensure(ctx context.Context, opts Options) (Result, error) {
 				}
 				return Result{}, fmt.Errorf("%w: %w", ErrStateUnknown, p2.err)
 			}
-		case errors.Is(err, errBackupRead):
+		case errors.Is(err, errBackupRead) && ctx.Err() == nil:
 			// 复核时读状态文件遇到 I/O 或权限等错误：无法确定它是什么，按状态未知处理，不拉起。
 			return Result{}, fmt.Errorf("%w: %w", ErrStateUnknown, err)
+		case err != nil && ctx.Err() != nil:
+			return Result{}, ctx.Err()
 		case err != nil:
 			return Result{}, fmt.Errorf("daemonctl: 状态文件无效（%w），且备份失败，不覆盖它: %w", p.err, err)
 		case moved != "":
@@ -289,12 +291,35 @@ var (
 	errBackupRead = errors.New("daemonctl: 复核状态文件失败")
 )
 
-// backupInvalid 把无效的 api.json 改名为 api.json.corrupt-<时间戳>，返回备份路径。
+// backupRetryWindow 是备份遇到共享冲突时愿意重试的总时长上限（变量只为让测试缩短超时路径）；backupRetryInterval 是重试间隔。
+var backupRetryWindow = 5 * time.Second
+
+const backupRetryInterval = 10 * time.Millisecond
+
+// backupInvalid 执行 [tryBackupInvalid]，并对共享冲突做有界重试：Windows 上别的进程正读取 api.json 时不能给它改名。
+// 每次重试都从“再确认仍然无效”开始，不能只重试改名：等待期间并发的另一个 Ensure 可能已换上有效的新文件，直接改名会把它移走。
+// 超过上限返回最后一次错误；ctx 结束时返回 ctx.Err()。
+func backupInvalid(ctx context.Context, dir string, now time.Time, read func(string) (apistate.State, error)) (string, error) {
+	deadline := time.Now().Add(backupRetryWindow)
+	for {
+		moved, err := tryBackupInvalid(dir, now, read)
+		if !apistate.IsSharingConflict(err) || !time.Now().Before(deadline) {
+			return moved, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(backupRetryInterval):
+		}
+	}
+}
+
+// tryBackupInvalid 把无效的 api.json 改名为 api.json.corrupt-<时间戳>，返回备份路径。
 // 改名前再确认一次它仍然无效：并发的另一个 Ensure 可能已经备份并拉起了新内核，那时 api.json 是有效的新文件，不能再把它移走
 // （移走会让存活的内核没有状态文件、再也找不到），此时返回 [errStateReplaced]，由调用方重新探测。
 // 文件已不存在返回 ("", nil)；复核读取遇到 ErrNotRunning / ErrInvalid 以外的错误返回 [errBackupRead]（状态未知，不是“没有”）。
 // “再确认”与改名之间仍有极小的间隙，由数据目录单实例锁保证至多一个内核存活；这里不引入额外的锁文件。
-func backupInvalid(dir string, now time.Time, read func(string) (apistate.State, error)) (string, error) {
+func tryBackupInvalid(dir string, now time.Time, read func(string) (apistate.State, error)) (string, error) {
 	switch _, err := read(dir); {
 	case err == nil:
 		return "", errStateReplaced

@@ -70,7 +70,7 @@ func TestRemoveIgnoresWidePermissions(t *testing.T) {
 }
 
 // 并发读写：读者要么读到完整的某一版，要么（首次写入前）ErrNotRunning，不会读到半截文件。
-// 只在 POSIX 上跑：Windows 上读者持有句柄期间的重命名可能因共享冲突失败，该行为已写进包注释的已知限制。
+// 只在 POSIX 上跑：Windows 上重命名的瞬间 Read 仍可能偶发共享冲突而返回错误，该行为已写进包注释的已知限制。
 func TestConcurrentReadersNeverSeePartialFile(t *testing.T) {
 	dir := newDir(t)
 	if err := Write(dir, goodState()); err != nil {
