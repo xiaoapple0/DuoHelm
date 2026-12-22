@@ -25,6 +25,8 @@ const (
 	recordEnv  = "PYENV_TEST_RECORD"
 	modeEnv    = "PYENV_TEST_MODE"
 	versionEnv = "PYENV_TEST_VERSION"
+	// systemPythonEnv 非空时，假 uv 以该目录里的 Python 为基础解释器（模拟 uv 选用系统 Python）。
+	systemPythonEnv = "PYENV_TEST_SYSTEM_PYTHON"
 )
 
 func TestMain(m *testing.M) {
@@ -98,11 +100,25 @@ func fakeUV(args []string) int {
 			}
 		}
 	}
+	// 与真实 uv 一致：非空却没有 pyvenv.cfg 的目录不是虚拟环境，拒绝使用；重建时先删掉旧环境。
+	if ents, _ := os.ReadDir(envDir); len(ents) > 0 {
+		if _, err := os.Lstat(filepath.Join(envDir, "pyvenv.cfg")); err != nil {
+			fmt.Fprintln(os.Stderr, "error: project virtual environment directory is not a valid Python environment")
+			return 2
+		}
+	}
+	if err := os.RemoveAll(envDir); err != nil {
+		fmt.Fprintln(os.Stderr, "fake uv:", err)
+		return 69
+	}
 	if err := os.MkdirAll(envDir, 0o755); err != nil {
 		fmt.Fprintln(os.Stderr, "fake uv:", err)
 		return 66
 	}
-	_ = os.WriteFile(filepath.Join(envDir, "pyvenv.cfg"), []byte("home = fake\n"), 0o644)
+	if err := writeFakeVenvConfig(envDir); err != nil {
+		fmt.Fprintln(os.Stderr, "fake uv:", err)
+		return 68
+	}
 	if mode != "nopython" {
 		py := pythonPath(envDir, runtime.GOOS)
 		_ = os.MkdirAll(filepath.Dir(py), 0o755)
@@ -112,6 +128,31 @@ func fakeUV(args []string) int {
 		}
 	}
 	return 0
+}
+
+// writeFakeVenvConfig 按真实 uv 0.13.9 的字段写 pyvenv.cfg：home 是基础解释器所在目录（Windows 是安装根目录，POSIX 是其 bin）。
+// 基础解释器取 UV_PYTHON_INSTALL_DIR 里已有的 cpython-*，没有就建一个（相当于 uv 下载）。
+func writeFakeVenvConfig(envDir string) error {
+	base := os.Getenv("UV_PYTHON_INSTALL_DIR")
+	name := "cpython-3.12.16-fake"
+	if ents, _ := os.ReadDir(base); len(ents) > 0 && strings.HasPrefix(ents[0].Name(), "cpython-") {
+		name = ents[0].Name()
+	}
+	home, exe := filepath.Join(base, name), "python.exe"
+	if runtime.GOOS != "windows" {
+		home, exe = filepath.Join(home, "bin"), "python3"
+	}
+	if sys := os.Getenv(systemPythonEnv); sys != "" {
+		home = sys
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(home, exe), []byte("fake base python"), 0o755); err != nil {
+		return err
+	}
+	cfg := "home = " + home + "\nimplementation = CPython\nuv = 0.13.9\nversion_info = 3.12.16\ninclude-system-site-packages = false\n"
+	return os.WriteFile(filepath.Join(envDir, "pyvenv.cfg"), []byte(cfg), 0o644)
 }
 
 func selfExe(t *testing.T) string {

@@ -76,7 +76,33 @@ func fakeUV(args []string) int {
 		fmt.Fprintln(os.Stderr, "fake uv:", err)
 		return 67
 	}
+	if err := writeFakeVenvConfig(envDir); err != nil {
+		fmt.Fprintln(os.Stderr, "fake uv:", err)
+		return 68
+	}
 	return 0
+}
+
+// writeFakeVenvConfig 按真实 uv 0.13.9 的字段写 pyvenv.cfg：home 是基础解释器所在目录（Windows 是安装根目录，POSIX 是其 bin）。
+// 基础解释器取 UV_PYTHON_INSTALL_DIR 里已有的 cpython-*，没有就建一个（相当于 uv 下载）。
+func writeFakeVenvConfig(envDir string) error {
+	base := os.Getenv("UV_PYTHON_INSTALL_DIR")
+	name := "cpython-3.12.16-fake"
+	if ents, _ := os.ReadDir(base); len(ents) > 0 && strings.HasPrefix(ents[0].Name(), "cpython-") {
+		name = ents[0].Name()
+	}
+	home, exe := filepath.Join(base, name), "python.exe"
+	if runtime.GOOS != "windows" {
+		home, exe = filepath.Join(home, "bin"), "python3"
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(home, exe), []byte("fake base python"), 0o755); err != nil {
+		return err
+	}
+	cfg := "home = " + home + "\nimplementation = CPython\nuv = 0.13.9\nversion_info = 3.12.16\ninclude-system-site-packages = false\n"
+	return os.WriteFile(filepath.Join(envDir, "pyvenv.cfg"), []byte(cfg), 0o644)
 }
 
 type setupFixture struct {

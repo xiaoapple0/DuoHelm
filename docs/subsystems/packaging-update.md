@@ -10,7 +10,7 @@
 
 | 部件 | 负责 | 不负责 |
 | --- | --- | --- |
-| 插件环境准备 `internal/pyenv` | 按插件目录的 `duohelm.toml` + `pyproject.toml` + `uv.lock`，经随附的 `uv sync --frozen --no-dev` 把独立 `.venv` 建到**数据目录**（`<数据目录>/venvs/<plugin_id>-<uv.lock SHA-256 前 12 位>`）；幂等、失败清理、隔离宿主机 `uv` / `pip` / `PYTHON*` 环境 | 拉起插件进程（`supervisor` 永远不创建环境）；下载 Python；清理旧环境 |
+| 插件环境准备 `internal/pyenv` | 按插件目录的 `duohelm.toml` + `pyproject.toml` + `uv.lock`，经随附的 `uv sync --frozen --no-dev` 把独立 `.venv` 建到**数据目录**（`<数据目录>/venvs/<plugin_id>-<uv.lock SHA-256 前 12 位>`，该目录属于另一份程序或无法判断时末尾再加 `-<内置 Python 目录哈希前 8 位>`）；幂等、核对环境指向的 Python、失败清理、隔离宿主机 `uv` / `pip` / `PYTHON*` 环境 | 拉起插件进程（`supervisor` 永远不创建环境）；下载 Python；清理旧环境 |
 | 更新模块 `internal/update` | 清单契约与 Ed25519 验签（防降级、防冻结）、更新包安全解压、经 `internal/egress` 的流式下载校验、固定顺序的更新编排、安装渠道判定与四个渠道的替换 / 回滚 | 命令行与终端交互（`internal/updatecli`）；停 daemon 的具体手段与业务门禁（由调用方注入）；写审计 |
 | 更新命令 `internal/updatecli` + `kernel/cli`、`gateway/cmd/duohelm-gateway` | `update check` / `update apply`：来源（镜像站 URL 或离线目录）、信任公钥、确认提示、退出码；经 `kernel/client` 调 `Shutdown` 停内核 | 签名、解压、下载（都在 `internal/update`）；写审计（CLI 受 R1 约束不持有数据库） |
 | 打包 `packaging/` 与发布工作流 | 三平台共用的构建入口、统一产物布局、随附 `uv` 与内置 Python 与预构建 wheel、NSIS / DMG / deb / AppImage / 压缩包、`systemd --user` 单元、发布物“不含 `probes/`”校验、签名清单生成与发布流水线（签名、Draft 发布、发布后自检） | 真实证书与私钥（仓库不保管，签名与公证由环境变量门控）；签名私钥（正式私钥离线保管，测试私钥只在 CI 的 Environment Secret 里） |
@@ -22,7 +22,7 @@
 | 内容 | 源码 |
 | --- | --- |
 | `uv` 版本 | [`Taskfile.yml`](../../Taskfile.yml) 的 `UV_VERSION`（全仓唯一真源，`scripts/check-repo-guards.mjs` 强制核对；打包随附的 `uv` 必须与之同版本） |
-| `uv` 定位与环境准备 | [`internal/pyenv/uv.go`](../../internal/pyenv/uv.go)（`ResolveUV`）、[`internal/pyenv/pyenv.go`](../../internal/pyenv/pyenv.go)（`EnsureEnv`、`Options`、环境目录与完成标记、隔离的 `UV_*` 环境） |
+| `uv` 定位与环境准备 | [`internal/pyenv/uv.go`](../../internal/pyenv/uv.go)（`ResolveUV`）、[`internal/pyenv/envpython.go`](../../internal/pyenv/envpython.go)（环境指向的 Python 是否可用、选择环境目录）、[`internal/pyenv/pyenv.go`](../../internal/pyenv/pyenv.go)（`EnsureEnv`、`Options`、环境目录与完成标记、隔离的 `UV_*` 环境） |
 | daemon 与 CLI 接入 | [`kernel/cmd/duohelm/venvsetup.go`](../../kernel/cmd/duohelm/venvsetup.go)（`--auto-setup-venv`）、[`kernel/cli/pluginsetup.go`](../../kernel/cli/pluginsetup.go)（`duohelm plugin setup`）；环境目录与插件目录分离见 [插件进程托管引擎](plugin-supervisor.md)（`Options.VenvDir`） |
 | 更新清单、签名与防降级 / 防冻结 | [`internal/update/manifest.go`](../../internal/update/manifest.go)、[`trust.go`](../../internal/update/trust.go)、[`update.go`](../../internal/update/update.go)（包注释是处理顺序的契约）、[`semver.go`](../../internal/update/semver.go)、[`strictjson.go`](../../internal/update/strictjson.go) |
 | 安全解压 | [`internal/update/extract.go`](../../internal/update/extract.go) |
@@ -42,7 +42,7 @@
 ### 一、首次运行：免预装 Python 地建出插件环境
 
 1. 安装包按统一布局放下 `duohelm`、随附 `uv`、`plugins/`、`wheels/`、`python/`（内置 python-build-standalone）与渠道标记 `.duohelm-install-channel`；安装目录可以是只读的。
-2. `duohelm daemon --auto-setup-venv --offline-venv --wheel-dir wheels --python-dir python`（桌面外壳与 `systemd --user` 单元替用户带上这些参数）在**每个插件拉起之前**调 `pyenv.EnsureEnv`：校验插件目录里的 `duohelm.toml` / `pyproject.toml` / `uv.lock` 都是普通文件（缺失或符号链接逃逸 Fail-Closed）→ 环境已就绪（完成标记里的 `uv.lock` SHA-256 一致、解释器是普通文件）则跳过 → 否则 `uv sync --frozen --no-dev` 到数据目录，并设 `UV_PYTHON_DOWNLOADS=never`、`UV_PYTHON_PREFERENCE=only-managed`、`UV_PYTHON_INSTALL_DIR=<包>/python`，继承来的 `UV_*`、`PIP_*`、`PYTHON*`、`VIRTUAL_ENV` 一律剔除。
+2. `duohelm daemon --auto-setup-venv --offline-venv --wheel-dir wheels --python-dir python`（桌面外壳与 `systemd --user` 单元替用户带上这些参数）在**每个插件拉起之前**调 `pyenv.EnsureEnv`：校验插件目录里的 `duohelm.toml` / `pyproject.toml` / `uv.lock` 都是普通文件（缺失或符号链接逃逸 Fail-Closed）→ 环境已就绪（完成标记里的 `uv.lock` SHA-256 一致、解释器是普通文件、`pyvenv.cfg` 的 `home` 仍指向 `--python-dir` 内有效的 Python）则跳过 → 否则 `uv sync --frozen --no-dev` 到数据目录，并设 `UV_PYTHON_DOWNLOADS=never`、`UV_PYTHON_PREFERENCE=only-managed`、`UV_PYTHON_INSTALL_DIR=<包>/python`，继承来的 `UV_*`、`PIP_*`、`PYTHON*`、`VIRTUAL_ENV` 一律剔除。
 3. 成功后环境目录经 `LaunchSpec.VenvDir` 交给 supervisor 的默认命令构造器；失败（找不到 `uv`、缺 `uv.lock`、非零退出、超时）使该插件进入 `failed` 并带原因，**不影响其他插件**。`duohelm plugin setup` 用同一口径在 daemon 之外一次性建好。
 4. 网关宿主 `duohelm-gateway` 目前**没有接入** `pyenv`：它要求 `--plugin-dir` 里已有 `.venv`，所以网关包带 `setup-plugin.cmd` 用同样的离线设置建环境（NSIS 安装时自动运行）。
 
@@ -197,7 +197,8 @@
 
 ## 状态转换
 
-- **插件环境**：`未就绪` →（`EnsureEnv` 成功，写完成标记）→ `就绪`；`uv.lock` 变化得到新的环境目录名，旧目录不被复用也不被自动清理；同步失败（非零退出、超时、取消、校验失败）删除整个环境目录，不留半成品；读取或解析完成标记出现任何异常都当作“未就绪”重新同步（unknown 不等于 ready）。
+- **插件环境**：`未就绪` →（`EnsureEnv` 成功，写完成标记）→ `就绪`；`uv.lock` 变化得到新的环境目录名，旧目录不被复用也不被自动清理；同步失败（非零退出、超时、取消、校验失败）删除整个环境目录，不留半成品；读取或解析完成标记或 `pyvenv.cfg` 出现任何异常都当作“未就绪”重新同步（unknown 不等于 ready）。
+- **环境指向的 Python**（`pyvenv.cfg` 的 `home`，Issue #167，真相源 [`internal/pyenv/envpython.go`](../../internal/pyenv/envpython.go)）：`有效且位于 --python-dir 内` → 可用（没有 `--python-dir` 时可能是系统 Python，不要求位置）；`已不存在或没有解释器` → 在原目录重建；`有效但属于另一份内置 Python`、或 `pyvenv.cfg` 异常（缺失、非普通文件、超限、非 UTF-8、`home` 缺失 / 重复 / 非绝对路径）→ 旧环境可能正在使用，原样保留，在带 Python 目录哈希的专用目录里新建。同步后的校验用同一口径，不符即失败、不写完成标记。
 - **一次更新**：`确认 → 渠道判定 → 验签 → 下载校验 → 门禁 → 停内核 → 替换 → [冒烟失败 → 回滚]`，前一步失败绝不进入后一步；只有 `Install` 失败才回滚（只有它之后才可能改动了安装目录）。停内核之后失败并回滚成功，旧版本文件完好，但 daemon 仍是停着的，`ApplyResult.DaemonStopped` 如实告知调用方。
 
 ## 重要约束
@@ -232,7 +233,7 @@
 - **代码签名 / 公证 / GPG 仓库**：三项都是 `NOT RUN`（没有凭证），探针只记录前置、流程与未签名状态；未签名的 macOS `.app` 会被 Gatekeeper 拒绝，Windows 未签名安装包会触发 SmartScreen。NSIS 内嵌的 `uninstall.exe` 不在签名范围内（需要 `!uninstfinalize` 两遍构建）。
 - **Python 字节码缓存（Issue #151 U0 已处理）**：Python 默认会往源码所在的 `__pycache__` 写字节码缓存（P8 实测 Windows 安装目录可写时写了 6 处）；对已签名、公证的 macOS `.app` 包，往包内写文件会破坏代码签名的封印，root 属主的 deb 目录里则会留下卸载清理不到的缓存。决策：**不做预编译，拉起插件进程时统一设置 `PYTHONDONTWRITEBYTECODE=1`**，安装目录因此可以保持只读。内核 `supervisor` 与网关 `host` 共用 [`pluginipc.InterpreterEnv`](../../internal/pluginipc/interpreter_env.go)（同时设置 `PYTHONUNBUFFERED=1`、`PYTHONUTF8=1`），宿主环境里已有的同名变量（含 `=0` 与大小写不同的写法）会被剔除，不能让它失效；两处的单测都断言子进程环境含该变量。探针 `venv.bytecode` 因此从 WARN 改为必需项：插件运行后安装目录里出现任何新增或变化的 `__pycache__` 即 FAIL。下方“实测结论”的数字是该决策之前的历史运行，Windows 那 1 条 WARN 即此项；`postrm` 对 `__pycache__` 的清理保留，只作为用户手动运行 Python 或旧版本遗留缓存的兜底。
 - **Windows 的 `.bak` 残留**：更新后顶层多一个 `duohelm.exe.bak`（旧 exe 被占用无法立即删除，探针 `update.leftover` INFO），到下次更新才清理。
-- **移动程序目录或内置 Python 换版本后，旧插件环境会失效**：数据目录里的 `.venv` 记着内置 Python 的绝对路径，而 `pyenv` 判断环境可用时只核对 `uv.lock` 摘要与环境里解释器文件的存在，不核对它指向的 Python 是否还在，插件会启动失败。NSIS 安装版（内置 Python 升版本、换安装目录）与压缩包都受影响，Windows 桌面绿色版最容易遇到：压缩包的顶层目录名带版本号，直接解压新版路径必然改变，所以手动升级步骤要求把新文件夹改成原来的名字。处理办法：停止内核，删除 `<数据目录>/venvs` 后重新启动，环境会离线重建。自动识别并重建尚未实现。
+- **移动程序目录或内置 Python 换版本后，插件环境自动重建（Issue #167），但有以下边界**：旧目录不自动清理，两份程序共用数据目录时会各留一个环境，可在停止内核后删除 `<数据目录>/venvs`，下次启动离线重建；内置 Python 目录里同时有多个版本（例如把新版压缩包覆盖解压到旧目录）时，只要环境指向的旧版本仍有效就继续使用它；程序目录在插件运行中被移走时，原地重建会影响该进程，Windows 上被占用的文件删不掉、同步失败，停止插件后再 start 即可。环境准备失败是永久错误，插件进入 `failed`、不自动重试。网关不用 `pyenv`：插件目录里的 `.venv` 随网关安装目录移动后同样失效，需重新执行 `setup-plugin.cmd`（Windows）或 `uv sync --frozen`。
 - **跨进程没有环境锁**：daemon 与 CLI 同时为同一插件准备环境时没有文件锁，依赖 `uv` 自身对环境与缓存的加锁。
 - **清理旧环境、在线更新的重启 daemon**：都不在本期范围。
 - **三平台原生 runner 之外的覆盖**：Windows 与 macOS 的探针与发布验包在 GitHub Actions 托管 runner 上运行，Linux 在最小容器 `debian:12-slim` 与 `ubuntu:22.04 / 24.04`、`debian:12` 的 deb 验包容器里运行；Fedora / RPM、真机（带 GPU 与真实桌面）上的安装体验、AppImage 在非 x86_64 与非 FUSE 环境、真实的证书签名链都没有覆盖。
