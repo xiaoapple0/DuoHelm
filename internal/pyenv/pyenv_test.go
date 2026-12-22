@@ -225,7 +225,7 @@ func TestEnsureEnvLockChangeResyncs(t *testing.T) {
 		t.Fatalf("uv 调用 %d 次，期望 2", n)
 	}
 	// 旧环境保持不动（本包不自动清理）。
-	if !envReady(r1.EnvDir, r1.LockSHA256) {
+	if !markerReady(r1.EnvDir, r1.LockSHA256) {
 		t.Error("旧环境不应被破坏")
 	}
 }
@@ -274,7 +274,7 @@ func TestEnsureEnvUnknownStateResyncs(t *testing.T) {
 			if !r2.Synced || len(readRecords(t, record)) != 2 {
 				t.Fatalf("状态未知必须重新同步而不是跳过: %+v", r2)
 			}
-			if !envReady(r2.EnvDir, r2.LockSHA256) {
+			if !markerReady(r2.EnvDir, r2.LockSHA256) {
 				t.Fatal("重新同步后应就绪")
 			}
 		})
@@ -574,29 +574,29 @@ func TestPythonPath(t *testing.T) {
 	}
 }
 
-func TestEnvReadyRequiresRegularInterpreterAndMarker(t *testing.T) {
+func TestMarkerReadyRequiresRegularInterpreterAndMarker(t *testing.T) {
 	envDir := t.TempDir()
 	sha := lockHash(validLock)
-	if envReady(envDir, sha) {
+	if markerReady(envDir, sha) {
 		t.Fatal("空目录不应就绪")
 	}
 	writeFile(t, filepath.Join(envDir, MarkerName), sha+"\n")
-	if envReady(envDir, sha) {
+	if markerReady(envDir, sha) {
 		t.Fatal("只有标记没有解释器不应就绪")
 	}
 	py := PythonPath(envDir)
 	if err := os.MkdirAll(py, 0o755); err != nil { // 解释器路径是目录
 		t.Fatal(err)
 	}
-	if envReady(envDir, sha) {
+	if markerReady(envDir, sha) {
 		t.Fatal("解释器路径是目录不应就绪")
 	}
 	mustRemove(t, py)
 	writeFile(t, py, "fake")
-	if !envReady(envDir, sha) {
+	if !markerReady(envDir, sha) {
 		t.Fatal("标记与解释器都合法应就绪")
 	}
-	if envReady(envDir, lockHash("other")) {
+	if markerReady(envDir, lockHash("other")) {
 		t.Fatal("哈希不一致不应就绪")
 	}
 }

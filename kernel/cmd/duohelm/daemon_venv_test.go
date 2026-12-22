@@ -80,7 +80,33 @@ func fakeUVMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "fake uv:", err)
 		return 67
 	}
+	if err := writeFakeVenvConfig(envDir); err != nil {
+		fmt.Fprintln(os.Stderr, "fake uv:", err)
+		return 68
+	}
 	return 0
+}
+
+// writeFakeVenvConfig 按真实 uv 0.13.9 的字段写 pyvenv.cfg：home 是基础解释器所在目录（Windows 是安装根目录，POSIX 是其 bin）。
+// 基础解释器取 UV_PYTHON_INSTALL_DIR 里已有的 cpython-*，没有就建一个（相当于 uv 下载）。
+func writeFakeVenvConfig(envDir string) error {
+	base := os.Getenv("UV_PYTHON_INSTALL_DIR")
+	name := "cpython-3.12.16-fake"
+	if ents, _ := os.ReadDir(base); len(ents) > 0 && strings.HasPrefix(ents[0].Name(), "cpython-") {
+		name = ents[0].Name()
+	}
+	home, exe := filepath.Join(base, name), "python.exe"
+	if runtime.GOOS != "windows" {
+		home, exe = filepath.Join(home, "bin"), "python3"
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(home, exe), []byte("fake base python"), 0o755); err != nil {
+		return err
+	}
+	cfg := "home = " + home + "\nimplementation = CPython\nuv = 0.13.9\nversion_info = 3.12.16\ninclude-system-site-packages = false\n"
+	return os.WriteFile(filepath.Join(envDir, "pyvenv.cfg"), []byte(cfg), 0o644)
 }
 
 func readUVCalls(t *testing.T, path string) []uvCall {
@@ -345,6 +371,11 @@ func dirListing(t *testing.T, dir string) string {
 			return err
 		}
 		rel, _ := filepath.Rel(dir, p)
+		if d.IsDir() {
+			// 不记目录的时间与大小：Windows 可能延迟刷新目录的修改时间，没有新写入时两次读到的值也会不同。
+			lines = append(lines, rel+" dir")
+			return nil
+		}
 		lines = append(lines, fmt.Sprintf("%s|%d|%d", rel, fi.Size(), fi.ModTime().UnixNano()))
 		return nil
 	})
@@ -526,5 +557,39 @@ func TestDaemonAutoSetupVenvStopCancelsSync(t *testing.T) {
 	}
 	if _, err := os.Stat(apistate.Path(dataDir)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("daemon 退出后状态文件应已删除: %v", err)
+	}
+}
+
+// Windows 可能延迟刷新目录的修改时间：目录时间变化不算改动，文件变化与条目增减仍要能看出来。
+func TestDirListingIgnoresDirTimes(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	file := filepath.Join(sub, "f")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := dirListing(t, root)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(sub, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if after := dirListing(t, root); after != before {
+		t.Fatalf("只有目录时间变化，快照不应改变:\n前:\n%s\n后:\n%s", before, after)
+	}
+	if err := os.Chtimes(file, later, later); err != nil {
+		t.Fatal(err)
+	}
+	changed := dirListing(t, root)
+	if changed == before {
+		t.Fatal("文件被改写，快照应改变")
+	}
+	if err := os.Mkdir(filepath.Join(sub, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if dirListing(t, root) == changed {
+		t.Fatal("新增空目录，快照应改变")
 	}
 }

@@ -79,7 +79,7 @@ type DesktopManualUpgradeError struct {
 
 func (e *DesktopManualUpgradeError) Error() string {
 	return fmt.Sprintf("%v：有新版本 %s（当前 %s）。桌面绿色版不会自动替换自己；请从 DuoHelm 的发布页下载 duohelm-desktop-%s-windows-amd64.zip，"+
-		"从托盘退出 DuoHelm 并运行 duohelm shutdown，把 %s 改名留作备份，再把解压出来的新文件夹改成原来的名字后启动（详见包内 README.txt）。设置与数据在用户数据目录里，不受影响",
+		"从托盘退出 DuoHelm 并运行 duohelm shutdown，把新版解压到新的文件夹后启动，确认正常后再删除旧文件夹 %s（详见包内 README.txt）。设置与数据在用户数据目录里，不受影响",
 		ErrManualUpgrade, stripControl(e.TargetVersion), e.CurrentVersion, stripControl(e.TargetVersion), e.Dir)
 }
 
