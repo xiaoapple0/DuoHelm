@@ -10,7 +10,8 @@ import (
 
 // 分渠道安装器（Issue #87 P8.2b-2）：把 [Installer] 的四个真实实现与渠道判定 [DetectChannel] 接起来。
 //
-//	archive   压缩包安装，目录用户可写：旧二进制 → <exe>.bak，新二进制就位，--version 冒烟，失败还原（install_archive.go）
+//	archive   压缩包安装，目录用户可写：旧二进制 → <exe>.bak，新二进制就位，--version 冒烟，失败还原（install_archive.go）；
+//	          Windows 桌面绿色版（同目录有 duohelm-desktop.exe）只提示手动升级，不替换
 //	macos-app 整体替换 .app 包，替换前后 codesign --verify，失败还原旧包（install_macos.go）
 //	nsis      静默执行已验签的 NSIS 安装包，再校验安装后版本号；安装包自己负责替换，无法回滚（install_nsis.go）
 //	deb       只提示新版本与升级方式，绝不替换（install_deb.go）
@@ -24,8 +25,8 @@ import (
 
 // 渠道安装环节的哨兵错误，调用方用 errors.Is 判断。
 var (
-	// ErrManualUpgrade 表示该渠道（deb）不支持自动替换，错误里带有手动升级提示；此时未下载、未停 daemon、未改动任何文件。
-	ErrManualUpgrade = errors.New("该安装渠道不支持自动替换，请手动升级")
+	// ErrManualUpgrade 表示该安装方式（deb、Windows 桌面绿色版）不支持自动替换，错误里带有手动升级提示；此时未下载、未停 daemon、未改动任何文件。
+	ErrManualUpgrade = errors.New("该安装方式不支持自动替换，请手动升级")
 	// ErrVersionMismatch 表示新二进制 --version 的输出里没有清单声明的版本号。
 	ErrVersionMismatch = errors.New("新版本自检的版本号与清单不符")
 	// ErrBadPackage 表示更新包的内容不符合渠道约定（找不到目标二进制 / .app、有多个候选、格式不被该渠道支持）。
@@ -37,7 +38,7 @@ var (
 )
 
 // Preflighter 是可选接口：[Updater.Apply] 在选出制品之后、创建暂存目录与下载之前调用它。
-// 返回非 nil 就中止更新，不下载、不过门禁、不停 daemon、不改动任何文件。deb 渠道借此只给出升级提示而不白白停掉 daemon。
+// 返回非 nil 就中止更新，不下载、不过门禁、不停 daemon、不改动任何文件。deb 渠道与 Windows 桌面绿色版借此只给出升级提示而不白白停掉 daemon。
 // 制品在清单里不存在时 plan.Artifact 为零值，Preflight 仍会被调用（deb 的提示不依赖制品）。
 type Preflighter interface {
 	Preflight(ctx context.Context, p Plan) error

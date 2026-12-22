@@ -178,6 +178,14 @@ test('stageProduct：desktop 与 gateway 的 NSIS 布局，网关带 setup-plugi
   stageProduct({ req: desk, repoRoot: REPO, stageDir: s1, workDir: path.join(d, 'w1'), uvBin: fakeUv(d), run: fakeRun([]), skipRuntime: true, native: false });
   assert.deepEqual(listTree(s1).filter((f) => !f.includes('/')).sort(), ['.duohelm-install-channel', 'LICENSE', 'README.txt', 'duohelm-desktop.exe', 'duohelm.exe', 'plugins', 'python', 'uv.exe', 'wheels']);
   assert.equal(fs.readFileSync(path.join(s1, '.duohelm-install-channel'), 'utf8'), 'nsis\n');
+  const green = req({ product: 'desktop', format: 'archive', goos: 'windows' });
+  const sg = path.join(d, 'sg');
+  stageProduct({ req: green, repoRoot: REPO, stageDir: sg, workDir: path.join(d, 'wg'), uvBin: fakeUv(d), run: fakeRun([]), skipRuntime: true, native: false });
+  assert.deepEqual(listTree(sg), listTree(s1), '绿色版与安装包的内容相同');
+  assert.equal(fs.readFileSync(path.join(sg, '.duohelm-install-channel'), 'utf8'), 'archive\n');
+  const readme = fs.readFileSync(path.join(sg, 'README.txt'), 'utf8');
+  for (const s of ['双击 duohelm-desktop.exe', 'WebView2', 'duohelm.exe shutdown', '%APPDATA%\\duohelm', 'update apply 不会替换', '改成本文件夹原来的名字', '%APPDATA%\\duohelm\\venvs']) assert.ok(readme.includes(s), `README 缺少 ${s}`);
+  assert.ok(!readme.includes('选择替换策略'), '绿色版不自动替换，不能沿用通用的更新说明');
   const gw = req({ product: 'gateway', format: 'nsis', goos: 'windows' });
   const s2 = path.join(d, 's2');
   stageProduct({ req: gw, repoRoot: REPO, stageDir: s2, workDir: path.join(d, 'w2'), uvBin: fakeUv(d), run: fakeRun([]), skipRuntime: true, native: false });
@@ -595,4 +603,25 @@ test('verify-nsis.sh：语法正确，参数不合法时以 2 退出（不会因
     const roots = nsiLines(product, NSI).filter((l) => /^File\s+"/.test(l)).map((l) => /\\([^\\"]+)"$/.exec(l)[1]);
     for (const f of roots) assert.ok(sh.includes(f), `verify-nsis.sh 没有检查 ${f}`);
   }
+});
+
+test('verify-zip.sh：语法正确，参数不合法时以 2 退出，坏压缩包以 1 退出，且检查桌面绿色版的两个可执行文件', (t) => {
+  const script = path.join(REPO, 'packaging', 'windows', 'verify-zip.sh');
+  const probe = spawnSync('bash', ['-n', script], { encoding: 'utf8' });
+  if (probe.error) { t.skip(`没有 bash: ${probe.error.code}`); return; }
+  assert.equal(probe.status, 0, probe.stderr);
+  const d = tmp(t);
+  const zip = path.join(d, 'bad.zip');
+  fs.writeFileSync(zip, 'not a zip');
+  fs.mkdirSync(path.join(d, 'busy'));
+  const run = (args) => spawnSync('bash', [script, ...args], { encoding: 'utf8', env: isolatedEnv() });
+  for (const args of [[], [zip, path.join(d, 'i')], [path.join(d, 'none.zip'), path.join(d, 'i'), '1.0.0'], [zip, path.join(d, 'i'), 'dev'], [zip, path.join(d, 'i'), '1.0.0+x'], [zip, path.join(d, 'busy'), '1.0.0']]) {
+    const r = run(args);
+    assert.equal(r.status, 2, `参数 ${JSON.stringify(args)} 应以 2 退出: ${r.stdout}${r.stderr}`);
+  }
+  const bad = run([zip, path.join(d, 'i'), '1.0.0']);
+  assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+  assert.ok(!bad.stdout.includes('PASS'));
+  const sh = fs.readFileSync(script, 'utf8');
+  for (const exe of req({ product: 'desktop', format: 'archive', goos: 'windows' }).binaries) assert.ok(/for exe in ([^;]+);/.exec(sh)[1].split(' ').includes(exe), `没有检查 ${exe} 的 --version`);
 });

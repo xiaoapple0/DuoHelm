@@ -64,12 +64,12 @@ export const TARGETS = Object.freeze([
  *
  *   cli      无桌面版（duohelm）：三平台压缩包；Linux 另有服务端 deb（含 systemd --user 单元模板）
  *   gateway  独立网关版：仅 Windows（压缩包与 NSIS）
- *   desktop  桌面版：Windows NSIS、macOS DMG（内含 .app）、Linux deb 与 AppImage
+ *   desktop  桌面版：Windows 压缩包（绿色版，更新器只提示手动升级）与 NSIS、macOS DMG（内含 .app）、Linux deb 与 AppImage
  */
 export const PRODUCTS = Object.freeze({
   cli: { binaries: ['duohelm'], display: 'DuoHelm', targets: { windows: ['archive'], linux: ['archive', 'deb'], darwin: ['archive'] } },
   gateway: { binaries: ['duohelm-gateway'], display: 'DuoHelm Gateway', targets: { windows: ['archive', 'nsis'] } },
-  desktop: { binaries: ['duohelm-desktop', 'duohelm'], display: 'DuoHelm', targets: { windows: ['nsis'], darwin: ['dmg'], linux: ['deb', 'appimage'] } },
+  desktop: { binaries: ['duohelm-desktop', 'duohelm'], display: 'DuoHelm', targets: { windows: ['archive', 'nsis'], darwin: ['dmg'], linux: ['deb', 'appimage'] } },
 });
 
 /**

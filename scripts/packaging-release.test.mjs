@@ -50,6 +50,7 @@ const names = (v = '1.2.3') => [
   `duohelm-${v}-windows-amd64.zip`,
   `duohelm-gateway-${v}-windows-amd64-setup.exe`,
   `duohelm-desktop-${v}-windows-amd64-setup.exe`,
+  `duohelm-desktop-${v}-windows-amd64.zip`,
   `duohelm-desktop-${v}-darwin-arm64.dmg`,
   `duohelm-${v}-linux-amd64.deb`,
   `duohelm-desktop-${v}-linux-amd64.deb`,
@@ -65,12 +66,13 @@ test('清单：口径与 internal/update 契约一致（索引四元组、format
   assert.equal(m.published_at, '2026-12-20T00:00:00Z');
   assert.equal(m.expires_at, '2027-01-19T00:00:00Z');
   assert.equal(m.min_from_version, '0.0.0');
-  assert.equal(m.artifacts.length, 7);
+  assert.equal(m.artifacts.length, 8);
   const find = (o, a, c, ch) => m.artifacts.find((e) => e.os === o && e.arch === a && e.component === c && e.channel === ch);
   assert.equal(find('linux', 'amd64', 'duohelm', 'archive').format, 'tar.gz');
   assert.equal(find('windows', 'amd64', 'duohelm', 'archive').format, 'zip');
   assert.equal(find('windows', 'amd64', 'duohelm-gateway', 'nsis').format, 'exe');
   assert.equal(find('windows', 'amd64', 'duohelm-desktop', 'nsis').format, 'exe');
+  assert.equal(find('windows', 'amd64', 'duohelm-desktop', 'archive').format, 'zip');
   assert.equal(find('darwin', 'arm64', 'duohelm-desktop', 'macos-app').format, 'dmg');
   assert.equal(find('linux', 'amd64', 'duohelm', 'deb').format, 'deb');
   assert.equal(find('linux', 'amd64', 'duohelm-desktop', 'deb').format, 'deb');
@@ -82,7 +84,7 @@ test('清单：口径与 internal/update 契约一致（索引四元组、format
     assert.ok(e.size > 0);
     assert.ok(e.url.startsWith(`${BASE}/`));
   }
-  assert.equal(r.checksums.trim().split('\n').length, 8, 'AppImage 也在 SHA256SUMS 里');
+  assert.equal(r.checksums.trim().split('\n').length, 9, 'AppImage 也在 SHA256SUMS 里');
   assert.match(r.checksums, /^[0-9a-f]{64} {2}duohelm-1\.2\.3-linux-amd64\.deb$/m);
 });
 
@@ -228,7 +230,7 @@ test('release-package.yml：发布后真实下载自检用新构建的 duohelm -
   assert.match(v, /curl -sS -L --proto '=https' --max-redirs 5 -r 0-0 -D/);
 });
 
-test('release-package.yml：构建矩阵与 RELEASE_MATRIX 一致（15 个制品）', () => {
+test('release-package.yml：构建矩阵与 RELEASE_MATRIX 一致（16 个制品）', () => {
   const fromWorkflow = new Set();
   const perKind = { windows: [['windows', 'amd64']], macos: [['darwin', 'arm64'], ['darwin', 'amd64']] };
   const stepRe = /name: Build (Windows|macOS) artifacts[^\n]*\n[^\n]*if: matrix\.kind == '(\w+)'\n[\s\S]*?for spec in ([^;]+); do/g;
@@ -245,7 +247,7 @@ test('release-package.yml：构建矩阵与 RELEASE_MATRIX 一致（15 个制品
   fromWorkflow.add('desktop:appimage:linux:amd64');
   const want = new Set(RELEASE_MATRIX.map((m) => `${m.product}:${m.format}:${m.goos}:${m.goarch}`));
   assert.deepEqual([...fromWorkflow].sort(), [...want].sort());
-  assert.equal(want.size, 15);
+  assert.equal(want.size, 16);
 });
 
 test('release-package.yml：不可信输入只经 env 传入脚本，不拼进 run 文本', () => {
@@ -258,7 +260,7 @@ test('release-package.yml：不可信输入只经 env 传入脚本，不拼进 r
 });
 
 test('release-package.yml：三个平台都构建并调用验包与 verify-no-probes，Linux 在三个发行版容器里验装', () => {
-  for (const s of ['packaging/linux/baseline-build.sh', 'verify-linux.sh deb', 'verify-linux.sh appimage', 'ubuntu:22.04 ubuntu:24.04 debian:12', 'packaging/windows/verify-nsis.sh', 'packaging/macos/verify-dmg.sh', 'node packaging/build.mjs']) {
+  for (const s of ['packaging/linux/baseline-build.sh', 'verify-linux.sh deb', 'verify-linux.sh appimage', 'ubuntu:22.04 ubuntu:24.04 debian:12', 'packaging/windows/verify-nsis.sh', 'packaging/windows/verify-zip.sh', 'packaging/macos/verify-dmg.sh', 'node packaging/build.mjs']) {
     assert.ok(WORKFLOW.includes(s), `缺少 ${s}`);
   }
   const scans = WORKFLOW.match(/packaging\/verify-no-probes\.mjs/g) ?? [];
@@ -278,7 +280,7 @@ test('release-package.yml：三个平台都构建并调用验包与 verify-no-pr
       seen++;
     }
   }
-  assert.equal(seen, 6, 'Windows 4 个 + macOS 2 个构建组合');
+  assert.equal(seen, 7, 'Windows 5 个 + macOS 2 个构建组合');
 });
 
 test('release-package.yml：uv 版本读自 Taskfile.yml；制品上传不含暂存 / 工作目录、私钥与签名工具；清单先落未签名目录再用临时测试密钥签名并做负向自检', () => {

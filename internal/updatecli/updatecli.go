@@ -263,12 +263,12 @@ type CheckResult struct {
 	CurrentVersion  string `json:"current_version"`
 	LatestVersion   string `json:"latest_version"`
 	UpdateAvailable bool   `json:"update_available"`
-	// Channel 是当前安装渠道；判不出来时为空，原因在 ChannelError。
+	// Channel 是当前安装渠道；判不出来时为空，原因在 ChannelError。渠道已知但确认不了能否替换时，两者都有值。
 	Channel      string `json:"channel,omitempty"`
 	ChannelError string `json:"channel_error,omitempty"`
 	// Artifact 只在 UpdateAvailable 且清单里有匹配当前平台与渠道的制品时有值。
 	Artifact *ArtifactInfo `json:"artifact,omitempty"`
-	// ManualUpgrade 非空表示该渠道（deb）不自动替换，内容是手动升级提示。
+	// ManualUpgrade 非空表示该安装方式（deb、Windows 桌面绿色版）不自动替换，内容是手动升级提示。
 	ManualUpgrade string `json:"manual_upgrade,omitempty"`
 }
 
@@ -307,8 +307,13 @@ func Check(ctx context.Context, env Env, o Options) (*CheckResult, error) {
 	plan := update.Plan{CurrentVersion: env.CurrentVersion, TargetVersion: res.LatestVersion, Channel: det.Channel, Artifact: art}
 	if inst, err := update.NewInstaller(det, env.Installer); err == nil {
 		if pf, ok := inst.(update.Preflighter); ok {
-			if err := pf.Preflight(ctx, plan); errors.Is(err, update.ErrManualUpgrade) {
+			switch err := pf.Preflight(ctx, plan); {
+			case errors.Is(err, update.ErrManualUpgrade):
 				res.ManualUpgrade = err.Error()
+				return res, nil
+			case err != nil:
+				// apply 会以同样的原因拒绝：如实报告，不给出一个应用不了的制品。
+				res.ChannelError = err.Error()
 				return res, nil
 			}
 		}
@@ -331,7 +336,7 @@ func WriteCheckHuman(w io.Writer, r *CheckResult) error {
 		case r.ManualUpgrade != "":
 			fmt.Fprintf(&b, "渠道 %s 不自动替换：%s\n", r.Channel, r.ManualUpgrade)
 		case r.ChannelError != "":
-			fmt.Fprintf(&b, "无法判定安装渠道，不能应用更新：%s\n", r.ChannelError)
+			fmt.Fprintf(&b, "无法确认安装方式，不能应用更新：%s\n", r.ChannelError)
 		case r.Artifact == nil:
 			fmt.Fprintf(&b, "渠道 %s：清单里没有匹配当前平台的制品\n", r.Channel)
 		default:
@@ -398,7 +403,7 @@ func Apply(ctx context.Context, env Env, o Options, in IO, stop StopFunc) (*Appl
 	default:
 		return nil, err
 	}
-	// 渠道可以在确认之前拒绝（deb 只提示不替换），不让用户白白确认一次。
+	// 渠道可以在确认之前拒绝（deb 与 Windows 桌面绿色版只提示不替换），不让用户白白确认一次。
 	if pf, ok := inst.(update.Preflighter); ok {
 		art, _ := m.Find(env.osName(), env.arch(), env.Component, det.Channel)
 		if err := pf.Preflight(ctx, update.Plan{CurrentVersion: env.CurrentVersion, TargetVersion: res.ToVersion, Channel: det.Channel, Artifact: art}); err != nil {
