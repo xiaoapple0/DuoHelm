@@ -33,6 +33,7 @@ import (
 //   - 上限是 min(制品声明的 size, Downloader.MaxBytes)，按“实际读出的字节”计，不信任 Content-Length；
 //     超过上限立即中止（[ErrDownloadTooLarge]），读取不会越过上限一个字节；
 //   - 字节数少于声明的 size 是 [ErrSizeMismatch]，摘要不符是 [ErrChecksumMismatch]；
+//   - 正文读取结束时 ctx 已取消或超时，一律返回 ctx 的错误（离线模式相同），优先于读取错误、字节数与摘要的判断；
 //   - 任何失败（含 ctx 取消、网络中断）都删除临时文件，成功才把它留给调用方，且文件已 fsync 并关闭；
 //   - 传输层禁用自动解压：制品本身就是 .tar.gz，服务端若带 Content-Encoding: gzip，摘要仍须对线上原样字节成立。
 //
@@ -163,6 +164,10 @@ func (d *Downloader) Download(ctx context.Context, art Artifact, stagingDir stri
 	h := sha256.New()
 	// 最多多读 1 字节：读到 limit+1 字节就证明超限，不会把无限流读完。
 	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(body, limit+1))
+	// 先于 err 判断：取消与正文结束竞态时，读到的可能是正常 EOF 或其他读取错误，不能据此报“字节数不符”或当作成功。
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, fmt.Errorf("读取制品正文: %w", cerr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("读取制品正文: %w", redactURLError(err))
 	}
@@ -257,7 +262,7 @@ func openLocalArtifact(dir, rawURL string) (io.ReadCloser, error) {
 
 // FetchBytes 经 egress 取一个小文件（更新清单与签名）并读入内存，正文最多 maxBytes 字节，多一个字节即 [ErrDownloadTooLarge]。
 // 与 [Downloader.Download] 同一套白名单与 HTTPS 约束；响应必须是 200。离线模式（[Downloader.LocalDir]）不使用本方法。
-// 返回的错误不含 URL 的路径与查询。
+// 正文读取结束时 ctx 已取消或超时则返回 ctx 的错误，不返回内容。返回的错误不含 URL 的路径与查询。
 func (d *Downloader) FetchBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("%w: maxBytes 必须为正", ErrInvalidArtifact)
@@ -278,6 +283,10 @@ func (d *Downloader) FetchBytes(ctx context.Context, rawURL string, maxBytes int
 		return nil, fmt.Errorf("%w: Content-Length %d，上限 %d", ErrDownloadTooLarge, resp.ContentLength, maxBytes)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	// 先于 err 判断，理由同 Download：否则取消时可能把截断的正文当作成功返回。
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, fmt.Errorf("读取正文: %w", cerr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("读取正文: %w", redactURLError(err))
 	}

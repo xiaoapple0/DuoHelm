@@ -359,6 +359,67 @@ func TestDownloadCancelMidBodyDeletesTempFile(t *testing.T) {
 	}
 }
 
+// flagCtx 的 Done 永不触发，只有 Err 随标志变化：传输层看不到取消，客户端必然按服务端的方式读完正文，
+// 从而确定性地构造“正文结束时 ctx 已结束”的竞态（真实网络下只能偶发，Issue #168）。
+type flagCtx struct {
+	context.Context
+	ended atomic.Bool
+	err   error
+}
+
+func (c *flagCtx) Err() error {
+	if c.ended.Load() {
+		return c.err
+	}
+	return nil
+}
+
+// 正文读取结束时 ctx 已结束：无论正文截断、恰好完整还是读取报了别的错，都返回 ctx 的错误，不留文件也不返回内容。
+func TestCtxEndedWhenBodyEnds(t *testing.T) {
+	bodies := []struct {
+		name  string
+		n     int
+		abort bool // 中断连接，让客户端读到非 ctx 的读取错误
+	}{
+		{"截断后正常结束", 1024, false},
+		{"恰好完整", len(payload), false},
+		{"读取报错", 1024, true},
+	}
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		for _, b := range bodies {
+			setup := func(t *testing.T) (*mirror, *flagCtx) {
+				ctx := &flagCtx{Context: context.Background(), err: cause}
+				return newMirror(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write(payload[:b.n])
+					_ = http.NewResponseController(w).Flush() // 强制分块响应，没有 Content-Length
+					ctx.ended.Store(true)                     // 先于正文结束，客户端读到结尾时 ctx 必已结束
+					if b.abort {
+						panic(http.ErrAbortHandler)
+					}
+				})), ctx
+			}
+			t.Run("Download/"+b.name+"/"+cause.Error(), func(t *testing.T) {
+				m, ctx := setup(t)
+				dir := t.TempDir()
+				got, err := m.downloader().Download(ctx, m.artifact(payload, "/x"), dir)
+				if got != nil || !errors.Is(err, cause) {
+					t.Errorf("Download = %v, %v；期望 %v", got, err, cause)
+				}
+				if n := entries(t, dir); len(n) != 0 {
+					t.Errorf("必须删除临时文件，残留 %v", n)
+				}
+			})
+			t.Run("FetchBytes/"+b.name+"/"+cause.Error(), func(t *testing.T) {
+				m, ctx := setup(t)
+				got, err := m.downloader().FetchBytes(ctx, m.srv.URL+"/x", int64(len(payload)))
+				if got != nil || !errors.Is(err, cause) {
+					t.Errorf("FetchBytes = %d 字节, %v；期望 %v", len(got), err, cause)
+				}
+			})
+		}
+	}
+}
+
 func TestDownloadValidatesArtifactAndStagingDir(t *testing.T) {
 	m := newMirror(t, bodyHandler(payload))
 	d := m.downloader()

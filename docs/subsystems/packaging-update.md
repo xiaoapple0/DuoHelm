@@ -58,7 +58,7 @@
 1. **确认**：`--yes`，或标准输入是终端并输入 `update`；否则在任何网络请求与文件改动之前以用法错误（退出码 2）拒绝。
 2. **渠道判定** `DetectChannel`：读安装标记，或在结构上无歧义的位置（`.app` 包内、`/usr/bin` 等 dpkg 管理目录）判定；判不出或自相矛盾返回 `ErrUnknownChannel`，**不默认当作 `archive`**。
 3. **验签**（`Verifier.Open`）：对 `manifest.json` 的**原样字节**在内置 / `--pubkey-file` 的信任集合里验 Ed25519 签名，通过后才把同一份字节交给严格解码器（键名大小写敏感、重复键与未知键拒绝、所有字段必填），不做规范化，所以“被签名的字节”与“被解析的字节”不会分叉；随后 `expires_at` 防冻结（`ErrManifestExpired`）、版本比较（`dev` 构建 `ErrDevVersion`、目标低于当前 `ErrDowngrade`、等于当前 `ErrUpToDate`、当前低于 `min_from_version` `ErrBelowMinFrom`）。
-4. **下载校验**：只经 `internal/egress`（白名单只取自调用方内置的更新源常量，强制 HTTPS，不读代理环境变量）流式写入同分区的私有暂存文件，边下边算 SHA-256，字节上限取清单 `size` 与调用方上限的较小者；摘要不符 `ErrChecksumMismatch`、超限 `ErrDownloadTooLarge`，失败一律删除暂存文件。`--offline-dir` 不发任何网络请求，但校验口径一致。
+4. **下载校验**：只经 `internal/egress`（白名单只取自调用方内置的更新源常量，强制 HTTPS，不读代理环境变量）流式写入同分区的私有暂存文件，边下边算 SHA-256，字节上限取清单 `size` 与调用方上限的较小者；摘要不符 `ErrChecksumMismatch`、超限 `ErrDownloadTooLarge`；正文读取结束时 ctx 已取消或超时则返回 ctx 的错误，优先于其他判断；失败一律删除暂存文件。`--offline-dir` 不发任何网络请求，但校验口径一致。
 5. **安全门禁** `PreApplyGuard`（调用方注入；nil 不是放行）→ **停内核** `StopDaemonFunc`：CLI 经 `kernel/client` 调 `Shutdown`，请求里带 `update_to_version` 与 `artifact_sha256`，daemon **先写 `kernel.shutdown` 审计、落库后才触发**与 `SIGTERM` 相同的有序停机，CLI 再 `WaitStopped`；内核没在运行视为没有可停的 daemon（不写审计）。
 6. **渠道替换**（`Installer.Install`），失败时编排层调 `Rollback`（只撤销本次 `Install` 自己做过的改动）：
 
