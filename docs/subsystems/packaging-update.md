@@ -119,7 +119,7 @@
 ### 一、发布流程总览
 
 1. **合入与演练**：待发布的提交已在 `origin/main` 上且 CI 全绿（Tag 指向的提交不在 `main` 祖先链上时 `meta` 拒绝发布）。可先从 Actions 手动运行 `Release Package`，保持 `dry_run=true`（默认）：只验证五平台构建、验包与临时密钥签名，不创建 Release、不进入 Environment、不读任何 Secret。
-2. **打 Tag**：版本号必须是严格 SemVer（无前导 0、无 `+build`），Tag 为 `v<版本>`，由有权限的管理员创建并推送（Tag Ruleset 禁删、禁强推）。预发布 Tag（`v0.1.0-alpha.1`、`v1.0.0-rc.1`）走预发布渠道，否则走正式渠道，没有手工选择渠道的入口。
+2. **打 Tag**：版本号必须是严格 SemVer（无前导 0、无 `+build`），Tag 为 `v<版本>`，由有权限的管理员创建并推送（Tag Ruleset 禁删、禁强推）。必须用附注 Tag（`git tag -a v<版本> -m "<说明>"`）：轻量 Tag 没有自己的时间，流水线不会报错，但压缩包内的文件时间会变成提交时间。预发布 Tag（`v0.1.0-alpha.1`、`v1.0.0-rc.1`）走预发布渠道，否则走正式渠道，没有手工选择渠道的入口。
 3. **流水线**：`meta` → `build`（五平台）→ `release`（再扫描、`SHA256SUMS`、未签名 `manifest.json`、临时密钥自检）→ 渠道分叉：
 
 | 步骤 | 预发布渠道 | 正式渠道 |
