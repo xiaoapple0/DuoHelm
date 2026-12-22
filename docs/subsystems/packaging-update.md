@@ -88,7 +88,7 @@
 - **`packaging/build.mjs --channel`**：可省略，缺省按版本号推导；显式给出时必须是 `RELEASE_CHANNELS` 之一且与版本号推导的渠道一致，否则在编译之前拒绝（正式渠道配预发布版本号会信任错误的公钥集合）。
 - **Fail-Closed 的空配置**：`dev` 构建、没有注入渠道（直接 `go build`）、渠道名不认识、版本号不是严格 SemVer、渠道与版本号不一致、公钥常量损坏，一律得到空配置：没有白名单项、没有信任公钥、没有默认清单地址，`--manifest-url` 被拒绝，只剩 `--offline-dir` + `--pubkey-file`。`--pubkey-file` 给出时仍取代内置公钥。
 - **私钥**：正式私钥离线保管、不进入任何 CI；测试私钥只在 CI 的 `release-prerelease` Environment Secret `UPDATE_SIGNING_KEY_PRERELEASE` 里，签名使用 `key_id` `prerelease-2026`（签名与自动发布见下一节“发布流水线”，正式版离线签名与密钥轮换手册见“发布流程与正式版离线签名”）。
-- **验包**：`verify-nsis.sh`、`verify-zip.sh`（Windows 桌面绿色版）、`verify-dmg.sh`、`verify-linux.sh` 逐个检查随包可执行文件（`duohelm`、`duohelm-desktop`、`duohelm-gateway`）的 `--version` 等于安装的版本（缺注入的二进制会报 `dev`）；`scripts/packaging-channel.test.mjs` 静态锁定每个产品的检查清单与 `PRODUCTS` 一致。
+- **验包**：`verify-nsis.sh`、`verify-zip.sh`（Windows 桌面绿色版，用系统自带的 `System32\tar.exe` 解压）、`verify-dmg.sh`、`verify-linux.sh` 逐个检查随包可执行文件（`duohelm`、`duohelm-desktop`、`duohelm-gateway`）的 `--version` 等于安装的版本（缺注入的二进制会报 `dev`）；`scripts/packaging-channel.test.mjs` 静态锁定每个产品的检查清单与 `PRODUCTS` 一致。
 
 ## 发布流水线（Issue #151 U2）
 

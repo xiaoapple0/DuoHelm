@@ -4,7 +4,7 @@
 #   verify-zip.sh <桌面版.zip> <解压目录> <SemVer>
 #
 # 步骤：解压到全新目录 → 只有一个与文件名同名的顶层目录 → 校验随包文件、渠道标记（archive）与两个可执行文件的 --version。
-# 任何一步失败都以非零退出码结束。不启动界面：托管 runner 上没有可用的桌面会话，双击启动由人工实机验证。
+# 退出码：0 通过；1 压缩包不合格；2 没能完成检查（参数错误或解压工具缺失）。不启动界面：托管 runner 上没有可用的桌面会话，双击启动由人工实机验证。
 set -uo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -17,11 +17,17 @@ case "$version" in *$'\n'* | *$'\r'*) echo "版本号含换行或回车" >&2; ex
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "版本号不是 SemVer: $version" >&2; exit 2; }
 if [ -e "$dest" ]; then echo "解压目录必须不存在: $dest" >&2; exit 2; fi
 
+# 用 Windows 自带的 bsdtar 解压：托管 runner 的 Git Bash 没有 unzip，PATH 里的 tar 是不支持 zip 的 GNU tar；
+# Expand-Archive 不校验 CRC，文件损坏也报成功（#169）。
+tar=""
+if command -v cygpath > /dev/null && [ -n "${SYSTEMROOT:-}" ]; then tar="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"; fi
+[ -x "$tar" ] || { echo "解压工具缺失: 需要 Git Bash 的 cygpath 与 Windows 的 System32/tar.exe" >&2; exit 2; }
+
 rc=0
 fail() { echo "FAIL: $*" >&2; rc=1; }
 
 mkdir -p "$dest" || exit 2
-unzip -q "$zip" -d "$dest" || { echo "FAIL: 解压失败" >&2; exit 1; }
+"$tar" -xf "$(cygpath -w "$zip")" -C "$(cygpath -w "$dest")" || { echo "FAIL: 解压失败" >&2; exit 1; }
 top="$(basename "$zip" .zip)"
 [ "$(ls -A "$dest")" = "$top" ] || fail "应只有一个顶层目录 $top，实际: $(ls -A "$dest" | tr '\n' ' ')"
 root="$dest/$top"
