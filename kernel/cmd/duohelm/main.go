@@ -16,7 +16,7 @@
 //
 // daemon 的参数仍由 [parseDaemonArgs] 解析（cobra 子命令设置了 DisableFlagParsing，原始参数原样交给它），
 // 必须写在 daemon 之后；status 等客户端子命令经 kernel/client 读取 <数据目录>/api.json 连接内核。
-// 退出码：0 成功；1 运行期错误；2 用法错误；3 无法连接内核（见 cli.ExitCode）。
+// 退出码：0 成功；1 运行期错误；2 用法错误；3 无法连接内核（见 cli.ExitCode）；4 daemon 的数据目录已被另一个实例占用（见 exitCode）。
 //
 // daemon 在 M1 的插件托管之上装配 M2 的本地基础设施：打开数据目录与 SQLite 并校验审计链、按参数打开密钥库、写启动审计、
 // 启动事件总线、全局急停与调度器（急停控制器是调度器的 Gate），再启用插件目录下的全部插件（`plugins.disabled` 中的除外），
@@ -27,6 +27,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,7 +35,9 @@ import (
 
 	"github.com/xiaoapple0/duohelm/internal/updatecli"
 	"github.com/xiaoapple0/duohelm/internal/updatecli/builtin"
+	"github.com/xiaoapple0/duohelm/kernel/apistate"
 	"github.com/xiaoapple0/duohelm/kernel/cli"
+	"github.com/xiaoapple0/duohelm/kernel/internal/store"
 	"github.com/xiaoapple0/duohelm/kernel/tui"
 )
 
@@ -79,6 +82,15 @@ func main() {
 	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "duohelm:", err)
-		os.Exit(cli.ExitCode(err))
+		os.Exit(exitCode(err))
 	}
+}
+
+// exitCode 在 [cli.ExitCode] 之上补充 daemon 专用的退出码：数据目录被占用是 [apistate.ExitDataDirLocked]。
+// 映射放在这里而不是 kernel/cli：后者按 archtest R1 不能导入 kernel/internal/store。
+func exitCode(err error) int {
+	if errors.Is(err, store.ErrLocked) {
+		return apistate.ExitDataDirLocked
+	}
+	return cli.ExitCode(err)
 }
