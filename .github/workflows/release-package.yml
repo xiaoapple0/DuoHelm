@@ -53,8 +53,9 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       release_channel: ${{ steps.v.outputs.release_channel }}
       publish: ${{ steps.v.outputs.publish }}
+      source_date_epoch: ${{ steps.epoch.outputs.source_date_epoch }}
     steps:
-      # 祖先链检查需要完整历史。
+      # 祖先链检查与归档时间戳需要完整历史。
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
@@ -75,6 +76,16 @@ jobs:
         run: |
           set -euo pipefail
           node packaging/release-ci.mjs meta | tee -a "$GITHUB_OUTPUT"
+
+      # 归档条目时间（Issue #174）：Tag 取打 Tag 时间，分支 dry_run 取提交时间；只在这里算一次，五个平台共用。
+      # checkout 会把附注 Tag 覆盖成轻量引用，脚本会先从 origin 重新抓取，不能直接读本地 Tag。
+      - id: epoch
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          node packaging/release-ci.mjs epoch | tee -a "$GITHUB_OUTPUT"
 
       - name: Require the tagged commit to be an ancestor of origin/main
         if: steps.v.outputs.publish == 'true'
@@ -120,6 +131,7 @@ jobs:
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.meta.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.meta.outputs.source_date_epoch }}
     defaults:
       run:
         shell: bash
@@ -129,6 +141,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
+
+      # 空值在 archive.mjs 里等于未设置，会静默回退到 2020-01-01，所以构建前先拒绝。
+      - name: Require a valid SOURCE_DATE_EPOCH
+        run: node packaging/release-ci.mjs check-epoch
 
       # 版本从 go.mod 读取，不另写一份。
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
