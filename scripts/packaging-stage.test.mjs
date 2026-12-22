@@ -184,7 +184,8 @@ test('stageProduct：desktop 与 gateway 的 NSIS 布局，网关带 setup-plugi
   assert.deepEqual(listTree(sg), listTree(s1), '绿色版与安装包的内容相同');
   assert.equal(fs.readFileSync(path.join(sg, '.duohelm-install-channel'), 'utf8'), 'archive\n');
   const readme = fs.readFileSync(path.join(sg, 'README.txt'), 'utf8');
-  for (const s of ['双击 duohelm-desktop.exe', 'WebView2', 'duohelm.exe shutdown', '%APPDATA%\\duohelm', 'update apply 不会替换', '改成本文件夹原来的名字', '%APPDATA%\\duohelm\\venvs']) assert.ok(readme.includes(s), `README 缺少 ${s}`);
+  for (const s of ['双击 duohelm-desktop.exe', 'WebView2', 'duohelm.exe shutdown', '%APPDATA%\\duohelm', 'update apply 不会替换', '解压到任意位置', '插件环境会自动重建', '文件夹可以改名或移动', '%APPDATA%\\duohelm\\venvs']) assert.ok(readme.includes(s), `README 缺少 ${s}`);
+  assert.ok(!readme.includes('原来的名字'), '插件环境能自动重建，不再要求保持文件夹名（#167）');
   assert.ok(!readme.includes('选择替换策略'), '绿色版不自动替换，不能沿用通用的更新说明');
   const gw = req({ product: 'gateway', format: 'nsis', goos: 'windows' });
   const s2 = path.join(d, 's2');

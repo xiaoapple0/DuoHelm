@@ -25,6 +25,8 @@ const (
 	recordEnv  = "PYENV_TEST_RECORD"
 	modeEnv    = "PYENV_TEST_MODE"
 	versionEnv = "PYENV_TEST_VERSION"
+	// systemPythonEnv 非空时，假 uv 以该目录里的 Python 为基础解释器（模拟 uv 选用系统 Python）。
+	systemPythonEnv = "PYENV_TEST_SYSTEM_PYTHON"
 )
 
 func TestMain(m *testing.M) {
@@ -98,11 +100,25 @@ func fakeUV(args []string) int {
 			}
 		}
 	}
+	// 与真实 uv 一致：非空却没有 pyvenv.cfg 的目录不是虚拟环境，拒绝使用；重建时先删掉旧环境。
+	if ents, _ := os.ReadDir(envDir); len(ents) > 0 {
+		if _, err := os.Lstat(filepath.Join(envDir, "pyvenv.cfg")); err != nil {
+			fmt.Fprintln(os.Stderr, "error: project virtual environment directory is not a valid Python environment")
+			return 2
+		}
+	}
+	if err := os.RemoveAll(envDir); err != nil {
+		fmt.Fprintln(os.Stderr, "fake uv:", err)
+		return 69
+	}
 	if err := os.MkdirAll(envDir, 0o755); err != nil {
 		fmt.Fprintln(os.Stderr, "fake uv:", err)
 		return 66
 	}
-	_ = os.WriteFile(filepath.Join(envDir, "pyvenv.cfg"), []byte("home = fake\n"), 0o644)
+	if err := writeFakeVenvConfig(envDir); err != nil {
+		fmt.Fprintln(os.Stderr, "fake uv:", err)
+		return 68
+	}
 	if mode != "nopython" {
 		py := pythonPath(envDir, runtime.GOOS)
 		_ = os.MkdirAll(filepath.Dir(py), 0o755)
@@ -112,6 +128,31 @@ func fakeUV(args []string) int {
 		}
 	}
 	return 0
+}
+
+// writeFakeVenvConfig 按真实 uv 0.13.9 的字段写 pyvenv.cfg：home 是基础解释器所在目录（Windows 是安装根目录，POSIX 是其 bin）。
+// 基础解释器取 UV_PYTHON_INSTALL_DIR 里已有的 cpython-*，没有就建一个（相当于 uv 下载）。
+func writeFakeVenvConfig(envDir string) error {
+	base := os.Getenv("UV_PYTHON_INSTALL_DIR")
+	name := "cpython-3.12.16-fake"
+	if ents, _ := os.ReadDir(base); len(ents) > 0 && strings.HasPrefix(ents[0].Name(), "cpython-") {
+		name = ents[0].Name()
+	}
+	home, exe := filepath.Join(base, name), "python.exe"
+	if runtime.GOOS != "windows" {
+		home, exe = filepath.Join(home, "bin"), "python3"
+	}
+	if sys := os.Getenv(systemPythonEnv); sys != "" {
+		home = sys
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(home, exe), []byte("fake base python"), 0o755); err != nil {
+		return err
+	}
+	cfg := "home = " + home + "\nimplementation = CPython\nuv = 0.13.9\nversion_info = 3.12.16\ninclude-system-site-packages = false\n"
+	return os.WriteFile(filepath.Join(envDir, "pyvenv.cfg"), []byte(cfg), 0o644)
 }
 
 func selfExe(t *testing.T) string {
@@ -181,7 +222,7 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-// snapshotTree 返回目录下全部条目的 “相对路径 大小 修改时间” 清单，用来断言插件目录没有被写入。
+// snapshotTree 返回目录下全部条目的清单（文件记相对路径、大小与修改时间，目录只记相对路径），用来断言目录没有被写入。
 func snapshotTree(t *testing.T, root string) string {
 	t.Helper()
 	var lines []string
@@ -194,6 +235,11 @@ func snapshotTree(t *testing.T, root string) string {
 			return err
 		}
 		rel, _ := filepath.Rel(root, p)
+		if d.IsDir() {
+			// 不记目录的时间与大小：Windows 可能延迟刷新目录的修改时间，没有新写入时两次读到的值也会不同。
+			lines = append(lines, rel+" dir")
+			return nil
+		}
 		lines = append(lines, fmt.Sprintf("%s %d %d", rel, fi.Size(), fi.ModTime().UnixNano()))
 		return nil
 	})
@@ -221,5 +267,39 @@ func copyFile(t *testing.T, dst, src string, mode os.FileMode) {
 	}
 	if err := out.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Windows 可能延迟刷新目录的修改时间：目录时间变化不算改动，文件变化与条目增减仍要能看出来。
+func TestSnapshotTreeIgnoresDirTimes(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	file := filepath.Join(sub, "f")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotTree(t, root)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(sub, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if after := snapshotTree(t, root); after != before {
+		t.Fatalf("只有目录时间变化，快照不应改变:\n前:\n%s\n后:\n%s", before, after)
+	}
+	if err := os.Chtimes(file, later, later); err != nil {
+		t.Fatal(err)
+	}
+	changed := snapshotTree(t, root)
+	if changed == before {
+		t.Fatal("文件被改写，快照应改变")
+	}
+	if err := os.Mkdir(filepath.Join(sub, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if snapshotTree(t, root) == changed {
+		t.Fatal("新增空目录，快照应改变")
 	}
 }

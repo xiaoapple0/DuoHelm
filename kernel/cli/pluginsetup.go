@@ -54,7 +54,8 @@ func newPluginSetupCmd(g *globals, env *Env) *cobra.Command {
 		Use:   "setup [<插件目录名>|--all]",
 		Short: "为插件准备独立的 Python 环境（uv sync --frozen，环境放数据目录，不连接内核、不写审计）",
 		Long: "按插件目录的 pyproject.toml 与 uv.lock 在数据目录 <数据目录>/venvs/<plugin_id>-<uv.lock 哈希前 12 位> 里准备插件独立的 .venv，\n" +
-			"插件目录本身（可以是只读安装目录）不写入任何文件；已就绪的环境幂等跳过。环境目录口径与 duohelm daemon --auto-setup-venv 完全一致，\n" +
+			"插件目录本身（可以是只读安装目录）不写入任何文件；已就绪的环境幂等跳过，指向的 Python 已不存在时重建；\n" +
+			"该环境属于另一份程序的内置 Python 时不改动它，改用末尾加 --python-dir 哈希的目录。环境目录口径与 duohelm daemon --auto-setup-venv 完全一致，\n" +
 			"所以安装器可以先执行本命令建好环境，再启动 daemon。直接调用 uv，不经 daemon、不写审计。\n" +
 			"某个插件失败不影响其余插件，全部处理完后只要有失败就以退出码 1 退出；--json 时先输出完整结果再退出（与 audit verify 同一例外）。",
 		Args: cobra.MaximumNArgs(1),

@@ -8,13 +8,25 @@
 // 插件目录（打包后位于只读安装目录）不写入任何文件；环境放在
 // <数据目录>/venvs/<plugin_id>-<uv.lock SHA-256 前 12 位十六进制>，经 UV_PROJECT_ENVIRONMENT 交给 uv。
 // uv.lock 变化即得到新的目录名，旧目录不会被复用或自动清理（清理旧环境属后续里程碑）。
+// 上述目录里的环境属于另一份程序的内置 Python、或无法判断时，不碰它，改用末尾多一段
+// “-<PythonDir 路径 SHA-256 前 8 位>”的专用目录（见下节）。
 //
 // # 完成标记
 //
 // 环境目录内的标记文件 [MarkerName] 记录已同步的完整 uv.lock SHA-256，在 uv 成功退出、解释器存在且 uv.lock 在同步期间
 // 未变化之后才以“临时文件 + fsync + 重命名”原子写入。判定“环境已就绪”必须同时满足：标记是普通文件且内容与当前 uv.lock
-// 哈希一致、解释器是普通文件。任何读取或解析异常都当作“未就绪”并重新同步（unknown 不等于 ready）。
+// 哈希一致、解释器是普通文件、环境指向的 Python 仍可用（见下节）。任何读取或解析异常都当作“未就绪”并重新同步
+// （unknown 不等于 ready）。
 // 同步失败（非零退出、超时、取消、校验失败）一律删除整个环境目录，不留下半成品。
+//
+// # 环境指向的 Python（Issue #167）
+//
+// 环境的 pyvenv.cfg 用 home 记着基础 Python 的绝对路径；程序目录移动或内置 Python 换版本后它会失效，而 Windows 上环境内的
+// python.exe 是独立的转发程序，仍然存在。所以就绪判定与同步后的校验都核对 home：
+//   - home 里有解释器，且 ManagedPythonOnly 时位于 PythonDir 内：可用；没有 ManagedPythonOnly 时 uv 可能用系统 Python，不要求位置。
+//   - home 已不存在或没有解释器：在原目录重建。
+//   - home 有效但不在 PythonDir 内（两份程序共用数据目录），或 pyvenv.cfg 异常：旧环境可能正被插件使用，原样保留，
+//     在专用目录里新建；之后两份程序各用各的，互不重建。
 //
 // # 隔离
 //
@@ -29,6 +41,9 @@
 //   - 超时或取消时只强杀 uv 进程本身，不做进程树回收（R8 把 proctree 收口在 supervisor）；uv 为构建 sdist 临时派生的 Python
 //     子进程可能短暂残留；若它们仍占用环境目录里的文件（Windows 上会阻止删除），失败清理的 RemoveAll 可能不完整，
 //     这时没有完成标记，下次 EnsureEnv 一律重新同步，不会把半成品当作就绪。
+//   - PythonDir 里同时有多个版本（例如把新版压缩包覆盖解压到旧目录）时，只要 home 仍有效就继续使用旧版本。
+//   - home 已不存在而插件仍在运行（程序目录在运行中被移走）时，原地重建会影响该进程；Windows 上被占用的文件删不掉，
+//     同步会失败，停止插件后重试即可。
 //   - 离线组合 --frozen + --offline + --no-index + --find-links 能否按锁文件哈希装上本地 wheel 由探针 P8（probes/p8-packaging-update，
 //     P8.4a）在 Windows、Linux 与 macOS 三平台实测：发布包（锁文件来源是相对路径 ../../wheels）装上，wheel 被改 1 字节被哈希拒绝；
 //     本包只固定参数拼装，并有“已有本地 uv 缓存”时的真实 uv 测试。
@@ -154,15 +169,16 @@ func EnsureEnv(ctx context.Context, opts Options) (Result, error) {
 	}
 	res := Result{PluginID: pl.id, LockSHA256: pl.lockSHA}
 	venvs := filepath.Join(o.DataDir, "venvs")
-	res.EnvDir = filepath.Join(venvs, EnvDirName(pl.id, pl.lockSHA))
-	res.Python = PythonPath(res.EnvDir)
-
-	mu, _ := envLocks.LoadOrStore(res.EnvDir, new(sync.Mutex))
+	// 锁以常规目录为键：选择目录与同步都在锁内，专用目录也由同一把锁覆盖。
+	mu, _ := envLocks.LoadOrStore(filepath.Join(venvs, EnvDirName(pl.id, pl.lockSHA)), new(sync.Mutex))
 	lock := mu.(*sync.Mutex)
 	lock.Lock()
 	defer lock.Unlock()
 
-	if envReady(res.EnvDir, pl.lockSHA) {
+	target := pickEnv(venvs, pl, o)
+	res.EnvDir = target.dir
+	res.Python = PythonPath(res.EnvDir)
+	if target.ready {
 		return res, nil
 	}
 	if err := ensureDir(venvs); err != nil {
@@ -173,17 +189,25 @@ func EnsureEnv(ctx context.Context, opts Options) (Result, error) {
 			return Result{}, fmt.Errorf("%w: 创建目录 %s: %w", ErrSync, d, err)
 		}
 	}
+	if target.reset {
+		if err := os.RemoveAll(res.EnvDir); err != nil {
+			return Result{}, fmt.Errorf("%w: 删除损坏的环境 %s（若有插件正在使用，请先停止）: %w", ErrSync, res.EnvDir, err)
+		}
+	}
 	// 先删标记：同步中途崩溃或失败后，旧标记不能让半成品被当作就绪。标记位置可能被破坏成（非空）目录，
-	// 所以用 RemoveAll，否则 envReady 判为未就绪后这里会永久无法自愈。
+	// 所以用 RemoveAll，否则 markerReady 判为未就绪后这里会永久无法自愈。
 	if err := os.RemoveAll(filepath.Join(res.EnvDir, MarkerName)); err != nil {
 		return Result{}, fmt.Errorf("%w: 删除旧标记: %w", ErrSync, err)
 	}
 
 	if err := runSync(ctx, o, res.EnvDir); err != nil {
 		_ = os.RemoveAll(res.EnvDir)
+		if target.gone && errors.Is(err, ErrSync) {
+			err = fmt.Errorf("%w（旧环境 %s 的 Python 已不存在，正在原地重建；若仍有插件在使用它，请先停止再重试）", err, res.EnvDir)
+		}
 		return Result{}, err
 	}
-	if err := verifySynced(o.PluginDir, res); err != nil {
+	if err := verifySynced(o, res); err != nil {
 		_ = os.RemoveAll(res.EnvDir)
 		return Result{}, err
 	}
@@ -351,12 +375,16 @@ func syncCtxErr(ctx context.Context, timeout time.Duration) error {
 	return fmt.Errorf("pyenv: 同步被取消: %w", ctx.Err())
 }
 
-// verifySynced 在 uv 成功退出后确认解释器存在，且 uv.lock 在同步期间没有变化。
-func verifySynced(pluginDir string, res Result) error {
+// verifySynced 在 uv 成功退出后确认解释器存在、环境指向可用的 Python（与就绪判定同一口径，否则下次又判未就绪、反复重建），
+// 且 uv.lock 在同步期间没有变化。
+func verifySynced(o Options, res Result) error {
 	if !isRegular(res.Python) {
 		return fmt.Errorf("%w: uv 成功退出但解释器 %s 不存在或不是普通文件", ErrSync, res.Python)
 	}
-	pl, err := loadPlugin(pluginDir)
+	if st, err := inspectPython(res.EnvDir, o); st != pythonCurrent {
+		return fmt.Errorf("%w: uv 成功退出但环境的 Python 不可用: %w", ErrSync, err)
+	}
+	pl, err := loadPlugin(o.PluginDir)
 	if err != nil {
 		return fmt.Errorf("%w: 同步后重新校验插件目录: %w", ErrSync, err)
 	}
@@ -372,8 +400,9 @@ func isRegular(path string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// envReady 判断环境是否已按 lockSHA 同步完成：标记是普通文件且内容一致，解释器存在。任何异常都是“未就绪”。
-func envReady(envDir, lockSHA string) bool {
+// markerReady 判断环境是否已按 lockSHA 同步完成：标记是普通文件且内容一致，解释器存在。任何异常都是“未就绪”。
+// 它不核对环境指向的 Python，完整的就绪判定见 pickEnv。
+func markerReady(envDir, lockSHA string) bool {
 	marker := filepath.Join(envDir, MarkerName)
 	fi, err := os.Lstat(marker)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 256 {

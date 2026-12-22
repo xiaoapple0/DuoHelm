@@ -41,7 +41,8 @@ func TestArchivePreflightRefusesDesktopInstall(t *testing.T) {
 					t.Errorf("提示缺少 %q：%s", want, msg)
 				}
 			}
-			for _, bad := range []string{"mirror.invalid", "apt", "dpkg"} {
+			// 插件环境会随程序目录自动重建（Issue #167），不再要求把新文件夹改成原来的名字。
+			for _, bad := range []string{"mirror.invalid", "apt", "dpkg", "原来的名字"} {
 				if strings.Contains(msg, bad) {
 					t.Errorf("提示不应含 %q：%s", bad, msg)
 				}
