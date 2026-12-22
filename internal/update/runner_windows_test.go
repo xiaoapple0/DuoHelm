@@ -96,11 +96,12 @@ func TestElevatedFallbackOnlyHandlesElevationRequired(t *testing.T) {
 	if _, handled, _ := elevatedFallback(context.Background(), Command{Path: "x"}, os.ErrNotExist); handled {
 		t.Fatal("只有 ERROR_ELEVATION_REQUIRED 才走回退，其他启动失败必须保留原错误")
 	}
-	// 有余量的 ctx：立即退出的程序正常完成。
+	// 有余量的 ctx：立即退出的程序正常完成。时限从启动之前就开始计，包含 ShellExecuteEx 与系统加载新写出的可执行文件的时间，
+	// 本机实测单次启动就可能超过 1 秒，所以这里只作防挂死的宽上限，不得收紧成对启动速度的断言。
 	stage := t.TempDir()
 	exe := filepath.Join(stage, shellExecHelperName)
 	writeFile(t, exe, helperBytes(t), 0o755)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := shellExecuteWait(ctx, exe, ""); err != nil {
 		t.Fatal(err)
