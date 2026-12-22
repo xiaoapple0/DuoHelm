@@ -306,6 +306,69 @@ func TestEnsureReportsChildExit(t *testing.T) {
 	}
 }
 
+// 子进程因自身原因失败退出、又没有别的内核：不等到期限，立即返回 ErrNotReady 并带上退出信息。
+func TestEnsureFailsFastWhenChildExits(t *testing.T) {
+	dir := newEnv(t)
+	opts := testOptions(t, dir, "--helper-mode=exit1")
+	opts.ReadyTimeout = time.Minute
+	begin := time.Now()
+	_, err := Ensure(context.Background(), opts)
+	if elapsed := time.Since(begin); elapsed > opts.ReadyTimeout/2 {
+		t.Errorf("子进程早已退出，Ensure 却等了 %s（期限 %s）", elapsed, opts.ReadyTimeout)
+	}
+	if !errors.Is(err, ErrNotReady) {
+		t.Fatalf("err = %v，期望 ErrNotReady", err)
+	}
+	if !strings.Contains(err.Error(), "已退出: exit status 1") {
+		t.Errorf("错误信息应含子进程的退出信息: %v", err)
+	}
+}
+
+// 子进程以“数据目录被占用”退出：持锁的实例可能还没写出状态文件，必须继续等它就绪并复用，不能提前报错。
+func TestEnsureWaitsForLockHolderAfterChildLosesLock(t *testing.T) {
+	dir := newEnv(t)
+	if err := touch(filepath.Join(dir, lockFile)); err != nil { // 别的实例已持锁，但还没就绪
+		t.Fatal(err)
+	}
+	fk := startFakeKernel(t, "ok")
+	opts := testOptions(t, dir, "--helper-mode=serve")
+	register := opts.onLaunch
+	published := make(chan error, 1)
+	opts.onLaunch = func(pid int, done <-chan struct{}) {
+		register(pid, done)
+		go func() {
+			<-done
+			time.Sleep(20 * opts.PollInterval) // 落败者退出后，持锁者又过了若干个轮询间隔才就绪
+			published <- apistate.Write(dir, apistate.State{Addr: fk.addr, Token: testToken, PID: os.Getpid(), StartedAtNs: time.Now().UnixNano()})
+		}()
+	}
+	res, err := Ensure(context.Background(), opts)
+	if perr := <-published; perr != nil {
+		t.Fatal(perr)
+	}
+	if err != nil {
+		t.Fatalf("应等到持锁的实例就绪: %v", err)
+	}
+	if res.Outcome != Reused || res.State.Addr != fk.addr {
+		t.Errorf("res = %v，期望复用 %s", res, fk.addr)
+	}
+}
+
+// 子进程失败退出、但此刻已有别的内核就绪：退出后的复核探测应复用它。轮询间隔远大于期限，只有复核探测能看到它。
+func TestEnsureReprobesWhenChildExits(t *testing.T) {
+	dir := newEnv(t)
+	fk := startFakeKernel(t, "ok")
+	opts := testOptions(t, dir, "--helper-mode=handoff", "--handoff-addr="+fk.addr)
+	opts.PollInterval = time.Hour
+	res, err := Ensure(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("复核探测应复用已就绪的内核: %v", err)
+	}
+	if res.Outcome != Reused || res.State.Addr != fk.addr {
+		t.Errorf("res = %v，期望复用 %s", res, fk.addr)
+	}
+}
+
 // 等待就绪期间上下文被取消：返回上下文错误而不是 ErrNotReady，子进程不被杀。
 func TestEnsureCancelWhileWaiting(t *testing.T) {
 	dir := newEnv(t)

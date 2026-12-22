@@ -48,7 +48,8 @@ const (
 func helperMain(args []string) int {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	dir := fs.String("data-dir", "", "")
-	mode := fs.String("helper-mode", "serve", "serve（正常）| hold（抢锁但不写 api.json）| exit1（立刻失败退出）")
+	mode := fs.String("helper-mode", "serve", "serve（正常）| hold（抢锁但不写 api.json）| exit1（立刻失败退出）| handoff（写好指向 handoff-addr 的 api.json 后失败退出）")
+	handoffAddr := fs.String("handoff-addr", "", "handoff 模式写进 api.json 的地址（测试进程里的假内核）")
 	if err := fs.Parse(args); err != nil || *dir == "" {
 		return 2
 	}
@@ -59,9 +60,15 @@ func helperMain(args []string) int {
 	if *mode == "exit1" {
 		return 1
 	}
+	if *mode == "handoff" {
+		if err := apistate.Write(*dir, apistate.State{Addr: *handoffAddr, Token: testToken, PID: os.Getppid(), StartedAtNs: time.Now().UnixNano()}); err != nil {
+			return 2
+		}
+		return 1
+	}
 	lock, err := os.OpenFile(filepath.Join(*dir, lockFile), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return 3 // 数据目录已被另一个实例占用
+		return apistate.ExitDataDirLocked // 数据目录已被另一个实例占用
 	}
 	_ = lock.Close()
 	defer func() { _ = os.Remove(filepath.Join(*dir, lockFile)) }()

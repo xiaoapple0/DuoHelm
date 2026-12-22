@@ -69,7 +69,7 @@
 
 ## 退出码
 
-所有子命令统一，由 `cli.ExitCode(err)` 映射：
+所有子命令统一，0–3 由 `cli.ExitCode(err)` 映射；4 只由 `daemon` 使用，由 `kernel/cmd/duohelm` 的 `exitCode` 在其之上补充（`kernel/cli` 按 `archtest` R1 不能导入 `kernel/internal/store`）：
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -77,6 +77,7 @@
 | 1 | 运行期错误（包括其他 RPC 错误——如 `NotFound`、`FailedPrecondition`、`InvalidArgument`、`Internal`，事件流看门狗超时，`daemon` / `tui` 未接入，`audit verify` 校验不通过，`resume` 在终端里没有输入 `resume`，以及 `events` 被断连 / 看门狗 / 内核关闭流结束） |
 | 2 | 用法错误：`cli.UsageError`（包括 `resume` 没有 `--yes` 且标准输入不是终端、`events --topic` 为空白），以及 cobra 自身的参数解析错误（未知参数、未知子命令、缺参数、参数个数不对）；用法错误时 stdout 不输出任何内容 |
 | 3 | 无法连接内核：未运行（状态文件不存在，或连接被拒绝——后者提示“状态文件可能残留自已退出的内核”）、状态文件非法、鉴权失败（提示“状态文件里的 Token 与运行中的内核不一致”） |
+| 4 | 仅 `daemon`：数据目录已被另一个实例占用（`store.ErrLocked`），常量为 `apistate.ExitDataDirLocked`。桌面外壳据此区分“等持有者就绪”与“启动失败”（见 [desktop-shell.md](desktop-shell.md)），是跨进程契约 |
 
 cobra 的 `SilenceErrors` / `SilenceUsage` 已打开，错误统一由 `main` 以 `duohelm: <错误>` 打印到 stderr。`kernel/cmd/duohelm` 的 `usageError` 是 `cli.UsageError` 的别名，所以 `parseDaemonArgs` 返回的用法错误同样退出码 2。
 

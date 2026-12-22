@@ -17,6 +17,8 @@
 // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB，若外壳所在的作业对象不允许脱离
 // （CreateProcess 返回 ERROR_ACCESS_DENIED）则回退为不带 breakaway 的标志并记一条警告。标准输入输出指向空设备。
 // 拉起后以固定间隔重新探测，直到 api.json 有效且 GetStatus 成功；期限内未就绪返回 [ErrNotReady]。
+// 等待期间子进程退出时看它的退出码：[apistate.ExitDataDirLocked] 说明别的实例正持有数据目录（可能还没写出状态文件），继续等它就绪；
+// 其他退出码（含 0 与被信号终止）说明本次拉起已经失败，再探测一次，仍没有可用内核就立即返回 [ErrNotReady]，不等到期限。
 // 期限到了并不会杀掉子进程：它可能只是启动得慢，杀掉会让下一次 Ensure 白白重来；留下的进程仍受数据目录单实例锁约束。
 //
 // # 返回值
@@ -63,8 +65,8 @@ const (
 var (
 	// ErrStateUnknown 表示无法确定数据目录里有没有在运行的内核（超时、非 200、鉴权失败、其他读取错误），为避免拉起第二个实例而拒绝继续。
 	ErrStateUnknown = errors.New("daemonctl: 内核状态未知，拒绝拉起新实例")
-	// ErrNotReady 表示已拉起 daemon，但期限内没有等到有效的状态文件与成功的 GetStatus。
-	ErrNotReady = errors.New("daemonctl: 已拉起 daemon 但期限内未就绪")
+	// ErrNotReady 表示已拉起 daemon，但没有等到有效的状态文件与成功的 GetStatus：期限到了，或子进程提前退出且没有别的内核可用。
+	ErrNotReady = errors.New("daemonctl: 已拉起 daemon 但未就绪")
 )
 
 // Outcome 说明一次 [Ensure] 的内核从哪里来。
@@ -350,6 +352,14 @@ func (c *child) exitInfo() string {
 	}
 }
 
+// lostLock 报告子进程是否因数据目录被别的实例占用而退出。只能在 done 关闭之后调用。
+func (c *child) lostLock() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ee *exec.ExitError
+	return errors.As(c.err, &ee) && ee.ExitCode() == apistate.ExitDataDirLocked
+}
+
 // launch 按脱离方案依次尝试拉起 daemon。只有方案声明可回退的错误才换下一种，其他错误直接返回。
 func (o Options) launch() (*child, error) {
 	if strings.TrimSpace(o.DaemonBin) == "" {
@@ -390,12 +400,15 @@ func (o Options) launch() (*child, error) {
 
 // waitReady 轮询到内核就绪。就绪时按状态文件里的 PID 是否等于本次拉起的子进程区分 Started 与 Reused。
 // 轮询期间的“未就绪”“状态未知”“状态文件无效”都继续等待（新内核可能正在写状态文件、残留的旧文件仍会被探测到）；期限到了才报错。
+// 子进程提前退出时：抢数据目录锁落败则照旧等待持锁者；否则立即做最后一次探测，仍未就绪就报错。
 func (o Options) waitReady(ctx context.Context, ch *child) (Result, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, o.ReadyTimeout)
 	defer cancel()
 	var last probeResult
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	exited := ch.done // 处理过一次后置 nil，避免已关闭的通道让循环空转
+	final := false    // 子进程已失败退出：本轮探测是最后一次
 	for {
 		select {
 		case <-waitCtx.Done():
@@ -411,6 +424,12 @@ func (o Options) waitReady(ctx context.Context, ch *child) (Result, error) {
 			}
 			return Result{}, fmt.Errorf("%w（%s）", ErrNotReady, detail)
 		case <-timer.C:
+		case <-exited:
+			exited = nil
+			if ch.lostLock() {
+				continue
+			}
+			final = true
 		}
 		p := probe(waitCtx, o.DataDir, o.ProbeTimeout)
 		if p.kind == probeReady {
@@ -422,6 +441,9 @@ func (o Options) waitReady(ctx context.Context, ch *child) (Result, error) {
 		}
 		if waitCtx.Err() == nil { // 被期限截断的那次探测只会报 context 错误，不覆盖真正有用的上一次原因
 			last = p
+		}
+		if final && waitCtx.Err() == nil { // 期限或取消恰好打断最后一次探测时，交给上面的 Done 分支报告
+			return Result{}, fmt.Errorf("%w（%s；最后一次探测: %w）", ErrNotReady, ch.exitInfo(), last.err)
 		}
 		timer.Reset(o.PollInterval)
 	}
