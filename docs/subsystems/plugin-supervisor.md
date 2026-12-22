@@ -74,6 +74,8 @@
 
 监督器只经 `proctree.Start` / `Terminate` / `Wait` 拉起与收尾插件，各平台机制与保证范围以 `proctree.go` 包注释为准：Windows 用 Job Object（`KILL_ON_JOB_CLOSE`，不设 `BREAKAWAY_OK`），Linux / macOS 用独立进程组加由内核自身二进制重入的 watchdog，内核崩溃或被强杀后由它们清理整树。
 
+Windows 上读写 Job 信息只能经 `setJobInfo` / `queryJobInfo`：它们在系统调用期间用 `runtime.Pinner` 固定缓冲区。直接把栈变量地址转成 `uintptr` 传给 `x/sys/windows` 时，栈增长会让系统读写旧栈，查询返回成功但结果全零，`Terminate` 可能据此误判 Job 已清空（Issue #175）。`internal/proctree/guard_test.go` 机械禁止绕过封装。
+
 **已知边界**（不夸大保证；细节与证据见包注释与 `probes/p2-process-tree`）：
 
 - POSIX 的进程组是协作式边界：插件的子孙主动 `setsid()` / `setpgid(0, 0)` 脱离进程组后，正常停用和内核被强杀后都无法清理它们；保护依赖“子孙不得脱离进程组”的 SDK 约定。Windows 的 Job 不受此限。
