@@ -36,9 +36,9 @@ task lint
 task test:affected
 ```
 
-以上命令需要 Node.js ≥ 22、Git ≥ 2.31（详见 [README.md](README.md)）。只改 Markdown 时，前两条即可。`task` 没有安装时的调用方式、各任务的含义与全部工具版本见 [README.md](README.md) 的“环境要求与工具链”。
+以上命令需要 Node.js ≥ 22、Git ≥ 2.31（详见 [README.md](README.md)）。只改 `docs/` 下或仓库根目录的 Markdown 时，前两条即可；其他目录的 Markdown（如迁移登记、探针 README）有测试会读，仍要运行 `task test:affected`。`task` 没有安装时的调用方式、各任务的含义与全部工具版本见 [README.md](README.md) 的“环境要求与工具链”。
 
-- **`task test:affected` 的范围由脚本计算，不靠 Agent 自己判断**（[scripts/test-affected.mjs](scripts/test-affected.mjs)）：相对 `origin/main` 合并基点的全部改动（含未提交文件）所在的 Go 包 + 直接导入它们的包 + 全仓扫描守卫（`archtest`、`netguard`），以及 `scripts/`、`packaging/`、`web/`、`proto/`、Python、`desktop/` 各自对应的检查；认不出归属的文件会改跑全量。先看范围可加 `-- --dry-run`。
+- **`task test:affected` 的范围由脚本计算，不靠 Agent 自己判断**（[scripts/test-affected.mjs](scripts/test-affected.mjs)）：相对 `origin/main` 合并基点的全部改动（含未提交文件）所在的 Go 包 + 直接导入它们的包 + 全仓扫描守卫（`archtest`、`netguard`），以及 `scripts/`、`packaging/`、`web/`、`proto/`、Python、`desktop/` 各自对应的检查；经子进程或读文件产生的依赖登记在脚本的 `HIDDEN_GO` 与 `SCRIPT_READS` 里。认不出归属的文件会改跑根模块全部 Go 测试、`desktop/internal` 测试与全部脚本测试（不含 Python 与前端）。`desktop/` 的主程序（`desktop/cmd`）只由 PR CI 测试；探针（`probes/`）自身的测试也不在 PR CI 里，改动后要在探针目录手动运行。先看范围可加 `-- --dry-run`。
 - **不在本地重复跑全量**：`task test`、`node --test "scripts/*.test.mjs"`、`task py:test` 等全量命令仍可手动运行（例如排查只在全量下出现的问题），但不是提交前的必需步骤。提交 body 如实写明跑了哪些命令，并写 `Not run: 全量测试，由 PR CI 运行`；不需要等 CI 结束再推送，也不需要事后改写提交。
 - **CI 失败要在同一个 PR 里修好**：从失败日志定位根因，本地用定向测试复现并修复后再推送。同一类漏测反复出现时，扩大 `test-affected.mjs` 的选取规则，不要退回人工判断。
 - `lint` 必须留在本地：CI 只在 Linux 上对根模块运行它，看不到 Windows 与 macOS 专用文件；改到这类文件时按 [代码与验证规范](docs/code-standards.md) 第三节用对应的 `GOOS` 再跑一次。

@@ -110,7 +110,7 @@
    ```
 2. **识别三类高信号模式**：
    - **短期返工**：同一功能/文件在 24–48 小时内被二次修复，分析首修为何遗漏 sibling、边界或调用链；
-   - **验证薄弱**：提交缺少 Commit Body 审计记录、未做 Red-before-Green、只跑局部测试导致主干红测、或未披露 `Not run`；
+   - **验证薄弱**：提交缺少 Commit Body 审计记录、未做 Red-before-Green、没有按 `task test:affected` 的范围运行测试导致主干红测、或未披露 `Not run`；
    - **违规/越界合入**：超出 PR 目标、规范套利（如删注释或属性卡过预算）、陈旧树覆盖他人变更、跳过安全检查。
 3. **沉淀到 `LESSONS.md`**：
    - 若属于新模式，按模板写入 `活跃教训` 并标注 `Seen 1× (YYYY-MM-DD)`；
@@ -125,7 +125,7 @@
 ## 五、PR 审查与防 TOCTOU 安全合入 SOP
 
 1. **安全熔断**：若为外部/社区 PR，先按 [docs/contributors.md](contributors.md) 完成“先查害、再执行”全量 diff 扫描。
-2. **核对 CI 全绿**：确认受审的精确 `HEAD` SHA 上全部 PR CI 检查已结束且成功（`gh pr checks <pr-number>`）；PR CI 在 PR 与 `main` 的合并提交上运行全量守卫与测试，本地不必重跑。CI 运行后 `main` 又有新提交且涉及相同子系统时，先更新 PR 分支让 CI 重跑；CI 覆盖不到的验收项在独立 worktree 中合入最新 `origin/main` 后实跑。
+2. **核对 CI 全绿**：确认受审的精确 `HEAD` SHA 上全部 PR CI 检查已结束且成功（`gh pr checks <pr-number>`）；PR CI 在 PR 与 `main` 的合并提交上运行全量守卫与测试，本地不必重跑。CI 只测触发当时的合并结果，不会随 `main` 前进自动重跑：合入前先 `git fetch origin main`，CI 触发之后 `main` 又有新提交的（不论是否同一子系统），先更新 PR 分支，等 CI 在新的合并结果上跑绿；CI 覆盖不到的验收项在独立 worktree 中合入最新 `origin/main` 后实跑。
 3. **反向破坏核验**：手动破坏或回退修复核心逻辑，确认 PR 新增测试真实转红（`FAIL`），再恢复代码跑绿。
 4. **语义与文档核对**：对照 [docs/subsystems/README.md](subsystems/README.md) 检查受影响子系统契约文档是否同步更新、链接全部有效。
 5. **先留记录、再带锁合入**：在 PR 评论记录审查通过的精确 `HEAD` SHA、执行的命令与结果以及 `Not run` 项，再执行：
