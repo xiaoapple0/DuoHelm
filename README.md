@@ -114,6 +114,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 | --- | --- |
 | `build` | `go build ./...` |
 | `test` | `go test ./...`，本任务不加套件锁（CI 同样直接运行）；多会话并行需要互斥时，在最外层经 `scripts/with-suite-lock.*` 包一次（如 `bash scripts/with-suite-lock.sh -- task test`），严禁嵌套 |
+| `test:affected` | 只运行受本次改动影响的测试（[scripts/test-affected.mjs](scripts/test-affected.mjs)，相对 `origin/main` 的合并基点），提交前用；全量由 PR CI 运行。只看范围：`task test:affected -- --dry-run` |
 | `fmt:check` | `gofmt -l .` 的输出必须为空 |
 | `vet` | `go vet ./...` |
 | `lint` | 固定版本的 `golangci-lint`，只扫描根模块（不含 `probes/` 下的独立模块） |
@@ -148,10 +149,13 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 
 ## 本地校验
 
-提交或推送前运行仓库级机械守卫，以及对应的 Go 与 Python 检查（完整清单见 [AGENTS.md](AGENTS.md) 的“本地必跑守卫检查”）：
+提交或推送前运行仓库级机械守卫、静态检查与受本次改动影响的测试（完整清单见 [AGENTS.md](AGENTS.md) 的“本地必跑守卫检查”）；全量测试由 PR CI 运行：
 
 ```sh
 node scripts/check-repo-guards.mjs
-node --test "scripts/*.test.mjs"
 node scripts/check-commit-messages.mjs origin/main..HEAD
+task fmt:check
+task vet
+task lint
+task test:affected
 ```

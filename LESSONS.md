@@ -48,7 +48,7 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - Seen 1× (2026-12-06).
 
 **不得推送 body 为占位草稿的提交（如“草稿，待全量验证后重写”）再由后续提交“补全验证记录”；每个提交的 body 必须在推送时就是该提交自身的完整审计账本。**
-- 原因与场景：`check-commit-messages.mjs` 只检查 subject 格式与 `Not run` / `Not tried` / `Not covered` 披露行是否存在，一行“Not run: 全量验证”就能让占位 body 机械过关。`6188812` 是 M3.2a 的主体提交（新增 `kernel/apistate`、`kernel/internal/api`、archtest R16 与契约文档，约 20 个文件），body 只有“草稿，待全量验证后重写”与“Not run: 全量验证”两行，推送后 CI 才暴露 `apistate.Read` 的 `os.SameFile` 缺陷；作者因不改写已推送历史，在修复提交 `a59b10b` 的 body 里写下整个 M3.2a 的根因、手破复现与验证记录，并声明“两个提交合起来才是完整改动，以本提交 body 为准”。`git blame` 落到 `6188812` 的任何一行都找不到它的审计记录，违背“每个提交的 body 必须写清根因、同类排查范围、手破复现证据、运行的完整命令与结果”。正确做法：全量验证完成前不推送，或在推送前 `git commit --amend` 写好 body；这条可考虑在 `check-commit-messages.mjs` 中机械拒绝“草稿”“待…重写”“TODO”等占位措辞。
+- 原因与场景：`check-commit-messages.mjs` 只检查 subject 格式与 `Not run` / `Not tried` / `Not covered` 披露行是否存在，一行“Not run: 全量验证”就能让占位 body 机械过关。`6188812` 是 M3.2a 的主体提交（新增 `kernel/apistate`、`kernel/internal/api`、archtest R16 与契约文档，约 20 个文件），body 只有“草稿，待全量验证后重写”与“Not run: 全量验证”两行，推送后 CI 才暴露 `apistate.Read` 的 `os.SameFile` 缺陷；作者因不改写已推送历史，在修复提交 `a59b10b` 的 body 里写下整个 M3.2a 的根因、手破复现与验证记录，并声明“两个提交合起来才是完整改动，以本提交 body 为准”。`git blame` 落到 `6188812` 的任何一行都找不到它的审计记录，违背“每个提交的 body 必须写清根因、同类排查范围、手破复现证据、运行的完整命令与结果”。正确做法：推送前写好完整 body（必要时 `git commit --amend`），写明本地跑过的检查；全量测试由 PR CI 运行，按 [AGENTS.md](AGENTS.md) 写 `Not run: 全量测试，由 PR CI 运行` 即为完整披露，不算占位；这条可考虑在 `check-commit-messages.mjs` 中机械拒绝“草稿”“待…重写”“TODO”等占位措辞。
 - 2026-12-22 的复发形式不同：body 内容完整，但推送时全量测试还没有结果，只能如实写“仍在运行”，结论事后补在 PR 评论里，提交自身的账本始终缺这一项。
 - 证据：2026-12-12 PR #71（`6188812` 占位 body → `a59b10b` 补写 M3.2a 账本）；2026-12-22 PR #172（`a8acfb6` 的 body 写明“全量 task test 在提交时仍在本机运行，没有结果”），PR #165（`6b56ae8`）、PR #171（`4dfd908`）同样在全量测试结束前提交。
 - Seen 2× (2026-12-12, 2026-12-22).

@@ -125,7 +125,7 @@
 ## 五、PR 审查与防 TOCTOU 安全合入 SOP
 
 1. **安全熔断**：若为外部/社区 PR，先按 [docs/contributors.md](contributors.md) 完成“先查害、再执行”全量 diff 扫描。
-2. **本地合入 `main` 实跑**：在独立 worktree 中拉取 PR head，合入最新 `origin/main`，运行完整机械守卫与全量测试套件。
+2. **核对 CI 全绿**：确认受审的精确 `HEAD` SHA 上全部 PR CI 检查已结束且成功（`gh pr checks <pr-number>`）；PR CI 在 PR 与 `main` 的合并提交上运行全量守卫与测试，本地不必重跑。CI 运行后 `main` 又有新提交且涉及相同子系统时，先更新 PR 分支让 CI 重跑；CI 覆盖不到的验收项在独立 worktree 中合入最新 `origin/main` 后实跑。
 3. **反向破坏核验**：手动破坏或回退修复核心逻辑，确认 PR 新增测试真实转红（`FAIL`），再恢复代码跑绿。
 4. **语义与文档核对**：对照 [docs/subsystems/README.md](subsystems/README.md) 检查受影响子系统契约文档是否同步更新、链接全部有效。
 5. **先留记录、再带锁合入**：在 PR 评论记录审查通过的精确 `HEAD` SHA、执行的命令与结果以及 `Not run` 项，再执行：
