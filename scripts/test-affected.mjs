@@ -12,18 +12,23 @@
  * - 认不出归属的文件：按失败闭环处理，运行根模块全部 Go 测试与全部脚本测试，不会静默跳过。
  * 间接受影响的包、其他平台与 desktop/ 的主程序不在本地范围内，由 PR CI 覆盖。
  *
+ * archtest 单独用 -count=1 运行，与其余 Go 包同时进行：它反复扫描全仓，一次运行留下约 128 万条文件访问记录，
+ * Go 要逐条核对才能判断缓存能不能用，核对（约 350 秒）远比直接跑（约 50 秒）慢。
+ *
  * git 或 go list 失败时直接报错退出：读取失败是 unknown，不是“没有改动”。
  *
  * 用法：node scripts/test-affected.mjs [--base <ref>] [--task <task 可执行文件>] [--dry-run]
  * 退出码：0 通过，1 测试未通过或读取失败，2 用法错误。
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ALWAYS_GO = ['kernel/archtest', 'internal/netguard'];
+/** 不查测试缓存、单独运行的包（原因见文件头）。 */
+const UNCACHED_GO = 'kernel/archtest';
 const PY_TASKS = ['py:lint', 'py:typecheck', 'py:test'];
 const PROTO_TASKS = ['buf:lint', 'buf:breaking', 'generate:check'];
 const ALL_SCRIPT_TESTS = 'scripts/*.test.mjs';
@@ -136,7 +141,7 @@ export function planTests(files, packages, scriptTests) {
   if (go.size > 0 || guards) add(go, ALWAYS_GO.filter((d) => dirs.has(d)));
 
   return {
-    go: goAll ? [] : [...go].sort(),
+    go: goAll ? packages.map((p) => p.dir).sort() : [...go].sort(),
     goAll,
     scripts: scripts.has(ALL_SCRIPT_TESTS) ? [ALL_SCRIPT_TESTS] : [...scripts].sort(),
     tasks: [...tasks],
@@ -145,18 +150,65 @@ export function planTests(files, packages, scriptTests) {
   };
 }
 
-/** 把计划展开成要依次执行的命令。 */
+/** 把计划展开成要执行的命令：按数组顺序依次执行，parallel 为真的与前一条同时执行。 */
 export function planCommands(plan, { task = 'task', base = 'origin/main' } = {}) {
   const cmds = [];
   if (plan.scripts.length > 0) cmds.push({ cmd: process.execPath, args: ['--test', ...plan.scripts] });
   for (const t of plan.tasks) {
     cmds.push({ cmd: task, args: t === 'buf:breaking' ? [t, `BUF_BREAKING_BASE=${base}`] : [t] });
   }
-  if (plan.goAll) cmds.push({ cmd: 'go', args: ['test', './...'] });
-  else if (plan.go.length > 0) cmds.push({ cmd: 'go', args: ['test', ...plan.go.map((d) => `./${d}`)] });
+  if (plan.goAll && plan.go.length === 0) cmds.push({ cmd: 'go', args: ['test', './...'] }); // 没有包清单时不能当作没有测试
+  const cached = plan.go.filter((d) => d !== UNCACHED_GO).map((d) => (d === '.' ? '.' : `./${d}`));
+  if (cached.length > 0) cmds.push({ cmd: 'go', args: ['test', ...cached] });
+  if (cached.length < plan.go.length) {
+    cmds.push({ cmd: 'go', args: ['test', '-count=1', `./${UNCACHED_GO}`], ...(cached.length > 0 ? { parallel: true } : {}) });
+  }
   // 主程序 desktop/cmd 在 Linux 上需要系统 WebKit / GTK，交给 desktop.yml
   if (plan.desktop) cmds.push({ cmd: 'go', args: ['test', './internal/...'], cwd: 'desktop' });
   return cmds;
+}
+
+const describe = ({ cmd, args, cwd }) =>
+  `${cwd ? `(${cwd}) ` : ''}${[cmd === process.execPath ? 'node' : cmd, ...args].join(' ')}`;
+
+/** 运行一条命令。capture 为真时先收集输出、结束后一次打印，避免同时运行的命令输出交错。返回是否通过。 */
+function runOne(command, repoRoot, capture) {
+  return new Promise((resolve) => {
+    const { cmd, args, cwd } = command;
+    if (!capture) console.log(`\n==> ${describe(command)}`);
+    const chunks = [];
+    const child = spawn(cmd, args, {
+      cwd: path.join(repoRoot, cwd ?? '.'),
+      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    });
+    let error = null;
+    child.stdout?.on('data', (d) => chunks.push(d));
+    child.stderr?.on('data', (d) => chunks.push(d));
+    child.on('error', (err) => { error = err; });
+    child.on('close', (status) => {
+      if (capture) {
+        console.log(`\n==> ${describe(command)}`);
+        process.stdout.write(Buffer.concat(chunks));
+      }
+      if (error) console.error(`test-affected: 无法启动 ${cmd}：${error.message}`);
+      resolve(!error && status === 0);
+    });
+  });
+}
+
+/** 依次执行命令（parallel 的与前一条同时执行）；一条失败不影响其余的继续运行。返回未通过的命令。 */
+export async function runCommands(commands, repoRoot) {
+  const failed = [];
+  for (let i = 0; i < commands.length; ) {
+    let end = i + 1;
+    while (end < commands.length && commands[end].parallel) end += 1;
+    const group = commands.slice(i, end);
+    if (group.length > 1) console.log(`\n同时运行 ${group.length} 组，各组结束后显示输出：\n${group.map((c) => `  ${describe(c)}`).join('\n')}`);
+    const passed = await Promise.all(group.map((c) => runOne(c, repoRoot, group.length > 1)));
+    group.forEach((c, n) => { if (!passed[n]) failed.push(describe(c)); });
+    i = end;
+  }
+  return failed;
 }
 
 function capture(cmd, args, cwd) {
@@ -218,7 +270,7 @@ export function isDirectRun(argv1 = process.argv[1], metaUrl = import.meta.url, 
   return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts) {
     console.error('用法：node scripts/test-affected.mjs [--base <ref>] [--task <task 可执行文件>] [--dry-run]');
@@ -247,21 +299,18 @@ function main() {
     return 0;
   }
 
-  const failed = [];
-  for (const { cmd, args, cwd } of commands) {
-    const line = `${cwd ? `(${cwd}) ` : ''}${[cmd === process.execPath ? 'node' : cmd, ...args].join(' ')}`;
-    console.log(`\n==> ${line}`);
-    if (opts.dryRun) continue;
-    const r = spawnSync(cmd, args, { cwd: path.join(repoRoot, cwd ?? '.'), stdio: 'inherit' });
-    if (r.error) console.error(`test-affected: 无法启动 ${cmd}：${r.error.message}`);
-    if (r.error || r.status !== 0) failed.push(line);
+  if (opts.dryRun) {
+    for (const c of commands) console.log(`\n==> ${describe(c)}${c.parallel ? '（与上一条同时运行）' : ''}`);
+    console.log('\ntest-affected: 仅列出，未运行');
+    return 0;
   }
+  const failed = await runCommands(commands, repoRoot);
   if (failed.length > 0) {
     console.error(`\ntest-affected: ${failed.length} 组未通过：\n${failed.map((l) => `  ${l}`).join('\n')}`);
     return 1;
   }
-  console.log(opts.dryRun ? '\ntest-affected: 仅列出，未运行' : '\ntest-affected: 全部通过');
+  console.log('\ntest-affected: 全部通过');
   return 0;
 }
 
-if (isDirectRun()) process.exit(main());
+if (isDirectRun()) process.exitCode = await main();

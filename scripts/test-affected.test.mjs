@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { changedFiles, isDirectRun, parseGoList, planCommands, planTests } from './test-affected.mjs';
+import { changedFiles, isDirectRun, parseGoList, planCommands, planTests, runCommands } from './test-affected.mjs';
 import { isolatedEnv, isolateProcessEnv } from './test-support.mjs';
 
 // 被测模块在进程内直接 spawn git（继承 process.env），所以先把本进程环境换成隔离环境。
@@ -34,6 +34,7 @@ const SCRIPT_TESTS = [
   'scripts/packaging-stage.test.mjs',
 ];
 const ALL = ['scripts/*.test.mjs'];
+const ARCHTEST = { cmd: 'go', args: ['test', '-count=1', './kernel/archtest'], parallel: true };
 const plan = (...files) => planTests(files, PACKAGES, SCRIPT_TESTS);
 
 test('Go 改动选中所在包、直接导入方与全仓扫描守卫，不含间接导入方', () => {
@@ -57,8 +58,57 @@ test('只改 Markdown 时没有测试要跑', () => {
 
 test('go.mod / go.sum 改动运行根模块全部 Go 测试', () => {
   for (const f of ['go.mod', 'go.sum']) {
-    assert.deepEqual(planCommands(plan(f)), [{ cmd: 'go', args: ['test', './...'] }]);
+    const [rest, arch, ...more] = planCommands(plan(f));
+    assert.deepEqual(rest.args, ['test', ...PACKAGES.map((p) => `./${p.dir}`).filter((d) => d !== './kernel/archtest').sort()]);
+    assert.deepEqual(arch, ARCHTEST);
+    assert.deepEqual(more, []);
   }
+  // 拿不到包清单时仍跑全部，不能当作没有测试
+  assert.deepEqual(planCommands(planTests(['go.mod'], [], [])), [{ cmd: 'go', args: ['test', './...'] }]);
+});
+
+test('archtest 不查缓存、与其余 Go 包同时运行，选中的包一个不少', () => {
+  const [rest, arch, ...more] = planCommands(plan('kernel/store/store.go'));
+  assert.deepEqual(rest, { cmd: 'go', args: ['test', './internal/netguard', './kernel/api', './kernel/store'] });
+  assert.deepEqual([arch, more], [ARCHTEST, []]);
+});
+
+test('没有选中 archtest 时只有一条普通命令；只选中 archtest 时单独运行', () => {
+  const goPlan = (...go) => ({ go, goAll: false, scripts: [], tasks: [], desktop: false, unknown: [] });
+  assert.deepEqual(planCommands(goPlan('kernel/store')), [{ cmd: 'go', args: ['test', './kernel/store'] }]);
+  assert.deepEqual(planCommands(goPlan('kernel/archtest')), [{ cmd: 'go', args: ARCHTEST.args }]);
+});
+
+/** 在子进程里运行 runCommands，返回未通过的命令与完整输出。 */
+function runInChild(commands) {
+  const code = `import { runCommands } from ${JSON.stringify(pathToFileURL(SCRIPT).href)};
+const failed = await runCommands(${JSON.stringify(commands)}, process.cwd());
+console.log('FAILED=' + failed.length);`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env: isolatedEnv() });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout + r.stderr;
+}
+const js = (code, parallel) => ({ cmd: process.execPath, args: ['-e', code], ...(parallel ? { parallel } : {}) });
+
+test('同时运行的两组任一失败即整体失败，两组的输出都完整显示，后面的命令照常运行', () => {
+  // 输出内容运行时才拼出来，避免把回显的命令行当成输出
+  const say = (word, status) => `console.log('out-' + '${word}'.toUpperCase()); console.error('err-' + '${word}'.toUpperCase()); process.exitCode = ${status}`;
+  for (const [a, b] of [[1, 0], [0, 1], [1, 1], [0, 0]]) {
+    const out = runInChild([js(say('first', a)), js(say('second', b), true), js(say('later', 0))]);
+    for (const w of ['out-FIRST', 'err-FIRST', 'out-SECOND', 'err-SECOND', 'out-LATER']) assert.ok(out.includes(w), `${a}${b} 缺少 ${w}：${out}`);
+    assert.match(out, new RegExp(`FAILED=${a + b}\\b`));
+  }
+});
+
+test('标了 parallel 的两组确实同时运行；启动不了的命令算失败', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-affected-par-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // 各自写一个文件再等对方的文件，依次运行时会等到超时
+  const meet = (mine, other) => `const fs=require('fs');fs.writeFileSync(${JSON.stringify(path.join(dir, mine))},'');const end=Date.now()+20000;(function w(){if(fs.existsSync(${JSON.stringify(path.join(dir, other))}))return;if(Date.now()>end)process.exit(1);setTimeout(w,20)})()`;
+  assert.match(runInChild([js(meet('a', 'b')), js(meet('b', 'a'), true)]), /FAILED=0\b/);
+  const out = runInChild([js('0'), { cmd: 'no-such-command-for-test', args: [], parallel: true }]);
+  assert.match(out, /无法启动 no-such-command-for-test/);
+  assert.match(out, /FAILED=1\b/);
 });
 
 test('认不出归属的文件按失败闭环运行全部 Go 与脚本测试', () => {
