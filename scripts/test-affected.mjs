@@ -40,9 +40,9 @@ const UNCACHED_GO = 'kernel/archtest';
  */
 export const HIDDEN_GO = [
   {
-    // 端到端测试直接启动 plugins/sim-echo，它以 editable 方式安装 sdk/python 与 gen/python
+    // 端到端测试直接启动 plugins/sim-echo（internal/pyenv 只在设置了 PYENV_TEST_UV_CACHE 时用到），它以 editable 方式安装 sdk/python 与 gen/python
     re: /^(plugins|sdk\/python|gen\/python)\//,
-    dirs: ['gateway/cmd/duohelm-gateway', 'gateway/internal/host', 'kernel/cmd/duohelm', 'kernel/internal/supervisor'],
+    dirs: ['gateway/cmd/duohelm-gateway', 'gateway/internal/host', 'internal/pyenv', 'kernel/cmd/duohelm', 'kernel/internal/supervisor'],
   },
   { re: /^gateway\//, dirs: ['kernel/cmd/duohelm'] }, // e2e_gateway_test.go 在子进程里构建 duohelm-gateway
 ];
@@ -50,13 +50,16 @@ export const HIDDEN_GO = [
 const DESKTOP_BUILDS = 'kernel/cmd/duohelm';
 /** 脚本测试读取的 scripts/、packaging/ 以外的文件或目录（前缀）。 */
 export const SCRIPT_READS = {
-  'scripts/packaging-channel.test.mjs': ['internal/updatecli/builtin/'],
+  'scripts/packaging-channel.test.mjs': ['internal/updatecli/builtin/', 'plugins/', 'sdk/python/', 'gen/python/'],
   'scripts/packaging-macos.test.mjs': ['desktop/cmd/duohelm-desktop/config.go'],
   'scripts/packaging-release-ci.test.mjs': ['internal/updatecli/builtin/'],
   'scripts/packaging-release.test.mjs': ['internal/updatecli/builtin/'],
   'scripts/packaging-stage.test.mjs': ['plugins/', 'sdk/python/', 'gen/python/'],
   'scripts/packaging-verify.test.mjs': ['probes/', 'internal/update/cmd/'],
 };
+/** 本脚本的自测扫描全部 Go 测试与脚本测试，检查上面两张表有没有漏登记，所以这些文件一改就要跑它。 */
+const SELF_TEST = 'scripts/test-affected.test.mjs';
+const SCANNED_BY_SELF_TEST = /^((kernel|gateway|internal|desktop)\/.+_test\.go|scripts\/[^/]+\.test\.mjs)$/;
 const PY_TASKS = ['py:lint', 'py:typecheck', 'py:test'];
 const PROTO_TASKS = ['buf:lint', 'buf:breaking', 'generate:check'];
 const ALL_SCRIPT_TESTS = 'scripts/*.test.mjs';
@@ -116,6 +119,7 @@ export function planTests(files, packages, scriptTests, desktopImports = []) {
   for (const file of files) {
     if (/^(docs\/.+|[^/]+)\.md$/.test(file)) continue;
     add(scripts, Object.keys(scriptTests).filter((t) => SCRIPT_READS[t]?.some((p) => file.startsWith(p))));
+    if (SCANNED_BY_SELF_TEST.test(file) && scriptTests[SELF_TEST]) scripts.add(SELF_TEST);
     for (const h of HIDDEN_GO) {
       if (h.re.test(file)) [hidden, uncached].forEach((set) => add(set, h.dirs));
     }

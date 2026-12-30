@@ -42,7 +42,7 @@ task test:affected
 - **不在本地重复跑全量**：`task test`、`node --test "scripts/*.test.mjs"`、`task py:test` 等全量命令仍可手动运行（例如排查只在全量下出现的问题），但不是提交前的必需步骤。提交 body 如实写明跑了哪些命令，并写 `Not run: 全量测试，由 PR CI 运行`；不需要等 CI 结束再推送，也不需要事后改写提交。
 - **CI 失败要在同一个 PR 里修好**：从失败日志定位根因，本地用定向测试复现并修复后再推送。同一类漏测反复出现时，扩大 `test-affected.mjs` 的选取规则，不要退回人工判断。
 - `lint` 必须留在本地：CI 只在 Linux 上对根模块运行它，看不到 Windows 与 macOS 专用文件；改到这类文件时按 [代码与验证规范](docs/code-standards.md) 第三节用对应的 `GOOS` 再跑一次。
-- 选中的包包含 sim-echo 端到端测试（直接启动 `plugins/sim-echo/.venv`，测试本身离线）时，新 worktree 里须先运行 `task py:sync-plugins`（即 `uv sync --frozen --directory plugins/sim-echo`），否则这组测试会失败而不是跳过。
+- 选中的包包含 sim-echo 端到端测试（直接启动 `plugins/sim-echo/.venv`，测试本身离线）时，新 worktree 里须先运行 `task py:sync-plugins`（即 `uv sync --frozen --directory plugins/sim-echo`），否则这组测试会失败而不是跳过；插件、`sdk/python` 或 `gen/python` 的依赖声明、`uv.lock` 有改动时也要重新运行，否则测到的仍是旧版本的依赖。
 - `task test` 本身不加套件锁（直接运行 `go test ./...`）；本地多会话并行跑全量时，在最外层经 `scripts/with-suite-lock.sh` / `.ps1` 运行（如 `bash scripts/with-suite-lock.sh -- task test`，PowerShell 用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/with-suite-lock.ps1 -- task test`），套件锁只在最外层加一次，严禁嵌套（嵌套会等到超时）。`task test:affected` 同样不加锁，范围小，通常不需要加锁。
 - 改动 `proto/` 或 `gen/` 时，`task test:affected` 已包含 `buf:lint`、`buf:breaking` 与 `generate:check`；其中 `generate:check` 要求 `gen/` 没有未提交的改动，所以要在提交后、推送前运行；`gen/go/` 与 `gen/python/` 是纯生成目录，只能经 `task generate`（`scripts/generate-proto.mjs`）更新，禁止手工修改。
 - Python 命令经 `uv run --frozen` 运行，需要 Taskfile 固定版本的 `uv`；`task generate` 与 `task generate:check` 也依赖它（先 `uv sync --frozen --directory sdk/python`，详见 README）。

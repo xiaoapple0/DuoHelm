@@ -25,6 +25,7 @@ const PACKAGES = [
   pkg('kernel/internal/supervisor'),
   pkg('kernel/archtest'),
   pkg('internal/netguard'),
+  pkg('internal/pyenv'),
   pkg('web'),
   pkg('gen/go/v1'),
   pkg('gateway/internal/host'),
@@ -37,7 +38,7 @@ const SCRIPT_TESTS = {
   'scripts/packaging-linux.test.mjs': ['packaging/lib/stage.mjs'],
   'scripts/packaging-stage.test.mjs': ['packaging/lib/stage.mjs'],
 };
-const SIM_ECHO = ['gateway/cmd/duohelm-gateway', 'gateway/internal/host', 'kernel/cmd/duohelm', 'kernel/internal/supervisor'];
+const SIM_ECHO = ['gateway/cmd/duohelm-gateway', 'gateway/internal/host', 'internal/pyenv', 'kernel/cmd/duohelm', 'kernel/internal/supervisor'];
 const ALL = ['scripts/*.test.mjs'];
 const ARCHTEST = { cmd: 'go', args: ['test', '-count=1', './kernel/archtest'], parallel: true };
 const DESKTOP = { cmd: 'go', args: ['test', '-count=1', './internal/...'], cwd: 'desktop' };
@@ -200,35 +201,52 @@ function repoFiles(re, ...dirs) {
 }
 const read = (f) => fs.readFileSync(path.join(REPO, f), 'utf8');
 
+test('改动 Go 测试或脚本测试时加选本文件，它负责发现漏登记', () => {
+  const self = 'scripts/test-affected.test.mjs';
+  const select = (f) => planTests([f], PACKAGES, { ...SCRIPT_TESTS, [self]: ['scripts/test-affected.mjs'] }).scripts;
+  for (const f of ['kernel/other/a_test.go', 'gateway/internal/host/a_test.go', 'internal/netguard/a_test.go', 'desktop/internal/proxy/a_test.go']) {
+    assert.deepEqual(select(f), [self], f);
+  }
+  assert.deepEqual(select('scripts/packaging-linux.test.mjs'), ['scripts/packaging-linux.test.mjs', self]);
+  assert.deepEqual(select('kernel/other/a.go'), []);
+});
+
+// 下面两个用例按固定写法查找，换一种写法拼路径就发现不了：Go 只认 "../plugins…"、"..", "plugins" 与 "go", "build"；
+// 脚本测试只认 path.join(REPO | ROOT | REPO_ROOT, '字面量'…) 与 repoRoot: REPO。
 test('真实仓库：启动 plugins/ 或在子进程里构建别的包的 Go 测试都已登记', () => {
   const hiddenFor = (file) => HIDDEN_GO.filter((h) => h.re.test(file)).flatMap((h) => h.dirs);
   const plugins = new Set();
   const builders = new Set();
-  for (const f of repoFiles(/_test\.go$/, 'kernel', 'gateway', 'internal')) {
+  for (const f of repoFiles(/_test\.go$/, 'kernel', 'gateway', 'internal', 'desktop')) {
     const src = read(f);
     const dir = path.posix.dirname(f);
-    if (/"(\.\.\/)+plugins\b/.test(src)) plugins.add(dir);
+    if (/"(\.\.\/)+plugins\b|"\.\.", "plugins"/.test(src)) plugins.add(dir);
     if (!/"go", "build"/.test(src)) continue;
     for (const [, target] of src.matchAll(/"\.\/([\w/-]+)"/g)) {
       builders.add(dir);
-      if (target !== dir) assert.ok(hiddenFor(`${target}/main.go`).includes(dir), `${f} 构建 ${target}，没有登记到 HIDDEN_GO`);
+      if (dir.startsWith('desktop/')) assert.equal(plan(`${target}/main.go`).desktop, true, `${f} 构建 ${target}，改动它时没有选中 desktop 测试`);
+      else if (target !== dir) assert.ok(hiddenFor(`${target}/main.go`).includes(dir), `${f} 构建 ${target}，没有登记到 HIDDEN_GO`);
     }
   }
   assert.deepEqual([...plugins].sort(), SIM_ECHO);
-  assert.deepEqual([...builders], ['kernel/cmd/duohelm']);
+  assert.deepEqual([...builders].sort(), ['desktop/internal/proxy', 'kernel/cmd/duohelm']);
   for (const f of ['plugins/sim-echo/a.py', 'sdk/python/a.py', 'gen/python/a.py']) assert.deepEqual(hiddenFor(f), SIM_ECHO, f);
 });
 
 test('真实仓库：改动脚本会选中导入方的测试，脚本测试读取的其他目录都已登记', () => {
   const real = readScriptTests(REPO);
-  const select = (f) => planTests([f], PACKAGES, real).scripts;
+  // 用真实的包目录，否则属于某个包的路径会被当成认不出归属而选中全部，掩盖漏登记
+  const dirs = new Set(repoFiles(/\.go$/, 'kernel', 'gateway', 'internal', 'web', 'gen').map((f) => path.posix.dirname(f)));
+  const packages = [...dirs].map((d) => pkg(d));
+  const select = (f) => planTests([f], packages, real).scripts;
   const t = (...names) => names.map((n) => `scripts/${n}.test.mjs`);
   for (const [script, want] of [
     ['scripts/check-repo-guards.mjs', t('check-repo-guards', 'generate-proto', 'nightly-audit', 'packaging-release')],
     ['scripts/check-commit-messages.mjs', t('check-commit-messages', 'nightly-audit', 'test-isolation')],
     ['internal/updatecli/builtin/builtin.go', t('packaging-channel', 'packaging-release', 'packaging-release-ci')],
     ['desktop/cmd/duohelm-desktop/config.go', t('packaging-macos')],
-    ['plugins/sim-echo/pyproject.toml', t('packaging-stage')],
+    ['plugins/sim-echo/pyproject.toml', t('packaging-stage', 'packaging-channel')],
+    ['internal/update/cmd/new/main.go', t('packaging-verify')],
     ['probes/p99/main.go', t('packaging-verify')],
   ]) {
     const got = select(script);
@@ -242,6 +260,7 @@ test('真实仓库：改动脚本会选中导入方的测试，脚本测试读�
     for (const p of reads) assert.ok(fs.existsSync(path.join(REPO, p)), `${p} 不存在`);
   }
   for (const file of Object.keys(real)) {
+    if (file.startsWith('scripts/packaging-') && /repoRoot: REPO\b/.test(read(file))) assert.ok(select('plugins/sim-echo/a.py').includes(file), `${file} 会暂存插件源码，没有登记 plugins/`);
     for (const [, args] of read(file).matchAll(/path\.join\((?:REPO|ROOT|REPO_ROOT), ((?:'[^']+'(?:, )?)+)\)/g)) {
       const target = [...args.matchAll(/'([^']+)'/g)].map((m) => m[1]).join('/');
       const changed = fs.statSync(path.join(REPO, target)).isDirectory() ? `${target}/x` : target;

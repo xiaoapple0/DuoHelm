@@ -122,7 +122,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 | `buf:breaking` | 对比 `BUF_BREAKING_BASE`（默认 `origin/main`）上的契约，检查是否引入破坏性变更 |
 | `generate` | 由 `proto/` 重新生成 `gen/go/` 与 `gen/python/`（统一入口 `scripts/generate-proto.mjs`：先 `buf generate`，再经 `uv run` 调 `grpc_tools.protoc`） |
 | `generate:check` | 校验入库的 `gen/`（Go 与 Python）与干净目录重新生成的结果一致 |
-| `py:sync-plugins` | 按 `uv.lock` 准备 `plugins/sim-echo/.venv`；`task test` 里 supervisor 与 `gateway/internal/host`（含 `gateway/cmd/duohelm-gateway`）的 sim-echo 端到端测试直接启动它，必须先执行（`.venv` 缺失时该测试失败而不是跳过；测试本身离线） |
+| `py:sync-plugins` | 按 `uv.lock` 准备 `plugins/sim-echo/.venv`；`task test` 与 `task test:affected` 里 supervisor、`kernel/cmd/duohelm` 与 `gateway/internal/host`（含 `gateway/cmd/duohelm-gateway`）的 sim-echo 端到端测试直接启动它，必须先执行，依赖声明或 `uv.lock` 改动后要重新执行（`.venv` 缺失时该测试失败而不是跳过；测试本身离线） |
 | `py:lint` | `ruff check` 与 `ruff format --check`（`sdk/python` 与 `plugins/sim-echo`） |
 | `py:typecheck` | `pyright`（`sdk/python` 与 `plugins/sim-echo`） |
 | `py:test` | `pytest`（`sdk/python` 与 `plugins/sim-echo/tests`；没有收集到用例即失败） |
