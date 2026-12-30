@@ -25,34 +25,26 @@
 
 ## 本地必跑守卫检查
 
-在提交或推送前，至少运行仓库级机械守卫、全部守卫与助手脚本测试，并检查本分支提交信息（随项目技术栈扩展，需一并运行对应语言的全量测试与静态检查）：
+提交或推送前，本地只运行守卫、静态检查与**受本次改动影响的测试**；全量测试与跨平台构建由 PR CI 运行，**CI 未全绿不得合入**：
 
 ```sh
 node scripts/check-repo-guards.mjs
-node --test "scripts/*.test.mjs"
 node scripts/check-commit-messages.mjs origin/main..HEAD
-```
-
-以上命令需要 Node.js ≥ 22、Git ≥ 2.31（详见 [README.md](README.md)）。
-
-仓库已有 Go 代码、`buf` 契约与 Python（`sdk/python/`）代码，Go 与 Python 栈的检查同样必跑，不得只跑自己改到的包。命令经 `Taskfile.yml` 的任务入口运行（`task` 没有安装时的调用方式、各任务的含义与全部工具版本见 [README.md](README.md) 的“环境要求与工具链”）：
-
-```sh
 task fmt:check
 task vet
 task lint
-task test
-task buf:lint
-task generate:check
-task py:lint
-task py:typecheck
-task py:test
-task web:test
-CGO_ENABLED=0 go build ./kernel/... ./gateway/...
+task test:affected
 ```
 
-- `task test` 本身不加套件锁（直接运行 `go test ./...`）；本地多会话并行跑全量时，在最外层经 `scripts/with-suite-lock.sh` / `.ps1` 运行（如 `bash scripts/with-suite-lock.sh -- task test`，PowerShell 用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/with-suite-lock.ps1 -- task test`），套件锁只在最外层加一次，严禁嵌套（嵌套会等到超时）。它包含 sim-echo 端到端测试（直接启动 `plugins/sim-echo/.venv`，测试本身离线），新 worktree 里须先运行 `task py:sync-plugins`（即 `uv sync --frozen --directory plugins/sim-echo`），否则这组测试会失败而不是跳过。
-- 改动 `proto/` 或 `gen/` 时另跑 `task buf:breaking`（默认对比 `origin/main`）；`gen/go/` 与 `gen/python/` 是纯生成目录，只能经 `task generate`（`scripts/generate-proto.mjs`）更新，禁止手工修改。
+以上命令需要 Node.js ≥ 22、Git ≥ 2.31（详见 [README.md](README.md)）。只改 `docs/` 下或仓库根目录的 Markdown 时，前两条即可；其他目录的 Markdown（如迁移登记、探针 README）有测试会读，仍要运行 `task test:affected`。`task` 没有安装时的调用方式、各任务的含义与全部工具版本见 [README.md](README.md) 的“环境要求与工具链”。
+
+- **`task test:affected` 的范围由脚本计算，不靠 Agent 自己判断**（[scripts/test-affected.mjs](scripts/test-affected.mjs)）：相对 `origin/main` 合并基点的全部改动（含未提交文件）所在的 Go 包 + 直接导入它们的包 + 全仓扫描守卫（`archtest`、`netguard`），以及 `scripts/`、`packaging/`、`web/`、`proto/`、Python、`desktop/` 各自对应的检查；经子进程或读文件产生的依赖登记在脚本的 `HIDDEN_GO` 与 `SCRIPT_READS` 里。认不出归属的文件会改跑根模块全部 Go 测试、`desktop/internal` 测试与全部脚本测试（不含 Python 与前端）。`desktop/` 的主程序（`desktop/cmd`）只由 PR CI 测试；探针（`probes/`）自身的测试也不在 PR CI 里，改动后要在探针目录手动运行。先看范围可加 `-- --dry-run`。
+- **不在本地重复跑全量**：`task test`、`node --test "scripts/*.test.mjs"`、`task py:test` 等全量命令仍可手动运行（例如排查只在全量下出现的问题），但不是提交前的必需步骤。提交 body 如实写明跑了哪些命令，并写 `Not run: 全量测试，由 PR CI 运行`；不需要等 CI 结束再推送，也不需要事后改写提交。
+- **CI 失败要在同一个 PR 里修好**：从失败日志定位根因，本地用定向测试复现并修复后再推送。同一类漏测反复出现时，扩大 `test-affected.mjs` 的选取规则，不要退回人工判断。
+- `lint` 必须留在本地：CI 只在 Linux 上对根模块运行它，看不到 Windows 与 macOS 专用文件；改到这类文件时按 [代码与验证规范](docs/code-standards.md) 第三节用对应的 `GOOS` 再跑一次。
+- 选中的包包含 sim-echo 端到端测试（直接启动 `plugins/sim-echo/.venv`，测试本身离线）时，新 worktree 里须先运行 `task py:sync-plugins`（即 `uv sync --frozen --directory plugins/sim-echo`），否则这组测试会失败而不是跳过；插件、`sdk/python` 或 `gen/python` 的依赖声明、`uv.lock` 有改动时也要重新运行，否则测到的仍是旧版本的依赖。
+- `task test` 本身不加套件锁（直接运行 `go test ./...`）；本地多会话并行跑全量时，在最外层经 `scripts/with-suite-lock.sh` / `.ps1` 运行（如 `bash scripts/with-suite-lock.sh -- task test`，PowerShell 用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/with-suite-lock.ps1 -- task test`），套件锁只在最外层加一次，严禁嵌套（嵌套会等到超时）。`task test:affected` 同样不加锁，范围小，通常不需要加锁。
+- 改动 `proto/` 或 `gen/` 时，`task test:affected` 已包含 `buf:lint`、`buf:breaking` 与 `generate:check`；其中 `generate:check` 要求 `gen/` 没有未提交的改动，所以要在提交后、推送前运行；`gen/go/` 与 `gen/python/` 是纯生成目录，只能经 `task generate`（`scripts/generate-proto.mjs`）更新，禁止手工修改。
 - Python 命令经 `uv run --frozen` 运行，需要 Taskfile 固定版本的 `uv`；`task generate` 与 `task generate:check` 也依赖它（先 `uv sync --frozen --directory sdk/python`，详见 README）。
 - 在 Linux 或 macOS 上，涉及并发、协程或定时器的改动在推送前另跑 `CGO_ENABLED=1 go test -race ./...`；CI 在这两个平台上运行它，Windows 暂不运行。
 - Go / Python 栈的命令与 Node 守卫是三个彼此独立的入口，不要互相替代。

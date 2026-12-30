@@ -29,9 +29,10 @@
 
 - **已运行检查**：
   - [ ] `node scripts/check-repo-guards.mjs`
-  - [ ] `node --test "scripts/*.test.mjs"`
   - [ ] `node scripts/check-commit-messages.mjs origin/main..HEAD`
-  - [ ] 其他全量静态检查 / 构建 / 测试命令：
+  - [ ] `task fmt:check`、`task vet`、`task lint`
+  - [ ] `task test:affected`（写明选中的范围；全量由 PR CI 运行）
+  - [ ] 其他命令：
 - **未运行 / 未实测项（Not run / Not tried）**：
 
 ## 规范与安全自检（Checklist）
