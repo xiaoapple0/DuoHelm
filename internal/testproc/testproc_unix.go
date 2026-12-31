@@ -25,7 +25,7 @@ func ps(args ...string) (string, error) {
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("testproc: 读取进程表失败: %w", errors.Join(ctx.Err(), err))
+		return "", queryError(ctx.Err(), err)
 	}
 	return string(out), nil
 }

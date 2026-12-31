@@ -42,7 +42,7 @@ func readTable(marker string) ([]Info, error) {
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("testproc: 读取进程表失败: %w", errors.Join(ctx.Err(), err))
+		return nil, queryError(ctx.Err(), err)
 	}
 	return parseWindowsTable(string(out))
 }

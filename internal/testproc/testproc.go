@@ -14,6 +14,7 @@ package testproc
 import (
 	"errors"
 	"fmt"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ const (
 	captureRounds = 3                // Capture 在快照过期时最多读取进程表的次数
 	queryTimeout  = 60 * time.Second // 单次进程表查询命令的上限；慢 CI 上 PowerShell 冷启动可能要很久
 	pollInterval  = 20 * time.Millisecond
+	stderrLimit   = 2048 // 查询失败时附进错误的 stderr 上限（字节）
 )
 
 // Info 是进程的一次观察结果。
@@ -207,6 +209,21 @@ func RequireGone(t TB, refs []*Ref, timeout time.Duration, scene func() string) 
 	}
 }
 
+// queryError 包装进程表查询命令的失败，附上截断后的 stderr；只有退出码时看不出原因。
+// 不附 stdout：里面可能有命令行。
+func queryError(ctxErr, err error) error {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if msg := strings.TrimSpace(string(exit.Stderr)); msg != "" {
+			if len(msg) > stderrLimit {
+				msg = strings.ToValidUTF8(msg[:stderrLimit], "") + "…"
+			}
+			err = fmt.Errorf("%w: %s", err, msg)
+		}
+	}
+	return fmt.Errorf("testproc: 读取进程表失败: %w", errors.Join(ctxErr, err))
+}
+
 // ---- 进程表解析 ----
 //
 // 解析失败的错误只给行号，不带原文：原文可能含命令行。
@@ -231,7 +248,7 @@ func splitColumns(line string, n int) (cols []string, rest string, ok bool) {
 // eachLine 对每个非空行调用 parse；一行都没有时返回错误。
 func eachLine(out string, parse func(line string) error) error {
 	lines := 0
-	for i, line := range strings.Split(strings.TrimPrefix(out, "Feff"), "\n") {
+	for i, line := range strings.Split(strings.TrimPrefix(out, "\uFEFF"), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue

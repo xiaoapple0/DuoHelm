@@ -2,6 +2,7 @@ package testproc
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +20,7 @@ import (
 
 // 辅助进程：测试二进制按环境变量重入，扮演父进程与子进程。
 const (
-	envRole = "TESTPROC_HELPER_ROLE" // parent | sleeper
+	envRole = "TESTPROC_HELPER_ROLE" // parent | sleeper | fail
 
 	// secretArg 只出现在子进程的命令行里：用来当识别标记，同时断言它不出现在任何输出里。
 	secretArg = "testproc-secret-argument-7f3a"
@@ -37,6 +38,10 @@ func helperCmd(role string, args ...string) *exec.Cmd {
 // TestHelperProcess 不是真正的测试：环境变量里没有角色时立即返回。
 func TestHelperProcess(t *testing.T) {
 	switch os.Getenv(envRole) {
+	case "fail": // 模拟失败的查询命令：stdout 带命令行，原因写在 stderr
+		fmt.Println(secretArg)
+		fmt.Fprintln(os.Stderr, "query failed: access denied"+strings.Repeat("x", 3*stderrLimit))
+		os.Exit(1)
 	case "sleeper":
 		time.Sleep(helperLife)
 		os.Exit(0)
@@ -115,8 +120,28 @@ func TestDescendants(t *testing.T) {
 	}
 }
 
+// 查询命令失败时错误里要有 stderr（截断后），不能有 stdout。
+func TestQueryErrorCarriesStderr(t *testing.T) {
+	_, cmdErr := helperCmd("fail").Output()
+	err := queryError(context.DeadlineExceeded, cmdErr)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("应保留原始错误：%v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "query failed: access denied") {
+		t.Errorf("缺少 stderr：%s", msg)
+	}
+	if strings.Contains(msg, secretArg) {
+		t.Errorf("带出了 stdout：%s", msg)
+	}
+	if len(msg) > stderrLimit+200 {
+		t.Errorf("stderr 没有截断：%d 字节", len(msg))
+	}
+}
+
 func TestParseWindowsTable(t *testing.T) {
-	out := "Feff0 0 0 0 System Idle Process\r\n\r\n  42 7 116444736010000000 1 My  Tool.exe  \r\n\n"
+	out := "\uFEFF0 0 0 0 System Idle Process\r\n\r\n  42 7 116444736010000000 1 My  Tool.exe  \r\n\n"
 	got, err := parseWindowsTable(out)
 	if err != nil {
 		t.Fatal(err)
