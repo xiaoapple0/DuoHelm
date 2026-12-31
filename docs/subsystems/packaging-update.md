@@ -96,7 +96,7 @@
 
 | job | 何时运行 | 做什么 |
 | --- | --- | --- |
-| `meta` | 总是 | 版本号与 Tag 必须是严格 SemVer（Tag 正则取自 `validate.mjs` 的 `SEMVER_RE`，与 `internal/update` 同口径）；输出 `version`、`tag`、`release_channel`（`stable` / `prerelease`）与 `publish`。发布时另检查：被打 Tag 的提交在 `origin/main` 的祖先链上、没有同名 Release、仓库是 `xiaoapple0/DuoHelm` |
+| `meta` | 总是 | 版本号与 Tag 必须是严格 SemVer（Tag 正则取自 `validate.mjs` 的 `SEMVER_RE`，与 `internal/update` 同口径）；输出 `version`、`tag`、`release_channel`（`stable` / `prerelease`）、`publish` 与 `source_date_epoch`（归档条目时间）。发布时另检查：被打 Tag 的提交在 `origin/main` 的祖先链上、没有同名 Release、仓库是 `xiaoapple0/DuoHelm` |
 | `build` | 总是 | 五个原生 runner 构建并验包（linux-amd64、linux-arm64、windows-amd64、macos-arm64、macos-amd64；macOS 不做 Universal，AppImage 只有 amd64，共 16 个制品） |
 | `release` | 总是 | 汇总、再扫描“不含 `probes/`”、生成 `SHA256SUMS` 与未签名的 `manifest.json`（上传为 `manifest-unsigned`），再用本次运行里现场生成的临时测试密钥（`key_id=test-release`）签名并自检；**`dry_run` 到此为止** |
 | `sign` | 仅发布且渠道为 `prerelease` | 绑定 Environment `release-prerelease`，用 Secret `UPDATE_SIGNING_KEY_PRERELEASE` 对 `manifest.json` 签名（`key_id` 与公钥取自 `builtin.go`）；反向自检：公钥验签通过、篡改 1 字节必须失败、新构建的 `duohelm update check --offline-dir --pubkey-file`（以及只用内置信任集）接受清单且拒绝被篡改的清单、上传目录里只有 `SHA256SUMS`、`manifest.json`、`manifest.json.sig`（没有私钥、公钥文件与 `duohelm-sign`） |
@@ -104,6 +104,7 @@
 | `verify-published` | 仅预发布且 `publish` 成功 | 发布后真实下载自检：用新构建的 `duohelm update check --manifest-url` 经内置更新源白名单真实拉取 `channel-prerelease` 的清单，清单版本必须是本次版本；再用 `curl` 核对清单与制品下载的每一跳跳转都在白名单内（不在白名单即失败）。GitHub 侧偶有短暂延迟，最多重试 6 次 |
 
 - **触发**：推送 `v*` Tag 即发布；`workflow_dispatch` 的 `dry_run` 默认 `true`，此时不创建 Release、不进入 Environment、不读任何 Secret，只验证五平台构建与临时密钥签名；`dry_run=false` 只能从 Tag `v<version>` 运行，不允许从分支发布。
+- **归档时间戳**：`meta` 用 `release-ci.mjs epoch` 统一计算 `source_date_epoch`，经 `build` 的 job 级环境变量 `SOURCE_DATE_EPOCH` 供五个平台共用（Linux 由 `baseline-build.sh` 校验后传进容器）。ref 是 Tag 时取打 Tag 时间（轻量 Tag 为提交时间），是分支时取提交时间。读取前必须从 origin 重新抓取 Tag 并核对它仍指向触发提交：`actions/checkout` 会把附注 Tag 覆盖成轻量引用，直接读本地 Tag 会不报错地得到提交时间。`archive.mjs` 把空值当作未设置并回退到 2020-01-01，所以 `build` 先用 `check-epoch` 拒绝空值；本地打包不设置该变量时仍是 2020-01-01。
 - **权限**：工作流默认只读；只有 `publish` job 有 `contents: write`；Secret 只有 `UPDATE_SIGNING_KEY_PRERELEASE` 一个，只出现在 `sign` job 的签名步骤的 `env` 里，私钥写入 `RUNNER_TEMP` 的 0600 文件并在步骤结束时删除。正式私钥不进入任何 CI。
 - **渠道**：由版本号决定（见上一节），不写进清单；预发布清单经 `channel-prerelease` 提供，正式清单经 `releases/latest/download/`（需要 Maintainer 公开 Draft 后才可见）。
 - **一次性前提**（Maintainer 手动配置，不属于任何 PR）：Tag Ruleset 保护 `v*` 与 `channel-prerelease`；Environment `release-prerelease` 只允许 `v*-*` Tag 部署并放测试私钥；`channel-prerelease` 这个预发布 Release 若不存在，`publish` 会尝试创建，Ruleset 不允许时失败并提示 Maintainer 手动创建一次。
@@ -118,7 +119,7 @@
 ### 一、发布流程总览
 
 1. **合入与演练**：待发布的提交已在 `origin/main` 上且 CI 全绿（Tag 指向的提交不在 `main` 祖先链上时 `meta` 拒绝发布）。可先从 Actions 手动运行 `Release Package`，保持 `dry_run=true`（默认）：只验证五平台构建、验包与临时密钥签名，不创建 Release、不进入 Environment、不读任何 Secret。
-2. **打 Tag**：版本号必须是严格 SemVer（无前导 0、无 `+build`），Tag 为 `v<版本>`，由有权限的管理员创建并推送（Tag Ruleset 禁删、禁强推）。预发布 Tag（`v0.1.0-alpha.1`、`v1.0.0-rc.1`）走预发布渠道，否则走正式渠道，没有手工选择渠道的入口。
+2. **打 Tag**：版本号必须是严格 SemVer（无前导 0、无 `+build`），Tag 为 `v<版本>`，由有权限的管理员创建并推送（Tag Ruleset 禁删、禁强推）。必须用附注 Tag（`git tag -a v<版本> -m "<说明>"`）：轻量 Tag 没有自己的时间，流水线不会报错，但压缩包内的文件时间会变成提交时间。预发布 Tag（`v0.1.0-alpha.1`、`v1.0.0-rc.1`）走预发布渠道，否则走正式渠道，没有手工选择渠道的入口。
 3. **流水线**：`meta` → `build`（五平台）→ `release`（再扫描、`SHA256SUMS`、未签名 `manifest.json`、临时密钥自检）→ 渠道分叉：
 
 | 步骤 | 预发布渠道 | 正式渠道 |

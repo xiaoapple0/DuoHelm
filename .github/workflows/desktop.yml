@@ -65,7 +65,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     # 纯文档时各腿改在 ubuntu-latest 上空跑，不占用 Windows / macOS runner；检查名称不变。
-    runs-on: ${{ needs.changes.outputs.code != 'false' && matrix.os || 'ubuntu-latest' }}
+    # PR 的 macOS 腿改用 Intel runner：macos-latest（arm64）容量不足时排队满 15 分钟会被 GitHub 取消。main 与手动运行仍用 arm64；
+    # 检查名称仍取自 matrix.os，与 main 规则集的必需检查名保持一致，所以 PR 上的 (macos-latest) 实际跑在 Intel 上。
+    runs-on: ${{ needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' && matrix.os == 'macos-latest' && 'macos-15-intel' || matrix.os) || 'ubuntu-latest' }}
     timeout-minutes: 40
     env:
       # Windows 上 Wails 是纯 Go（WebView2），不需要 CGO；macOS 的 Cocoa 与 Linux 的 WebKit2GTK 必须 CGO，-race 也需要 CGO。

@@ -6,6 +6,9 @@
  *
  *   meta          读环境变量 EVENT_NAME / REF_TYPE / REF_NAME / INPUT_VERSION / INPUT_DRY_RUN / REPOSITORY，向标准输出打印
  *                 version= / tag= / release_channel= / publish= 四行（追加到 $GITHUB_OUTPUT）
+ *   epoch         在 git 工作区里读环境变量 REF_TYPE / REF_NAME / GITHUB_SHA，向标准输出打印 source_date_epoch= 一行（归档条目时间，Issue #174）；
+ *                 ref 是 Tag 时会先从 origin 重新抓取该 Tag
+ *   check-epoch   读环境变量 SOURCE_DATE_EPOCH：缺失、为空或不合法即失败（build job 在构建前调用）
  *   bundle        --dist <制品目录> --bundle <清单目录> --version <V> --channel <stable|prerelease> --repository <owner/repo>
  *                 校验“即将公开的发布集合”，打印要上传的文件路径（每行一个）
  *   assets        同 bundle 的参数，标准输入是 `gh release view --json assets` 的输出：核对 Release 上的资产名集合恰好等于应上传的集合
@@ -16,11 +19,13 @@
  *
  * 一切无法确认的情形都按失败处理（Fail-Closed）：多一个文件、少一个文件、摘要不符、主机不在白名单，都不是“差不多”。
  */
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
+import { entryTime } from './lib/archive.mjs';
 import { isDirectRun } from './lib/direct-run.mjs';
 import { releaseChannelOf, validateRequest, validateVersion, versionFromTag } from './lib/validate.mjs';
 
@@ -95,6 +100,42 @@ export function resolveMeta({ eventName, refType, refName, inputVersion, inputDr
     throw new Error(`只有 ${EXPECTED_REPOSITORY} 能发布（内置更新清单地址写死在该仓库下），当前仓库是 ${JSON.stringify(repository)}；其他仓库请用 dry_run=true`);
   }
   return { version, tag: `v${version}`, release_channel: releaseChannelOf(version), publish: String(publish) };
+}
+
+/**
+ * 校验发布用的 SOURCE_DATE_EPOCH 并返回规范写法（十进制整数秒）。格式与范围沿用 archive.mjs 的 entryTime；
+ * 区别是这里拒绝空值：entryTime 把空串当作未设置并回退到 2020-01-01，发布流水线里 output 丢失就会静默退回旧行为。
+ */
+export function assertReleaseEpoch(raw) {
+  if (typeof raw !== 'string' || raw === '') throw new Error('SOURCE_DATE_EPOCH 缺失或为空：发布构建必须使用 meta job 算出的时间');
+  return String(entryTime({ SOURCE_DATE_EPOCH: raw }));
+}
+
+/**
+ * 发布归档的条目时间：ref 是 Tag 时取 Tag 的 creatordate（附注 Tag 是打 Tag 时间，轻量 Tag 是提交时间），是分支时取提交时间。
+ * 必须先从 origin 重新抓取 Tag：actions/checkout 在 Tag 触发时会把附注 Tag 覆盖成直接指向提交的轻量引用（fetch-depth: 0 也一样），
+ * 直接读本地 Tag 会不报错地得到提交时间。
+ * @param {{refType:string, refName:string, sha:string, cwd?:string, env?:object}} o
+ */
+export function resolveSourceDateEpoch({ refType, refName, sha, cwd, env = process.env }) {
+  const git = (...args) => {
+    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true });
+    if (r.error) throw new Error(`无法运行 git ${args[0]}：${r.error.message}`);
+    if (r.status !== 0) throw new Error(`git ${args[0]} 失败（退出码 ${r.status}）：${r.stderr.trim()}`);
+    return r.stdout.trim();
+  };
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) throw new Error(`GITHUB_SHA 不是 40 位提交哈希: ${JSON.stringify(sha)}`);
+  if (refType === 'branch') return assertReleaseEpoch(git('log', '-1', '--no-show-signature', '--format=%ct', sha));
+  if (refType !== 'tag') throw new Error(`不支持的 ref 类型 ${JSON.stringify(refType)}`);
+  // 名字要拼进 refspec 与 for-each-ref 的模式：冒号、通配符、空白与控制字符会改变语义，由 git 自己判定是否合法。
+  const ref = `refs/tags/${refName}`;
+  if (typeof refName !== 'string' || refName === '' || spawnSync('git', ['check-ref-format', ref], { cwd, env, windowsHide: true }).status !== 0) {
+    throw new Error(`Tag 名不合法: ${JSON.stringify(refName)}`);
+  }
+  git('fetch', '--force', '--no-tags', 'origin', `${ref}:${ref}`);
+  const commit = git('rev-parse', '--verify', `${ref}^{commit}`);
+  if (commit !== sha) throw new Error(`Tag ${refName} 现在指向 ${commit}，不是触发本次运行的提交 ${sha}：Tag 在触发后被移动`);
+  return assertReleaseEpoch(git('for-each-ref', '--format=%(creatordate:unix)', ref));
 }
 
 function sha256File(file) {
@@ -290,6 +331,12 @@ export function main(argv, env = process.env) {
       });
       return Object.entries(m).map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
     }
+    case 'epoch':
+      return `source_date_epoch=${resolveSourceDateEpoch({ refType: env.REF_TYPE, refName: env.REF_NAME, sha: env.GITHUB_SHA, env })}\n`;
+    case 'check-epoch': {
+      const epoch = assertReleaseEpoch(env.SOURCE_DATE_EPOCH);
+      return `SOURCE_DATE_EPOCH=${epoch}（${new Date(Number(epoch) * 1000).toISOString()}）\n`;
+    }
     case 'bundle': {
       const v = bundleArgs(rest);
       return `${verifyBundle({ distDir: v.dist, bundleDir: v.bundle, version: v.version, channel: v.channel, repository: v.repository }).paths.join('\n')}\n`;
@@ -321,7 +368,7 @@ export function main(argv, env = process.env) {
       return `跳转链 ${hops} 跳，全部在白名单内\n`;
     }
     default:
-      throw new Error(`未知子命令 ${JSON.stringify(cmd)}（meta | bundle | assets | channel-assets | notes | check-result | redirects）`);
+      throw new Error(`未知子命令 ${JSON.stringify(cmd)}（meta | epoch | check-epoch | bundle | assets | channel-assets | notes | check-result | redirects）`);
   }
 }
 

@@ -17,8 +17,8 @@
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+
+import { isDirectRun } from './lib/direct-run.mjs';
 
 const SUBJECT_RE = /^[a-z0-9][a-z0-9._/-]*: \S/;
 const HAN_RE = /\p{Script=Han}/u;
@@ -96,14 +96,7 @@ export function checkCommitRange(revArgs, cwd = process.cwd()) {
   return failures;
 }
 
-function isDirectRun() {
-  if (!process.argv[1]) return false;
-  const a = path.resolve(process.argv[1]);
-  const b = path.resolve(fileURLToPath(import.meta.url));
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   const args = process.argv.slice(2);
   if (args[0] === '--message-file') {
     if (!args[1]) {

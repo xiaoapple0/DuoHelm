@@ -14,7 +14,6 @@ import {
   connectPackageName,
   expectedOutputs,
   generateProto,
-  isDirectRun,
   parseUvVersion,
   readExactPin,
   renderGenPyproject,
@@ -152,15 +151,6 @@ test('parseUvVersion accepts only the "uv X.Y.Z" form', () => {
   for (const bad of ['', 'uv', 'uv 0.13', 'uv 0.13.9rc1', 'pip 0.13.9', 'xuv 0.13.9', 'uv 0.13.9.1']) {
     assert.equal(parseUvVersion(bad), null, bad);
   }
-});
-
-test('isDirectRun ignores case only on Windows', () => {
-  const url = 'file:///C:/Repo/scripts/generate-proto.mjs';
-  assert.equal(isDirectRun('c:\\repo\\scripts\\generate-proto.mjs', url, 'win32'), process.platform === 'win32');
-  assert.equal(isDirectRun(undefined, url, 'win32'), false);
-  const here = fileURLToPath(import.meta.url);
-  assert.equal(isDirectRun(here, import.meta.url, 'linux'), true);
-  assert.equal(isDirectRun(here.toUpperCase(), import.meta.url, 'linux'), here.toUpperCase() === here);
 });
 
 // ---- .gitattributes 经真实 git check-attr 核对 ----

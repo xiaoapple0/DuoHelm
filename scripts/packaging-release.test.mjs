@@ -259,6 +259,42 @@ test('release-package.yml：不可信输入只经 env 传入脚本，不拼进 r
   assert.match(WORKFLOW, /VERSION: \$\{\{ needs\.meta\.outputs\.version \}\}/);
 });
 
+/** 一个 job 的步骤全文列表：去掉整行注释与空行，每项从 "      - " 开始，便于逐字比对（多一个 if / continue-on-error 都会不同）。 */
+function jobSteps(name) {
+  const code = jobBlock(name).split('\n').filter((l) => l.trim() !== '' && !/^\s*#/.test(l)).join('\n');
+  return code.slice(code.indexOf('\n    steps:\n')).split(/\n(?= {6}- )/).slice(1);
+}
+
+test('release-package.yml：归档时间戳由 meta 统一计算并下发，build 在构建前拒绝空值', () => {
+  assert.match(jobBlock('meta'), /\n {6}source_date_epoch: \$\{\{ steps\.epoch\.outputs\.source_date_epoch \}\}\n/);
+  assert.match(jobBlock('meta'), /fetch-depth: 0/);
+  // 逐字比对整个步骤：REF_TYPE 写死成 branch 会让 Tag 发布不报错地退回提交时间，加 if: false 或 continue-on-error 会让检查失效。
+  const epoch = [
+    '      - id: epoch',
+    '        env:',
+    '          REF_TYPE: ${{ github.ref_type }}',
+    '          REF_NAME: ${{ github.ref_name }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          node packaging/release-ci.mjs epoch | tee -a "$GITHUB_OUTPUT"',
+  ].join('\n');
+  assert.deepEqual(jobSteps('meta').filter((s) => /release-ci\.mjs epoch|id: epoch/.test(s)), [epoch]);
+
+  const build = jobBlock('build');
+  const head = build.slice(0, build.indexOf('\n    steps:\n'));
+  assert.match(head, /\n {6}SOURCE_DATE_EPOCH: \$\{\{ needs\.meta\.outputs\.source_date_epoch \}\}\n/, '必须在 job 级 env，五个平台共用');
+  const steps = jobSteps('build');
+  const check = steps.indexOf('      - name: Require a valid SOURCE_DATE_EPOCH\n        run: node packaging/release-ci.mjs check-epoch');
+  assert.ok(check > 0, '缺少 check-epoch 步骤，或它带了 if / continue-on-error 等改变行为的写法');
+  const firstBuild = steps.findIndex((s) => /packaging\/linux\/baseline-build\.sh|node packaging\/build\.mjs/.test(s));
+  assert.ok(firstBuild > check, 'check-epoch 必须早于所有构建步骤');
+
+  // 除 job 级 env 与检查步骤的名字外不得再出现：步骤级 env、GITHUB_ENV、命令前缀、unset 都能绕开上面的检查。
+  const code = WORKFLOW.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  assert.equal((code.match(/SOURCE_DATE_EPOCH/g) ?? []).length, 2, '不得在其他位置覆盖或清除 SOURCE_DATE_EPOCH');
+  assert.ok(!/continue-on-error/.test(code), '发布流水线的任何 job 与步骤都不得忽略失败');
+});
+
 test('release-package.yml：三个平台都构建并调用验包与 verify-no-probes，Linux 在三个发行版容器里验装', () => {
   for (const s of ['packaging/linux/baseline-build.sh', 'verify-linux.sh deb', 'verify-linux.sh appimage', 'ubuntu:22.04 ubuntu:24.04 debian:12', 'packaging/windows/verify-nsis.sh', 'packaging/windows/verify-zip.sh', 'packaging/macos/verify-dmg.sh', 'node packaging/build.mjs']) {
     assert.ok(WORKFLOW.includes(s), `缺少 ${s}`);

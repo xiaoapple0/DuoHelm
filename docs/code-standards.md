@@ -51,9 +51,9 @@
 
 1. **手破复现证据（Red-before-Green）**：写明测试名、回退或破坏了哪处逻辑、以及失败时的真实错误输出，随后恢复代码确认转绿。
 2. **沙箱运行证明**：确认测试未触碰宿主机真实目录、钥匙串、运行中的服务或外部网络。
-3. **全量静态检查、构建与测试套件**：
-   - 运行仓库级机械守卫与脚本测试：`node scripts/check-repo-guards.mjs`、`node --test "scripts/*.test.mjs"`，并用 `node scripts/check-commit-messages.mjs origin/main..HEAD` 检查本分支提交信息（需要 Node.js ≥ 22、Git ≥ 2.31）。
-   - 随着项目引入具体语言栈，运行对应的全量格式化检查、静态检查、跨平台构建/检查与全量测试套件——**禁止只跑自己以为改到的局部模块**，因为跨模块 Guard Tests 往往位于未直接改动的目录中。Go 与 `buf` 栈的具体命令见 [AGENTS.md](../AGENTS.md) 的“本地必跑守卫检查”，工具版本与任务入口见 [README.md](../README.md) 的“环境要求与工具链”。
+3. **静态检查、受影响的测试与全量 CI**：
+   - **本地提交前**：运行仓库级机械守卫 `node scripts/check-repo-guards.mjs`、提交信息检查 `node scripts/check-commit-messages.mjs origin/main..HEAD`、格式与静态检查，以及 `task test:affected`（需要 Node.js ≥ 22、Git ≥ 2.31；完整清单见 [AGENTS.md](../AGENTS.md) 的“本地必跑守卫检查”，工具版本与任务入口见 [README.md](../README.md) 的“环境要求与工具链”）。受影响的范围由 [scripts/test-affected.mjs](../scripts/test-affected.mjs) 计算，**禁止自己挑选要跑的包**：跨模块 Guard Tests 往往位于未直接改动的目录中，脚本会固定带上它们。
+   - **全量由 PR CI 运行**：全部 Go、Python、前端与脚本测试，以及跨平台构建，由 PR CI 运行（Go、Python 与桌面在 Linux、Windows、macOS 上，脚本与前端测试在 Linux、Windows 上），本地不必重复；**CI 未全绿不得合入**。引入新的语言栈时，必须同时把它的全量检查接入 PR CI，并在 `test-affected.mjs` 里登记对应的选取规则。
    - 改动 Go 代码或文档注释后，必须在本地提交前运行与 CI 相同固定版本的 `golangci-lint`（`task lint`），不得仅凭 `go vet` 与 `go test` 提交、再靠 PR CI 试错；改动涉及带构建约束（`//go:build`）或平台后缀（`_unix.go`、`_windows.go` 等）的文件时，还必须按 CI 覆盖的每个目标系统（如 `GOOS=linux`、`GOOS=darwin`、`GOOS=windows`）分别运行同版本 `golangci-lint`，因为本机目标系统之外的文件不会被编译与检查。
    - 在 shell 管道命令链中必须启用 `set -o pipefail`（或 PowerShell `$ErrorActionPreference = 'Stop'` + 检查 `$LASTEXITCODE`），防止 `test | tail && git push` 吞掉失败退出码。
 4. **跨平台与 UI 变更验证（如适用）**：
@@ -63,7 +63,7 @@
 
 ### PR 合入硬门槛
 
-- 审查者必须把 PR 分支拉到本地、合入最新 `main` 并在合并结果上实跑验收检查；**只看 diff 不算完成审查**。
+- PR 必须在最新 `main` 的合并结果上通过全部验收检查：PR CI 本来就在 PR 与 `main` 的合并提交上运行，核对受审提交的 CI 全部结束且成功，并且 CI 触发之后 `main` 没有新提交，就不必在本地重跑全量；`main` 有新提交时，先更新 PR 分支，等 CI 重跑（步骤见 [Agent 运维操作手册](agent-operations.md) 第五节）；CI 覆盖不到的部分由审查者拉到本地合入最新 `main` 后实跑。**只看 diff 不算完成审查**。
 - 先在 PR 评论中写明**审查的提交 SHA（reviewed head）以及实跑命令与结果**，再执行合入，严禁留下无验证记录的合并。本地/会话内复核（如 Advisor 复核）、Commit Body 或 PR 正文均不能替代 PR 评论中的审查记录。
 - 合入时必须强制携带防 TOCTOU 校验锁：
   ```sh
@@ -90,7 +90,7 @@
 审查者逐项核对适用条款：
 
 - **先查害、再运行**：外部 PR 必须先按 [docs/contributors.md](contributors.md) 执行静态危害扫描，命中熔断条件立即停止并转交 Maintainer。
-- **拉取实跑**：合入最新 `main` 后运行完整验收检查，不轻信 PR 描述里的自称通过。
+- **核对实跑结果**：确认受审提交的 PR CI 全绿且 CI 触发之后 `main` 没有新提交，CI 覆盖不到的验收项拉到本地、合入最新 `main` 后实跑，不轻信 PR 描述里的自称通过。
 - **主动反向破坏**：回退修复或从多个角度破坏代码防线，验证新测试能否真正抓出每一类破坏；必要时由审查者补充审查测试。
 - **核对真实上游**：涉及外部工具或协议时，查阅上游源码或实测行为，不只看 PR 作者的口头描述。
 - **核对平台与边界**：关注路径分隔符、符号链接、错误码差异、整型边界、空输入与并发竞态。

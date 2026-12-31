@@ -26,6 +26,11 @@ tasks:
     cmds:
       - go test ./...
 
+  test:affected:
+    desc: 只运行受本次改动影响的测试（提交前的本地检查；全量由 PR CI 运行。改动范围相对 origin/main 的合并基点；只列出不运行：task test:affected -- --dry-run）
+    cmds:
+      - 'node scripts/test-affected.mjs --task "{{.TASK_EXE}}" {{.CLI_ARGS}}'
+
   generate:
     desc: 由 proto/ 重新生成 gen/go/ 与 gen/python/（统一入口 scripts/generate-proto.mjs；需要联网下载固定版本的工具，且本机 uv 必须是 UV_VERSION）
     cmds:

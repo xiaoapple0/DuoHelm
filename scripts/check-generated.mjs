@@ -18,7 +18,8 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+
+import { isDirectRun } from './lib/direct-run.mjs';
 
 function runGit(repoRoot, args) {
   const r = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
@@ -94,16 +95,7 @@ function parseArgs(argv) {
   return opts;
 }
 
-// 与 check-repo-guards.mjs 的 isDirectRun() 同写法：Windows 文件系统不区分大小写，
-// argv[1] 与 import.meta.url 只有大小写不同时必须仍视为直接运行，否则脚本会静默退出 0 而什么都没检查。
-export function isDirectRun(argv1 = process.argv[1], metaUrl = import.meta.url, platform = process.platform) {
-  if (!argv1) return false;
-  const a = path.resolve(argv1);
-  const b = path.resolve(fileURLToPath(metaUrl));
-  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts) {
     console.error(

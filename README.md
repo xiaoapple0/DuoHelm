@@ -114,6 +114,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 | --- | --- |
 | `build` | `go build ./...` |
 | `test` | `go test ./...`，本任务不加套件锁（CI 同样直接运行）；多会话并行需要互斥时，在最外层经 `scripts/with-suite-lock.*` 包一次（如 `bash scripts/with-suite-lock.sh -- task test`），严禁嵌套 |
+| `test:affected` | 只运行受本次改动影响的测试（[scripts/test-affected.mjs](scripts/test-affected.mjs)，相对 `origin/main` 的合并基点），提交前用；全量由 PR CI 运行。只看范围：`task test:affected -- --dry-run` |
 | `fmt:check` | `gofmt -l .` 的输出必须为空 |
 | `vet` | `go vet ./...` |
 | `lint` | 固定版本的 `golangci-lint`，只扫描根模块（不含 `probes/` 下的独立模块） |
@@ -121,7 +122,7 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 | `buf:breaking` | 对比 `BUF_BREAKING_BASE`（默认 `origin/main`）上的契约，检查是否引入破坏性变更 |
 | `generate` | 由 `proto/` 重新生成 `gen/go/` 与 `gen/python/`（统一入口 `scripts/generate-proto.mjs`：先 `buf generate`，再经 `uv run` 调 `grpc_tools.protoc`） |
 | `generate:check` | 校验入库的 `gen/`（Go 与 Python）与干净目录重新生成的结果一致 |
-| `py:sync-plugins` | 按 `uv.lock` 准备 `plugins/sim-echo/.venv`；`task test` 里 supervisor 与 `gateway/internal/host`（含 `gateway/cmd/duohelm-gateway`）的 sim-echo 端到端测试直接启动它，必须先执行（`.venv` 缺失时该测试失败而不是跳过；测试本身离线） |
+| `py:sync-plugins` | 按 `uv.lock` 准备 `plugins/sim-echo/.venv`；`task test` 与 `task test:affected` 里 supervisor、`kernel/cmd/duohelm` 与 `gateway/internal/host`（含 `gateway/cmd/duohelm-gateway`）的 sim-echo 端到端测试直接启动它，必须先执行，依赖声明或 `uv.lock` 改动后要重新执行（`.venv` 缺失时该测试失败而不是跳过；测试本身离线） |
 | `py:lint` | `ruff check` 与 `ruff format --check`（`sdk/python` 与 `plugins/sim-echo`） |
 | `py:typecheck` | `pyright`（`sdk/python` 与 `plugins/sim-echo`） |
 | `py:test` | `pytest`（`sdk/python` 与 `plugins/sim-echo/tests`；没有收集到用例即失败） |
@@ -132,8 +133,9 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 - `.github/workflows/ci.yml`：仓库治理守卫（Node），在 Linux 与 Windows 上运行（含 `web/` 前端的 `node --test` 离线单测，与 `task web:test` 同一条命令），另有 PR 提交信息守卫。
 - `.github/workflows/go.yml`：
   - Linux、Windows、macOS 三平台运行 `go build`、`go vet`、`gofmt -l`、`go test`，以及 `CGO_ENABLED=0` 的内核与网关构建；
-  - 三平台在 `go test` 之前先装固定版本 uv 并执行 `uv sync --frozen --directory plugins/sim-echo`（supervisor 与 `gateway/internal/host` 的 sim-echo 端到端测试直接启动该 `.venv`，测试本身不联网）；
-  - Linux 与 macOS 另跑 `go test -race ./...`（Windows 的 `-race` 要等 runner 的 C 工具链验证后再启用）；
+  - 三平台在 `go test`（含 `-race`）之前先装固定版本 uv 并执行 `uv sync --frozen --directory plugins/sim-echo`（supervisor 与 `gateway/internal/host` 的 sim-echo 端到端测试直接启动该 `.venv`，测试本身不联网）；
+  - Linux 与 macOS 另有一个并行的 `Go race` 作业运行 `go test -race ./...`（Windows 的 `-race` 要等 runner 的 C 工具链验证后再启用）；
+  - 必需检查 `Go build and test (<平台>)` 由 `required` 作业汇总：`Go test` 与 `Go race` 的全部平台都成功才通过；
   - Linux 上运行 `golangci-lint`、`buf lint`、生成物一致性检查（`gen/go` 与 `gen/python`，该 job 先安装固定版本 uv 并按 `uv.lock` 准备 `sdk/python` 依赖），PR 上还有 `buf breaking`。
 - `.github/workflows/desktop.yml`（D2e）：桌面外壳（`desktop/` 独立模块，不在 `go.yml` 的 `./...` 之内）的三平台 CI，监听 `push` 到 `main` 与 `pull_request`，带与 `go.yml` 相同口径的 `changes` 检测（纯文档 PR 跳过代码步骤）；Linux、Windows、macOS 各自在 `desktop/` 下运行 `gofmt -l`、`go vet ./...`、`go test ./...`（Linux 与 macOS 加 `-race`；含上述联调回归）、固定版本 `golangci-lint`（版本读自 `Taskfile.yml`）与 `duohelm-desktop` 构建及 `--version` 冒烟；Linux 先安装 `pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev` 并设 `GOFLAGS=-tags=gtk3`，Windows 设 `CGO_ENABLED=0`。
 - `.github/workflows/python.yml`：Linux、Windows、macOS 三平台运行 `task py:lint`、`py:typecheck`、`py:test`，并用 `uv lock --check` 核对 `sdk/python` 与 `plugins/sim-echo` 的 `uv.lock` 没有落后于各自的 `pyproject.toml`。
@@ -148,10 +150,13 @@ go run github.com/go-task/task/v3/cmd/task@v3.55.0 <任务名>
 
 ## 本地校验
 
-提交或推送前运行仓库级机械守卫，以及对应的 Go 与 Python 检查（完整清单见 [AGENTS.md](AGENTS.md) 的“本地必跑守卫检查”）：
+提交或推送前运行仓库级机械守卫、静态检查与受本次改动影响的测试（完整清单见 [AGENTS.md](AGENTS.md) 的“本地必跑守卫检查”）；全量测试由 PR CI 运行：
 
 ```sh
 node scripts/check-repo-guards.mjs
-node --test "scripts/*.test.mjs"
 node scripts/check-commit-messages.mjs origin/main..HEAD
+task fmt:check
+task vet
+task lint
+task test:affected
 ```
