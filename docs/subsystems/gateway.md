@@ -64,7 +64,7 @@
 2. 建立 `Heartbeat` 双向流并发出 `seq=1` 的 Ping；收到第一条 Pong（证明网关已登记这条流）后，发起 `SyncSafetyState`：携带发送瞬间的全局急停状态与随机 `reconcile_nonce`。
 3. 同步确认——nonce 原样回显、网关确认的 `halted` 与所发送的一致、`isolated` 为 `false`——且确认没有过期（同步在途期间急停状态变化过则先补推最新状态）后才切到 `online` 并发布事件。
 4. `online` 期间每 5 秒一条 Ping。超过 15 秒没有 Pong、流断开、Pong 的 `seq` 不是“已发出且严格递增”、Pong 缺少安全状态或报告 `isolated=true`、任何一次同步失败，一律 Fail-Closed：**先**把状态置为 `offline`（此后 `Client.Conn` 立即返回满足 `errors.Is(err, ErrGatewayOffline)` 的错误）并发布事件，再关闭连接、取消在途调用，随后按指数退避（1 秒起每次翻倍、上限 30 秒，到达 `online` 后重置）重连并重新走 1–3。
-5. 全局急停状态变化时 daemon 调用 `Manager.HaltChanged`，每个已建连网关的会话立即推送 `SyncSafetyState`；推送失败按失联处理。离线网关不推送，重连对账时带上当时的急停状态。
+5. 全局急停状态变化时 daemon 调用 `Manager.HaltChanged`，每个已建连网关的会话立即推送 `SyncSafetyState`；推送失败按失联处理。离线网关不推送，重连对账时带上当时的急停状态。推送次数不等于急停变化次数，同一状态可能重复推送；每次推送都携带发送瞬间的最新状态；网关必须幂等处理，不得用推送次数推断急停变化次数。
 
 时间全部可注入（心跳节拍、超时、退避与时钟读数），测试不靠真实 `sleep`。
 

@@ -262,6 +262,26 @@ func TestHaltedBlocksForwardingAfterRelease(t *testing.T) {
 	wantCode(t, r.s.Admit(mEcho), codes.FailedPrecondition, msgHalted)
 }
 
+// 内核可能对同一急停状态重复推送（docs/subsystems/gateway.md“常驻连接、心跳与对账”）：重复同步不改变快照与放行结果。
+func TestRepeatedSyncIsIdempotent(t *testing.T) {
+	r := newRig(t)
+	r.s.OpenHeartbeat()
+	for i := range 2 {
+		if snap := r.s.Sync(true); snap != (Snapshot{Halted: true}) {
+			t.Fatalf("第 %d 次 Sync(true) = %+v", i+1, snap)
+		}
+		wantCode(t, r.s.Admit(mEcho), codes.FailedPrecondition, msgHalted)
+	}
+	for i := range 2 {
+		if snap := r.s.Sync(false); snap != (Snapshot{}) {
+			t.Fatalf("第 %d 次 Sync(false) = %+v", i+1, snap)
+		}
+		if err := r.s.Admit(mEcho); err != nil {
+			t.Fatalf("第 %d 次解除急停后应放行: %v", i+1, err)
+		}
+	}
+}
+
 func TestHaltedSurvivesDisconnectUntilNextSync(t *testing.T) {
 	r := newRig(t)
 	st := r.s.OpenHeartbeat()

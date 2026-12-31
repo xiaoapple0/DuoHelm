@@ -3,6 +3,7 @@ package gatewayclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -267,6 +268,34 @@ func TestReconnectReconcilesBeforeResumingAndCarriesHalt(t *testing.T) {
 	}
 }
 
+// waitSyncHalted 轮询到 ok 接受网关收到的原始 halted 序列为止，返回该序列；超时时写明步骤并打印原始序列。
+func waitSyncHalted(t *testing.T, g *fakeGW, step string, ok func(raw []bool) bool) []bool {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		raw := g.syncHaltedValues()
+		if ok(raw) {
+			return raw
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s：等待超时，网关收到的原始 halted 序列 = %v", step, raw)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// transitionsAre 判断 halted 序列折叠相邻重复值后是否为 want：同一状态可能重复推送，推送次数不代表变化次数。
+func transitionsAre(want ...bool) func([]bool) bool {
+	return func(raw []bool) bool { return slices.Equal(slices.Compact(slices.Clone(raw)), want) }
+}
+
+// gatewayHalted 读取假网关最近一次采纳的急停状态（它在记录序列之后才更新，需配合 waitFor）。
+func gatewayHalted(g *fakeGW) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.halted
+}
+
 func TestHaltChangedPushesToAllOnlineGateways(t *testing.T) {
 	e := newEnv(t)
 	g1 := newFakeGW(t, e, nil)
@@ -289,18 +318,13 @@ func TestHaltChangedPushesToAllOnlineGateways(t *testing.T) {
 	e.halted.Store(true)
 	m.HaltChanged()
 	for i, g := range []*fakeGW{g1, g2} {
-		waitFor(t, func() bool { return slices.Equal(g.syncHaltedValues(), []bool{false, true}) })
-		g.mu.Lock()
-		h := g.halted
-		g.mu.Unlock()
-		if !h {
-			t.Errorf("网关 %d 应已得知急停", i+1)
-		}
+		waitSyncHalted(t, g, fmt.Sprintf("网关 %d 应收到急停", i+1), transitionsAre(false, true))
+		waitFor(t, func() bool { return gatewayHalted(g) })
 	}
 	e.halted.Store(false)
 	m.HaltChanged()
-	for _, g := range []*fakeGW{g1, g2} {
-		waitFor(t, func() bool { return slices.Equal(g.syncHaltedValues(), []bool{false, true, false}) })
+	for i, g := range []*fakeGW{g1, g2} {
+		waitSyncHalted(t, g, fmt.Sprintf("网关 %d 应收到解除", i+1), transitionsAre(false, true, false))
 	}
 	if c1.State() != StateOnline || c2.State() != StateOnline {
 		t.Fatal("推送同步成功后应保持 online")
@@ -400,16 +424,48 @@ func TestHaltChangeDuringOnlinePushCoalescesIntoLatest(t *testing.T) {
 	waitFor(t, func() bool { return g.syncCount() == 2 }) // 推送 halted=true 在途
 	e.halted.Store(false)
 	m.HaltChanged() // 在途期间再次变化
+	// 会话取走通知后在同一轮循环里标记 dirty，之后才可能处理应答：放行前等通知被取走，合并就是确定的。
+	waitFor(t, func() bool { return len(c.haltCh) == 0 })
 	release()
 
 	waitFor(t, func() bool { return slices.Equal(g.syncHaltedValues(), []bool{false, true, false}) })
-	waitFor(t, func() bool {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		return !g.halted
-	})
+	waitFor(t, func() bool { return !gatewayHalted(g) })
 	if c.State() != StateOnline {
 		t.Fatalf("推送均成功后应保持 online，实际 %s", c.State())
+	}
+}
+
+// 应答已按最新状态补推之后，迟到的急停通知会让同一状态再推一次：推送次数不等于急停变化次数，网关看到的状态变化不变。
+func TestLateHaltNoticeRepeatsLatestState(t *testing.T) {
+	e := newEnv(t)
+	g, m, c := onlineSetup(t, e, nil)
+	sub := e.bus.Subscribe(TopicGatewayState, 64)
+	defer sub.Close()
+	release := holdNextSync(g)
+
+	e.halted.Store(true)
+	m.HaltChanged()
+	waitSyncHalted(t, g, "第 2 步：急停通知应触发推送", func(raw []bool) bool { return len(raw) == 2 })
+	e.halted.Store(false) // 只改状态，通知还没到
+	release()
+	waitSyncHalted(t, g, "第 4 步：过期的应答应触发补推", func(raw []bool) bool {
+		return slices.Equal(raw, []bool{false, true, false})
+	})
+	m.HaltChanged() // 迟到的通知
+	got := waitSyncHalted(t, g, "第 5 步：迟到的通知应重新推送最新状态", func(raw []bool) bool {
+		return slices.Equal(raw, []bool{false, true, false, false})
+	})
+	if !transitionsAre(false, true, false)(got) {
+		t.Errorf("状态变化应为 [false true false]，原始序列 = %v", got)
+	}
+	waitFor(t, func() bool { return !gatewayHalted(g) })
+	if c.State() != StateOnline {
+		t.Fatalf("重复推送后应保持 online，实际 %s", c.State())
+	}
+	select {
+	case ev := <-sub.C():
+		t.Errorf("期间不应有网关状态变化事件: %+v", ev.Payload)
+	default:
 	}
 }
 
