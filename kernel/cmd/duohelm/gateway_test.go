@@ -308,6 +308,7 @@ func pairVia(t *testing.T, c kernelv1connect.KernelServiceClient, g *testGateway
 // awaitSubscribed 确认 WatchEvents 的订阅已经建立：服务端在第一条消息前不发响应头，客户端无从得知订阅何时完成，
 // 所以反复切换急停，直到从 events 读到第一条 kernel.halt 事件，最后保证内核处于未急停状态。
 // 只能在还没有网关配对时调用（急停切换会向网关下发同步，污染对同步序列的断言）。
+// 急停通知是异步转发给网关客户端的，返回时可能还有未送达的通知：配对后才到的通知可能多触发几次同步，推送的都是当时的最新状态（未急停）。
 func awaitSubscribed(t *testing.T, c kernelv1connect.KernelServiceClient, events <-chan *kernelv1.Event) {
 	t.Helper()
 	ctx := context.Background()
@@ -358,9 +359,76 @@ func waitGatewayState(t *testing.T, c kernelv1connect.KernelServiceClient, want 
 	return nil
 }
 
+// syncTransitions 返回 raw 折叠相邻重复值后的状态变化序列，不修改 raw。
+func syncTransitions(raw []bool) []bool { return slices.Compact(slices.Clone(raw)) }
+
+// awaitSyncs 轮询 read，直到它返回的序列折叠后等于 want；超时错误带最后一次样本的原始序列。
+func awaitSyncs(timeout time.Duration, read func() []bool, want []bool) error {
+	if len(syncTransitions(want)) != len(want) {
+		return fmt.Errorf("期望的状态变化 %v 含相邻重复值，折叠后的序列永远匹配不上", want)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		raw := read()
+		got := syncTransitions(raw)
+		if slices.Equal(got, want) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%v 内网关收到的急停状态变化没有达到 %v：折叠后为 %v，原始序列为 %v", timeout, want, got, raw)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// waitSyncs 等网关收到的急停状态按 want 变化。内核只保证推送最新状态、不保证推送次数（通知迟到或应答过期会让同一状态
+// 再推一次，见 gatewayclient 的 HaltChanged），所以比较前折叠相邻重复值。
 func waitSyncs(t *testing.T, g *testGateway, want []bool) {
 	t.Helper()
-	eventually(t, 10*time.Second, fmt.Sprintf("网关收到的急停同步序列为 %v", want), func() bool { return slices.Equal(g.syncs(), want) })
+	if err := awaitSyncs(10*time.Second, g.syncs, want); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAwaitSyncs(t *testing.T) {
+	const f, tr = false, true
+	cases := []struct {
+		name      string
+		raw, want []bool
+		ok        bool
+	}{
+		{"逐次一致", []bool{f, tr, f}, []bool{f, tr, f}, true},
+		{"末尾重复推送", []bool{f, tr, f, f}, []bool{f, tr, f}, true},
+		{"多处重复推送", []bool{f, f, tr, tr, f}, []bool{f, tr, f}, true},
+		{"漏掉解除", []bool{f, tr}, []bool{f, tr, f}, false},
+		{"解除后仍推急停", []bool{f, tr, tr}, []bool{f, tr, f}, false},
+		{"顺序错误", []bool{tr, f}, []bool{f, tr, f}, false},
+		{"状态反复", []bool{f, tr, f, tr, f}, []bool{f, tr, f}, false},
+		{"没有任何推送", nil, []bool{f}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := slices.Clone(tc.raw)
+			err := awaitSyncs(50*time.Millisecond, func() []bool { return raw }, tc.want)
+			if (err == nil) != tc.ok {
+				t.Fatalf("awaitSyncs(%v, %v) = %v", tc.raw, tc.want, err)
+			}
+			// 错误必须带未折叠的原始序列，且比较过程不得改写样本。
+			if err != nil && !strings.Contains(err.Error(), fmt.Sprintf("原始序列为 %v", tc.raw)) {
+				t.Errorf("错误信息缺原始序列 %v: %v", tc.raw, err)
+			}
+			if !slices.Equal(raw, tc.raw) {
+				t.Errorf("样本被改写为 %v，原为 %v", raw, tc.raw)
+			}
+		})
+	}
+	t.Run("期望含相邻重复时立即报错", func(t *testing.T) {
+		reads := 0
+		err := awaitSyncs(time.Minute, func() []bool { reads++; return []bool{f, tr, tr} }, []bool{f, tr, tr})
+		if err == nil || !strings.Contains(err.Error(), "相邻重复") || reads != 0 {
+			t.Fatalf("应不读样本直接报错，读了 %d 次，err = %v", reads, err)
+		}
+	})
 }
 
 // 配对 → 在线 → 急停 / 解除向网关下发 SyncSafetyState → 停机时有序断开；全程配对码不进审计与日志。
@@ -375,7 +443,8 @@ func TestDaemonGatewayPairHaltResumeAndOrderlyShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	events, _ := watch(t, c, ctx)
-	// 先确认事件订阅已建立（此时还没有网关，急停切换不会产生网关同步），再配对，否则 gateway.state 事件可能先于订阅发布而被漏掉。
+	// 先确认事件订阅已建立，再配对，否则 gateway.state 事件可能先于订阅发布而被漏掉。此时还没有网关，急停切换本身不产生同步；
+	// 迟到的通知可能在配对后多触发几次同步，推送的都是当时的最新状态（未急停）。
 	awaitSubscribed(t, c, events)
 
 	if got := gwIDs(t, c); len(got) != 0 {
@@ -414,6 +483,17 @@ func TestDaemonGatewayPairHaltResumeAndOrderlyShutdown(t *testing.T) {
 	waitSyncs(t, g, []bool{false, true})
 	if _, err := c.Resume(context.Background(), connect.NewRequest(&kernelv1.ResumeRequest{Reason: "e2e"})); err != nil {
 		t.Fatal(err)
+	}
+	waitSyncs(t, g, []bool{false, true, false})
+	// 固定触发一次重复推送（模拟迟到的急停通知）：同一状态多推一次不算状态变化。
+	before := len(g.syncs())
+	h.ready.Gateways.HaltChanged()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(g.syncs()) <= before {
+		if time.Now().After(deadline) {
+			t.Fatalf("模拟迟到的通知后 10s 内没有多出一次同步：通知前 %d 次，原始序列 %v", before, g.syncs())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	waitSyncs(t, g, []bool{false, true, false})
 	waitGatewayState(t, c, kernelv1.GatewayState_GATEWAY_STATE_ONLINE)
@@ -600,11 +680,15 @@ func TestDaemonGatewayRestartReconnectsWithHaltState(t *testing.T) {
 		t.Error("locked 的网关不得被连接")
 	}
 
-	// 带密钥库重启：自动重连，并带着急停状态对账。
+	// 带密钥库重启：自动重连，并带着急停状态对账。旧 daemon 已停止、心跳流已断开，base 之后的记录都来自这次重启。
+	base := len(g.syncs())
 	h = gwDaemon(t, dataDir, sec, &logBuf{})
 	c = cliClient(t, h)
 	waitGatewayState(t, c, kernelv1.GatewayState_GATEWAY_STATE_ONLINE)
-	waitSyncs(t, g, []bool{false, true, true})
+	// 上线以同步被确认为前提，到这里新增记录必然已经存在。按状态变化比较分不清有没有重新同步，所以直接看新增部分。
+	if raw := g.syncs(); len(raw) <= base || slices.Contains(raw[base:], false) {
+		t.Fatalf("重启后应重新同步且只推送急停状态：base = %d，原始序列 %v", base, raw)
+	}
 	if err := h.stop(t); err != nil {
 		t.Fatal(err)
 	}
