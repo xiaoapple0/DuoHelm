@@ -81,10 +81,13 @@ jobs:
         if: needs.changes.outputs.code != 'false'
 
       # 只为经 go run 调用 task（Taskfile.yml 是 Python 任务的统一入口，本地与 CI 同一套命令）。
+      # 缓存键用本文件的哈希（上面的 TASK 固定了 task 版本）：默认按 go.mod 会命中 go.yml 存的缓存，里面没有 task 的
+      # 编译产物，命中后又不再保存，于是每次都要重新编译 task（Windows / macOS 上约 3 分钟）。
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: needs.changes.outputs.code != 'false'
         with:
           go-version-file: go.mod
+          cache-dependency-path: .github/workflows/python.yml
 
       # setup-go 经 GITHUB_ENV 把 GOTOOLCHAIN 设为 local，会盖过 job 级 env；task 要求的 Go 比 go.mod 的新，
       # 必须在 setup-go 之后用步骤改回 auto（与 go.yml 同理）。

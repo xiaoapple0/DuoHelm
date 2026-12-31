@@ -39,10 +39,6 @@ function setLine1(file, line) {
 }
 
 /**
- * 夹具：origin 上的 main 有三个提交——全部仓库文件（mark）、只改 LESSONS.md 的水位线提交、
- * 一个普通提交（head）。水位线指向 mark，所以待审提交数为 1。
- */
-/**
  * 只复制受版本控制的文件（取工作区内容，未提交的修改也能被测到）。未跟踪的文件——可能是 .env、
  * 调试输出或大文件——与测试无关，不读取也不进入夹具。新文件需先 git add 才会进入夹具。
  */
@@ -56,8 +52,18 @@ function copyTrackedFiles(src, dest) {
   return files;
 }
 
-function makeOrigin(t) {
-  const root = makeTempDir(t, 'duohelm-audit-');
+/**
+ * 夹具模板：origin 上的 main 有三个提交——全部仓库文件（mark）、只改 LESSONS.md 的水位线提交、
+ * 一个普通提交（head）。水位线指向 mark，所以待审提交数为 1。
+ *
+ * 模板每个测试进程只建一次：逐个用例重新复制、暂存全部仓库文件，在 Windows CI 上占了整个脚本测试的大部分时间。
+ * --no-local 让 origin 只含一个 pack，而不是上千个松散对象，后续复制与克隆都只搬几个文件。
+ */
+let originTemplate = null;
+function makeOriginTemplate() {
+  if (originTemplate) return originTemplate;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'duohelm-audit-template-'));
+  process.on('exit', () => fs.rmSync(root, { recursive: true, force: true }));
   const seed = path.join(root, 'seed');
   fs.mkdirSync(seed);
   copyTrackedFiles(REPO_ROOT, seed);
@@ -71,7 +77,17 @@ function makeOrigin(t) {
   git(seed, 'commit', '-q', '-am', 'docs: some work');
   const head = git(seed, 'rev-parse', 'HEAD');
   const origin = path.join(root, 'origin.git');
-  git(root, 'clone', '-q', '--bare', seed, origin);
+  git(root, 'clone', '-q', '--bare', '--no-local', seed, origin);
+  originTemplate = { origin, mark, head };
+  return originTemplate;
+}
+
+/** 每个用例独占一份 origin（从模板复制），推送与改写分支互不影响。 */
+function makeOrigin(t) {
+  const { origin: template, mark, head } = makeOriginTemplate();
+  const root = makeTempDir(t, 'duohelm-audit-');
+  const origin = path.join(root, 'origin.git');
+  fs.cpSync(template, origin, { recursive: true });
   return { root, origin, mark, head };
 }
 
@@ -432,6 +448,17 @@ test('publish refuses an audit result whose patch is missing, but publishes an e
   fs.writeFileSync(path.join(resultDir, 'summary.md'), 'Reviewed 1 commit; no findings.\n');
   const out = publish(publishArgs(fx, g, { gh: state.gh }));
   assert.deepEqual(git(fx.origin, 'diff', '--name-only', fx.head, `refs/heads/${out.branch}`).split('\n'), ['LESSONS.md']);
+});
+
+test('each case gets its own origin: pushes to one never reach another or the shared template', (t) => {
+  const a = makeOrigin(t);
+  const dir = cloneAt(a, 'push');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'only in a');
+  git(dir, 'push', '-q', 'origin', 'HEAD:refs/heads/main', 'HEAD:refs/heads/extra');
+  assert.notEqual(git(a.origin, 'rev-parse', 'main'), a.head);
+  const b = makeOrigin(t);
+  assert.equal(git(b.origin, 'rev-parse', 'main'), b.head);
+  assert.equal(git(b.origin, 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/main');
 });
 
 test('the fixture copies tracked files only, never untracked files from the working tree', (t) => {
