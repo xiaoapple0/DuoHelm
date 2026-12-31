@@ -48,8 +48,8 @@ var portCursor atomic.Uint64
 func init() { portCursor.Store(rand.Uint64N(freePortSpan)) }
 
 // portAnswers 报告 addr 上是否已有监听者应答。试监听发现不了全部占用者：Windows 上别的进程监听 0.0.0.0:P 时，
-// 具体地址的 P 端口仍能监听成功。
-func portAnswers(addr string) bool {
+// 具体地址的 P 端口仍能监听成功。是变量，以便测试确定性地构造“能连通但也能监听”。
+var portAnswers = func(addr string) bool {
 	c, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
 	if err != nil {
 		return false
