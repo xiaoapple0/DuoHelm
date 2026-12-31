@@ -4,13 +4,19 @@ name: Desktop CI
 # 构建 duohelm-desktop。根模块的 go.yml 看不到 desktop/（独立模块不在根模块的 ./... 之内），两者入口独立、互不替代。
 # desktop/ 经 replace 复用根模块的代码（web、kernel/apistate、kernel/client、internal/netguard、gen/go），所以任何非文档改动都运行本工作流。
 # 纯文档 PR 的代码步骤由 changes job 跳过：矩阵腿改在 ubuntu-latest 上空跑，检查名称不变，必需检查照常报告。
+# main 的推送与手动完整运行由 main.yml 经 workflow_call 调用本工作流，本工作流不直接监听 push。
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      # 只由 main.yml 传入：true 表示 PR 已通过全部必需检查，main 上只跑 PR 没覆盖的 macOS ARM。
+      # PR 与手动触发时 inputs 为空，等同 false。
+      macos_arm64_only:
+        type: boolean
+        default: false
 
-# 与 go.yml 相同的并发策略：main 上每个提交单独成组并且不取消进行中的运行，保证主干产出完整绿构建；
+# 与 go.yml 相同的并发策略（经 main.yml 调用时仍然生效）：main 上每个提交单独成组并且不取消进行中的运行；
 # PR 分支按 ref 分组，新 push 取消旧运行。
 concurrency:
   group: desktop-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
@@ -63,9 +69,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.macos_arm64_only && '["macos-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     # 纯文档时各腿改在 ubuntu-latest 上空跑，不占用 Windows / macOS runner；检查名称不变。
-    # PR 的 macOS 腿改用 Intel runner：macos-latest（arm64）容量不足时排队满 15 分钟会被 GitHub 取消。main 与手动运行仍用 arm64；
+    # PR 的 macOS 腿改用 Intel runner：macos-latest（arm64）容量不足时排队满 15 分钟会被 GitHub 取消。main.yml 与手动运行仍用 arm64；
     # 检查名称仍取自 matrix.os，与 main 规则集的必需检查名保持一致，所以 PR 上的 (macos-latest) 实际跑在 Intel 上。
     runs-on: ${{ needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' && matrix.os == 'macos-latest' && 'macos-15-intel' || matrix.os) || 'ubuntu-latest' }}
     timeout-minutes: 40
@@ -106,6 +112,7 @@ jobs:
           out=$(gofmt -l .)
           if [ -n "$out" ]; then echo "$out"; echo "上述文件未经 gofmt 格式化（或行尾不是 LF）" >&2; exit 1; fi
 
+      # 改动本 job 的编译 / 测试命令时同步改 main.yml 的缓存 job（scripts/main-ci-scope.test.mjs 按平台核对）。
       - name: Vet
         if: needs.changes.outputs.code != 'false'
         run: go vet ./...
