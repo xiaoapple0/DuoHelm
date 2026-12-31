@@ -39,20 +39,6 @@ const (
 	plainProc  = kernelv1connect.KernelServiceGetStatusProcedure
 )
 
-// freePort 返回一个当前空闲的回环端口（先监听再关闭；测试内串行使用，竞争窗口可以忽略）。
-func freePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return port
-}
-
 func loopAddr(port int) string { return "127.0.0.1:" + strconv.Itoa(port) }
 
 // refused 断言 addr 上没有任何监听（连接被拒绝）。
@@ -608,8 +594,8 @@ func TestRemoteControllerStartTwiceAndStop(t *testing.T) {
 	if err := e.ctl.Reconfigure(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !e.status().Running {
-		t.Error("Reconfigure 应按库里的配置重新启动")
+	if st := e.status(); !st.Running {
+		t.Errorf("Reconfigure 应按库里的配置重新启动：%+v", st)
 	}
 }
 
@@ -774,8 +760,8 @@ func TestRemoteControllerFilesCertReloadOnReconfigure(t *testing.T) {
 	if err := e.ctl.Reconfigure(ctx); err == nil {
 		t.Error("证书文件损坏时 Reconfigure 应报错")
 	}
-	if !e.status().Running {
-		t.Error("证书文件损坏不得中断服务")
+	if st := e.status(); !st.Running {
+		t.Errorf("证书文件损坏不得中断服务：%+v", st)
 	}
 	if got := serverCertSerial(t, addr, cert2); got != 2 {
 		t.Errorf("损坏后应保留旧证书，序列号 = %d", got)

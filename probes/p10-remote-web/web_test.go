@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -175,9 +176,27 @@ func TestStreamBodyIsOneEmptyJSONFrame(t *testing.T) {
 }
 
 func TestFreePort(t *testing.T) {
-	p, err := freePort("127.0.0.1")
-	if err != nil || p < 1 || p > 65535 {
-		t.Errorf("freePort = %d, %v", p, err)
+	seen := map[int]bool{}
+	for range 100 {
+		p, err := freePort("127.0.0.1")
+		if err != nil || p < 20000 || p > 31999 || seen[p] { // 字面量：锁定范围本身，不跟着常量走
+			t.Fatalf("freePort = %d, %v（应在 20000–31999 内且不重复）", p, err)
+		}
+		seen[p] = true
+	}
+	// 占住刚取到的端口并把计数器退回一格，下一个候选正是它：必须跳过。
+	held, err := freePort("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(held)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Close() }()
+	portCursor.Add(^uint64(0))
+	if p, err := freePort("127.0.0.1"); err != nil || p == held {
+		t.Errorf("freePort = %d, %v，期望跳过被占住的 %d", p, err, held)
 	}
 	if _, err := freePort("203.0.113.77"); err == nil { // TEST-NET-3：本机没有这个地址，不能监听
 		t.Error("在本机没有的地址上监听应失败")
@@ -209,14 +228,11 @@ func TestStartDaemonPreparesLayoutButNotDataDir(t *testing.T) {
 // 配对令牌不得经传输错误进入报告：对 /pair/<令牌> 的请求失败时，错误文本里不能出现令牌。
 func TestTransportErrorRedactsPairToken(t *testing.T) {
 	const secret = "SECRET-pair-token_123"
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	port, err := freePort("127.0.0.1") // 无人监听的端口：连接必然被拒绝
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil { // 端口已关闭：连接必然被拒绝
-		t.Fatal(err)
-	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	check := func(name string, err error) {
 		t.Helper()
 		if err == nil {
