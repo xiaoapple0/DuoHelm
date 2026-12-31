@@ -7,14 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/xiaoapple0/duohelm/internal/testproc"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/internal/supervisor"
 )
@@ -348,15 +347,18 @@ func TestDaemonStopsAllPluginsOnShutdown(t *testing.T) {
 	if pid <= 0 {
 		t.Fatalf("active 的插件应有进程 pid: %+v", st)
 	}
+	launcher, err := testproc.Open(pid)
+	if err != nil {
+		t.Fatalf("登记插件进程 %d: %v", pid, err)
+	}
+	// 测试失败时兜底：这里只终止启动器，它的子孙由随后执行的 daemon 停机清理回收。
 	t.Cleanup(func() {
-		if pidAlive(pid) { // 测试失败时兜底，避免遗留进程
-			if runtime.GOOS == "windows" {
-				_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid)).Run()
-			} else if p, err := os.FindProcess(pid); err == nil {
-				_ = p.Kill()
-			}
-		}
+		launcher.Kill()
+		launcher.Close()
 	})
+	if now := h.mgr.Statuses()[id]; now.LauncherPID != pid {
+		t.Fatalf("登记期间插件进程换了（%d → %d），引用可能指向别的进程", pid, now.LauncherPID)
+	}
 
 	if err := h.stop(t); err != nil {
 		t.Fatalf("停机返回错误: %v", err)
@@ -366,11 +368,7 @@ func TestDaemonStopsAllPluginsOnShutdown(t *testing.T) {
 			t.Errorf("停机后插件 %q 应为 off，实际 %+v", id, st)
 		}
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for pidAlive(pid) && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if pidAlive(pid) {
-		t.Errorf("停机后插件进程 %d 仍然存活（进程树没有被回收）", pid)
-	}
+	testproc.RequireGone(t, []*testproc.Ref{launcher}, 10*time.Second, func() string {
+		return "停机后插件进程仍在运行：进程树没有被回收"
+	})
 }
