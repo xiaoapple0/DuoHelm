@@ -1,13 +1,13 @@
 name: CI Guards
 
+# main 的推送与手动完整运行由 main.yml 经 workflow_call 调用本工作流，本工作流不直接监听 push。
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
-# 每次主干推进都要产出完整构建作为发布锚点：main 上每个提交单独成组。同组里等待中的运行会被
-# 后来的运行替换（cancel-in-progress: false 只保护进行中的那一个），所以不能让 main 的推送共用一组。
+# 经 main.yml 调用时这里仍然生效。main 上每个提交单独成组：同组里等待中的运行会被后来的运行替换
+# （cancel-in-progress: false 只保护进行中的那一个），所以不能让 main 的运行共用一组。
 # PR 分支按 ref 分组，新 push 取消旧运行以节省 CI 资源。
 concurrency:
   group: ci-guards-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}

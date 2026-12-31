@@ -143,6 +143,7 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - 原因与场景：“主干红测即刻止血”是初始基线，但 PR 合入后没有人回看 push CI，失败只留在 Actions 页面。`89e7b4f..45dedb3` 区间内 `main` 的 push CI 失败 22 次。其中 6 次是真实用例失败：2 次分别到 7 天后和 2 天后才建 Issue（#164、#168），其余 4 次按测试名检索不到 Issue，也没有找到以它们为目标的修复提交。另外 16 次是 macOS 任务约 15 分钟后被取消、没有执行失败步骤，且均停留在第 1 次尝试，没有重跑。`ef72383` 的 body 还记录了 `TestShutdownCLIEndToEnd` 本地失败、“单独重跑通过”，没有关联 Issue，而同一用例当天也在 `main` 上失败。所审 HEAD `45dedb3` 自身的 Python CI 即属被取消；tag `v0.1.0-alpha.2` 在 2026-12-22 19:43 (+0800) 推到该提交时，Go CI 与 Python CI 都还没有结束。
 - 证据：2026-12-15 `937fe3b`（运行 `49463589564`，`TestEnsureRelaunchesAfterStaleState`，2026-12-22 才建 Issue #164）；2026-12-18 `d432475`（运行 `50290100988`，`TestJobConfiguration`，未见 Issue）；2026-12-19 `d894110`（运行 `50434111150`，`TestRemoteE2EShutdownClosesRemoteStreams`，未见 Issue）、`e93097f`（运行 `50440268912`，`TestDaemonGatewayPairHaltResumeAndOrderlyShutdown`，未见 Issue）；2026-12-20 `195f958`（运行 `50549202625`，`TestDownloadCancelMidBodyDeletesTempFile`，2026-12-22 才建 Issue #168）；2026-12-22 `0454a4d`（运行 `51010954132`，`TestShutdownCLIEndToEnd`，未见 Issue）、`45dedb3`（运行 `51046260925` 被取消，发布运行 `51048816709`）。
 - Seen 5× (2026-12-15, 2026-12-18, 2026-12-19, 2026-12-20, 2026-12-22). 已在 [docs/code-standards.md](docs/code-standards.md) 第二节“主干上的红测是立刻要修的 Bug”一行补充合入后的核对动作，并在“发布门槛”写明打 tag 的先后顺序。
+- 现行做法（#187）：经 PR 合并、且能证明 PR 已在相同代码上通过全部必需检查的提交，`main` 上只由 `main.yml` 运行 macOS ARM 检查与缓存更新。合入后照上面的要求核对这次 `main.yml` 运行；打 tag 前另外手动触发 `main.yml` 跑全部检查，精简运行的绿色不能作为发布依据。
 
 ---
 
@@ -155,6 +156,6 @@ DuoHelm 的日常开发、审查与演进由 Coding Agents 协同完成，人类
 - `LESSONS.md` 必须维护有效的 `<!-- reviewed-through: ... -->` 审计水位线标记；
 - 治理与设计文档中的相对 Markdown 链接不得断链；
 - `docs/subsystems/` 下的每份子系统设计文档必须在 `docs/subsystems/README.md` 登记索引；
-- 会在 push 到 `main` 时运行的 CI 工作流，`cancel-in-progress` 只能是 `false` 或引用 ref / 事件类型的条件表达式，确保主干能产出完整绿构建作为发布锚点；
+- 会在 push 到 `main` 时运行的 CI 工作流（含它们经 `uses: ./.github/workflows/*.yml` 直接或间接调用的工作流），`cancel-in-progress` 只能是 `false` 或引用 ref / 事件类型的条件表达式，保证主干上的运行不会被后续推送取消；
 - PR 中每个非合并提交的 subject 必须是 `<area>: <行为变化>`（描述部分用中文书写，至少含一个汉字），body 必须包含 `Not run` / `Not tried` / `Not covered` 披露行；
 - PR 标题须满足与 subject 相同的格式与中文要求（[.github/workflows/pr-title.yml](.github/workflows/pr-title.yml)，标题被编辑时重跑）。

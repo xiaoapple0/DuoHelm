@@ -2,13 +2,19 @@ name: Go CI
 
 # Go 构建、测试、静态检查与 buf 检查。仓库治理守卫（Node）仍在 ci.yml，两者入口独立、互不替代。
 # 纯文档 PR 的代码步骤由 changes job 跳过：矩阵腿改在 ubuntu-latest 上空跑，检查名称不变，必需检查照常报告。
+# main 的推送与手动完整运行由 main.yml 经 workflow_call 调用本工作流，本工作流不直接监听 push。
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      # 只由 main.yml 传入：true 表示 PR 已通过全部必需检查，main 上只跑 PR 没覆盖的 macOS ARM。
+      # PR 与手动触发时 inputs 为空，等同 false。
+      macos_arm64_only:
+        type: boolean
+        default: false
 
-# 与 ci.yml 相同的并发策略：main 上每个提交单独成组并且不取消进行中的运行，保证主干产出完整绿构建；
+# 与 ci.yml 相同的并发策略（经 main.yml 调用时仍然生效）：main 上每个提交单独成组并且不取消进行中的运行；
 # PR 分支按 ref 分组，新 push 取消旧运行。
 concurrency:
   group: go-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
@@ -68,9 +74,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.macos_arm64_only && '["macos-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     # 纯文档时各腿改在 ubuntu-latest 上空跑，不占用 Windows / macOS runner；检查名称不变。
-    # PR 的 macOS 腿改用 Intel runner：macos-latest（arm64）容量不足时排队满 15 分钟会被 GitHub 取消。main 与手动运行仍用 arm64；
+    # PR 的 macOS 腿改用 Intel runner：macos-latest（arm64）容量不足时排队满 15 分钟会被 GitHub 取消。main.yml 与手动运行仍用 arm64；
     # 检查名称仍取自 matrix.os，与 main 规则集的必需检查名保持一致，所以 PR 上的 (macos-latest) 实际跑在 Intel 上。
     runs-on: ${{ needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' && matrix.os == 'macos-latest' && 'macos-15-intel' || matrix.os) || 'ubuntu-latest' }}
     timeout-minutes: 20
@@ -107,6 +113,7 @@ jobs:
         if: needs.changes.outputs.code != 'false'
         run: uv sync --frozen --directory plugins/sim-echo
 
+      # 改动本 job 的编译 / 测试命令时同步改 main.yml 的缓存 job（scripts/main-ci-scope.test.mjs 按平台核对）。
       - name: Build
         if: needs.changes.outputs.code != 'false'
         run: go build ./...
@@ -143,7 +150,7 @@ jobs:
       fail-fast: false
       matrix:
         # Windows 的 -race 待 runner 的 C 工具链验证后再启用（Issue #7 M0.3）
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(inputs.macos_arm64_only && '["macos-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' && matrix.os == 'macos-latest' && 'macos-15-intel' || matrix.os) || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
@@ -181,6 +188,7 @@ jobs:
         if: needs.changes.outputs.code != 'false'
         run: uv sync --frozen --directory plugins/sim-echo
 
+      # 改动本 job 的编译 / 测试命令时同步改 main.yml 的缓存 job（scripts/main-ci-scope.test.mjs 按平台核对）。
       - name: Test with race detector
         if: needs.changes.outputs.code != 'false'
         env:
@@ -190,10 +198,11 @@ jobs:
   # main 规则集的必需检查按名称匹配“Go build and test (<os>)”。这里保留这三个名称，只在 test 与 race 的全部矩阵腿
   # 都成功时通过；任何一腿失败、被取消（例如等不到 runner）或被跳过，三个检查都失败。
   # 必须用 always()：被跳过的 job 会被必需检查当作通过，所以整个运行被取消时本 job 也要运行并报失败。
+  # 例外是 main.yml 的精简模式：此时没跑 Linux / Windows，本 job 必须跳过，否则这两个名字会显示为通过。
   required:
     name: Go build and test (${{ matrix.os }})
     needs: [test, race]
-    if: ${{ always() }}
+    if: ${{ always() && !inputs.macos_arm64_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -213,7 +222,8 @@ jobs:
     name: Go lint and buf (ubuntu-latest)
     needs: changes
     # !cancelled()：changes 失败时仍运行（fail closed），整个运行被取消时不再启动；下面所有步骤只在 code 不为 'false' 时执行。
-    if: ${{ !cancelled() }}
+    # main.yml 的精简模式下跳过（PR 已在 Linux 上跑过）。
+    if: ${{ !cancelled() && !inputs.macos_arm64_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -272,6 +282,7 @@ jobs:
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
 
+      # 新增或改动下面的 $TASK 步骤时同步改 main.yml 的缓存 job（它们用到的工具要进 Linux 的 go.mod 缓存）。
       - name: buf lint
         if: needs.changes.outputs.code != 'false'
         run: $TASK buf:lint
