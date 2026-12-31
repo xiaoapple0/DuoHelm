@@ -7,7 +7,7 @@
  * - 链接：Node 默认把 ESM 主模块解析为真实路径，argv[1] 却保留经目录联接 / 符号链接的调用路径。
  *   两侧都要解析，只解一侧会在 --preserve-symlinks-main 下出错。
  *
- * 位置约束：nightly-audit.yml 只把 scripts/ 复制出去运行，所以 scripts/ 下的脚本不得 import scripts/ 之外的文件。
+ * 位置约束：nightly-audit.yml 只把 scripts/ 复制出去运行，所以 scripts/ 下的非测试脚本不得 import scripts/ 之外的文件。
  */
 import fs from 'node:fs';
 import path from 'node:path';

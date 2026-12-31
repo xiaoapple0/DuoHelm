@@ -7,7 +7,7 @@
  * - Go（根模块）：改动所在的包 + 直接导入它们的包（含只在测试里导入的），再固定加上 ALWAYS_GO：
  *   archtest（依赖方向）与 netguard（拨号静态扫描）会扫描全仓，只跑改动的包发现不了它们守的问题；
  * - 经子进程用到、go list 看不出来的依赖：按 HIDDEN_GO 补上，并且不用测试缓存；
- * - scripts/、packaging/：（传递）用到改动脚本的测试；读取其他目录文件的脚本测试登记在 SCRIPT_READS；
+ * - scripts/、packaging/：（传递）用到改动脚本的测试；读取其他目录文件、或扫描整个 scripts/ 与 packaging/ 的脚本测试登记在 SCRIPT_READS；
  * - web/、proto/、gen/、Python、desktop/：各自对应的那组检查；desktop/ 直接导入的根模块包改动时也跑 desktop/；
  * - docs/ 下与仓库根目录的 Markdown：没有测试要跑（断链等由 check-repo-guards.mjs 负责），口径与 go.yml 的 changes 相同。
  *   其余 Markdown 按所在目录处理：有测试会读迁移登记与探针的 README；
