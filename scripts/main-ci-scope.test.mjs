@@ -360,7 +360,7 @@ const covers = (have, want) =>
   ['race', 'dir', 'cgo', 'goflags'].every((k) => have[k] === want[k]);
 
 /** 返回缓存 job 与来源 job 的所有不一致处。 */
-function checkCacheJobs(mainText) {
+function checkCacheJobs(mainText, exemptTasks = EXEMPT_TASKS) {
   const errors = [];
   const doc = parseYaml(mainText);
   const need = (ok, message) => ok || errors.push(message);
@@ -400,7 +400,8 @@ function checkCacheJobs(mainText) {
     for (const c of commands) need(c.verb !== 'test' || c.runNone, `${label}: 缓存 job 不得运行测试用例（go test ${c.args}）`);
 
     for (const [file, jobId] of spec.sources) {
-      const source = expand(WORKFLOWS[file], pushContext(false)).find(
+      // 缓存是给 PR 用的，按 PR 上下文展开：只在 PR 上运行的步骤也要参与比对
+      const source = expand(WORKFLOWS[file], prContext()).find(
         (l) => l.id === jobId && (l.os === null || l.os === osName)
       );
       const from = `${label} ← ${file}/${jobId}`;
@@ -442,7 +443,7 @@ function checkCacheJobs(mainText) {
 
       const tasks = (leg) =>
         leg.steps.flatMap((s) => [...String(s.run ?? '').matchAll(/\$TASK\s+(\S+)/g)].map((m) => m[1]));
-      for (const task of tasks(source).filter((t) => jobId === 'lint' && !EXEMPT_TASKS.has(t))) {
+      for (const task of tasks(source).filter((t) => jobId === 'lint' && !exemptTasks.has(t))) {
         need(tasks(cache).includes(task), `${from}: 缺少 $TASK ${task}`);
       }
       if (jobId === 'python') need(tasks(cache).includes('--version'), `${from}: 缺少 $TASK --version`);
@@ -511,6 +512,10 @@ test('缓存 job 的比对能发现漏编译、多编译与条件错误', () => 
   for (const [name, job, from, to, expected] of BREAKS) {
     assert.match(checkCacheJobs(mutateJob(text, job, from, to)).join('\n'), expected, name);
   }
+});
+
+test('lint 里只在 PR 上运行的 task 也参与比对，只靠显式豁免放过', () => {
+  assert.match(checkCacheJobs(readWorkflow('main.yml'), new Set()).join('\n'), /缺少 \$TASK buf:breaking/);
 });
 
 // ---- 验收 6 ----
