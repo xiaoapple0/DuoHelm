@@ -12,7 +12,7 @@ import (
 )
 
 // 本文件是 G3a-2 的集成测试：真实 mTLS 监听 + 真实 gRPC 的假网关（fakegw_test.go），假时钟 / 假定时器驱动心跳与退避，
-// 没有任何测试靠真实 sleep 推进心跳；等待“被测代码已响应”只用 waitFor 轮询真实条件。
+// 没有任何测试靠真实 sleep 推进心跳；等待“被测代码已响应”只用 waitFor / waitSyncHalted 轮询真实条件。
 
 // onlineSetup 配对一个网关、启动 Manager 并等到 online。
 func onlineSetup(t *testing.T, e *env, mut func(*ManagerConfig)) (*fakeGW, *Manager, *Client) {
@@ -428,7 +428,9 @@ func TestHaltChangeDuringOnlinePushCoalescesIntoLatest(t *testing.T) {
 	waitFor(t, func() bool { return len(c.haltCh) == 0 })
 	release()
 
-	waitFor(t, func() bool { return slices.Equal(g.syncHaltedValues(), []bool{false, true, false}) })
+	waitSyncHalted(t, g, "在途期间的变化应合并为一次补推", func(raw []bool) bool {
+		return slices.Equal(raw, []bool{false, true, false})
+	})
 	waitFor(t, func() bool { return !gatewayHalted(g) })
 	if c.State() != StateOnline {
 		t.Fatalf("推送均成功后应保持 online，实际 %s", c.State())

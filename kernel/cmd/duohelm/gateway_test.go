@@ -308,7 +308,7 @@ func pairVia(t *testing.T, c kernelv1connect.KernelServiceClient, g *testGateway
 // awaitSubscribed 确认 WatchEvents 的订阅已经建立：服务端在第一条消息前不发响应头，客户端无从得知订阅何时完成，
 // 所以反复切换急停，直到从 events 读到第一条 kernel.halt 事件，最后保证内核处于未急停状态。
 // 只能在还没有网关配对时调用（急停切换会向网关下发同步，污染对同步序列的断言）。
-// 急停通知是异步转发给网关客户端的，返回时可能还有未送达的通知：配对后才到会多触发一次同步，推送的是当时的最新状态（未急停）。
+// 急停通知是异步转发给网关客户端的，返回时可能还有未送达的通知：配对后才到的通知可能多触发几次同步，推送的都是当时的最新状态（未急停）。
 func awaitSubscribed(t *testing.T, c kernelv1connect.KernelServiceClient, events <-chan *kernelv1.Event) {
 	t.Helper()
 	ctx := context.Background()
@@ -444,7 +444,7 @@ func TestDaemonGatewayPairHaltResumeAndOrderlyShutdown(t *testing.T) {
 	defer cancel()
 	events, _ := watch(t, c, ctx)
 	// 先确认事件订阅已建立，再配对，否则 gateway.state 事件可能先于订阅发布而被漏掉。此时还没有网关，急停切换本身不产生同步；
-	// 迟到的通知最多在配对后多推一次当时的状态（未急停）。
+	// 迟到的通知可能在配对后多触发几次同步，推送的都是当时的最新状态（未急停）。
 	awaitSubscribed(t, c, events)
 
 	if got := gwIDs(t, c); len(got) != 0 {
