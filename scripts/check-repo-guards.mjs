@@ -18,6 +18,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isDirectRun } from './lib/direct-run.mjs';
+
 export const REQUIRED_FILES = [
   'CLAUDE.md',
   'AGENTS.md',
@@ -1002,14 +1004,7 @@ export function checkRepo(rootDir) {
   ];
 }
 
-function isDirectRun() {
-  if (!process.argv[1]) return false;
-  const a = path.resolve(process.argv[1]);
-  const b = path.resolve(fileURLToPath(import.meta.url));
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   const rootDir = path.resolve(process.argv[2] ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..'));
   const errors = checkRepo(rootDir);
   if (errors.length > 0) {

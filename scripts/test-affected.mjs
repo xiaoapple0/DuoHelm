@@ -7,7 +7,7 @@
  * - Go（根模块）：改动所在的包 + 直接导入它们的包（含只在测试里导入的），再固定加上 ALWAYS_GO：
  *   archtest（依赖方向）与 netguard（拨号静态扫描）会扫描全仓，只跑改动的包发现不了它们守的问题；
  * - 经子进程用到、go list 看不出来的依赖：按 HIDDEN_GO 补上，并且不用测试缓存；
- * - scripts/、packaging/：（传递）用到改动脚本的测试；读取其他目录文件的脚本测试登记在 SCRIPT_READS；
+ * - scripts/、packaging/：（传递）用到改动脚本的测试；读取其他目录文件、或扫描整个 scripts/ 与 packaging/ 的脚本测试登记在 SCRIPT_READS；
  * - web/、proto/、gen/、Python、desktop/：各自对应的那组检查；desktop/ 直接导入的根模块包改动时也跑 desktop/；
  * - docs/ 下与仓库根目录的 Markdown：没有测试要跑（断链等由 check-repo-guards.mjs 负责），口径与 go.yml 的 changes 相同。
  *   其余 Markdown 按所在目录处理：有测试会读迁移登记与探针的 README；
@@ -30,6 +30,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isDirectRun } from './lib/direct-run.mjs';
+
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const ALWAYS_GO = ['kernel/archtest', 'internal/netguard'];
 /** 总是不查测试缓存的包（原因见文件头）。 */
@@ -48,8 +50,12 @@ export const HIDDEN_GO = [
 ];
 /** desktop/internal/proxy 的端到端测试在子进程里构建它。 */
 const DESKTOP_BUILDS = 'kernel/cmd/duohelm';
-/** 脚本测试读取的 scripts/、packaging/ 以外的文件或目录（前缀）。 */
+/**
+ * 脚本测试读取的文件或目录（前缀）。一般只登记 scripts/、packaging/ 以外的文件；
+ * 扫描整个目录的测试（按字面量认不出依赖）也登记在这里。
+ */
 export const SCRIPT_READS = {
+  'scripts/direct-run.test.mjs': ['scripts/', 'packaging/'],
   'scripts/packaging-channel.test.mjs': ['internal/updatecli/builtin/', 'plugins/', 'sdk/python/', 'gen/python/'],
   'scripts/packaging-macos.test.mjs': ['desktop/cmd/duohelm-desktop/config.go'],
   'scripts/packaging-release-ci.test.mjs': ['internal/updatecli/builtin/'],
@@ -355,14 +361,6 @@ function parseArgs(argv) {
   return opts.base && opts.task ? opts : null;
 }
 
-// 与 check-generated.mjs 的 isDirectRun() 同写法：Windows 文件系统不区分大小写。
-export function isDirectRun(argv1 = process.argv[1], metaUrl = import.meta.url, platform = process.platform) {
-  if (!argv1) return false;
-  const a = path.resolve(argv1);
-  const b = path.resolve(fileURLToPath(metaUrl));
-  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
 /** repoRoot 与 load 只供测试替换。返回退出码。 */
 export async function main(argv, { repoRoot = REPO_ROOT, load = loadGo } = {}) {
   const opts = parseArgs(argv);
@@ -404,4 +402,6 @@ export async function main(argv, { repoRoot = REPO_ROOT, load = loadGo } = {}) {
   return 0;
 }
 
-if (isDirectRun()) process.exitCode = await main(process.argv.slice(2));
+if (isDirectRun(import.meta.url)) {
+  process.exitCode = await main(process.argv.slice(2));
+}
