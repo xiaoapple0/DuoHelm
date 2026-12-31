@@ -94,8 +94,8 @@ func TestRemoteAdminE2EFullFlowAndRemotePort404(t *testing.T) {
 	if s := en.Msg.GetStatus(); !s.GetEnabled() || !s.GetRunning() || s.GetActualAddr() != addr || s.GetNonLoopback() || s.GetCaCertPem() == "" {
 		t.Fatalf("Enable 后状态 = %v", s)
 	}
-	if !h.ready.Remote.Status().Running {
-		t.Fatal("Enable 应让控制器真实监听")
+	if msg := remoteStartProblem(h.ready.Remote.Status(), addr, logs.String()); msg != "" {
+		t.Fatal("Enable 应让控制器真实监听：" + msg)
 	}
 	ca := []byte(en.Msg.GetStatus().GetCaCertPem())
 
@@ -250,12 +250,9 @@ func TestRemoteAdminE2EEnableApplyFailureThenRecover(t *testing.T) {
 	admin := newRemoteAdminClient(t, h.ready.APIState, h.ready.APIState.Token)
 	ctx := adminCtx()
 
-	busy, err := listenLoopback()
-	if err != nil {
-		t.Fatal(err)
-	}
+	busy := listenLoopback(t)
 	t.Cleanup(func() { _ = busy.Close() })
-	_, err = admin.Enable(ctx, connect.NewRequest(&kernelv1.EnableRequest{ListenAddr: busy.Addr().String()}))
+	_, err := admin.Enable(ctx, connect.NewRequest(&kernelv1.EnableRequest{ListenAddr: busy.Addr().String()}))
 	wantCode(t, "端口被占用的 Enable", err, connect.CodeFailedPrecondition)
 	if st := h.ready.Remote.Status(); st.Running {
 		t.Fatalf("启动失败时不得运行：%+v", st)

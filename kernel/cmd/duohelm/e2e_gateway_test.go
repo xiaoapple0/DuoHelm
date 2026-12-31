@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -106,20 +105,6 @@ func e2eModuleRoot() (string, error) {
 		}
 		dir = parent
 	}
-}
-
-// e2eFreePort 取一个当前空闲的回环端口。网关重启必须沿用同一个端口（内核按配对时的地址重连），所以不能用端口 0。
-func e2eFreePort(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
 }
 
 type e2eEnv struct {
@@ -282,10 +267,11 @@ func TestGatewayEndToEnd(t *testing.T) {
 	}
 	duohelm, gwBin := e2eBinaries(t)
 	sb := testsandbox.New(t)
+	// 网关重启必须沿用同一个端口（内核按配对时的地址重连），所以不能用端口 0。
 	e := &e2eEnv{
 		t: t, sb: sb, duohelm: duohelm, gwBin: gwBin,
 		kernelDir: filepath.Join(sb.Root, "kernel-data"), gwDir: filepath.Join(sb.Root, "gateway-data"),
-		gwAddr: e2eFreePort(t), logs: map[string]string{},
+		gwAddr: loopAddr(freePort(t)), logs: map[string]string{},
 	}
 	t.Cleanup(func() {
 		if t.Failed() {

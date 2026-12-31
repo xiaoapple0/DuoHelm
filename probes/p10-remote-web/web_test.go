@@ -9,8 +9,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func frame(flags byte, payload string) []byte {
@@ -174,13 +176,89 @@ func TestStreamBodyIsOneEmptyJSONFrame(t *testing.T) {
 	}
 }
 
-func TestFreePort(t *testing.T) {
+func stubPortAnswers(t *testing.T, f func(addr string) bool) {
+	t.Helper()
+	old := portAnswers
+	portAnswers = f
+	t.Cleanup(func() { portAnswers = old })
+}
+
+func mustFreePort(t *testing.T) int {
+	t.Helper()
 	p, err := freePort("127.0.0.1")
-	if err != nil || p < 1 || p > 65535 {
-		t.Errorf("freePort = %d, %v", p, err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := freePort("203.0.113.77"); err == nil { // TEST-NET-3：本机没有这个地址，不能监听
-		t.Error("在本机没有的地址上监听应失败")
+	return p
+}
+
+func TestFreePort(t *testing.T) {
+	seen := map[int]bool{}
+	for range 100 {
+		p := mustFreePort(t)
+		if p < 20000 || p > 31999 || seen[p] { // 字面量：锁定范围本身，不跟着常量走
+			t.Fatalf("freePort = %d（应在 20000–31999 内且不重复）", p)
+		}
+		seen[p] = true
+	}
+}
+
+// 拨号检查桩成“无人应答”，单独验证试监听会跳过被占用的端口。
+func TestFreePortSkipsBusy(t *testing.T) {
+	stubPortAnswers(t, func(string) bool { return false })
+	held := mustFreePort(t)
+	busy, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(held)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Close() }()
+	portCursor.Add(^uint64(0)) // 退回一格：下一个候选正是被占住的端口
+	if p := mustFreePort(t); p == held {
+		t.Errorf("freePort 返回了被占住的端口 %d", p)
+	}
+}
+
+// 能连通的候选即使可以监听也要跳过（别的进程监听通配地址时会这样）。
+func TestFreePortSkipsAnswering(t *testing.T) {
+	first := mustFreePort(t)
+	next := freePortMin + (first-freePortMin+1)%freePortSpan
+	nextAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(next))
+	stubPortAnswers(t, func(addr string) bool { return addr == nextAddr })
+	if p := mustFreePort(t); p == next {
+		t.Errorf("freePort 返回了已有监听者应答的 %s", nextAddr)
+	}
+}
+
+func TestPortAnswers(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	addr := ln.Addr().String()
+	// 单次拨号只等 50ms，负载高时可能超时，所以在时限内重试。
+	for deadline := time.Now().Add(10 * time.Second); !portAnswers(addr); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s 正在监听，应报告有应答", addr)
+		}
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if portAnswers(addr) {
+		t.Errorf("%s 已关闭，不应报告有应答", addr)
+	}
+}
+
+// TEST-NET-3 的地址本机没有：立即返回错误，而不是拨号或试满整个范围。
+func TestFreePortReportsError(t *testing.T) {
+	dials := 0
+	stubPortAnswers(t, func(string) bool { dials++; return false })
+	if _, err := freePort("203.0.113.77"); err == nil {
+		t.Fatal("在本机没有的地址上监听应失败")
+	}
+	if dials != 0 {
+		t.Errorf("地址不在本机时不应拨号，实际 %d 次", dials)
 	}
 }
 
@@ -209,14 +287,11 @@ func TestStartDaemonPreparesLayoutButNotDataDir(t *testing.T) {
 // 配对令牌不得经传输错误进入报告：对 /pair/<令牌> 的请求失败时，错误文本里不能出现令牌。
 func TestTransportErrorRedactsPairToken(t *testing.T) {
 	const secret = "SECRET-pair-token_123"
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	port, err := freePort("127.0.0.1") // 无人监听的端口：连接必然被拒绝
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil { // 端口已关闭：连接必然被拒绝
-		t.Fatal(err)
-	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	check := func(name string, err error) {
 		t.Helper()
 		if err == nil {

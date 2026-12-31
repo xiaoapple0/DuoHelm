@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -179,6 +179,14 @@ func wantCode(t *testing.T, what string, err error, want connect.Code) {
 	}
 }
 
+// remoteStartProblem 在远程服务没有按 wantAddr 运行时返回诊断说明（完整状态、期望地址与 daemon 日志），否则返回空串。
+func remoteStartProblem(st remoteStatus, wantAddr, logs string) string {
+	if st.Running && st.Addr == wantAddr {
+		return ""
+	}
+	return fmt.Sprintf("远程服务没有按期望监听 %s\n状态：%+v\ndaemon 日志：\n%s", wantAddr, st, logs)
+}
+
 // 默认关闭：没有任何配置时 daemon 不监听远程端口，也不产生任何 remote.* 审计；本机控制 API 不受影响。
 func TestRemoteE2EDefaultOffListensNothing(t *testing.T) {
 	testsandbox.New(t)
@@ -227,8 +235,8 @@ func TestRemoteE2ERolesAndReauth(t *testing.T) {
 		PluginsDir: root, DataDir: dataDir, SecretsBackend: "file", SecretsDeferredUnlock: true,
 	}, logs.logger())
 	ctl, ctx := h.ready.Remote, context.Background()
-	if st := ctl.Status(); !st.Running || st.Addr != addr {
-		t.Fatalf("启用的配置应在 daemon 启动时监听：%+v（日志：%s）", st, logs.String())
+	if msg := remoteStartProblem(ctl.Status(), addr, logs.String()); msg != "" {
+		t.Fatal("启用的配置应在 daemon 启动时监听：" + msg)
 	}
 	local := cliClient(t, h)
 
@@ -550,9 +558,10 @@ func TestRemoteE2EShutdownClosesRemoteStreams(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	addr := loopAddr(freePort(t))
 	seedRemoteSettings(t, dataDir, autoCASettings(addr))
-	h := startDaemon(t, daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir})
-	if !h.ready.Remote.Status().Running {
-		t.Fatal("启用的配置应在启动时监听")
+	logs := &logBuf{}
+	h := startDaemonLogged(t, daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir}, logs.logger())
+	if msg := remoteStartProblem(h.ready.Remote.Status(), addr, logs.String()); msg != "" {
+		t.Fatal("启用的配置应在启动时监听：" + msg)
 	}
 	local, ctx := cliClient(t, h), context.Background()
 	dev := pairDevice(t, h.ready.Remote, remote.RoleReadonly)
@@ -573,19 +582,26 @@ func TestRemoteE2EShutdownClosesRemoteStreams(t *testing.T) {
 func TestRemoteE2EStartFailureKeepsDaemonUp(t *testing.T) {
 	testsandbox.New(t)
 	dataDir := filepath.Join(t.TempDir(), "data")
-	busy, err := listenLoopback()
-	if err != nil {
-		t.Fatal(err)
-	}
+	busy := listenLoopback(t)
+	t.Cleanup(func() { _ = busy.Close() })
 	addr := busy.Addr().String()
 	seedRemoteSettings(t, dataDir, autoCASettings(addr))
 	logs := &logBuf{}
 	h := startDaemonLogged(t, daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir}, logs.logger())
-	if st := h.ready.Remote.Status(); st.Running || st.LastError == "" {
+	st := h.ready.Remote.Status()
+	if st.Running || st.LastError == "" {
 		t.Fatalf("端口被占用时远程应保持关闭并记录原因：%+v", st)
+	}
+	if !strings.Contains(st.LastError, addr) {
+		t.Errorf("LastError 应带被占用的地址 %s：%q", addr, st.LastError)
 	}
 	if !strings.Contains(logs.String(), "远程管理服务未启动") {
 		t.Errorf("应记录启动失败的错误日志：%s", logs.String())
+	}
+	// 用这次真实的启动失败验证诊断内容。LastError 按 %+v 的字段名匹配：日志里也有同一句错误，只匹配错误文本分不出状态有没有输出。
+	msg := remoteStartProblem(st, addr, logs.String())
+	if !strings.Contains(msg, "LastError:"+st.LastError) || !strings.Contains(msg, "远程管理服务未启动") {
+		t.Errorf("启动失败的诊断应含 LastError 与 daemon 日志：%q", msg)
 	}
 	if _, err := cliClient(t, h).GetStatus(context.Background(), connect.NewRequest(&kernelv1.GetStatusRequest{})); err != nil {
 		t.Errorf("远程启动失败不得影响本机控制 API：%v", err)
@@ -598,5 +614,3 @@ func TestRemoteE2EStartFailureKeepsDaemonUp(t *testing.T) {
 		t.Fatalf("恢复后状态 = %+v", st)
 	}
 }
-
-func listenLoopback() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }

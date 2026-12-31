@@ -5,11 +5,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,14 +31,60 @@ const (
 	daemonStopWait  = 30 * time.Second
 )
 
+// 取端口的固定范围：避开系统动态端口段（Linux 默认从 32768 开始，Windows 与 macOS 从 49152 开始），
+// 端口从选出到 daemon 监听之间不会被系统自动分给别的进程。
+//
+// 本文件的 freePort 与 kernel/cmd/duohelm/freeport_test.go 是同一规则的两份实现（探针是独立模块，不能导入根模块），
+// 改这里要同步改那边。
+const (
+	freePortMin  = 20000
+	freePortMax  = 31999
+	freePortSpan = freePortMax - freePortMin + 1
+)
+
+// portCursor 在进程内递增取候选；起点随机，降低同机多个进程撞号的概率。
+var portCursor atomic.Uint64
+
+func init() { portCursor.Store(rand.Uint64N(freePortSpan)) }
+
+// portAnswers 报告 addr 上是否已有监听者应答。试监听发现不了全部占用者：Windows 上别的进程监听 0.0.0.0:P 时，
+// 具体地址的 P 端口仍能监听成功。是变量，以便测试确定性地构造“能连通但也能监听”。
+var portAnswers = func(addr string) bool {
+	c, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
 // freePort 返回 ip 上当前空闲的 TCP 端口（先监听再释放；远程配置不接受端口 0，所以只能这样选）。
+// 残余窗口：其他进程显式使用同一端口，或系统动态段被改到与固定范围重叠时，仍可能在启用前被抢占；
+// 拨号超时内没有应答的监听者也会漏过。
 func freePort(ip string) (int, error) {
-	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	// ip 不在本机时在这里立即报错：不必试满整个范围，也不会向它拨号。
+	check, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().(*net.TCPAddr).Port, nil
+	_ = check.Close()
+	var lastErr error
+	for range freePortSpan { // 最多试完整个范围一轮：Windows 可能有成片的保留端口
+		port := freePortMin + int(portCursor.Add(1)%freePortSpan)
+		addr := net.JoinHostPort(ip, strconv.Itoa(port))
+		if portAnswers(addr) {
+			lastErr = fmt.Errorf("%s 上已有监听", addr)
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		_ = ln.Close()
+		return port, nil
+	}
+	return 0, fmt.Errorf("%s 的 %d–%d 端口全部不可用，最后一次: %w", ip, freePortMin, freePortMax, lastErr)
 }
 
 // nonLoopbackIPv4 从网卡地址里挑第一个可用于监听的非回环、非链路本地的 IPv4 地址。
