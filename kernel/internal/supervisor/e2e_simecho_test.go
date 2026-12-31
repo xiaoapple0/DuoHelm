@@ -26,6 +26,7 @@ import (
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
 	"github.com/xiaoapple0/duohelm/internal/netguard"
 	"github.com/xiaoapple0/duohelm/internal/pluginipc"
+	"github.com/xiaoapple0/duohelm/internal/testproc"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 )
@@ -66,8 +67,9 @@ type simEcho struct {
 	s      *Supervisor
 	active chan simActive
 
-	mu   sync.Mutex
-	pids []int // 测试里观察到的全部插件 / 孙进程 pid，结束时断言都已退出
+	mu     sync.Mutex
+	refs   []*testproc.Ref // 测试里观察到的全部插件 / 孙进程，结束时断言都已退出
+	exited map[int]bool    // 登记时就已经退出的 pid
 }
 
 func simEchoDir(t *testing.T) string {
@@ -90,7 +92,7 @@ func newSimEcho(t *testing.T) *simEcho {
 
 	sb := testsandbox.New(t)
 	t.Setenv(envSimEchoModes, "1") // 沙箱已清掉 DUOHELM_*；这个变量不在清除范围内，经内核环境继承给插件
-	e := &simEcho{t: t, sb: sb, logs: &logSink{}, active: make(chan simActive, 32)}
+	e := &simEcho{t: t, sb: sb, logs: &logSink{}, active: make(chan simActive, 32), exited: map[int]bool{}}
 
 	// 先登记的清理后执行：下面 newSupervisor 的 Stop 先跑，这里再确认没有任何残留进程。
 	t.Cleanup(e.assertNoResidue)
@@ -180,46 +182,75 @@ func (e *simEcho) waitActive(launch int) simActive {
 	}
 }
 
+// track 登记一个进程，之后只经引用判断它的存活；登记时已经退出的记入 exited。
 func (e *simEcho) track(pid int) {
+	e.t.Helper()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.pids = append(e.pids, pid)
+	for _, r := range e.refs {
+		if r.Info().PID == pid && r.Alive() {
+			return
+		}
+	}
+	ref, err := testproc.Open(pid)
+	switch {
+	case errors.Is(err, testproc.ErrGone):
+		e.exited[pid] = true
+	case err != nil:
+		e.t.Fatalf("登记进程 %d: %v", pid, err)
+	default:
+		e.refs = append(e.refs, ref)
+	}
+}
+
+// refsFor 返回以 pid 登记过的引用。
+func (e *simEcho) refsFor(pid int) []*testproc.Ref {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var refs []*testproc.Ref
+	for _, r := range e.refs {
+		if r.Info().PID == pid {
+			refs = append(refs, r)
+		}
+	}
+	return refs
+}
+
+// mustTrack 登记一个此刻必须还在运行的进程。
+func (e *simEcho) mustTrack(pid int) {
+	e.t.Helper()
+	e.track(pid)
+	for _, r := range e.refsFor(pid) {
+		if r.Alive() {
+			return
+		}
+	}
+	e.t.Fatalf("进程 %d 应在运行，却登记不到", pid)
+}
+
+// waitGone 等待登记过的进程退出，返回到期后仍在运行的引用。从未登记过的 pid 让测试失败，不能当作已退出。
+func (e *simEcho) waitGone(pid int, d time.Duration) []*testproc.Ref {
+	e.t.Helper()
+	refs := e.refsFor(pid)
+	e.mu.Lock()
+	exited := e.exited[pid]
+	e.mu.Unlock()
+	if len(refs) == 0 && !exited {
+		e.t.Fatalf("进程 %d 从未登记，无法判断是否已退出", pid)
+	}
+	return testproc.WaitGone(refs, d)
 }
 
 // assertNoResidue 是“子进程都退出了”检查：测试中观察过的每个进程（插件与孙进程）在测试结束时都必须已不存在。
-// 失败时先强杀残留（经 taskkill / kill）再报错，避免一个失败的测试把长期阻塞的孙进程留在宿主机上。
+// 失败时先报告残留信息，再经引用终止，避免一个失败的测试把长期阻塞的孙进程留在宿主机上。
 func (e *simEcho) assertNoResidue() {
 	e.mu.Lock()
-	pids := append([]int(nil), e.pids...)
+	refs := append([]*testproc.Ref(nil), e.refs...)
 	e.mu.Unlock()
-	for _, pid := range pids {
-		if !waitPIDDead(pid, 10*time.Second) {
-			killPID(pid)
-			e.t.Errorf("测试结束时进程 %d 仍然存活（进程树没有被回收干净）", pid)
-		}
-	}
-}
-
-func waitPIDDead(pid int, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for {
-		if !pidAlive(pid) {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-func killPID(pid int) {
-	if runtime.GOOS == "windows" {
-		_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid)).Run()
-		return
-	}
-	if p, err := os.FindProcess(pid); err == nil {
-		_ = p.Kill()
+	testproc.RequireGone(e.t, refs, 10*time.Second, e.logsText)
+	for _, r := range refs {
+		r.Kill()
+		r.Close()
 	}
 }
 
@@ -432,8 +463,8 @@ func TestSimEchoCrashRestartsWithBackoffAndANewToken(t *testing.T) {
 	}
 
 	// 旧进程已不存在；新实例正常服务（用新 Token 的连接）。
-	if !waitPIDDead(firstPID, 10*time.Second) {
-		t.Errorf("崩溃的旧插件进程 %d 仍存活", firstPID)
+	if left := e.waitGone(firstPID, 10*time.Second); len(left) != 0 {
+		t.Errorf("崩溃的旧插件进程仍存活：%v", left)
 	}
 	resp, err := e.echo(rpcCtx(t, 10*time.Second), second.conn, "恢复了", 0)
 	if err != nil || resp.GetMessage() != "恢复了" {
@@ -467,9 +498,9 @@ func TestSimEchoStopReclaimsTheWholeProcessTree(t *testing.T) {
 	if err != nil || grandchild <= 0 {
 		t.Fatalf("孙进程 pid 不合法：%q", gcResp.GetMessage())
 	}
-	e.track(grandchild)
+	e.mustTrack(grandchild)
 	launcher := e.s.Status().LauncherPID // Windows venv 里它是 python.exe 转发器，与 pluginPID 可能不同
-	e.track(launcher)
+	e.mustTrack(launcher)
 	if !pidAlive(pluginPID) || !pidAlive(grandchild) {
 		t.Fatalf("Stop 之前插件 %d 与孙进程 %d 都应存活", pluginPID, grandchild)
 	}
@@ -481,8 +512,8 @@ func TestSimEchoStopReclaimsTheWholeProcessTree(t *testing.T) {
 		t.Errorf("Stop 之后状态 = %+v，期望 off 且无进程", st)
 	}
 	for name, pid := range map[string]int{"插件": pluginPID, "启动器": launcher, "孙进程": grandchild} {
-		if !waitPIDDead(pid, 10*time.Second) {
-			t.Errorf("Stop 返回后%s %d 仍存活：进程树没有被回收干净", name, pid)
+		if left := e.waitGone(pid, 10*time.Second); len(left) != 0 {
+			t.Errorf("Stop 返回后%s仍存活：进程树没有被回收干净：%v", name, left)
 		}
 	}
 	if ents, err := os.ReadDir(e.sb.Tmp); err != nil || len(ents) != 0 {
@@ -507,8 +538,8 @@ func TestSimEchoShutdownResponseIsDeliveredBeforeTheProcessExits(t *testing.T) {
 	if _, err := pluginv1.NewPluginLifecycleClient(a.conn).Shutdown(rpcCtx(t, 15*time.Second), &pluginv1.ShutdownRequest{GracePeriodMs: 5000}); err != nil {
 		t.Fatalf("Shutdown 必须收到完整响应，实际 %v（code=%v）：响应被截断了", err, codeOf(err))
 	}
-	if !waitPIDDead(pluginPID, 15*time.Second) {
-		t.Fatalf("收到 Shutdown 响应后插件进程 %d 应自行退出", pluginPID)
+	if left := e.waitGone(pluginPID, 15*time.Second); len(left) != 0 {
+		t.Fatalf("收到 Shutdown 响应后插件进程应自行退出：%v", left)
 	}
 	// 进程是自己退出的，不是被内核强杀：等 Supervisor 重新拉起（说明它已处理完这次退出）。
 	// 若它经“进程退出”路径观察到，退出信息必须是“退出码 0”，而不是“exit status N”或“signal: killed”；

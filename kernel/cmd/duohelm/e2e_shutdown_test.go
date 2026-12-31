@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +17,7 @@ import (
 	"connectrpc.com/connect"
 
 	kernelv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1"
+	"github.com/xiaoapple0/duohelm/internal/testproc"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/apistate"
 )
@@ -24,49 +25,6 @@ import (
 // 本文件是有序停机（Issue #87 P8.0）的真实二进制端到端测试：用与桌面外壳相同的脱离方式（Windows 的 DETACHED_PROCESS）
 // 拉起 daemon 与真实的 sim-echo 插件，经 `duohelm shutdown` 停机，断言 daemon 干净退出、审计先 kernel.shutdown 后 kernel.stop、
 // 状态文件消失、插件进程树无残留。全程离线、只用沙箱里的临时目录。
-
-// processTree 返回 root 的全部后代进程 pid（不含 root）。
-// Windows 用 PowerShell 读 Win32_Process，其他平台用 ps；取不到进程表时让测试失败（不能把“什么都没测到”当作无残留）。
-func processTree(t *testing.T, root int) []int {
-	t.Helper()
-	var out []byte
-	var err error
-	if runtime.GOOS == "windows" {
-		out, err = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-			`Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }`).Output()
-	} else {
-		out, err = exec.Command("ps", "-axo", "pid=,ppid=").Output()
-	}
-	if err != nil {
-		t.Fatalf("读取进程表失败: %v", err)
-	}
-	children := map[int][]int{}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			continue
-		}
-		pid, e1 := strconv.Atoi(f[0])
-		ppid, e2 := strconv.Atoi(f[1])
-		if e1 != nil || e2 != nil {
-			continue
-		}
-		children[ppid] = append(children[ppid], pid)
-	}
-	var tree []int
-	queue := []int{root}
-	for len(queue) > 0 {
-		p := queue[0]
-		queue = queue[1:]
-		for _, c := range children[p] {
-			if c != root {
-				tree = append(tree, c)
-				queue = append(queue, c)
-			}
-		}
-	}
-	return tree
-}
 
 func TestShutdownCLIEndToEnd(t *testing.T) {
 	pluginsDir, err := filepath.Abs("../../../plugins")
@@ -149,21 +107,20 @@ func TestShutdownCLIEndToEnd(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
-	pluginPIDs := processTree(t, daemon.Cmd.Process.Pid)
-	if len(pluginPIDs) == 0 {
-		t.Fatalf("daemon 有 active 的插件却没有任何后代进程：测量失效\n%s", daemonLog())
+	// 插件进程经 `python -m duohelm_sim_echo` 拉起：后代里没有命中它的进程，说明没测到插件。
+	procs, err := testproc.Capture(daemon.Cmd.Process.Pid, "duohelm_sim_echo")
+	if err != nil {
+		t.Fatalf("登记 daemon 的后代进程失败: %v\n%s", err, daemonLog())
 	}
-	t.Cleanup(func() { // 测试失败时的兜底，避免遗留进程
-		for _, pid := range pluginPIDs {
-			if pidAlive(pid) {
-				if runtime.GOOS == "windows" {
-					_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid)).Run()
-				} else if p, err := os.FindProcess(pid); err == nil {
-					_ = p.Kill()
-				}
-			}
+	t.Cleanup(func() { // 测试失败时的兜底，避免遗留进程；只经登记的引用终止
+		for _, r := range procs {
+			r.Kill()
+			r.Close()
 		}
 	})
+	if !slices.ContainsFunc(procs, func(r *testproc.Ref) bool { return r.Info().Marked }) {
+		t.Fatalf("daemon 有 active 的插件，后代里却没有 sim-echo 进程：测量失效\n后代：%v\n%s", procs, daemonLog())
+	}
 
 	// 参数不合法被内核拒绝（不停机）。
 	if _, stderr, code := cli("shutdown", "--reason", "a\nb"); code != 1 {
@@ -201,14 +158,7 @@ func TestShutdownCLIEndToEnd(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatalf("shutdown 返回后 30 秒 daemon 进程仍未退出\n%s", daemonLog())
 	}
-	for _, pid := range pluginPIDs {
-		for end := time.Now().Add(10 * time.Second); pidAlive(pid) && time.Now().Before(end); {
-			time.Sleep(20 * time.Millisecond)
-		}
-		if pidAlive(pid) {
-			t.Errorf("停机后插件相关进程 %d 仍然存活", pid)
-		}
-	}
+	testproc.RequireGone(t, procs, 10*time.Second, daemonLog)
 
 	// 审计：kernel.shutdown（actor user，带 reason 与 client = cli）先于 kernel.stop，且各一条；被拒绝的请求没有留下审计。
 	rows := readAudit(t, dataDir)
