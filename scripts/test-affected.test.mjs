@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { HIDDEN_GO, SCRIPT_READS, changedFiles, isDirectRun, parseGoList, planCommands, planTests, readScriptTests } from './test-affected.mjs';
+import { HIDDEN_GO, SCRIPT_READS, changedFiles, parseGoList, planCommands, planTests, readScriptTests } from './test-affected.mjs';
 import { isolatedEnv, isolateProcessEnv } from './test-support.mjs';
 
 // 被测模块在进程内直接 spawn git（继承 process.env），所以先把本进程环境换成隔离环境。
@@ -243,6 +243,9 @@ test('真实仓库：改动脚本会选中导入方的测试，脚本测试读�
   for (const [script, want] of [
     ['scripts/check-repo-guards.mjs', t('check-repo-guards', 'generate-proto', 'nightly-audit', 'packaging-release')],
     ['scripts/check-commit-messages.mjs', t('check-commit-messages', 'nightly-audit', 'test-isolation')],
+    ['scripts/generate-proto.mjs', t('generate-proto', 'direct-run')],
+    ['scripts/test-affected.mjs', t('test-affected', 'direct-run')],
+    ['packaging/release-ci.mjs', t('direct-run')],
     ['internal/updatecli/builtin/builtin.go', t('packaging-channel', 'packaging-release', 'packaging-release-ci')],
     ['desktop/cmd/duohelm-desktop/config.go', t('packaging-macos')],
     ['plugins/sim-echo/pyproject.toml', t('packaging-stage', 'packaging-channel')],
@@ -365,11 +368,4 @@ process.exitCode = await main(['--base', 'main'], { repoRoot: ${JSON.stringify(d
   r = run("throw new Error('go list 失败');");
   assert.equal(r.status, 1, r.stdout);
   assert.match(r.stderr, /go list 失败/);
-});
-
-test('isDirectRun 在 Windows 上忽略路径大小写', () => {
-  const url = pathToFileURL(SCRIPT).href;
-  assert.equal(isDirectRun(SCRIPT, url), true);
-  assert.equal(isDirectRun(SCRIPT.toUpperCase(), url, 'win32'), true);
-  assert.equal(isDirectRun(undefined, url), false);
 });

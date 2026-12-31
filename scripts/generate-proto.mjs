@@ -25,6 +25,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { stripTomlComment } from './check-repo-guards.mjs';
+import { isDirectRun } from './lib/direct-run.mjs';
 
 export const GEN_DIR = 'gen';
 export const PROTO_DIR = 'proto';
@@ -299,15 +300,7 @@ function parseArgs(argv) {
   return opts;
 }
 
-// 与 check-generated.mjs 的 isDirectRun() 同写法：Windows 路径不区分大小写。
-export function isDirectRun(argv1 = process.argv[1], metaUrl = import.meta.url, platform = process.platform) {
-  if (!argv1) return false;
-  const a = path.resolve(argv1);
-  const b = path.resolve(fileURLToPath(metaUrl));
-  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts) {
     console.error('用法：node scripts/generate-proto.mjs --uv-version <X.Y.Z> [--repo-root <dir>] -- <buf 命令...>');

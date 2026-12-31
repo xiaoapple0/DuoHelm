@@ -30,6 +30,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isDirectRun } from './lib/direct-run.mjs';
+
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const ALWAYS_GO = ['kernel/archtest', 'internal/netguard'];
 /** 总是不查测试缓存的包（原因见文件头）。 */
@@ -48,8 +50,12 @@ export const HIDDEN_GO = [
 ];
 /** desktop/internal/proxy 的端到端测试在子进程里构建它。 */
 const DESKTOP_BUILDS = 'kernel/cmd/duohelm';
-/** 脚本测试读取的 scripts/、packaging/ 以外的文件或目录（前缀）。 */
+/**
+ * 脚本测试读取的文件或目录（前缀）。一般只登记 scripts/、packaging/ 以外的文件；
+ * 扫描整个目录的测试（按字面量认不出依赖）也登记在这里。
+ */
 export const SCRIPT_READS = {
+  'scripts/direct-run.test.mjs': ['scripts/', 'packaging/'],
   'scripts/packaging-channel.test.mjs': ['internal/updatecli/builtin/', 'plugins/', 'sdk/python/', 'gen/python/'],
   'scripts/packaging-macos.test.mjs': ['desktop/cmd/duohelm-desktop/config.go'],
   'scripts/packaging-release-ci.test.mjs': ['internal/updatecli/builtin/'],
@@ -355,14 +361,6 @@ function parseArgs(argv) {
   return opts.base && opts.task ? opts : null;
 }
 
-// 与 check-generated.mjs 的 isDirectRun() 同写法：Windows 文件系统不区分大小写。
-export function isDirectRun(argv1 = process.argv[1], metaUrl = import.meta.url, platform = process.platform) {
-  if (!argv1) return false;
-  const a = path.resolve(argv1);
-  const b = path.resolve(fileURLToPath(metaUrl));
-  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
 /** repoRoot 与 load 只供测试替换。返回退出码。 */
 export async function main(argv, { repoRoot = REPO_ROOT, load = loadGo } = {}) {
   const opts = parseArgs(argv);
@@ -404,4 +402,6 @@ export async function main(argv, { repoRoot = REPO_ROOT, load = loadGo } = {}) {
   return 0;
 }
 
-if (isDirectRun()) process.exitCode = await main(process.argv.slice(2));
+if (isDirectRun(import.meta.url)) {
+  process.exitCode = await main(process.argv.slice(2));
+}

@@ -17,10 +17,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { checkCommitMessage } from './check-commit-messages.mjs';
 import { parseWatermark } from './check-repo-guards.mjs';
+import { isDirectRun } from './lib/direct-run.mjs';
 
 export const ALLOWED_FILES = ['LESSONS.md', 'docs/code-standards.md'];
 export const BRANCH_PREFIX = 'nightly-audit/';
@@ -306,12 +306,7 @@ function writeOutputs(file, values) {
   else process.stdout.write(text);
 }
 
-function isMain() {
-  if (!process.argv[1]) return false;
-  return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-}
-
-if (isMain()) {
+if (isDirectRun(import.meta.url)) {
   const env = process.env;
   const cmd = process.argv[2];
   try {
