@@ -22,6 +22,7 @@ const ENTRIES = [
   { script: 'scripts/check-commit-messages.mjs', status: 2, stderr: /Usage:/ },
   { script: 'scripts/nightly-audit.mjs', status: 2, stderr: /Usage:/ },
   { script: 'scripts/check-generated.mjs', status: 2, stderr: /用法/ },
+  { script: 'scripts/main-ci-scope.mjs', status: 2, stderr: /用法/ },
   { script: 'scripts/generate-proto.mjs', status: 2, stderr: /用法/ },
   // 不能用空参数：会真的调用 git 与 go list
   { script: 'scripts/test-affected.mjs', args: () => ['--bogus'], status: 2, stderr: /用法/ },

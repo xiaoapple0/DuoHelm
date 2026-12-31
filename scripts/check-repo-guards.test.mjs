@@ -296,6 +296,84 @@ for (const [name, lines] of SAFE_CANCEL_CASES) {
   });
 }
 
+// ---- 被 push 到 main 的入口调用的工作流 ----
+
+const calledWorkflow = (cancel) => ['on:', '  workflow_call:', 'concurrency:', '  group: g', `  cancel-in-progress: ${cancel}`, ''].join('\n');
+const caller = (on, ...uses) =>
+  [`on: ${on}`, 'jobs:', ...uses.flatMap((u, i) => [`  j${i}:`, `    uses: ${u}`]), ''].join('\n');
+
+/** 在沙箱里写入一组工作流（ci.yml 换成无关的安全内容），返回并发守卫的错误。 */
+function callErrors(t, files) {
+  const dir = makeValidSandboxRepo(t);
+  writeFixtureFile(dir, '.github/workflows/ci.yml', 'on: pull_request\n');
+  for (const [name, text] of Object.entries(files)) writeFixtureFile(dir, `.github/workflows/${name}`, text);
+  return checkWorkflowMainConcurrency(dir);
+}
+
+test('workflow guard checks workflows called by a push-to-main entry', (t) => {
+  for (const uses of [
+    './.github/workflows/go.yml',
+    "'./.github/workflows/go.yml'",
+    '"./.github/workflows/go.yml" # 注释',
+  ]) {
+    const errors = callErrors(t, { 'main.yml': caller('push', uses), 'go.yml': calledWorkflow('true') });
+    assert.equal(errors.length, 1, `${uses}: ${JSON.stringify(errors)}`);
+    assert.match(errors[0], /workflows\/go\.yml \(called from push to main via \.github\/workflows\/main\.yml\)/);
+  }
+  for (const main of [
+    'on: push\njobs:\n  go: { uses: ./.github/workflows/go.yml }\n',
+    'on: push\njobs:\n  go:\n    "uses": ./.github/workflows/go.yml\n',
+  ]) {
+    assert.equal(callErrors(t, { 'main.yml': main, 'go.yml': calledWorkflow('true') }).length, 1, main);
+  }
+  // 被调用方写安全值时不报
+  assert.deepEqual(
+    callErrors(t, {
+      'main.yml': caller('push', './.github/workflows/go.yml'),
+      'go.yml': calledWorkflow("${{ github.ref != 'refs/heads/main' }}"),
+    }),
+    []
+  );
+});
+
+test('workflow guard follows indirect calls and terminates on cycles', (t) => {
+  const link = (uses, cancel) => calledWorkflow(cancel) + ['jobs:', '  next:', `    uses: ./.github/workflows/${uses}`, ''].join('\n');
+  const errors = callErrors(t, {
+    'main.yml': caller('push', './.github/workflows/a.yml'),
+    'a.yml': link('b.yml', 'false'),
+    'b.yml': link('a.yml', 'true'),
+  });
+  assert.equal(errors.length, 1, JSON.stringify(errors));
+  assert.match(errors[0], /workflows\/b\.yml \(called from push to main via \.github\/workflows\/a\.yml\)/);
+});
+
+test('workflow guard fails when a called workflow is missing or cannot be read', (t) => {
+  for (const uses of [
+    './.github/workflows/missing.yml',
+    './.github/workflows/Go.yml', // 大小写不同：GitHub 找不到
+    './.github/workflows/go.yml@main',
+  ]) {
+    const errors = callErrors(t, { 'main.yml': caller('push', uses), 'go.yml': calledWorkflow('false') });
+    assert.equal(errors.length, 1, `${uses}: ${JSON.stringify(errors)}`);
+    assert.match(errors[0], /main\.yml: calls .* which does not exist/);
+  }
+  for (const uses of ['>-\n      ./.github/workflows/go.yml', '\n      ./.github/workflows/go.yml', '*anchor']) {
+    const errors = callErrors(t, { 'main.yml': caller('push', uses), 'go.yml': calledWorkflow('false') });
+    assert.equal(errors.length, 1, `${JSON.stringify(uses)}: ${JSON.stringify(errors)}`);
+    assert.match(errors[0], /main\.yml: cannot read the value of "uses:/);
+  }
+});
+
+test('workflow guard ignores workflows that only pull-request workflows call', (t) => {
+  assert.deepEqual(
+    callErrors(t, {
+      'main.yml': caller('pull_request', './.github/workflows/go.yml', './.github/workflows/missing.yml'),
+      'go.yml': calledWorkflow('true'),
+    }),
+    []
+  );
+});
+
 // ---- README 工具链版本表与真源文件一致（checkToolchainDocs） ----
 
 const PYPROJECT = [

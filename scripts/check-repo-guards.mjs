@@ -8,8 +8,10 @@
  * 3. LESSONS.md 第 1 行是 reviewed-through 审计水位线，且其中是 7–40 位十六进制提交 SHA（与夜间复盘共用 parseWatermark）；
  * 4. 治理与设计文档中的相对 Markdown 链接不得断链；
  * 5. docs/subsystems/ 下（含子目录）每份子系统设计参考均已登记至 docs/subsystems/README.md；
- * 6. 会在 push 到 main 时运行的 CI 工作流，cancel-in-progress 必须是 false，或在 push 到 main 的上下文中
- *    求值为假的表达式（evaluateExpression；无法求值的表达式按不安全处理）。
+ * 6. 会在 push 到 main 时运行的 CI 工作流，以及它们经 `uses: ./.github/workflows/*.yml` 直接或间接调用的工作流，
+ *    cancel-in-progress 必须是 false，或在 push 到 main 的上下文中求值为假的表达式（evaluateExpression；无法求值
+ *    的表达式按不安全处理）。被调用的文件不存在、或 uses 的值没有写在同一行时也算失败。只跟进 `./` 开头的本地
+ *    调用，不跟进 `owner/repo/…@ref` 形式。
  * 7. README.md 的“工具链版本”表与真源文件（go.mod、Taskfile.yml、go.yml、buf.gen.yaml、各工作流的 node-version）一致；
  *    仓库没有任何 Go 工具链文件时不适用；有任何一个时，缺少真源、读不出版本、表缺行或版本不同都算失败。
  */
@@ -593,27 +595,70 @@ function isSafeCancelValue(raw) {
   }
 }
 
+/**
+ * 工作流里经 job 的 `uses: ./.github/workflows/<文件>` 调用的本地工作流文件名。
+ * uses 的值读不出来（空、块标量、锚点 / 别名）时记进 unreadable，由调用方按失败处理。
+ */
+function localWorkflowCalls(lines) {
+  // 行首的键（可带 "- "），或 flow mapping 里的键
+  const usesKey = /(?:^(?:-[ \t]+)?|[{,][ \t]*)(['"]?)uses\1[ \t]*:[ \t]*("[^"]*"|'[^']*'|[^\s,}]*)/g;
+  const prefix = './.github/workflows/';
+  const targets = [];
+  const unreadable = [];
+  for (const line of lines) {
+    for (const m of line.text.matchAll(usesKey)) {
+      const value = unquoteYaml(m[2]);
+      if (value === '' || /^[|>&*!]/.test(value)) unreadable.push(line.text);
+      else if (value.startsWith(prefix)) targets.push(value.slice(prefix.length));
+    }
+  }
+  return { targets, unreadable };
+}
+
 export function checkWorkflowMainConcurrency(rootDir) {
   const errors = [];
   const wfDir = path.join(rootDir, '.github', 'workflows');
   if (!fs.existsSync(wfDir) || !fs.statSync(wfDir).isDirectory()) return errors;
 
-  const entries = fs.readdirSync(wfDir, { withFileTypes: true });
-  for (const entry of entries) {
+  // 按目录里的确切文件名匹配调用目标：Windows 上 existsSync 不区分大小写，GitHub 区分
+  const workflows = new Map();
+  for (const entry of fs.readdirSync(wfDir, { withFileTypes: true })) {
     if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) continue;
-    const full = path.join(wfDir, entry.name);
-    const rel = toPosix(path.relative(rootDir, full));
-    const text = readUtf8(full);
-    if (!workflowRunsOnMainPush(text)) continue;
+    workflows.set(entry.name, readUtf8(path.join(wfDir, entry.name)));
+  }
 
-    for (const line of yamlLines(text)) {
+  /** 要检查的工作流 → 调用它的工作流（自己监听 push 到 main 的为 null）。 */
+  const reached = new Map();
+  for (const [name, text] of workflows) {
+    if (workflowRunsOnMainPush(text)) reached.set(name, null);
+  }
+
+  // Map 在遍历中新增的键也会被访问到；已在其中的不重复加入，所以循环引用能终止
+  for (const [name, caller] of reached) {
+    const rel = `.github/workflows/${name}`;
+    const lines = yamlLines(workflows.get(name));
+    const via = caller ? ` (called from push to main via .github/workflows/${caller})` : '';
+
+    for (const line of lines) {
       const m = line.text.match(/^cancel-in-progress\s*:(.*)$/);
       if (m && !isSafeCancelValue(m[1])) {
         errors.push(
-          `${rel}: workflows running on push to main must not set "cancel-in-progress: ${m[1].trim()}" ` +
+          `${rel}${via}: workflows running on push to main must not set "cancel-in-progress: ${m[1].trim()}" ` +
             `(use false, or an expression that evaluates to false for a push to main such as ` +
             `"\${{ github.ref != 'refs/heads/main' }}")`
         );
+      }
+    }
+
+    const { targets, unreadable } = localWorkflowCalls(lines);
+    for (const bad of unreadable) {
+      errors.push(`${rel}: cannot read the value of "${bad}"; write the whole "uses:" value on the same line`);
+    }
+    for (const target of targets) {
+      if (!workflows.has(target)) {
+        errors.push(`${rel}: calls ./.github/workflows/${target}, which does not exist`);
+      } else if (!reached.has(target)) {
+        reached.set(target, name);
       }
     }
   }

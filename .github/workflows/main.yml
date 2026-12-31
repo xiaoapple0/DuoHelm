@@ -1,0 +1,310 @@
+name: Main CI
+
+# main 的推送与手动触发的唯一入口（ci / go / desktop / python 四个工作流不再直接监听 push）。
+# 合并前 PR 已更新到最新 main，经 PR 合并的提交与 PR 测过的代码相同。reuse job 能证明这一点时（verified 严格等于
+# 'true'，判定条件见 scripts/main-ci-scope.mjs），只跑 PR 没覆盖的 macOS ARM 检查，加上 Linux / Windows 缓存的更新；
+# 直接推送、手动触发与任何判断不出来的情况都跑全部检查。发布前要手动触发本工作流，见 docs/code-standards.md 的发布门槛。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# 每个提交单独成组且不取消进行中的运行。组名不得与被调用工作流的组名（ci-guards- / go-ci- / desktop-ci- /
+# python-ci-）相同，否则调用方与被调用方互相等待、运行被取消。
+concurrency:
+  group: main-ci-${{ github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # 只供下面的缓存 job 使用（被调用的工作流用它们自己的 env）；版本与 go.yml 一致，由 check-repo-guards.mjs 核对。
+  TASK: go run github.com/go-task/task/v3/cmd/task@v3.55.0
+
+# 第三方 action 固定到完整 commit SHA（注释为对应 tag），升级时同时更新两者。
+jobs:
+  reuse:
+    name: Check whether the PR already verified this commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      verified: ${{ steps.scope.outputs.verified }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - id: scope
+        name: Decide the CI scope
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: node scripts/main-ci-scope.mjs decide
+
+  # 下面四个 job 调用检查工作流。reuse 失败或输出为空时照常运行全部检查。
+  guards:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.verified != 'true' }}
+    uses: ./.github/workflows/ci.yml
+
+  go:
+    needs: reuse
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/go.yml
+    with:
+      macos_arm64_only: ${{ needs.reuse.outputs.verified == 'true' }}
+
+  desktop:
+    needs: reuse
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/desktop.yml
+    with:
+      macos_arm64_only: ${{ needs.reuse.outputs.verified == 'true' }}
+
+  python:
+    needs: reuse
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/python.yml
+    with:
+      macos_arm64_only: ${{ needs.reuse.outputs.verified == 'true' }}
+
+  # 以下是只更新缓存的 job，不是检查（名字以 “Cache only:” 开头）。PR 只能读自己和 main 的缓存，精简模式下
+  # Linux / Windows 的检查不在 main 上运行，要由这里写入；macOS 的缓存仍由上面照常运行的 ARM 检查写入。
+  # 缓存先存先得、命中后不再保存，所以填充命令必须覆盖来源 job 用到的每一种编译产物（普通 / -race、CGO 开关、
+  # go run 调用的工具）。改动来源 job 的编译命令时要同步改这里，scripts/main-ci-scope.test.mjs 按平台核对。
+  # setup-go 命中缓存（cache-hit 为 true）时不编译；不运行任何测试用例。
+
+  # Linux 的键同时供 go.yml 的 lint job 使用。
+  cache-go-test:
+    name: "Cache only: Go test (${{ matrix.os }})"
+    needs: reuse
+    if: ${{ needs.reuse.outputs.verified == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # 下面四步是 generate:check 所需的环境，与 go.yml 的 lint job 相同。
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: runner.os == 'Linux' && steps.go.outputs.cache-hit != 'true'
+        with:
+          node-version: 22
+
+      - name: Read uv version from Taskfile.yml
+        if: runner.os == 'Linux' && steps.go.outputs.cache-hit != 'true'
+        run: |
+          v=$(sed -n 's/^  UV_VERSION: *//p' Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 UV_VERSION" >&2; exit 1; }
+          echo "UV_VERSION=$v" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: runner.os == 'Linux' && steps.go.outputs.cache-hit != 'true'
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: Prepare sdk/python dependencies
+        if: runner.os == 'Linux' && steps.go.outputs.cache-hit != 'true'
+        run: uv sync --frozen --directory sdk/python
+
+      - name: Warm up go build
+        if: steps.go.outputs.cache-hit != 'true'
+        run: go build ./...
+
+      - name: Warm up go vet
+        if: steps.go.outputs.cache-hit != 'true'
+        run: go vet ./...
+
+      - name: Compile test binaries without running tests
+        if: steps.go.outputs.cache-hit != 'true'
+        run: go test -run '^$' ./...
+
+      - name: Warm up the kernel and gateway build without CGO
+        if: steps.go.outputs.cache-hit != 'true'
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./kernel/... ./gateway/...
+
+      # golangci-lint 的缓存键在 action 内部按时间滚动，拿不到是否命中，所以每次都运行。
+      - name: Read golangci-lint version from Taskfile.yml
+        if: runner.os == 'Linux'
+        run: |
+          v=$(sed -n 's/^  GOLANGCI_LINT_VERSION: *//p' Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 GOLANGCI_LINT_VERSION" >&2; exit 1; }
+          echo "GOLANGCI_LINT_VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: golangci-lint (cache warm-up only, not a check)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        if: runner.os == 'Linux'
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          args: --issues-exit-code=0
+
+      # 调用 task 的步骤用步骤级 GOTOOLCHAIN=auto（setup-go 写入的是 local）；其他编译步骤不设，换了 Go 版本产物就失效。
+      - name: Warm up buf
+        if: runner.os == 'Linux' && steps.go.outputs.cache-hit != 'true'
+        env:
+          GOTOOLCHAIN: auto
+        run: $TASK buf:lint
+
+      # 生成插件（proto/buf.gen.yaml 里的三个 go run）只有 buf generate 会编译。必须放在最后：它删除并重建 gen/，
+      # 要求运行前 gen/ 与 HEAD 一致。
+      - name: Warm up the protoc plugins
+        if: runner.os == 'Linux' && steps.go.outputs.cache-hit != 'true'
+        env:
+          GOTOOLCHAIN: auto
+        run: $TASK generate:check
+
+  cache-go-race:
+    name: "Cache only: Go race (ubuntu-latest)"
+    needs: reuse
+    if: ${{ needs.reuse.outputs.verified == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            go.sum
+
+      - name: Compile race test binaries without running tests
+        if: steps.go.outputs.cache-hit != 'true'
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -run '^$' ./...
+
+      # 端到端测试另行用 CGO_ENABLED=0、不带 -race 构建内核与网关
+      - name: Warm up the kernel and gateway build without CGO
+        if: steps.go.outputs.cache-hit != 'true'
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./kernel/... ./gateway/...
+
+  cache-desktop:
+    name: "Cache only: Desktop (${{ matrix.os }})"
+    needs: reuse
+    if: ${{ needs.reuse.outputs.verified == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      # 与 desktop.yml 相同，否则编译产物对不上
+      CGO_ENABLED: ${{ matrix.os == 'windows-latest' && '0' || '1' }}
+      GOFLAGS: ${{ matrix.os == 'ubuntu-latest' && '-tags=gtk3' || '' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+
+      # 不受 cache-hit 限制：下面的 golangci-lint 每次都运行，类型检查需要这些系统库
+      - name: Install Linux WebKit2GTK / GTK3 build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
+
+      - name: Warm up go build
+        if: steps.go.outputs.cache-hit != 'true'
+        run: go build ./...
+
+      - name: Warm up go vet
+        if: steps.go.outputs.cache-hit != 'true'
+        run: go vet ./...
+
+      - name: Compile test binaries without running tests
+        if: steps.go.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        run: go test -run '^$' ./...
+
+      - name: Compile race test binaries without running tests
+        if: steps.go.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        run: go test -race -run '^$' ./...
+
+      # 端到端测试（desktop/internal/proxy/e2e_test.go）另行在根模块里用 CGO_ENABLED=0 构建 duohelm
+      - name: Warm up the duohelm build without CGO
+        if: steps.go.outputs.cache-hit != 'true'
+        working-directory: .
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o "$RUNNER_TEMP/duohelm-cache-warm" ./kernel/cmd/duohelm
+
+      - name: Read golangci-lint version from Taskfile.yml
+        working-directory: .
+        run: |
+          v=$(sed -n 's/^  GOLANGCI_LINT_VERSION: *//p' Taskfile.yml | tr -d '\r')
+          test -n "$v" || { echo "Taskfile.yml 中找不到 GOLANGCI_LINT_VERSION" >&2; exit 1; }
+          echo "GOLANGCI_LINT_VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: golangci-lint (cache warm-up only, not a check)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          working-directory: desktop
+          args: --issues-exit-code=0
+
+  cache-python:
+    name: "Cache only: Python (${{ matrix.os }})"
+    needs: reuse
+    if: ${{ needs.reuse.outputs.verified == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: .github/workflows/python.yml
+
+      - name: Warm up task
+        if: steps.go.outputs.cache-hit != 'true'
+        env:
+          GOTOOLCHAIN: auto
+        run: $TASK --version
