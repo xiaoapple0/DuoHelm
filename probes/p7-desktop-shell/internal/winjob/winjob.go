@@ -7,6 +7,7 @@ package winjob
 
 import (
 	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -33,6 +34,10 @@ func New(breakawayOK bool) (*Job, error) {
 	if breakawayOK {
 		info.BasicLimitInformation.LimitFlags |= windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK
 	}
+	// x/sys/windows 以 uintptr 接收缓冲区地址，栈增长会让它指向旧栈，所以调用期间固定缓冲区（Issue #175）。
+	var pin runtime.Pinner
+	pin.Pin(&info)
+	defer pin.Unpin()
 	if _, err := windows.SetInformationJobObject(h, windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		_ = windows.CloseHandle(h)

@@ -4,6 +4,7 @@ package proctree
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 	"unsafe"
@@ -18,8 +19,7 @@ func TestJobConfiguration(t *testing.T) {
 	p, _ := f.startPlugin(context.Background(), modeGraceful)
 
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	if err := windows.QueryInformationJobObject(p.tree.job, windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
+	if err := queryJobInfo(p.tree.job, windows.JobObjectExtendedLimitInformation, &info); err != nil {
 		t.Fatal(err)
 	}
 	flags := info.BasicLimitInformation.LimitFlags
@@ -44,6 +44,75 @@ func TestJobConfiguration(t *testing.T) {
 	if r == 0 || in == 0 {
 		t.Errorf("插件进程不在 Job 里：IsProcessInJob=%d in=%d err=%v", r, in, callErr)
 	}
+}
+
+// 栈增长不得让 Job 信息的读写落到旧栈上（Issue #175）：在新 goroutine 里逐层加深调用栈，使某些深度恰好在进入 x/sys/windows 的
+// 封装时触发栈增长。每个深度的每种操作各用一个新 goroutine，因为同一次增长在一个 goroutine 里只发生一次。
+func TestJobInfoSurvivesStackGrowth(t *testing.T) {
+	f := newFixture(t)
+	p, _ := f.startPlugin(context.Background(), modeGraceful)
+
+	const depths = 1500 // 覆盖多次栈翻倍
+	var flagsBad, activeBad, newTreeBad []string
+	record := func(dst *[]string, depth int, got any, err error) {
+		*dst = append(*dst, fmt.Sprintf("深度 %d：%v（err=%v）", depth, got, err))
+	}
+	limitFlags := func(job windows.Handle) (uint32, error) {
+		var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		err := queryJobInfo(job, windows.JobObjectExtendedLimitInformation, &info)
+		return info.BasicLimitInformation.LimitFlags, err
+	}
+	for d := range depths {
+		atStackDepth(d, func() {
+			if got, err := limitFlags(p.tree.job); err != nil || got != windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE {
+				record(&flagsBad, d, got, err)
+			}
+		})
+		atStackDepth(d, func() {
+			if got, err := jobActive(p.tree.job); err != nil || got != 3 {
+				record(&activeBad, d, got, err)
+			}
+		})
+		atStackDepth(d, func() {
+			tr, err := newTree()
+			if err != nil {
+				record(&newTreeBad, d, nil, err)
+				return
+			}
+			defer tr.abort()
+			if got, err := limitFlags(tr.job); err != nil || got != windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE {
+				record(&newTreeBad, d, got, err)
+			}
+		})
+	}
+	for what, bad := range map[string][]string{
+		"查询 LimitFlags（期望 0x2000）": flagsBad, "jobActive（期望 3）": activeBad, "newTree 设置的 LimitFlags（期望 0x2000）": newTreeBad,
+	} {
+		if len(bad) > 0 {
+			t.Errorf("%s 在 %d 个栈深度出错，首个为 %s", what, len(bad), bad[0])
+		}
+	}
+}
+
+// atStackDepth 在新 goroutine 里递归 depth 层后调用 fn，并等它返回。
+func atStackDepth(depth int, fn func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		descend(depth, fn)
+	}()
+	<-done
+}
+
+//go:noinline
+func descend(depth int, fn func()) byte {
+	var pad [64]byte // 撑大栈帧
+	pad[depth%len(pad)] = 1
+	if depth == 0 {
+		fn()
+		return pad[0]
+	}
+	return pad[0] + descend(depth-1, fn)
 }
 
 var procIsProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
