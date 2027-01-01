@@ -75,6 +75,7 @@ class HistoryServiceServicer:
 
     def ListBars(self, request, context):
         """ListBars 返回一只代码在一段日期内的日线或 5 分钟线。日期含两端，最多 366 天；停牌日不返回。
+        结果按交易日、开始时刻升序。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -82,6 +83,7 @@ class HistoryServiceServicer:
 
     def ListAdjustFactors(self, request, context):
         """ListAdjustFactors 返回除权除息日落在一段日期内（含两端）的后复权因子，不限日期跨度。
+        结果按除权除息日升序。
 
         因子是自上市起累计的后复权因子，从除权除息日当天起生效，首个除权除息事件之前按 1 处理。
         前复权由后复权换算，不另传。要换算某个区间起点的价格，需要起点之前最近的一个因子，
@@ -92,7 +94,7 @@ class HistoryServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def ListCalendarDays(self, request, context):
-        """ListCalendarDays 逐日返回一段日期（含两端）的交易日历。来源没有的日期不返回，
+        """ListCalendarDays 逐日返回一段日期（含两端）的交易日历，按日期升序。来源没有的日期不返回，
         调用方按未知处理，不能当成非交易日。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)

@@ -67,14 +67,16 @@ const (
 // HistoryServiceClient is a client for the duohelm.marketdata.history.v1.HistoryService service.
 type HistoryServiceClient interface {
 	// ListBars 返回一只代码在一段日期内的日线或 5 分钟线。日期含两端，最多 366 天；停牌日不返回。
+	// 结果按交易日、开始时刻升序。
 	ListBars(context.Context, *connect.Request[v1.ListBarsRequest]) (*connect.Response[v1.ListBarsResponse], error)
 	// ListAdjustFactors 返回除权除息日落在一段日期内（含两端）的后复权因子，不限日期跨度。
+	// 结果按除权除息日升序。
 	//
 	// 因子是自上市起累计的后复权因子，从除权除息日当天起生效，首个除权除息事件之前按 1 处理。
 	// 前复权由后复权换算，不另传。要换算某个区间起点的价格，需要起点之前最近的一个因子，
 	// 调用方应从上市早期查起。
 	ListAdjustFactors(context.Context, *connect.Request[v1.ListAdjustFactorsRequest]) (*connect.Response[v1.ListAdjustFactorsResponse], error)
-	// ListCalendarDays 逐日返回一段日期（含两端）的交易日历。来源没有的日期不返回，
+	// ListCalendarDays 逐日返回一段日期（含两端）的交易日历，按日期升序。来源没有的日期不返回，
 	// 调用方按未知处理，不能当成非交易日。
 	ListCalendarDays(context.Context, *connect.Request[v1.ListCalendarDaysRequest]) (*connect.Response[v1.ListCalendarDaysResponse], error)
 	// ListIndexConstituents 返回指数成分股名单。不能返回不完整的名单。
@@ -151,14 +153,16 @@ func (c *historyServiceClient) ListIndexConstituents(ctx context.Context, req *c
 // service.
 type HistoryServiceHandler interface {
 	// ListBars 返回一只代码在一段日期内的日线或 5 分钟线。日期含两端，最多 366 天；停牌日不返回。
+	// 结果按交易日、开始时刻升序。
 	ListBars(context.Context, *connect.Request[v1.ListBarsRequest]) (*connect.Response[v1.ListBarsResponse], error)
 	// ListAdjustFactors 返回除权除息日落在一段日期内（含两端）的后复权因子，不限日期跨度。
+	// 结果按除权除息日升序。
 	//
 	// 因子是自上市起累计的后复权因子，从除权除息日当天起生效，首个除权除息事件之前按 1 处理。
 	// 前复权由后复权换算，不另传。要换算某个区间起点的价格，需要起点之前最近的一个因子，
 	// 调用方应从上市早期查起。
 	ListAdjustFactors(context.Context, *connect.Request[v1.ListAdjustFactorsRequest]) (*connect.Response[v1.ListAdjustFactorsResponse], error)
-	// ListCalendarDays 逐日返回一段日期（含两端）的交易日历。来源没有的日期不返回，
+	// ListCalendarDays 逐日返回一段日期（含两端）的交易日历，按日期升序。来源没有的日期不返回，
 	// 调用方按未知处理，不能当成非交易日。
 	ListCalendarDays(context.Context, *connect.Request[v1.ListCalendarDaysRequest]) (*connect.Response[v1.ListCalendarDaysResponse], error)
 	// ListIndexConstituents 返回指数成分股名单。不能返回不完整的名单。
