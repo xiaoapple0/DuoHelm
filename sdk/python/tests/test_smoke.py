@@ -7,6 +7,8 @@ from importlib import metadata
 from pathlib import Path
 
 from duohelm.echo.v1 import echo_pb2, echo_pb2_grpc
+from duohelm.marketdata.history.v1 import history_pb2, history_pb2_grpc
+from duohelm.marketdata.realtime.v1 import realtime_pb2, realtime_pb2_grpc
 from duohelm.plugin.v1 import lifecycle_pb2, lifecycle_pb2_grpc
 
 import duohelm_sdk
@@ -79,6 +81,75 @@ def test_echo_messages_round_trip() -> None:
     assert echo_pb2.EchoStreamRequest.FromString(stream_request.SerializeToString()) == stream_request
     stream_response = echo_pb2.EchoStreamResponse(message="s", pid=1)
     assert echo_pb2.EchoStreamResponse.FromString(stream_response.SerializeToString()) == stream_response
+
+
+def test_market_data_contracts_import_and_expose_the_services() -> None:
+    assert realtime_pb2.DESCRIPTOR.package == "duohelm.marketdata.realtime.v1"
+    assert history_pb2.DESCRIPTOR.package == "duohelm.marketdata.history.v1"
+    assert "RealtimeServiceStub" in dir(realtime_pb2_grpc)
+    assert "add_RealtimeServiceServicer_to_server" in dir(realtime_pb2_grpc)
+    assert "HistoryServiceStub" in dir(history_pb2_grpc)
+    assert "add_HistoryServiceServicer_to_server" in dir(history_pb2_grpc)
+
+
+def test_snapshot_optional_prices_distinguish_unset_from_zero() -> None:
+    unset = realtime_pb2.Snapshot(symbol="600000.SH", received_at_ns=1)
+    zero = realtime_pb2.Snapshot(
+        symbol="600000.SH",
+        received_at_ns=1,
+        source_time_ns=0,
+        last_price_e4=0,
+        open_price_e4=0,
+        prev_close_e4=0,
+    )
+    decoded_unset = realtime_pb2.Snapshot.FromString(unset.SerializeToString())
+    decoded_zero = realtime_pb2.Snapshot.FromString(zero.SerializeToString())
+    for field in ("source_time_ns", "last_price_e4", "open_price_e4", "prev_close_e4"):
+        assert not decoded_unset.HasField(field), field
+        assert decoded_zero.HasField(field), field
+
+
+def test_snapshot_batch_keeps_every_snapshot_of_the_same_minute_in_order() -> None:
+    # 同一代码、同一分钟内的开、高、低、收：一批里四份都要能放下，顺序不变。
+    minute_ns = 1_772_415_000_000_000_000
+    prices = [100_000, 101_500, 99_000, 100_500]
+    batch = realtime_pb2.SnapshotBatch(
+        snapshots=[
+            realtime_pb2.Snapshot(
+                symbol="600000.SH",
+                received_at_ns=minute_ns + i * 1_000_000_000,
+                source_time_ns=minute_ns + i * 1_000_000_000,
+                last_price_e4=price,
+                open_price_e4=prices[0],
+            )
+            for i, price in enumerate(prices)
+        ]
+    )
+    response = realtime_pb2.SubscribeResponse(snapshots=batch)
+    decoded = realtime_pb2.SubscribeResponse.FromString(response.SerializeToString())
+    assert decoded.WhichOneof("payload") == "snapshots"
+    assert [s.symbol for s in decoded.snapshots.snapshots] == ["600000.SH"] * 4
+    assert [s.last_price_e4 for s in decoded.snapshots.snapshots] == prices
+
+
+def test_source_status_can_express_a_partially_live_connection() -> None:
+    status = realtime_pb2.SourceStatus(
+        connections=[
+            realtime_pb2.Connection(
+                id=1,
+                state=realtime_pb2.CONNECTION_STATE_CONNECTED,
+                assigned_symbols=["600000.SH", "000001.SZ"],
+                live_symbols=["000001.SZ"],
+            )
+        ]
+    )
+    response = realtime_pb2.SubscribeResponse(status=status)
+    decoded = realtime_pb2.SubscribeResponse.FromString(response.SerializeToString())
+    assert decoded.WhichOneof("payload") == "status"
+    (connection,) = decoded.status.connections
+    assert connection.state == realtime_pb2.CONNECTION_STATE_CONNECTED
+    assert list(connection.assigned_symbols) == ["600000.SH", "000001.SZ"]
+    assert list(connection.live_symbols) == ["000001.SZ"]
 
 
 def test_sandbox_redirects_home_and_clears_project_env(sandbox: Path) -> None:
