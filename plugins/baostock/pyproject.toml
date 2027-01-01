@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "duohelm-baostock"
+version = "0.1.0"
+description = "DuoHelm baostock 历史行情插件"
+requires-python = ">=3.11"
+# duohelm-proto 必须直接声明：uv 只对直接依赖应用 [tool.uv.sources]。
+# baostock 用 == 精确固定：插件接管了库内部的连接（SocketUtil.connect 与全局连接变量），升级前要重读库源码。
+# 本目录不声明 dev 依赖：lint、类型检查与单元测试统一在 sdk/python 的工具链下运行。
+dependencies = ["duohelm-sdk", "duohelm-proto", "baostock==0.9.4"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["duohelm_baostock"]
+
+[tool.uv.sources]
+duohelm-sdk = { path = "../../sdk/python", editable = true }
+duohelm-proto = { path = "../../gen/python", editable = true }
+
+# lint 规则与 SDK 共用同一份（工具与版本固定在 sdk/python/pyproject.toml）。
+[tool.ruff]
+extend = "../../sdk/python/pyproject.toml"
