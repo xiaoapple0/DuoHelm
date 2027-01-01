@@ -118,6 +118,12 @@
 //   - R39：kernel/internal/marketdata/barstore（行情库的 K 线与复权因子存取，Issue #196；含子包与测试文件）只能依赖标准库、kernel/internal/store、kernel/internal/marketdata、
 //     kernel/internal/scheduler/civil 与 internal/testsandbox（与 R33 同型的白名单，只检查直接 import）。
 //
+// 历史行情唯一入口（Issue #196，设计见 docs/subsystems/marketdata.md）：
+//   - R40：kernel/internal/marketdata/history 不得（直接或间接）依赖 kernel/internal/supervisor 与 kernel/internal/scheduler（精确匹配，civil 子包不受限）；
+//   - 源码扫描（marketdata_test.go 的 TestHistoryServiceHasSingleEntry，不是依赖规则）：根模块里除入口包目录与 gen/ 之外的非测试 .go 文件不得出现
+//     标识符 NewHistoryServiceClient 或以 HistoryService_ 开头的标识符、对历史契约 historyv1connect 包的导入、以 /duohelm.marketdata.history.v1. 开头的
+//     字符串字面量。只用请求与响应类型不受限制；运行时拼接的方法名、反射与独立模块（desktop/、probes/）不在检查范围内。解析失败或没有扫描到入口包判失败。
+//
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，
 // 这些基础设施包也会经它间接依赖运行时层，同时触发 R9。

@@ -26,6 +26,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/gatewayclient"
 	"github.com/xiaoapple0/duohelm/kernel/internal/halt"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/history"
 	"github.com/xiaoapple0/duohelm/kernel/internal/remote"
 	"github.com/xiaoapple0/duohelm/kernel/internal/runver"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
@@ -112,6 +113,8 @@ type daemonReady struct {
 	DataDir string
 	// Market 是已打开的行情库（测试用它读写 marketdata.db）；随主库一起在停机时关闭。
 	Market *store.Market
+	// History 是历史行情的唯一入口（经 supervisor 取得插件连接），停机时在停用插件之前关闭。
+	History *history.Client
 	// Tasks 与 Engine 让测试登记任务并让引擎重新装载（Reload）。
 	Tasks  *scheduler.Store
 	Engine *scheduler.Engine
@@ -346,7 +349,8 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //  4. runver.Record 比较上次启动的版本，版本变化就在同一个写事务里更新记录并写审计 kernel.updated（from_version、to_version，Issue #87 P8.2c，记录行不合法即拒绝启动）；
 //     再写审计 kernel.start（version、schema_version、keyring_backend）；
 //  5. 创建事件总线，halt.Open 读出全局急停状态（行不合法即拒绝启动，Fail-Closed），读取 config 的 kernel/plugins.disabled
-//     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），启动调度器（WeekdayCalendar 覆盖当年与次年、Gate 为急停控制器、不注册任何任务）；
+//     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），创建历史行情入口（history.Client，此时只构造、不调用插件），
+//     启动调度器（WeekdayCalendar 覆盖当年与次年、Gate 为急停控制器、不注册任何任务）；
 //  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
 //     plugins.disabled 里的插件仍登记进 Manager（状态 off），只是不启动；
 //  7. 创建远程网页管理的热生效控制器（remoteController，Issue #86 R3a-2；此时只构造，不读库、不监听），随后启动控制 API（kernel/internal/api）并写状态文件
@@ -359,7 +363,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 // 转给它，急停与解除时向在线网关推送 SyncSafetyState；控制 API 的 ListGateways / PairGateway / UnpairGateway 经 gatewayAdapter 接到它。
 // --api=false 时仍保持已配对网关的连接与急停同步，只是没有配对入口。
 //
-// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
+// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
 // → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（依次关闭行情库、主库，再释放锁）。
 // 以后使用行情库的服务必须在 st.Close() 之前停止。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
@@ -489,6 +493,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		mgr  = supervisor.NewManager()
 		srv  *api.Server
 		rctl *remoteController
+		hist *history.Client
 
 		gwMgr *gatewayclient.Manager
 		fwd   *haltForwarder
@@ -528,6 +533,15 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		}
 		if gwMgr != nil {
 			gwMgr.Close()
+		}
+		// 在停用插件之前关闭历史行情入口：进行中的调用在这里取消并结束，不与插件停用和行情库关闭交错。
+		// 超时只记入错误，后面的步骤照常进行。
+		if hist != nil {
+			hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
+			if e := hist.Close(hctx); e != nil {
+				errs = append(errs, fmt.Errorf("关闭历史行情入口: %w", e))
+			}
+			hcancel()
 		}
 		if cfg.beforeStopPlugins != nil {
 			cfg.beforeStopPlugins()
@@ -613,6 +627,11 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	cal, err := calendarFor(time.Now())
 	if err != nil {
 		return fail(fmt.Errorf("构造调度日历: %w", err))
+	}
+	// 历史行情入口先于调度器创建，之后的定时任务可以直接使用它。
+	hist, err = history.New(history.Options{Market: market, Connect: historyConnect(mgr.Conn), Logger: logger})
+	if err != nil {
+		return fail(fmt.Errorf("创建历史行情入口: %w", err))
 	}
 	taskStore := scheduler.NewStore(st, alog, nil)
 	registry := scheduler.NewRegistry()
@@ -758,7 +777,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs), "api_addr", apiState.Addr)
 	if cfg.ready != nil {
 		cfg.ready(daemonReady{
-			Manager: mgr, APIState: apiState, DataDir: dataDir, Market: market, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
+			Manager: mgr, APIState: apiState, DataDir: dataDir, Market: market, History: hist, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
 			Remote: rctl, RemoteStore: remoteStore,
 		})
 	}
