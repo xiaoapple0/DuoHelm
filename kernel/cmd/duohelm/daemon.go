@@ -110,6 +110,8 @@ type daemonReady struct {
 	APIState apistate.State
 	// DataDir 是数据目录的绝对路径。
 	DataDir string
+	// Market 是已打开的行情库（测试用它读写 marketdata.db）；随主库一起在停机时关闭。
+	Market *store.Market
 	// Tasks 与 Engine 让测试登记任务并让引擎重新装载（Reload）。
 	Tasks  *scheduler.Store
 	Engine *scheduler.Engine
@@ -339,7 +341,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //
 // 启动：
 //  1. store.Open（数据目录、单实例锁、迁移）；
-//  2. audit.Verify：链校验失败即拒绝启动（Fail-Closed），错误里带第一个出错的 seq；
+//  2. audit.Verify：链校验失败即拒绝启动（Fail-Closed），错误里带第一个出错的 seq；链校验通过后经 st.OpenMarket 打开行情库 marketdata.db 并迁移，失败同样拒绝启动（此时还没有写 kernel.start）；
 //  3. 按 --secrets-backend 打开密钥库（none 跳过；--secrets-deferred-unlock 时以锁定态创建、不读口令文件）：口令错误、文件损坏、系统密钥库不可用都在这里失败，此时还没有写 kernel.start；
 //  4. runver.Record 比较上次启动的版本，版本变化就在同一个写事务里更新记录并写审计 kernel.updated（from_version、to_version，Issue #87 P8.2c，记录行不合法即拒绝启动）；
 //     再写审计 kernel.start（version、schema_version、keyring_backend）；
@@ -358,7 +360,8 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 // --api=false 时仍保持已配对网关的连接与急停同步，只是没有配对入口。
 //
 // 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
-// → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（释放锁）。
+// → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（依次关闭行情库、主库，再释放锁）。
+// 以后使用行情库的服务必须在 st.Close() 之前停止。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
 //
 // 无法再静默的目录参数错误（插件目录、runtime 目录、重复插件 ID）在打开数据目录之前就返回，不留下任何副作用。
@@ -423,6 +426,13 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		return fmt.Errorf("审计链校验失败，拒绝启动: %w", err)
 	}
 	logger.Info("审计链校验通过", "records", vr.Records, "head_seq", vr.HeadSeq)
+
+	// 行情库（仍属第 2 步）。放在写 kernel.start 之前：打不开就拒绝启动，不会留下没有对应 kernel.stop 的记录；由 st.Close 一起关闭。
+	market, err := st.OpenMarket(ctx)
+	if err != nil {
+		return fmt.Errorf("打开数据目录 %q 的行情库，拒绝启动: %w", dataDir, err)
+	}
+	logger.Info("行情库已打开", "file", store.MarketDBFileName)
 
 	// 3. 密钥库
 	var lockHook lockStateHook // 回调在事件总线与审计就绪后才接上（见 secrets 延迟解锁的装配）
@@ -748,7 +758,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs), "api_addr", apiState.Addr)
 	if cfg.ready != nil {
 		cfg.ready(daemonReady{
-			Manager: mgr, APIState: apiState, DataDir: dataDir, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
+			Manager: mgr, APIState: apiState, DataDir: dataDir, Market: market, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
 			Remote: rctl, RemoteStore: remoteStore,
 		})
 	}

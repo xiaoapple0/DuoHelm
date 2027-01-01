@@ -51,12 +51,18 @@ func mig(sqls ...string) fstest.MapFS {
 	return fs
 }
 
-// rawDB 用独立的 sql.DB 打开同一个数据库文件（测试自己持有的“另一个进程”），busy_timeout 毫秒可调。
+// rawDB 用独立的 sql.DB 打开同一个主库文件（测试自己持有的“另一个进程”），busy_timeout 毫秒可调。
 func rawDB(t *testing.T, dir string, busyMS int) *sql.DB {
+	t.Helper()
+	return rawDBFile(t, filepath.Join(dir, DBFileName), busyMS)
+}
+
+// rawDBFile 与 rawDB 相同，但打开指定的库文件。
+func rawDBFile(t *testing.T, path string, busyMS int) *sql.DB {
 	t.Helper()
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout("+strconv.Itoa(busyMS)+")")
-	db, err := sql.Open("sqlite", filepath.Join(dir, DBFileName)+"?"+q.Encode())
+	db, err := sql.Open("sqlite", path+"?"+q.Encode())
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
@@ -91,4 +97,37 @@ func tableExists(t *testing.T, db *sql.DB, name string) bool {
 		t.Fatalf("sqlite_master: %v", err)
 	}
 	return n > 0
+}
+
+// checkPragmas 在 db 的 4 个同时持有的连接上逐一读回五项 PRAGMA。
+func checkPragmas(t *testing.T, name string, db *sql.DB, wantQueryOnly string) {
+	t.Helper()
+	ctx := context.Background()
+	const n = 4
+	conns := make([]*sql.Conn, 0, n)
+	for range n { // 同时持有 n 个连接，迫使连接池打开 n 个不同的物理连接
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("%s: Conn: %v", name, err)
+		}
+		conns = append(conns, c)
+	}
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for i, c := range conns {
+		for pragma, want := range map[string]string{
+			"journal_mode": "wal", "foreign_keys": "1", "busy_timeout": "5000", "synchronous": "2", "query_only": wantQueryOnly,
+		} {
+			var got string
+			if err := c.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil {
+				t.Fatalf("%s 连接 %d: PRAGMA %s: %v", name, i, pragma, err)
+			}
+			if got != want {
+				t.Errorf("%s 连接 %d: PRAGMA %s = %q，期望 %q", name, i, pragma, got, want)
+			}
+		}
+	}
 }

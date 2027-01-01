@@ -395,14 +395,14 @@ var violationCases = []struct {
 
 	// R9：基础设施层不依赖插件运行时层。同一目录里新增文件时包名要与已有文件一致（impAs），
 	// 放进无人导入的子包则不会经 store、eventbus 等被其他包间接依赖而同时触发别的规则。
-	{"R9 store 依赖 supervisor", "R9", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/supervisor")}, "kernel/internal/store/bad → kernel/internal/supervisor"},
+	{"R9 store 依赖 supervisor（同时违反 R12）", "R12+R9", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/supervisor")}, "kernel/internal/store/bad → kernel/internal/supervisor"},
 	{"R9 audit 依赖 pluginipc", "R9", map[string]string{"kernel/internal/audit/x.go": impAs("audit", "internal/pluginipc")}, "kernel/internal/audit → internal/pluginipc"},
 	{"R9 config 依赖 supervisor", "R9", map[string]string{"kernel/internal/config/x.go": impAs("config", "kernel/internal/supervisor")}, "kernel/internal/config → kernel/internal/supervisor"},
 	{"R9 secrets 依赖 pluginipc", "R9", map[string]string{"kernel/internal/secrets/x.go": impAs("secrets", "internal/pluginipc")}, "kernel/internal/secrets → internal/pluginipc"},
 	{"R9 scheduler 依赖 supervisor", "R9", map[string]string{"kernel/internal/scheduler/x.go": impAs("scheduler", "kernel/internal/supervisor")}, "kernel/internal/scheduler → kernel/internal/supervisor"},
 	{"R9 scheduler 的子包依赖 pluginipc", "R9", map[string]string{"kernel/internal/scheduler/civil/x.go": impAs("civil", "internal/pluginipc")}, "kernel/internal/scheduler/civil → internal/pluginipc"},
 	{"R9 config 的测试文件依赖 supervisor", "R9", map[string]string{"kernel/internal/config/x_test.go": impAs("config", "kernel/internal/supervisor")}, "kernel/internal/config → kernel/internal/supervisor"},
-	{"R9 store 经中间包间接依赖 pluginipc", "R9", map[string]string{
+	{"R9 store 经中间包间接依赖 pluginipc（直接导入中间包同时违反 R12）", "R12+R9", map[string]string{
 		"kernel/internal/store/bad/bad.go": imp("kernel/internal/mid"),
 		"kernel/internal/mid/mid.go":       imp("internal/pluginipc"),
 	}, "kernel/internal/store/bad → kernel/internal/mid → internal/pluginipc"},
@@ -444,6 +444,11 @@ var violationCases = []struct {
 	{"R12 store 的子包依赖 secrets", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/secrets")}, "kernel/internal/store/bad → kernel/internal/secrets"},
 	{"R12 store 的子包依赖 eventbus", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/eventbus")}, "kernel/internal/store/bad → kernel/internal/eventbus"},
 	{"R12 store 的子包依赖 scheduler", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/scheduler")}, "kernel/internal/store/bad → kernel/internal/scheduler"},
+	// R12 第二组：直接导入 kernel/ 下任何其他包都违规，包括黑名单里没有、将来才出现的包。
+	{"R12 store 依赖行情包", "R12", map[string]string{"kernel/internal/store/x.go": impAs("store", "kernel/internal/marketdata"), "kernel/internal/marketdata/m.go": "package marketdata\n"}, "kernel/internal/store → kernel/internal/marketdata"},
+	{"R12 store 的子包依赖行情包", "R12", map[string]string{"kernel/internal/store/bad/bad.go": imp("kernel/internal/marketdata"), "kernel/internal/marketdata/m.go": "package marketdata\n"}, "kernel/internal/store/bad → kernel/internal/marketdata"},
+	{"R12 store 的测试文件依赖 core", "R12", map[string]string{"kernel/internal/store/x_test.go": impAs("store", "kernel/internal/core")}, "kernel/internal/store → kernel/internal/core"},
+	{"R12 store 的外部测试包依赖 kernel/apistate", "R12", map[string]string{"kernel/internal/store/x_x_test.go": "package store_test\n\nimport _ \"" + realModule + "/kernel/apistate\"\n"}, "kernel/internal/store → kernel/apistate"},
 	{"R12 store 依赖 audit", "R12", map[string]string{"kernel/internal/store/x.go": impAs("store", "kernel/internal/audit")}, "kernel/internal/store → kernel/internal/audit"},
 	{"R12 store 的测试文件依赖 audit", "R12", map[string]string{"kernel/internal/store/x_test.go": impAs("store", "kernel/internal/audit")}, "kernel/internal/store → kernel/internal/audit"},
 	{"R12 store 经中间包间接依赖 config", "R12", map[string]string{

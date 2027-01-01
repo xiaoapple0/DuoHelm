@@ -13,7 +13,7 @@ import (
 func currentUID() int { return -1 }
 
 // mkdirPrivate 新建目录并一步设置受保护的私有 DACL（当前用户与 SYSTEM 完全控制、对子对象可继承）：
-// 目录里随后创建的 duohelm.db、duohelm.lock、secrets.enc、api.json 都继承它。已存在时返回 os.ErrExist，不修改它。
+// 目录里随后创建的 duohelm.db、marketdata.db、duohelm.lock、secrets.enc、api.json 都继承它。已存在时返回 os.ErrExist，不修改它。
 func mkdirPrivate(path string) error { return winacl.SetPrivateDir(path) }
 
 // chmodPrivate 在 Windows 上无事可做：mkdirPrivate 创建时已经设好 DACL。

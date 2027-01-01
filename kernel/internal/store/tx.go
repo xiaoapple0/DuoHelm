@@ -11,7 +11,7 @@ import (
 // errZeroWriteTx 表示使用了不是由 [Store.WithWriteTx] 构造的 [WriteTx]。
 var errZeroWriteTx = errors.New("store: WriteTx 必须由 WithWriteTx 提供")
 
-// WriteTx 是一个已取得 SQLite 写锁的事务。它只能由 [Store.WithWriteTx] 构造（字段不导出），
+// WriteTx 是一个已取得 SQLite 写锁的事务。它只能由 [Store.WithWriteTx] 或 [Market.WithWriteTx] 构造（字段不导出），
 // 且只在 fn 执行期间有效：fn 返回后连接已归还，再使用会得到 sql.ErrConnDone。
 // fn 返回前必须关闭自己打开的 *sql.Rows。
 type WriteTx struct {
@@ -42,29 +42,35 @@ func (t *WriteTx) QueryRowContext(ctx context.Context, query string, args ...any
 	return t.conn.QueryRowContext(ctx, query, args...)
 }
 
-// WithWriteTx 是全库唯一的写入口：
+// WithWriteTx 是主库唯一的写入口：
 //
 //   - 同一 Store 的写事务在进程内串行（信号量，等待期间尊重 ctx 取消）；
 //   - 事务在开始时就取得 SQLite 写锁（BEGIN IMMEDIATE），之后的读写都在写锁之下，
 //     不会因“读后升级写锁”返回 SQLITE_BUSY，也不会在 WAL 读快照上算出重复的序号；
 //   - fn 返回 nil 才提交；fn 返回错误或 panic 都回滚（panic 回滚后继续向上抛）。
 //
-// 不可重入：在 fn 里再调用 WithWriteTx 或 [Store.Close] 会等待自己而死锁（ctx 取消时才返回）。
-func (s *Store) WithWriteTx(ctx context.Context, fn func(*WriteTx) error) (err error) {
+// 不可重入：在 fn 里再调用 WithWriteTx 会等待自己（ctx 取消时才返回），调用 [Store.Close] 会一直死锁。
+// fn 里也不得开行情库的写事务或调用 [Store.OpenMarket]（见包文档“用法约定”）。
+func (s *Store) WithWriteTx(ctx context.Context, fn func(*WriteTx) error) error {
+	return s.withWriteTx(ctx, fn)
+}
+
+// withWriteTx 是两个库共用的写事务实现，契约见 [Store.WithWriteTx]。
+func (d *database) withWriteTx(ctx context.Context, fn func(*WriteTx) error) (err error) {
 	if fn == nil {
 		return errors.New("store: WithWriteTx 的 fn 不能为空")
 	}
 	select {
-	case s.sem <- struct{}{}:
+	case d.sem <- struct{}{}:
 	case <-ctx.Done():
 		return fmt.Errorf("store: 等待写事务: %w", ctx.Err())
 	}
-	defer func() { <-s.sem }()
-	if s.closed.Load() {
+	defer func() { <-d.sem }()
+	if d.closed.Load() {
 		return ErrClosed
 	}
 
-	conn, err := s.wdb.Conn(ctx)
+	conn, err := d.wdb.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("store: 取得写连接: %w", err)
 	}

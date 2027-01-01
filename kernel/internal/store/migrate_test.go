@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -184,6 +186,33 @@ func TestMigrationsApplyLateLowerVersion(t *testing.T) {
 	)})
 	if got, want := strings.Join(appliedVersions(t, s), ","), "0010_early,0030_late"; got != want {
 		t.Errorf("已应用 = %s，期望 %s", got, want)
+	}
+}
+
+// 两个迁移目录里的每个 .sql 文件都要在同目录 README.md 的编号分配表里登记。
+func TestMigrationFilesAreRegisteredInReadme(t *testing.T) {
+	checked := 0
+	for _, dir := range []string{"migrations", "marketmigrations"} {
+		readme, err := os.ReadFile(filepath.Join(dir, "README.md"))
+		if err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		for _, e := range entries {
+			if !strings.EqualFold(filepath.Ext(e.Name()), ".sql") {
+				continue
+			}
+			checked++
+			if !strings.Contains(string(readme), e.Name()) {
+				t.Errorf("%s/%s 没有登记在 %s/README.md 里", dir, e.Name(), dir)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("一个 .sql 文件都没有检查到，检查没有生效")
 	}
 }
 

@@ -159,6 +159,105 @@ func TestDaemonAssemblyEmptyPluginsDir(t *testing.T) {
 	}
 }
 
+// daemon 启动时打开行情库、停机时关闭它：运行中可读写，停机后锁已释放、数据还在，审计序列不变。
+func TestDaemonOpensAndClosesMarketDB(t *testing.T) {
+	testsandbox.New(t)
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	h := startDaemon(t, daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir})
+	market := h.ready.Market
+	if market == nil {
+		t.Fatal("daemonReady.Market 应非 nil")
+	}
+	write := func(query string) error {
+		return market.WithWriteTx(ctx, func(tx *store.WriteTx) error {
+			_, err := tx.ExecContext(ctx, query)
+			return err
+		})
+	}
+	if err := write(`CREATE TABLE probe (x INTEGER)`); err != nil {
+		t.Fatalf("运行中写行情库: %v", err)
+	}
+	if err := write(`INSERT INTO probe VALUES (42)`); err != nil {
+		t.Fatalf("运行中写行情库: %v", err)
+	}
+	var got int
+	if err := market.DB().QueryRowContext(ctx, `SELECT x FROM probe`).Scan(&got); err != nil || got != 42 {
+		t.Fatalf("运行中读行情库 = %d, %v", got, err)
+	}
+	if fi, err := os.Stat(filepath.Join(dataDir, store.MarketDBFileName)); err != nil || fi.IsDir() {
+		t.Fatalf("行情库文件应在数据目录下: %v", err)
+	}
+	if err := h.stop(t); err != nil {
+		t.Fatalf("停机失败: %v", err)
+	}
+	if err := write(`INSERT INTO probe VALUES (43)`); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("停机后行情库应已关闭: %v", err)
+	}
+	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
+		t.Errorf("审计 = %s，期望 kernel.start,kernel.stop", got)
+	}
+	st, err := store.Open(ctx, dataDir)
+	if err != nil {
+		t.Fatalf("停机后锁应已释放: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	reopened, err := st.OpenMarket(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = 0
+	if err := reopened.DB().QueryRowContext(ctx, `SELECT x FROM probe`).Scan(&got); err != nil || got != 42 {
+		t.Errorf("停机后行情数据应还在: %d, %v", got, err)
+	}
+}
+
+// 行情库版本高于本程序：daemon 拒绝启动，不新增审计，锁已释放；换回原文件后能正常启动。
+func TestDaemonRefusesIncompatibleMarketDB(t *testing.T) {
+	testsandbox.New(t)
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	cfg := daemonConfig{PluginsDir: t.TempDir(), DataDir: dataDir}
+	if err := runOnce(t, cfg); err != nil {
+		t.Fatalf("首次运行: %v", err)
+	}
+	path := filepath.Join(dataDir, store.MarketDBFileName)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("首次运行应已创建行情库: %v", err)
+	}
+
+	st, err := store.Open(ctx, dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	market, err := st.OpenMarket(ctx)
+	if err == nil {
+		err = market.WithWriteTx(ctx, func(tx *store.WriteTx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, applied_at_ns) VALUES (9999, 'future', 0)`)
+			return err
+		})
+	}
+	if err := errors.Join(err, st.Close()); err != nil {
+		t.Fatalf("把行情库改成更高版本: %v", err)
+	}
+
+	err = runRefused(t, cfg)
+	if !errors.Is(err, store.ErrSchemaTooNew) || !strings.Contains(err.Error(), store.MarketDBFileName) {
+		t.Errorf("err = %v，期望带 %s 的 ErrSchemaTooNew", err, store.MarketDBFileName)
+	}
+	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
+		t.Errorf("拒绝启动不应新增审计: %s", got)
+	}
+
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runOnce(t, cfg); err != nil {
+		t.Fatalf("恢复行情库后应能正常启动: %v", err)
+	}
+}
+
 // 用真实的 sim-echo：审计依次是 kernel.start、该插件的 plugin.state 序列、kernel.stop，且 Verify 通过。
 func TestDaemonAssemblySimEcho(t *testing.T) {
 	pluginsDir, err := filepath.Abs("../../../plugins")
