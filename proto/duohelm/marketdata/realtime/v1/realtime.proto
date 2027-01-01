@@ -1,0 +1,197 @@
+syntax = "proto3";
+
+// 实时行情插件与内核之间的契约（插件实现 RealtimeService，内核调用）。本文件的注释是插件与内核共同遵守的依据。
+//
+// 共同约定（与 duohelm.marketdata.history.v1 相同）：
+//   - 证券代码：`600000.SH`、`159915.SZ` 格式（6 位数字、点、大写交易所后缀），只收沪深股票与 ETF。
+//   - 价格：int64，单位 0.0001 元，字段名以 `_e4` 结尾，不用浮点数；一律是未复权价。
+//   - 成交量：int64，单位是股（ETF 为份），不是手；换算由插件负责。
+//   - 时刻：Unix 纳秒，字段名以 `_ns` 结尾。日期：`YYYY-MM-DD`，按 Asia/Shanghai。
+//   - 可能没有的值用 optional，未设置表示没有，不用 0 代替。
+//   - 分钟 K 线用开始时刻标记，区间左闭右开；来源用结束时刻标记的，由插件换算。
+//   - 开盘集合竞价的成交归入当天第一根，收盘集合竞价的成交归入当天最后一根。1 分钟线因此是
+//     09:30 至 11:29、13:00 至 14:59，共 240 个位置。
+//   - 盘后固定价格交易（如科创板、创业板 15:05 起）的成交不计入任何分钟线。日线成交量与快照累计成交量
+//     是否包含它尚未按来源核实，调用方不能假设它们等于分钟线成交量之和。
+//   - 来源没有给出的分钟不补造。
+//   - 出错必须返回错误状态，不能返回空结果。成功且为空，只表示来源明确答复没有数据。
+//   - 错误码：参数不合法 INVALID_ARGUMENT；来源连不上或超时 UNAVAILABLE；超出来源容量或请求次数
+//     RESOURCE_EXHAUSTED；来源返回的内容无法解析或校验不过 INTERNAL。本契约的 Subscribe 另有 ABORTED 与
+//     DATA_LOSS，GetIntradayBars 另有 NOT_FOUND。
+//   - 只追加字段，不改号、不删字段。
+package duohelm.marketdata.realtime.v1;
+
+// RealtimeService 提供盘中实时快照与当天的 1 分钟 K 线。
+//
+// # 快照不能丢
+//
+//   - 来源推来的每份快照都要发出，不得抽样、合并，也不得只留最新的。一批里可以有同一代码的多份快照。
+//     同一代码的快照按收到顺序发，分批不能改变顺序。
+//   - 只有这几种快照不发：已知属于之前交易日的；代码失效期间从旧连接迟到的；生效前暂存、但到连接断开或
+//     代码退订时仍未生效的（后两种见“同一条流里的先后顺序”）。
+//   - 连接状态同样不能丢弃或合并。
+//   - 插件必须给等待发送的消息设上限，不能无限占用内存，具体数值由插件定。超过上限时立即以 DATA_LOSS
+//     结束这条流，不能改为丢弃部分快照后继续发。
+//   - 积压不用 RESOURCE_EXHAUSTED 表示：它已用于超出来源容量，那种情况重试也没用；积压则应重新订阅，
+//     调用方必须能分清两者。
+//
+// # 有缺口时怎么补
+//
+//   - 流因任何原因结束时，尚未发出的快照都可能丢失。流结束或代码失效都会让涉及的分钟出现缺口，
+//     包括恢复时正在走的那一分钟。
+//   - 调用方不能把这些分钟的自算结果当成完整 K 线。应重新订阅，等代码重新生效后，再用 GetIntradayBars
+//     查询补齐。必须先生效、后查询，查询结果才能和后续快照接上。
+//   - 流因被新流取代而结束（ABORTED）时，由新流的使用方负责补齐，旧流的使用方不要自动重新订阅，
+//     避免两边互相取代。
+//
+// # 什么时候算生效
+//
+//   - 来源对订阅请求有成功答复的，以答复为准；没有单独答复的，以当前连接上收到该代码的第一份行情为准。
+//   - 发出订阅请求、分配到连接，都不算生效。
+//   - 每条新流里，所有代码都从未生效开始。
+//
+// # 什么时候算实时价
+//
+// 两条必须同时满足：
+//
+//  1. 最近一份连接状态里，该代码在某个 CONNECTED 连接的 live_symbols 中；
+//  2. 该快照是在代码这一次生效之后，从同一条流里收到的。
+//
+// 代码一旦离开 live_symbols（断线、退订、换连接等），之前的快照立即不再算实时价。重新生效后，要等收到
+// 新快照才恢复；只看到重新生效、还没有新快照时仍按不可用处理。旧快照仍可用于计算它所属那一分钟的 K 线。
+// 连接状态未指定，或名单不符合约定时，调用方对相关代码按不可用处理。
+//
+// # 同一条流里的先后顺序
+//
+//   - 生效：先发 live_symbols 含该代码的状态，再发它的快照。用第一份行情判断生效的，也要先发状态，
+//     再发这份快照。
+//   - 订阅请求已发出、代码尚未生效时，从当前连接收到的该代码行情（例如早于订阅答复到达的推送）不能直接
+//     丢弃：先暂存，等含该代码的状态发出后按收到顺序发，暂存的部分同样计入等待发送的上限。到连接断开或
+//     代码退订时仍未生效的，暂存行情随之丢弃，涉及的分钟按缺口处理。
+//   - 失效：先发失效前已收到、尚未发出的全部快照，再发移除该代码的状态。
+//   - 从失效到再次生效之间，不发该代码的快照。旧连接迟到的数据直接丢弃，不能放到再次生效之后发。
+//   - 断线后很快重连成功，也必须先发一份移除代码的状态，再发重新生效的状态。所以前后两份状态里都生效的
+//     代码，可以认为中间没有断过，快照也没有丢。
+service RealtimeService {
+  // Subscribe 订阅实时快照。
+  //
+  //   - 每条请求带完整的代码列表，替换之前的订阅。插件只处理差异，未变化的代码不能中断推送。
+  //     空列表表示全部退订。
+  //   - 列表顺序有意义：插件按顺序给尚未分配的代码分配连接；仍在列表中的代码保持原连接。希望落在靠后
+  //     连接上的代码放在列表后面（例如先放指数成分股、再放自选），只对当次新分配的代码有保证。
+  //   - 代码不合法或重复返回 INVALID_ARGUMENT；超出来源容量返回 RESOURCE_EXHAUSTED，不能悄悄截断。
+  //     这两种错误会结束整条流，订阅中途的更新被拒绝时也一样：之前已生效的全部订阅随之失效，重新订阅
+  //     数百只代码可能需要数十秒。调用方应在发送前自行校验代码。契约目前不提供来源容量上限，数量无法
+  //     预先校验，超限要靠 RESOURCE_EXHAUSTED 得知。
+  //   - 同一时刻只有一条有效的流。新流取代旧流，旧流以 ABORTED 结束。流结束后订阅失效，之前收到的
+  //     快照也不再算实时价。
+  //   - 等待发送的消息积压超限时以 DATA_LOSS 结束。
+  //   - 收到第一条请求后，不等行情源连上就先发一份连接状态；之后每次变化都发。
+  rpc Subscribe(stream SubscribeRequest) returns (stream SubscribeResponse);
+
+  // GetIntradayBars 返回一只代码在指定交易日的 1 分钟 K 线，按开始时刻升序。
+  //
+  //   - 来源给出了正在走的那一根时照常返回，由调用方按 as_of_ns 区分是否走完。
+  //   - 来源给不出所要求交易日的数据时（例如超出来源保留的范围，或来源给出的是别的日期）返回 NOT_FOUND，
+  //     不能返回别的日期。
+  //   - 开盘前查当天同样适用：只有来源明确答复当天还没有数据时才返回成功的空结果，否则返回错误。
+  rpc GetIntradayBars(GetIntradayBarsRequest) returns (GetIntradayBarsResponse);
+}
+
+message SubscribeRequest {
+  // 完整的订阅列表，顺序有意义（见 Subscribe）。
+  repeated string symbols = 1;
+}
+
+message SubscribeResponse {
+  oneof payload {
+    SnapshotBatch snapshots = 1;
+    SourceStatus status = 2;
+  }
+}
+
+message SnapshotBatch {
+  // 可以包含同一代码的多份快照；同一代码按收到顺序排列。
+  repeated Snapshot snapshots = 1;
+}
+
+// Snapshot 是某只证券在某一时刻的行情。
+//
+// 快照属于哪一分钟，按 source_time_ns 判断；没有时用 received_at_ns。
+message Snapshot {
+  string symbol = 1;
+  // 插件收到的时刻，必填。
+  int64 received_at_ns = 2;
+  // 来源自带的行情时刻。
+  optional int64 source_time_ns = 3;
+  // 最新价与开盘价：当天还没有成交时不设置，不能用昨收填充。
+  optional int64 last_price_e4 = 4;
+  optional int64 open_price_e4 = 5;
+  optional int64 prev_close_e4 = 6;
+  // 当天累计成交量（股或份）。
+  int64 volume = 7;
+  // 买档与卖档：各 0 至 5 档，从最优价开始排；没有价格的档位不返回。
+  repeated Level bids = 8;
+  repeated Level asks = 9;
+}
+
+message Level {
+  int64 price_e4 = 1;
+  // 该档的挂单量（股或份）。
+  int64 volume = 2;
+}
+
+// SourceStatus 每次都给出全部连接，整份替换上一份。
+message SourceStatus {
+  repeated Connection connections = 1;
+}
+
+// ConnectionState 只描述连接本身，与某只代码是否生效是两件事。
+enum ConnectionState {
+  // 调用方对相关代码按不可用处理。
+  CONNECTION_STATE_UNSPECIFIED = 0;
+  // 首次建连，或断线后正在重连，还不能发订阅请求。live_symbols 必须为空。
+  CONNECTION_STATE_CONNECTING = 1;
+  // 连接可用，可以发订阅请求，但不代表订阅已完成。live_symbols 随订阅逐步增加，可以为空或只有一部分。
+  CONNECTION_STATE_CONNECTED = 2;
+  // 多次重连仍不成功。插件可以继续重试，重试期间保持此状态直到连上。live_symbols 必须为空。
+  CONNECTION_STATE_INTERRUPTED = 3;
+}
+
+message Connection {
+  // 连接编号。
+  int32 id = 1;
+  ConnectionState state = 2;
+  // 进入当前状态的时刻。
+  int64 state_changed_at_ns = 3;
+  // 给人看的说明文字。
+  string detail = 4;
+  // 计划由这个连接负责的代码。只说明分配，不代表有行情。
+  repeated string assigned_symbols = 5;
+  // 已生效的代码：来源已确认当前这次连接上的订阅。必须是 assigned_symbols 的子集。
+  repeated string live_symbols = 6;
+}
+
+message GetIntradayBarsRequest {
+  string symbol = 1;
+  // 交易日，YYYY-MM-DD。
+  string trade_date = 2;
+}
+
+message GetIntradayBarsResponse {
+  // 插件向来源发出查询之前的时刻。一根 K 线的结束时刻不晚于它才算走完。
+  int64 as_of_ns = 1;
+  // 按开始时刻升序。
+  repeated Bar bars = 2;
+}
+
+// Bar 是一根 1 分钟 K 线。
+message Bar {
+  // 开始时刻。
+  int64 start_time_ns = 1;
+  int64 open_price_e4 = 2;
+  int64 high_price_e4 = 3;
+  int64 low_price_e4 = 4;
+  int64 close_price_e4 = 5;
+  int64 volume = 6;
+}

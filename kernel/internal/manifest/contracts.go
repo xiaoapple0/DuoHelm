@@ -12,6 +12,12 @@ import (
 // LifecycleContract 是每个插件都必须声明的主生命周期契约名。
 const LifecycleContract = "duohelm.plugin.v1"
 
+// 行情插件的契约名（proto 包名），内核按它查找实时与历史行情插件。
+const (
+	RealtimeMarketDataContract = "duohelm.marketdata.realtime.v1"
+	HistoryMarketDataContract  = "duohelm.marketdata.history.v1"
+)
+
 // SemVer 是 CheckCompatibility 使用的语义化版本。预发布后缀 Pre 只用于展示与 ParseSemVer 的往返，
 // 契约兼容性只比较 Major 与 Minor。
 type SemVer struct {
@@ -154,6 +160,9 @@ func KernelContracts() map[string]SemVer {
 	return map[string]SemVer{
 		LifecycleContract: {Major: 1, Minor: 0, Patch: 0},
 		"duohelm.echo.v1": {Major: 1, Minor: 0, Patch: 0},
+
+		RealtimeMarketDataContract: {Major: 1, Minor: 0, Patch: 0},
+		HistoryMarketDataContract:  {Major: 1, Minor: 0, Patch: 0},
 	}
 }
 
