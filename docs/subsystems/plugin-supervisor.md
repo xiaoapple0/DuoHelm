@@ -177,7 +177,7 @@ func (c *PluginConn) Err() error            // 有效时 nil，失效后 ErrPlug
 - 只接受这几种 `grpc.CallOption`：`StaticMethod`、`Header`、`Trailer`、`MaxCallRecvMsgSize`、`MaxCallSendMsgSize`、`WaitForReady`。其他（含 nil 和自定义类型）在发请求前以 `InvalidArgument` 拒绝，文本只写类型名。带回调的选项里，`OnFinish` 会拿到未脱敏的底层错误，`PerRPCCredentials` 会拿到带 Token 的请求 ctx；用白名单使 grpc 新增的选项默认被拒绝。
 - 不设默认超时，不自动重试（上层要按请求次数限流）。
 
-**流**：`Context()` 返回的是调用方 ctx 加上连接有效期约束的那条 ctx，**不是底层流的 ctx**，所以出站元数据里没有鉴权头，调用方自己放的元数据仍在。流在读到结束或错误、非服务端流的唯一响应读完、调用方取消 ctx、连接失效时释放资源，之后这条 ctx 处于已取消状态。`SendMsg` 返回 `io.EOF` 时不释放，仍要靠 `RecvMsg` 取真实错误。
+**流**：`Context()` 返回的是调用方 ctx 加上连接有效期约束的那条 ctx，**不是底层流的 ctx**，所以出站元数据里没有鉴权头，调用方自己放的元数据仍在。流在读到结束或错误（含 `Header` / `SendMsg` 返回的非 `io.EOF` 错误）、非服务端流的唯一响应读完、调用方取消 ctx、连接失效时释放资源，之后这条 ctx 处于已取消状态。`SendMsg` 返回 `io.EOF` 时不释放，仍要靠 `RecvMsg` 取真实错误。
 
 **错误转换与脱敏**：一元调用和流的方法返回错误前统一按会话 Token 脱敏并限长 1024 字节，重建为同错误码的 status 错误，原错误链与 status details 不透传（需要结构化信息的契约应放在响应消息里）；`io.EOF` 原样返回。连接失效、调用方 ctx 仍有效且错误码为 `Canceled` / `Unavailable` 时，错误满足 `errors.Is(err, ErrPluginUnavailable)` 且错误码是 `Unavailable`；调用方自己取消或超时保持 `Canceled` / `DeadlineExceeded`。
 

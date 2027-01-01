@@ -99,7 +99,8 @@ func (c *PluginConn) Invoke(ctx context.Context, method string, args, reply any,
 	return c.translate(ctx, c.live.cc.Invoke(callCtx, method, args, reply, opts...))
 }
 
-// NewStream 实现流式调用。返回的流在读到结束或错误、非服务端流的唯一响应读完、ctx 取消或连接失效时释放资源。
+// NewStream 实现流式调用。返回的流在读到结束或错误（含 Header / SendMsg 返回的非 io.EOF 错误）、非服务端流的唯一响应
+// 读完、ctx 取消或连接失效时释放资源。
 //
 // 流的 Context() 是发起调用的 ctx 加上连接有效期约束，不含鉴权元数据；流结束并释放资源后它处于已取消状态。
 func (c *PluginConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
@@ -169,6 +170,10 @@ func methodOfContract(method, contract string) bool {
 func (c *PluginConn) bind(ctx context.Context) (callCtx context.Context, unbind func()) {
 	callCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.live.ctx, cancel)
+	// AfterFunc 在另一个协程里执行 cancel。precheck 之后连接可能刚好失效，这里同步取消，请求不会带着未取消的 ctx 发出。
+	if c.live.ctx.Err() != nil {
+		cancel()
+	}
 	return callCtx, func() {
 		stop()
 		cancel()
@@ -224,6 +229,10 @@ func (s *pluginStream) Context() context.Context { return s.ctx }
 
 func (s *pluginStream) Header() (metadata.MD, error) {
 	md, err := s.inner.Header()
+	// grpc 约定：从 Header 或 SendMsg 收到非 nil、非 io.EOF 的错误即表示流已结束，调用方可以不再读取。
+	if err != nil && err != io.EOF {
+		s.release()
+	}
 	return md, s.conn.translate(s.callerCtx, err)
 }
 

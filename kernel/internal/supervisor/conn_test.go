@@ -21,6 +21,7 @@ import (
 
 	echov1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/echo/v1"
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
+	"github.com/xiaoapple0/duohelm/internal/pluginipc"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 )
 
@@ -793,6 +794,71 @@ func TestConnStreamReleasesResources(t *testing.T) {
 			t.Error("连接失效后流 ctx 应已取消")
 		}
 	})
+}
+
+// headerErrStream 是 Header 返回指定错误的底层流；fakeConn 的 NewStream 总是返回它。
+type headerErrStream struct {
+	grpc.ClientStream
+	err error
+}
+
+func (s headerErrStream) Header() (metadata.MD, error) { return nil, s.err }
+
+type fakeConn struct {
+	grpc.ClientConnInterface
+	stream grpc.ClientStream
+}
+
+func (f fakeConn) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+	return f.stream, nil
+}
+
+// 当前版本的 grpc 在 Header 里吞掉错误，但它的公开约定允许返回，所以用假的底层流覆盖。
+func TestStreamHeaderErrorReleasesResources(t *testing.T) {
+	token, err := pluginipc.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		left int32
+	}{
+		{"错误即流结束", status.Error(codes.Internal, "boom"), 0},
+		{"EOF 时不提前释放", io.EOF, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := newLiveConn(fakeConn{stream: headerErrStream{err: tc.err}}, token)
+			defer live.cancel()
+			conn := &PluginConn{contract: echoContract, live: live}
+			stream, err := conn.NewStream(context.Background(), &grpc.StreamDesc{ServerStreams: true}, echov1.EchoService_EchoStream_FullMethodName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stream.Header(); status.Code(err) != status.Code(tc.err) {
+				t.Fatalf("Header = %v", err)
+			}
+			if n := live.streams.Load(); n != tc.left || (stream.Context().Err() == nil) != (tc.left == 1) {
+				t.Errorf("未释放的流 = %d，流 ctx.Err = %v，期望剩 %d 条", n, stream.Context().Err(), tc.left)
+			}
+		})
+	}
+}
+
+// 连接已失效时，bind 返回的 ctx 必须立即处于取消状态，不能等 AfterFunc 的协程去取消。
+func TestBindOnRevokedConnIsCanceledSynchronously(t *testing.T) {
+	live := newLiveConn(nil, pluginipc.Token{})
+	live.cancel()
+	conn := &PluginConn{live: live}
+	// 只靠 AfterFunc 时能否观察到未取消取决于调度，多试几次。
+	for i := range 1000 {
+		ctx, unbind := conn.bind(context.Background())
+		err := ctx.Err()
+		unbind()
+		if err == nil {
+			t.Fatalf("第 %d 次：连接已失效，bind 出来的 ctx 却还没取消", i+1)
+		}
+	}
 }
 
 func TestLongStreamDoesNotAffectHealth(t *testing.T) {
