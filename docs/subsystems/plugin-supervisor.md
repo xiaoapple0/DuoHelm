@@ -1,8 +1,8 @@
 # 插件进程托管引擎（Plugin Supervisor）
 
-本参考文档描述内核如何把一个插件目录托管成“六状态机 + 受监督的进程”：清单与兼容判定、拉起前静态判定、本机 IPC 与鉴权、握手校验、Health 探活、退避重启、进程树清理、优雅停用与日志转发，以及把它们装配起来的 `duohelm daemon` 入口。它整合 `manifest`（清单与兼容判定）、`proctree`（进程树）、`pluginipc`（本机传输与会话 Token）与 `gen/go/duohelm/plugin/v1`（Lifecycle gRPC），只描述当前已落地的实现。
+本参考文档描述内核如何把一个插件目录托管成“六状态机 + 受监督的进程”：清单与兼容判定、拉起前静态判定、本机 IPC 与鉴权、握手校验、Health 探活、退避重启、进程树清理、优雅停用与日志转发、内核其他模块按契约调用插件业务接口，以及把它们装配起来的 `duohelm daemon` 入口。它整合 `manifest`（清单与兼容判定）、`proctree`（进程树）、`pluginipc`（本机传输与会话 Token）与 `gen/go/duohelm/plugin/v1`（Lifecycle gRPC），只描述当前已落地的实现。
 
-文档结构：先是职责与源码真相源，接着依次是清单（manifest）、本机 IPC 与鉴权（pluginipc）、进程树清理（proctree）三个构件各自的契约，然后是主运行时路径、超时与退避策略、状态转换、daemon 装配与信号停机、包依赖方向（archtest R6–R8，R11），最后是约束、失败行为与验证命令。
+文档结构：先是职责与源码真相源，接着依次是清单（manifest）、本机 IPC 与鉴权（pluginipc）、进程树清理（proctree）三个构件各自的契约，然后是主运行时路径、超时与退避策略、状态转换、调用插件业务接口、daemon 装配与信号停机、包依赖方向（archtest R6–R8，R11），最后是约束、失败行为与验证命令。
 
 ## 职责与边界
 
@@ -14,11 +14,13 @@
   - 永久错误与瞬态错误的分类、指数退避、稳定窗口、连续失败上限自动暂停；
   - 停用：Shutdown RPC → 超时后 `proctree.Terminate` 强杀整棵进程树 → 清理会话目录；
   - 并发消费插件 stdout / stderr，逐行脱敏会话 Token 后转发到 `log/slog`；
-  - `Manager`：一组插件的批量启动 / 并发停用与单插件故障隔离。
+  - `Manager`：一组插件的批量启动 / 并发停用与单插件故障隔离；
+  - 内核的其他模块按契约名取得业务连接（见“调用插件业务接口”）。
 - **不负责**：
   - 创建或修复插件的环境：**`supervisor` 本身永远不创建环境**，环境里没有可用的解释器时，该插件直接进入 `failed`（默认 `.venv` 的原因里带 `uv sync --frozen` 提示；显式 `VenvDir` 的原因里提示 `duohelm plugin setup` 或 `--auto-setup-venv`），不重试。默认情况下 daemon 也不创建环境，必须由人在启动 daemon 之前准备好（`task py:sync-plugins` 只为仓库内的 `plugins/sim-echo` 准备）；Issue #87 P8.1b 起 daemon 可选带 `--auto-setup-venv`，在拉起每个插件前经根 `internal/pyenv` 在数据目录准备环境（见“daemon 装配与信号停机”），`duohelm plugin setup` 可在 daemon 之外一次性建好；
   - 依赖安装（`uv sync` 等）本身：引擎不内置安装逻辑。环境准备与拉起分离的边界是 `CommandBuilder`——它在进程拉起**之前**被调用，任何环境准备（包括由调用方注入的 `uv sync`）都应放在构建器内或 `Start` 之前，其耗时不计入握手时限；握手时钟从构建器返回、进程被拉起的那一刻才开始；默认构建器只检查环境目录（`LaunchSpec.VenvDir`，空则 `<插件目录>/.venv`）里的解释器是否存在（缺失为永久错误）；daemon 的 `--auto-setup-venv` 正是靠包装 `CommandBuilder` 在这个边界上做环境准备；
-  - 插件间通信、Ingress、工具注册与 M4 之后的 capability / 独立网关判定（M1 的平台不兼容只是临时语义）；
+  - 业务调用的自动重试、限流、请求排队与默认超时，以及在多个提供同一契约的插件之间选择或自动切换；
+  - 插件间通信、插件调用内核的反向通道、Ingress、工具注册与 M4 之后的 capability / 独立网关判定（M1 的平台不兼容只是临时语义）；
   - 持久化状态：状态只存在于内核进程内存，内核重启后从 `off` 开始。
 
 ## 单一真相源（Source of Truth）
@@ -32,7 +34,8 @@
 | 握手身份与契约校验 | [`kernel/internal/supervisor/handshake.go`](../../kernel/internal/supervisor/handshake.go) |
 | 默认命令构建（环境目录的解释器，`VenvDir` 空则 `.venv`） | [`kernel/internal/supervisor/launch.go`](../../kernel/internal/supervisor/launch.go) |
 | stdout / stderr 转发与脱敏 | [`kernel/internal/supervisor/logpipe.go`](../../kernel/internal/supervisor/logpipe.go) |
-| 多插件管理 | [`kernel/internal/supervisor/manager.go`](../../kernel/internal/supervisor/manager.go) |
+| 多插件管理与按契约查找连接（`Conn` / `WaitConn`） | [`kernel/internal/supervisor/manager.go`](../../kernel/internal/supervisor/manager.go) |
+| 业务连接 `PluginConn`：失效、方法与调用选项限制、错误脱敏、流包装 | [`kernel/internal/supervisor/conn.go`](../../kernel/internal/supervisor/conn.go) |
 | 清单 Schema、校验与兼容判定（依赖） | [`kernel/internal/manifest`](../../kernel/internal/manifest)：Schema 与默认值见 [`manifest.go`](../../kernel/internal/manifest/manifest.go)，校验规则见 [`validate.go`](../../kernel/internal/manifest/validate.go)，网络端点见 [`network.go`](../../kernel/internal/manifest/network.go) |
 | 进程树管理与已知边界（依赖） | [`internal/proctree`](../../internal/proctree)（Issue #85 G0b 起位于根 `internal/`，供网关托管真实插件进程复用）：包注释 [`proctree.go`](../../internal/proctree/proctree.go) 是各平台机制与已知边界的权威描述 |
 | 本机传输、环境变量注入契约与会话 Token（依赖） | [`internal/pluginipc`](../../internal/pluginipc)（Issue #85 G0b 起位于根 `internal/`，供网关托管真实插件进程复用）：包注释 [`pluginipc.go`](../../internal/pluginipc/pluginipc.go) 是传输与安全边界的权威描述 |
@@ -88,8 +91,8 @@ Windows 上读写 Job 信息只能经 `setJobInfo` / `queryJobInfo`：它们在�
 
 1. `Start`：`manifest.Load` → `SupportsPlatform` → `CheckCompatibility`，三者任一失败都在**拉起进程之前**落到终态并返回包装了 `ErrNotStarted` 的错误；通过后进入 `starting` 并启动运行协程，立即返回。
 2. 每次尝试（`attempt`）：创建 `pluginipc.Session`（轮换的一次性 Token）→ `CommandBuilder` 构建命令（默认 `cmd.Dir=pluginDir`，环境目录 `VenvDir`（空则 `.venv`）的 python `-m <entrypoint>`；子进程环境经 `pluginipc.InterpreterEnv` 强制 `PYTHONUNBUFFERED=1`、`PYTHONUTF8=1` 与 `PYTHONDONTWRITEBYTECODE=1`，后者让安装目录保持只读、不破坏 macOS `.app` 签名封印，Issue #151 U0，与网关 host 共用同一处）→ `proctree.Start`（以 `context.Background()` 启动，使 `Stop` 能先走优雅关闭）→ 并发消费两条管道 → 等待就绪文件 → 建连 → `Handshake` 并校验。握手时限从 `CommandBuilder` 返回、进程拉起之后起算（环境准备不计入），覆盖就绪等待、建连与 RPC。
-3. 握手通过进入 `active`：按 `HealthInterval` 周期 `Health`，连续 `HealthFailureThreshold` 次失败或进程退出即结束本次运行；持续 active 满 `StableWindow` 后连续失败计数清零。
-4. 结束一次运行（`finish`）：仅当已握手且为优雅停用时发 Shutdown RPC；超时或不适用则 `Terminate` 强杀进程树；等待进程退出、关闭连接、在 `DrainTimeout` 内收尽日志协程、关闭会话。
+3. 握手通过进入 `active`（业务连接与该状态在同一次持锁更新里写入）：按 `HealthInterval` 周期 `Health`，连续 `HealthFailureThreshold` 次失败或进程退出即结束本次运行；持续 active 满 `StableWindow` 后连续失败计数清零。
+4. 结束一次运行：探活循环一返回（停用、进程退出、探活失败或 panic）就**先让业务连接失效，再做任何清理**，顺序是 连接失效 → Shutdown RPC（仅优雅停用）→ `Terminate` → 关闭底层连接 → 收尽日志与关闭会话。Shutdown RPC 仅当已握手且为优雅停用时发送；超时或不适用则 `Terminate` 强杀进程树；等待进程退出、关闭连接、在 `DrainTimeout` 内收尽日志协程、关闭会话。失效必须排在 Shutdown RPC 之前：Python SDK 在宽限期内等进行中的调用结束，挂着推送流时每次停用都会等满宽限期。
 5. 瞬态失败（拉起失败、握手超时、运行期崩溃、探活失败）计入连续失败并退避重启；达到 `MaxConsecutiveFailures` 转 `paused`（`AutoPaused=true`）。永久错误直接转 `failed`。`Stop` / `Pause` 在任何阶段（含退避等待）立即取消并等待运行协程退出。
 
 ## 超时与退避策略
@@ -134,11 +137,55 @@ Windows 上读写 Job 信息只能经 `setJobInfo` / `queryJobInfo`：它们在�
 
 - **只在状态值真正变化后触发**：所有状态变化都经同一个 `update`，`from` 是变化前的状态、`to` 是变化后的状态，`reason` 是变化后的 `Status.Reason`（已脱敏并限长，不含会话 Token）。同一状态内的字段更新不触发：退避中的 starting → starting（`InBackoff`、`BackoffDelay`）、`LauncherPID`、稳定窗口到期清零连续失败计数都没有回调；初始的 `off` 不算一次变化，所以新建的 Supervisor 在第一次 `Start` 之前没有任何回调。
 - **`pluginID` 取变化后的 `Status.PluginID`**：清单读取或解析失败时（`Start` 里的 `reject(StateFailed, …)` 路径）清单没有 ID，`pluginID` 是**空串**，`to` 是 `failed`；此后清单修复、再次 `Start` 的 `failed → starting` 起 `pluginID` 即为清单里的 ID。平台 / 契约不兼容已读出清单，`pluginID` 非空。回调**不另传插件目录**：每个 Supervisor 只托管一个 `PluginDir`，调用方在构造时就知道它，用闭包捕获即可。
-- **锁与调用线程**：回调**不持有保护状态的 `mu`**，因此回调里可以安全调用 `Status` / `WaitFor`。但它是同步调用的：`Start` / `Stop` / `Pause` 触发的变化在它们持有的 `ctl` 之下、运行协程触发的变化（握手通过转 active、崩溃重启、转 failed / paused）在运行协程里，而 `Stop` / `Pause` 会等待运行协程退出。所以回调必须快速返回（需要耗时处理就只把事件交给自己的队列），**不得调用 `Start` / `Stop` / `Pause`**（会死锁）。
+- **锁与调用线程**：回调**不持有保护状态的 `mu`**，因此回调里可以安全调用 `Status` / `WaitFor`。但它是同步调用的：`Start` / `Stop` / `Pause` 触发的变化在它们持有的 `ctl` 之下、运行协程触发的变化（握手通过转 active、崩溃重启、转 failed / paused）在运行协程里，而 `Stop` / `Pause` 会等待运行协程退出。所以回调必须快速返回（需要耗时处理就只把事件交给自己的队列），**不得调用 `Start` / `Stop` / `Pause`**（会死锁），也不得调用会等待状态变化的 `Manager.WaitConn`（不阻塞的 `Manager.Conn` 可以）。
 - **串行且有序**：同一个 Supervisor 的回调不会并发，也不会乱序，`from` 恒等于上一次回调的 `to`（所有状态变化要么在 `ctl` 之下发生，要么发生在 `ctl` 持有者正在等待的运行协程里，同一时刻只有一个写入者）。不同 Supervisor 之间互不保证顺序。
 - **panic 隔离**：回调的 panic 在 `notify` 里被捕获并记一条错误日志，不影响状态机、插件托管与其他插件；运行协程内部 panic 转 failed 的恢复路径里回调再 panic 也不会让进程崩溃。
 
 本回调属于 M2.8a：supervisor 内没有事件总线与审计的调用，那两者只在 `kernel/cmd/duohelm` 里通过它接入（M2.8b，见下一节）。
+
+## 调用插件业务接口
+
+内核的其他模块经 `Manager` 按契约名（如 `duohelm.echo.v1`）取得连接，直接交给生成的 gRPC 客户端使用。**目前没有业务调用方**，只有测试使用这组接口。真相源是 [`manager.go`](../../kernel/internal/supervisor/manager.go) 与 [`conn.go`](../../kernel/internal/supervisor/conn.go)。
+
+```go
+func (m *Manager) Conn(contract string) (*PluginConn, error)                           // 立即返回
+func (m *Manager) WaitConn(ctx context.Context, contract string) (*PluginConn, error) // 等到可用或 ctx 结束
+
+func (c *PluginConn) PluginID() string      // 清单 ID，不是 Manager 里的登记名
+func (c *PluginConn) Done() <-chan struct{} // 失效时关闭
+func (c *PluginConn) Err() error            // 有效时 nil，失效后 ErrPluginUnavailable
+```
+
+**哪些插件算已启用**：状态是 `starting`（含退避）或 `active`，并且本次启动所用清单声明了该契约。`off` / `paused` / `failed` / `incompatible` 不参与；握手时插件多报的契约不算。两个已启用插件声明同一契约就算冲突，即使只有一个是 `active`（否则一个插件短暂重启时调用方会被悄悄切到另一个）；已经取得的连接不因后来的冲突失效。
+
+**错误**（均可用 `errors.Is` 判断）：
+
+| 错误 | 含义 | `WaitConn` 的处理 |
+| --- | --- | --- |
+| `ErrNoProvider` | 没有已启用的插件提供该契约 | 继续等 |
+| `ErrPluginUnavailable` | 插件已启用但此刻不能用（启动中、退避中、正在停用或重启），也用于已失效的旧连接 | 继续等 |
+| `ErrAmbiguousProvider` | 多个已启用插件声明同一契约，文本按登记名排序列出 | 立即返回 |
+| `ErrContractNotCallable` | 契约名为空或是 `duohelm.plugin.v1`；或经连接调用了不属于该契约的方法 | 立即返回 |
+
+`WaitConn` 因 ctx 结束返回时，错误同时满足 `ctx.Err()` 与最后一次的不可用原因；ctx 已结束时不返回连接。它不得在 `OnStateChange` 里调用。
+
+**连接的生效与失效**：一个 `PluginConn` 绑定一次拉起和一份契约。插件停用、重启或崩溃被发现后连接永久失效，进行中的请求与流随之结束；新的连接用 `WaitConn` 取。失效不改 `Status`、不触发 `OnStateChange`。
+
+**调用限制**：
+
+- 方法名必须是 `/<契约名>.<服务名>/<方法名>`（服务名与方法名不含点），所以业务连接调不了插件的 `Shutdown`。
+- 只接受这几种 `grpc.CallOption`：`StaticMethod`、`Header`、`Trailer`、`MaxCallRecvMsgSize`、`MaxCallSendMsgSize`、`WaitForReady`。其他（含 nil 和自定义类型）在发请求前以 `InvalidArgument` 拒绝，文本只写类型名。带回调的选项里，`OnFinish` 会拿到未脱敏的底层错误，`PerRPCCredentials` 会拿到带 Token 的请求 ctx；用白名单使 grpc 新增的选项默认被拒绝。
+- 不设默认超时，不自动重试（上层要按请求次数限流）。
+
+**流**：`Context()` 返回的是调用方 ctx 加上连接有效期约束的那条 ctx，**不是底层流的 ctx**，所以出站元数据里没有鉴权头，调用方自己放的元数据仍在。流在读到结束或错误、非服务端流的唯一响应读完、调用方取消 ctx、连接失效时释放资源，之后这条 ctx 处于已取消状态。`SendMsg` 返回 `io.EOF` 时不释放，仍要靠 `RecvMsg` 取真实错误。
+
+**错误转换与脱敏**：一元调用和流的方法返回错误前统一按会话 Token 脱敏并限长 1024 字节，重建为同错误码的 status 错误，原错误链与 status details 不透传（需要结构化信息的契约应放在响应消息里）；`io.EOF` 原样返回。连接失效、调用方 ctx 仍有效且错误码为 `Canceled` / `Unavailable` 时，错误满足 `errors.Is(err, ErrPluginUnavailable)` 且错误码是 `Unavailable`；调用方自己取消或超时保持 `Canceled` / `DeadlineExceeded`。
+
+**调用方约定**：
+
+- **响应消息和响应元数据原样透传、不脱敏**。插件如果主动回显 Token，这里不拦截，调用方不得把它们整条写入日志。
+- 进程刚崩溃、托管层还没发现时，调用得到普通的 `Unavailable`，此时 `Done` 尚未关闭，`Conn` 可能仍返回同一条连接。收到 `Unavailable` 后应先等 `Done` 或自己的退避时间，再调用 `WaitConn`，不能立即循环重试。
+- Python SDK 默认只有 16 个工作线程，每条长推送流一直占用一个，Health 也要用；契约和插件要控制同时存在的长流数量。
 
 ## 网关侧的最小插件宿主（gateway/internal/host，Issue #85 G2e）
 
@@ -187,15 +234,16 @@ Windows 上读写 Job 信息只能经 `setJobInfo` / `queryJobInfo`：它们在�
 
 - **契约不兼容 ≠ 平台不兼容**：`Status.Incompatible` 区分二者。平台不兼容是 M1 临时语义（见“清单”一节）。
 - **不假设 Windows 启动器 PID 等于插件 `os.getpid()`**：venv 的 `python.exe` 是转发器，`Status.LauncherPID` 只是内核直接拉起的子进程。
-- **Token 不落日志**：会话 Token 仅经环境变量传给插件；转发的每行输出先脱敏再截断（含跨截断边界的前缀），状态与错误文本不含 Token。每次重启重新生成 Token。插件可控的文本（Health `status_message`、gRPC 错误、Shutdown 错误、握手字段、就绪文件错误）进入日志与 `Status.Reason` 前统一整串脱敏并限制在 1024 字节内（UTF-8 字符边界截断并带截断标记）；被净化的错误保持原始错误链，永久错误 / 停用判定不受影响。
+- **Token 不落日志**：会话 Token 仅经环境变量传给插件；转发的每行输出先脱敏再截断（含跨截断边界的前缀），状态与错误文本不含 Token。每次重启重新生成 Token。插件可控的文本（Health `status_message`、gRPC 错误、Shutdown 错误、握手字段、就绪文件错误）进入日志与 `Status.Reason` 前统一整串脱敏并限制在 1024 字节内（UTF-8 字符边界截断并带截断标记）；被净化的错误保持原始错误链，永久错误 / 停用判定不受影响。交给调用方的对象（`PluginConn`、流包装及它们返回的错误）另有规则：调用方可能把它们整个打印出来，而 `fmt` 用反射展开未导出字段、不调用字段的方法，所以它们**不得用字符串、字节切片等可展开的字段保存 Token 或由它拼成的文本，也不得引用含明文 `secret` 的 `instance`**；只持有捕获了 `pluginipc.Token` 的脱敏闭包，错误对象只保存已脱敏文本、错误码和固定错误值。也不要用自定义 `Format` / `LogValue` 代替这条规则（打印外层结构体的未导出字段时它们不会被调用）。
 - **日志读取有界**：单行上限 `LogLineMax`（默认 64KB），超长部分截断并继续消费到行尾；按 UTF-8 字符边界截断，不产生非法序列。stdout 与 stderr 各由独立协程并发读取，避免管道写满导致插件阻塞。
-- **并发模型**：`ctl` 互斥串行化 `Start` / `Stop` / `Pause`；`mu` 保护状态且不跨阻塞 I/O 持有；每次拉起创建的协程都在清理步骤中被等待，`Stop` 返回时无协程残留。`OnStateChange` 在释放 `mu` 之后同步调用（`ctl` 可能仍被持有），所以回调须快速返回且不得调用 `Start` / `Stop` / `Pause`，见“状态转换”一节。
+- **并发模型**：`ctl` 互斥串行化 `Start` / `Stop` / `Pause`；`mu` 保护状态、本次启动声明的契约与当前业务连接，且不跨阻塞 I/O 持有；`Manager.mu` 与 `Supervisor.mu` 不同时持有；连接失效时先在 `mu` 内摘下连接并唤醒等待者，释放后再取消它的 context；`WaitConn` 每轮在一次持锁内同时读出各插件的状态、契约、连接与变化通道再等待，不新增常驻协程；每次拉起创建的协程都在清理步骤中被等待，`Stop` 返回时无协程残留。`OnStateChange` 在释放 `mu` 之后同步调用（`ctl` 可能仍被持有），所以回调须快速返回且不得调用 `Start` / `Stop` / `Pause`，见“状态转换”一节。
 - **故障隔离**：每个插件有独立 `Supervisor`、会话与协程；运行协程内的 panic 被捕获并转为该插件的 `failed`，不影响其他插件。
 - **校验 fail-closed**：握手响应缺字段、版本不可解析或契约缺失都视为不匹配，不当作“空”或“兼容”。
 
 ## 失败与兼容行为
 
 - 默认参数：Health 间隔 5s、探活超时取清单值（默认 2s）、连续 3 次失败重启；退避 1s→2s→4s→…，上限 30s；稳定窗口 60s；连续 5 次失败转 `paused`。三个生命周期超时取清单声明且不超过 `manifest.Max*MS`。
+- 插件停用或重启时业务连接立即失效；插件不响应取消时仍可能等满 Shutdown 时限，之后由强杀兜底。插件崩溃到托管层发现之间有短暂窗口，业务调用只得到普通的 `Unavailable`。
 - 负数选项在 `New` 阶段报错，不被静默改成默认值。
 - 停用时 Shutdown RPC 超时或失败不阻止强杀（有测试覆盖）；`Terminate` 失败时保留 `failed` 状态与错误，**并保留进程树句柄**：再次 `Stop` / `Start` 会真正重试终止，成功后才转 `off` / 继续拉起（经未导出的 `Options.startProc` 注入失败，有测试覆盖）。
 - **依赖边界（`archtest` R34，Issue #87 P8.4b）**：根模块内只有 `kernel/cli`、`kernel/cmd/duohelm`、`gateway/cmd/duohelm-gateway` 能导入 `internal/pyenv`，`supervisor` 及其余内部包都不能（独立模块 `desktop/` 不在根模块扫描内，由 `desktop_test.go` 的 `desktopRules` 单独禁止），所以“`supervisor` 永远不创建环境”由机械规则而非约定保证；环境准备只能经 `CommandBuilder` 边界由 daemon 装配层注入。`pyenv` 自身只依赖标准库、`go-toml` 与 `internal/testsandbox`（R33）。网关宿主 `duohelm-gateway` 目前没有接入 `pyenv`，要求 `--plugin-dir` 里已有 `.venv`。
@@ -216,6 +264,8 @@ task test
 ```
 
 测试以 `TestHelperProcess` 重入自身作为轻量 mock 插件（经 `CommandBuilder` 注入），全部离线、在 `internal/testsandbox` 沙箱内运行，覆盖六种状态、永久错误不重试、退避中 `Stop`、稳定窗口重置、并发 `StopAll`、双管道不死锁、Token 脱敏（含 Health / RPC / 握手等插件可控文本）、`Terminate` 失败后的 `Stop` / `Start` 重试、构造命令期间 `Stop` 不拉起、非连续 Health 失败不重启与 `KernelContracts` 克隆；`OnStateChange` 的测试（`onstatechange_test.go`）覆盖转换序列与连续的 `from` / `to` 链、同状态更新不触发、回调内调用 `Status` / `WaitFor` 不被内部锁阻塞（带超时，违反约定时以断言失败收场）、回调 panic 不影响 active / Stop / 永久错误 / 内部 panic 恢复，以及损坏清单时 `pluginID` 为空串且 `to = failed`。
+
+业务连接的测试（`conn_test.go`，模拟插件另注册 Echo 服务）覆盖按契约调用、各种不可用原因、冲突、停用与崩溃后失效（`TestStopRevokesConnBeforeShutdown` 锁定失效先于 Shutdown RPC）、`WaitConn`、方法与调用选项限制、错误脱敏、流 `Context()` 不含 Token、直接打印对象不含 Token、调用方取消、流资源释放与长流下的探活；真实 SDK 的 `TestSimEchoBusinessConn` 在 `e2e_simecho_test.go`，用停用耗时确认没有等满宽限期。
 
 supervisor 的 `VenvDir` 测试（`venvdir_test.go`）覆盖默认构造器改用 `VenvDir` 内的解释器（旧 `.venv` 里的干扰解释器不被选中）、缺解释器的永久错误与提示、相对路径转绝对、纯空白被拒绝与 `Options.VenvDir` 原样交给构造器（`LaunchSpec.VenvDir`）。
 

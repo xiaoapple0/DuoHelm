@@ -84,7 +84,7 @@ type Options struct {
 	//   - 调用时不持有保护状态的内部锁（mu），回调里可以安全调用 [Supervisor.Status] / [Supervisor.WaitFor]。
 	//     但由 Start / Stop / Pause 触发的变化是在它们持有的 ctl 之下同步调用的，运行协程触发的变化则在运行协程里
 	//     同步调用，而 Stop / Pause 会等待运行协程退出：所以回调必须尽快返回（不得做阻塞 I/O 或长时间等待），
-	//     且不得调用 Start / Stop / Pause（会死锁）。需要做耗时处理时，回调只应把事件交给自己的队列。
+	//     且不得调用 Start / Stop / Pause（会死锁），也不得调用会等待状态变化的 [Manager.WaitConn]。需要做耗时处理时，回调只应把事件交给自己的队列。
 	//   - 同一个 Supervisor 的回调是串行的，且按状态变化发生的先后顺序调用：每次调用的 from 等于上一次调用的 to。
 	//   - 回调 panic 会被捕获并记一条错误日志，不影响插件托管与状态机。
 	OnStateChange func(pluginID string, from, to State, reason string)

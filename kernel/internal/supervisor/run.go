@@ -235,8 +235,13 @@ func (s *Supervisor) attempt(ctx context.Context, m *manifest.Manifest, launch i
 	if cb := cfg.onActive; cb != nil {
 		cb(in.sess, in.conn)
 	}
-	s.update(func(st *Status) { st.State, st.Reason = StateActive, "握手成功" })
+	live := newLiveConn(in.conn, in.sess.Token())
+	defer s.revokeConn(live) // panic 路径：后注册的 defer 先执行，仍是先失效再清理
+	// 连接与 active 在同一次 update 里写入：看到 active 的人一定能取到连接。
+	s.update(func(st *Status) { st.State, st.Reason, s.conn = StateActive, "握手成功", live })
 	err = in.serve(ctx)
+	// 必须在任何清理（含 Shutdown RPC）之前失效：挂着的业务流会让插件的优雅停止等满宽限期。
+	s.revokeConn(live)
 	if errors.Is(err, errStopped) {
 		in.finish(true) // 停用：先 Shutdown RPC，再强杀兜底；清理失败由上面的 defer 填入 res
 		return attemptResult{err: errStopped}

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -16,9 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	echov1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/echo/v1"
 	pluginv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/plugin/v1"
 	"github.com/xiaoapple0/duohelm/internal/pluginipc"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
@@ -108,6 +113,7 @@ func (f *fakePlugin) Handshake(_ context.Context, _ *pluginv1.HandshakeRequest) 
 }
 
 func (f *fakePlugin) Health(ctx context.Context, _ *pluginv1.HealthRequest) (*pluginv1.HealthResponse, error) {
+	i := f.hn.Add(1) // 第几次探活
 	switch f.mode {
 	case modeHealthFail:
 		return &pluginv1.HealthResponse{Ready: false, StatusMessage: "故意不就绪"}, nil
@@ -115,13 +121,12 @@ func (f *fakePlugin) Health(ctx context.Context, _ *pluginv1.HealthRequest) (*pl
 		<-ctx.Done()
 		return nil, ctx.Err()
 	case modeHealthFlap:
-		i := f.hn.Add(1)
 		writeMarker(f.dir, "health-"+f.n+"-"+strconv.Itoa(int(i)), "1")
 		if i == 1 || i == 2 || i == 4 || i == 5 {
 			return &pluginv1.HealthResponse{Ready: false, StatusMessage: "抖动"}, nil
 		}
 	case modeLeakHealth:
-		if f.hn.Add(1)%2 == 1 {
+		if i%2 == 1 {
 			return &pluginv1.HealthResponse{Ready: false, StatusMessage: "token=" + f.tok}, nil
 		}
 		return nil, status.Error(codes.Internal, "token="+f.tok)
@@ -142,6 +147,80 @@ func (f *fakePlugin) Shutdown(ctx context.Context, _ *pluginv1.ShutdownRequest) 
 	}
 	f.once.Do(func() { close(f.stop) })
 	return &pluginv1.ShutdownResponse{}, nil
+}
+
+// fakeEcho 是模拟插件的业务服务（duohelm.echo.v1）。请求里的 message 兼作指令：
+// "crash" 让进程立刻退出；"leak" 返回在文本与 details 里回显会话 Token 的错误；"count" 返回已收到的业务调用数；
+// "health-count" 返回已收到的探活数；流里的 "push" 让服务端持续推送直到流结束。其余原样回显。
+type fakeEcho struct {
+	echov1.UnimplementedEchoServiceServer
+	f     *fakePlugin
+	calls atomic.Int32 // 收到的业务调用（一元请求与建立的流）
+}
+
+func (e *fakeEcho) leakError() error {
+	st, err := status.New(codes.FailedPrecondition, "token="+e.f.tok).WithDetails(&echov1.EchoRequest{Message: e.f.tok})
+	if err != nil {
+		return status.Error(codes.Internal, "构造 details 失败")
+	}
+	return st.Err()
+}
+
+func (e *fakeEcho) Echo(ctx context.Context, req *echov1.EchoRequest) (*echov1.EchoResponse, error) {
+	n := e.calls.Add(1)
+	reply := req.GetMessage()
+	switch reply {
+	case "crash":
+		os.Exit(7)
+	case "leak":
+		return nil, e.leakError()
+	case "count":
+		reply = strconv.Itoa(int(n))
+	case "health-count":
+		reply = strconv.Itoa(int(e.f.hn.Load()))
+	}
+	_ = grpc.SetHeader(ctx, metadata.Pairs("x-echo-header", "h"))
+	_ = grpc.SetTrailer(ctx, metadata.Pairs("x-echo-trailer", "t"))
+	if d := req.GetDelayMs(); d > 0 {
+		select {
+		case <-time.After(time.Duration(d) * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &echov1.EchoResponse{Message: reply, Pid: int64(os.Getpid())}, nil
+}
+
+func (e *fakeEcho) EchoStream(stream grpc.BidiStreamingServer[echov1.EchoStreamRequest, echov1.EchoStreamResponse]) error {
+	e.calls.Add(1)
+	for {
+		req, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		resp := &echov1.EchoStreamResponse{Message: req.GetMessage(), Pid: int64(os.Getpid())}
+		switch req.GetMessage() {
+		case "leak":
+			return e.leakError()
+		case "push":
+			for {
+				if err := stream.Send(resp); err != nil {
+					return err
+				}
+				select {
+				case <-time.After(10 * time.Millisecond):
+				case <-stream.Context().Done():
+					return stream.Context().Err()
+				}
+			}
+		}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
 }
 
 func pluginMain(mode, dir string) int {
@@ -174,6 +253,7 @@ func pluginMain(mode, dir string) int {
 	}
 	fp := &fakePlugin{mode: mode, dir: dir, n: n, stop: make(chan struct{}), tok: tok.Reveal()}
 	pluginv1.RegisterPluginLifecycleServer(srv, fp)
+	echov1.RegisterEchoServiceServer(srv, &fakeEcho{f: fp})
 	go func() { _ = srv.Serve(l) }()
 
 	if mode != modeNeverReady {

@@ -72,6 +72,15 @@ var (
 	// ErrNotStarted 是 Start 在没能进入 starting 时返回的错误的统称（failed / incompatible），
 	// 具体原因见错误文本与 [Supervisor.Status]。
 	ErrNotStarted = errors.New("supervisor: 插件未能启动")
+
+	// ErrNoProvider 表示没有已启用的插件提供该契约（未安装、已停用、已暂停、启动失败或不兼容）。
+	ErrNoProvider = errors.New("supervisor: 没有已启用的插件提供该契约")
+	// ErrPluginUnavailable 表示插件已启用但此刻不能用（启动中、退避中、正在停用或重启），也用于已失效的旧连接。
+	ErrPluginUnavailable = errors.New("supervisor: 插件当前不可用")
+	// ErrAmbiguousProvider 表示多个已启用的插件声明了同一契约。
+	ErrAmbiguousProvider = errors.New("supervisor: 多个插件提供同一契约")
+	// ErrContractNotCallable 表示契约名为空或是生命周期契约，或者用业务连接调用了不属于该契约的方法。
+	ErrContractNotCallable = errors.New("supervisor: 该契约不可调用")
 )
 
 // permanentError 标记不可恢复的错误：遇到它直接转 failed，不退避重试。
