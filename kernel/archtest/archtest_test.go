@@ -127,6 +127,8 @@ func cleanFiles() map[string]string {
 		"kernel/internal/marketdata/m.go":               impAs("marketdata", "kernel/internal/scheduler/civil"),
 		"kernel/internal/marketdata/barstore/b.go":      importsOf("barstore", "kernel/internal/store", "kernel/internal/marketdata", "kernel/internal/scheduler/civil"),
 		"kernel/internal/marketdata/barstore/b_test.go": impAs("barstore", "internal/testsandbox"),
+		// R40：历史行情入口不依赖 supervisor 与 scheduler。
+		"kernel/internal/marketdata/history/h.go": importsOf("history", "kernel/internal/store", "gen/go/duohelm/v1"),
 		// Issue #85 G4b（R25–R30）：gatewayclient 的依赖恰好是 R26 允许的范围（经 secrets 间接依赖 manifest 不被误报）；
 		// gwcrypto 只用标准库，测试文件可以用根 internal 的辅助包；网关各包的依赖恰好是 R30 允许的分层（host 是叶子）。
 		// host 依赖 proctree 与 pluginipc（R29 唯一允许的方向）与 cmd 依赖 host、kernel/apistate 的正向对照放在 TestAllowedRuntimeEdgesAreNotFlagged 里：
@@ -924,6 +926,9 @@ var violationCases = []struct {
 	{"R39 barstore 依赖生成契约", "R39", map[string]string{"kernel/internal/marketdata/barstore/x.go": impAs("barstore", "gen/go/duohelm/v1")}, "kernel/internal/marketdata/barstore → gen/go/duohelm/v1"},
 	{"R39 barstore 的测试文件依赖 eventbus", "R39", map[string]string{"kernel/internal/marketdata/barstore/x_test.go": impAs("barstore", "kernel/internal/eventbus")}, "kernel/internal/marketdata/barstore → kernel/internal/eventbus"},
 	{"R39 barstore 直接导入 SQLite 驱动（同时违反 R15）", "R15+R39", map[string]string{"kernel/internal/marketdata/barstore/x.go": impExt("barstore", "modernc.org/sqlite")}, "kernel/internal/marketdata/barstore → modernc.org/sqlite"},
+	// R40：历史行情入口的连接由 daemon 注入，也不能依赖调度器（调度器以后经它取数，会成环）。
+	{"R40 history 依赖 supervisor", "R40", map[string]string{"kernel/internal/marketdata/history/x.go": impAs("history", "kernel/internal/supervisor")}, "kernel/internal/marketdata/history → kernel/internal/supervisor"},
+	{"R40 history 依赖调度器", "R40", map[string]string{"kernel/internal/marketdata/history/x.go": impAs("history", "kernel/internal/scheduler")}, "kernel/internal/marketdata/history → kernel/internal/scheduler"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。
