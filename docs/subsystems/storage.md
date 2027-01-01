@@ -1,16 +1,17 @@
 # 本地存储（Storage）
 
-本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、SQLite（WAL，纯 Go 驱动）、唯一的写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b；审计日志的写入侧 M2.4a 与校验 / 链尾锚点 M2.4b 见“审计日志”一节；配置存储 M2.5 见文末“配置存储”一节）。
+本参考文档描述内核的本地持久化底座 `kernel/internal/store`：数据目录、主库与行情库两个 SQLite 文件（WAL，纯 Go 驱动）、写事务入口 `WithWriteTx` 与自研的最小迁移器。它只描述**当前已落地**的实现（M2.2a、M2.2b；审计日志的写入侧 M2.4a 与校验 / 链尾锚点 M2.4b 见“审计日志”一节；配置存储 M2.5 见文末“配置存储”一节）。
 
 ## 职责与边界
 
 - **负责**：
-  - 数据目录的初始化与安全校验，数据库文件 `<数据目录>/duohelm.db` 的打开与关闭；
-  - 每个连接都生效的 PRAGMA，以及 `Open` 时对它们的读回核对；
-  - 唯一的写入口 `Store.WithWriteTx`（进程内串行 + 开始即取 SQLite 写锁 + 出错 / panic 回滚）与只读的 `Store.DB()`；
-  - 迁移器：嵌入的 `migrations/NNNN_<名称>.sql`、`schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
-  - 数据目录单实例锁：同一目录同一时刻只允许一个 `Store`（见下文“单实例锁”）；
+  - 数据目录的初始化与安全校验，主库 `<数据目录>/duohelm.db` 与行情库 `<数据目录>/marketdata.db` 的打开与关闭；
+  - 每个连接都生效的 PRAGMA，以及打开每个库时对它们的读回核对；
+  - 每个库唯一的写入口 `Store.WithWriteTx` / `Market.WithWriteTx`（进程内串行 + 开始即取 SQLite 写锁 + 出错 / panic 回滚）与只读的 `DB()`；
+  - 迁移器：嵌入的 `NNNN_<名称>.sql`（主库 `migrations/`、行情库 `marketmigrations/`）、每个库各自的 `schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
+  - 数据目录单实例锁：同一目录同一时刻只允许一个 `Store`，两个库共用这一把锁（见下文“单实例锁”）；
 - **不负责**：
+  - 行情业务表与行情读写逻辑：行情库目前只有 `schema_migrations`；两个库之间的跨库事务（不用 `ATTACH`）；备份、清理、压缩或自动修复损坏的行情库；
   - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度、急停各自在自己的包里带迁移文件（审计的 `audit_log` 见“审计日志”一节，配置的 `config_kv` 见“配置存储”一节，急停的 `halt_state` 见 [halt.md](halt.md)，内核版本记录的 `kernel_run_version` 见末尾“内核版本记录”一节），编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
   - 备份、降级迁移、跨进程并发写入（有意不支持：一个数据目录一个内核进程）。
 
@@ -20,11 +21,12 @@
 | --- | --- |
 | 包契约、PRAGMA、读写池设计、已知限制 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) 的包注释 |
 | `Open` / `Close` / `DB()`、PRAGMA 读回核对、锁的获取与释放顺序 | [`kernel/internal/store/store.go`](../../kernel/internal/store/store.go) |
+| 行情库（`MarketDBFileName`、`Market`、`OpenMarket`） | [`kernel/internal/store/market.go`](../../kernel/internal/store/market.go) |
 | `WriteTx` 与 `WithWriteTx` | [`kernel/internal/store/tx.go`](../../kernel/internal/store/tx.go) |
 | 数据目录创建与校验 | [`kernel/internal/store/datadir.go`](../../kernel/internal/store/datadir.go)、[`internal/winacl`](../../internal/winacl/winacl.go)（Windows DACL 的设置与校验口径）、[`perm_unix.go`](../../kernel/internal/store/perm_unix.go)、[`perm_windows.go`](../../kernel/internal/store/perm_windows.go) |
 | 单实例锁（`ErrLocked`、锁文件校验） | [`kernel/internal/store/lock.go`](../../kernel/internal/store/lock.go)、[`lock_unix.go`](../../kernel/internal/store/lock_unix.go)、[`lock_windows.go`](../../kernel/internal/store/lock_windows.go) |
 | 迁移器与错误哨兵 | [`kernel/internal/store/migrate.go`](../../kernel/internal/store/migrate.go) |
-| 迁移文件命名与编号分配 | [`kernel/internal/store/migrations/README.md`](../../kernel/internal/store/migrations/README.md) |
+| 迁移文件命名与编号分配 | 主库 [`migrations/README.md`](../../kernel/internal/store/migrations/README.md)、行情库 [`marketmigrations/README.md`](../../kernel/internal/store/marketmigrations/README.md) |
 | 审计表结构与触发器 | [`kernel/internal/store/migrations/0010_audit.sql`](../../kernel/internal/store/migrations/0010_audit.sql) |
 | 审计日志的字段校验、脱敏、哈希定义与追加写入 | [`kernel/internal/audit/audit.go`](../../kernel/internal/audit/audit.go)（包注释与 `Append` / `AppendTx`）、[`payload.go`](../../kernel/internal/audit/payload.go)、[`hash.go`](../../kernel/internal/audit/hash.go) |
 | 审计链校验（`Verify`、`VerifyError` 与原因常量）与链尾锚点（`Head`） | [`kernel/internal/audit/verify.go`](../../kernel/internal/audit/verify.go) |
@@ -35,9 +37,10 @@
 ## 数据目录
 
 - 由调用方传入**绝对路径**（由 `duohelm daemon --data-dir` 提供，省略时取下文的默认值）；相对路径与含 `?` 的路径被拒绝（驱动按第一个 `?` 切分 DSN）。
-- 不存在则创建（上级目录一并创建）：POSIX 上新建目录显式 `chmod 0700`，不依赖 umask；Windows 上经 [`internal/winacl`](../../internal/winacl/winacl.go) 的 `SetPrivateDir` 用一次 `CreateDirectory` 创建并设置**受保护**（不继承父目录）的 DACL——当前用户与 `SYSTEM` 完全控制，带 `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`，目录里随后创建的 `duohelm.db`、`duohelm.lock` 等文件继承同样的 DACL，创建与设权之间没有窗口。**只有本次调用真的创建了目录才设权**：创建返回 `os.ErrExist`（并发创建者先建好了目录）时直接进入下面的已存在校验，不修改它的权限（POSIX 与 Windows 同口径）。
+- 不存在则创建（上级目录一并创建）：POSIX 上新建目录显式 `chmod 0700`，不依赖 umask；Windows 上经 [`internal/winacl`](../../internal/winacl/winacl.go) 的 `SetPrivateDir` 用一次 `CreateDirectory` 创建并设置**受保护**（不继承父目录）的 DACL——当前用户与 `SYSTEM` 完全控制，带 `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`，目录里随后创建的 `duohelm.db`、`marketdata.db`、`duohelm.lock` 等文件继承同样的 DACL，创建与设权之间没有窗口。**只有本次调用真的创建了目录才设权**：创建返回 `os.ErrExist`（并发创建者先建好了目录）时直接进入下面的已存在校验，不修改它的权限（POSIX 与 Windows 同口径）。
 - 已存在时必须是普通目录——**符号链接与 Windows 的 NTFS 目录联接（Junction）一律拒绝**（`Lstat` 拒绝 `ModeSymlink` 与 `ModeIrregular`，与 `pluginipc` 私有目录同口径；Go 1.26 的 Windows 上联接只带 `ModeIrregular`、不带 `ModeDir`）；POSIX 上权限必须**恰为 `0700`**且属主是当前用户，更宽（或更窄）都返回 `ErrDataDir`，**不自动修改权限**。`Lstat` 返回“不存在”以外的错误（如上级不可搜索）表示状态未知，原样报错，不当作“不存在”去创建。
-- 数据库文件固定为 `duohelm.db`；SQLite 在 WAL 模式下还会在同目录产生 `duohelm.db-wal` 与 `duohelm.db-shm`，正常 `Close` 后消失。文件本身由 SQLite 以默认权限创建，隔离依赖 `0700` 的目录。
+- 目录里有两个库文件：主库固定为 `duohelm.db`（配置、审计、调度等），行情库固定为 `marketdata.db`（数据量大、写入频繁的行情数据，与配置、审计分开存）；SQLite 在 WAL 模式下还会为每个库产生同名的 `-wal` 与 `-shm`，正常 `Close` 后消失。文件本身由 SQLite 以默认权限创建，隔离依赖 `0700` 的目录（Windows 上继承目录的私有 DACL）。
+- **行情库不能随便删**：以后自行积累的细粒度历史行情只存在这个文件里，行情源未必补得回来，所以打开出错时只报错，不自动删除或重建。
 - **Windows 的“仅本人可访问”**：`os.Chmod` 与 umask 不设置 NTFS DACL，所以 Windows 上改用 DACL 表达与 POSIX `0700` 等价的隔离，由 `winacl.CheckPrivateDir` 校验已存在的目录，过宽即返回 `ErrDataDir`（**不自动修改**，错误信息含过宽的 SID 与 `icacls` 修复指引）。口径：
   - 只看**实际生效**的 DACL（含继承来的 ACE），不要求 `SE_DACL_PROTECTED`，所以手工建在 `%AppData%` 下、只继承了本人 / `SYSTEM` / `Administrators` 权限的目录是合法的；
   - 白名单主体：当前用户、`SYSTEM`（`S-1-5-18`）、`Administrators`（`S-1-5-32-544`）；白名单之外主体的允许型 ACE 一律过宽，拒绝型 ACE 忽略，其他 ACE 类型（对象 ACE、回调 ACE 等）Fail-Closed 报错；带 `INHERIT_ONLY_ACE` 的 ACE 只有 `CREATOR OWNER`（`S-1-3-0`）豁免（`Users` 等主体的仅继承 ACE 会让之后新建的文件继承到它们的访问权，仍判过宽）；DACL 缺失或为 NULL 判过宽；所有者必须是当前用户或 `Administrators`；
@@ -58,34 +61,48 @@
 5. 迁移（见下）；
 6. 返回 `Store`。任一步失败都会关闭已打开的句柄并释放锁。
 
+`Open` **不**打开行情库，也不创建 `marketdata.db`。
+
+`Store.OpenMarket(ctx)`：在已持有单实例锁的 `Store` 上打开行情库（不再取锁），按上面第 3–5 步用相同的 PRAGMA、连接数上限和版本检查打开 `marketdata.db`，迁移取 `marketmigrations/`。返回的 `*Market` 与 `*Store` 是两个类型（以 `*Store` 为参数的构造函数收不下行情库），没有公开的关闭方法。每个 `Store` 只能成功打开一次：重复调用返回错误且已打开的行情库不受影响；`Store` 关闭后调用返回 `ErrClosed`，不创建文件。
+
+`Store.Close()` 依次：关闭行情库（等它的在途写事务结束）→ 关闭主库 → 释放目录锁。某一步出错不跳过后面的步骤，错误合并返回；重复调用返回同一结果。
+
+`duohelm daemon` 在审计链校验通过之后、打开密钥库与写 `kernel.start` 之前调用 `OpenMarket`，失败即拒绝启动；停机时由最后的 `Close` 一起关闭。以后使用行情库的服务必须在 `Close` 之前停止。
+
 ## 单实例锁
 
-同一数据目录同一时刻只允许一个内核进程打开：多个进程同时写同一个 WAL 库不是受支持的用法，审计哈希链（M2.4）的序号与链尾也只在“单写者”前提下成立。
+同一数据目录同一时刻只允许一个内核进程打开（一把锁同时覆盖主库与行情库）：多个进程同时写同一个 WAL 库不是受支持的用法，审计哈希链（M2.4）的序号与链尾也只在“单写者”前提下成立。
 
 - **锁文件与机制**：`<数据目录>/duohelm.lock`，在打开的文件句柄上取**排他、非阻塞**的操作系统文件锁——POSIX 用 `golang.org/x/sys/unix.Flock(LOCK_EX|LOCK_NB)`，Windows 用 `golang.org/x/sys/windows.LockFileEx(LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY)`（锁文件起始 1 字节）。不使用 `fcntl` 记录锁（同进程内不互斥，且任一句柄关闭就会丢锁）。锁文件里不写入任何内容，是否被占用只由操作系统的锁决定。
-- **时机**：`Open` 在数据目录校验通过之后、打开数据库之前取锁，所以被拒绝的进程不会创建 `-wal` / `-shm`，也不会执行迁移；`Close` 在两个连接池都关闭**之后**才释放锁；`Open` 在取锁之后的任何一步失败，都会先关闭已打开的句柄再释放锁。
+- **时机**：`Open` 在数据目录校验通过之后、打开数据库之前取锁，所以被拒绝的进程不会创建 `-wal` / `-shm`，也不会执行迁移；`Close` 在两个库的连接池都关闭**之后**才释放锁；`Open` 在取锁之后的任何一步失败，都会先关闭已打开的句柄再释放锁。
 - **同进程也互斥**：flock 属于“打开文件描述”、`LockFileEx` 属于“文件句柄”，同一进程里对同一目录第二次 `Open` 同样得到 `ErrLocked`。
 - **取不到锁立即失败**：确认锁被别人持有时返回 `ErrLocked`（“数据目录已被另一个 duohelm 进程使用”），不等待、不重试。取锁遇到的**其他**错误（文件系统不支持文件锁、权限等）表示状态未知，原样报错，既不冒充“已被占用”，也不退化为“不加锁继续打开”。
 - **崩溃与强杀**：进程退出（含被强杀、崩溃）时操作系统关闭句柄并释放锁，不需要清理残留。锁文件在释放后**有意保留**、不删除：删除会与“另一个进程刚打开旧文件、尚未加锁”的窗口竞态，使两个进程各锁一个不同的文件。
 - **句柄不被子进程继承**：锁文件由 `os.OpenFile` 打开（POSIX 上带 `O_CLOEXEC`，Windows 上句柄不可继承），内核启动的插件子进程不会因继承句柄而在内核退出后继续持锁。
 - **锁文件必须是普通文件**：用 `Lstat` 检查，符号链接、目录等返回 `ErrDataDir`（与数据目录拒绝符号链接同口径）；`Lstat` 返回“不存在”以外的错误同样原样报错。
-- **范围限制**：它只防止两个 duohelm 进程同时使用同一个数据目录。NFS 等不可靠支持文件锁的网络文件系统不在支持范围内（取锁失败时按上一条报错，不会静默放行）；它不防御有意绕过 duohelm、直接打开 `duohelm.db` 的外部程序。
+- **范围限制**：它只防止两个 duohelm 进程同时使用同一个数据目录。NFS 等不可靠支持文件锁的网络文件系统不在支持范围内（取锁失败时按上一条报错，不会静默放行）；它不防御有意绕过 duohelm、直接打开 `duohelm.db` 或 `marketdata.db` 的外部程序。
 
 ## 写事务约定
 
-- **所有写入必须经 `Store.WithWriteTx(ctx, fn)`**；`Store.DB()` 只用于读（读池的 `query_only` 使经它写入被 SQLite 拒绝）。**不提供普通 `WithTx`**：DEFERRED 事务里先读后写，会在 WAL 读快照上算出重复序号，或升级写锁时返回 `SQLITE_BUSY`。
+以下约定对 `Market` 的 `WithWriteTx` / `DB()` 同样适用。
+
+- **所有写入必须经 `WithWriteTx(ctx, fn)`**；`DB()` 只用于读（读池的 `query_only` 使经它写入被 SQLite 拒绝）。**不提供普通 `WithTx`**：DEFERRED 事务里先读后写，会在 WAL 读快照上算出重复序号，或升级写锁时返回 `SQLITE_BUSY`。
 - 契约：
   1. 同一 `Store` 的写事务在进程内串行（信号量，等待期间尊重 `ctx` 取消）；
   2. 事务**在开始时就取得 SQLite 写锁**（显式 `BEGIN IMMEDIATE`）；
   3. `fn` 返回 `nil` 才提交；`fn` 返回错误或 panic 都回滚（panic 回滚后继续向上抛）；`fn` 返回后若 `ctx` 已结束，宁可回滚也不提交；
   4. `WriteTx` 只能由 `WithWriteTx` 构造，只提供 `ExecContext` / `QueryContext` / `QueryRowContext`，不暴露 `Commit` / `Rollback`；`fn` 返回后再使用它得到 `sql.ErrConnDone`。下游需要“在调用方事务里写”的接口（如 `audit.AppendTx`）一律以 `*store.WriteTx` 为参数，而不是裸 `*sql.Tx`。
 - **不可重入**：在 `fn` 里再调用 `WithWriteTx` 或 `Close` 会等待自己（`WithWriteTx` 在 `ctx` 取消时返回，`Close` 会一直等待）。需要在同一事务里完成的多步写入，应通过 `*WriteTx` 传递，而不是各自开事务。
+- **两个库的写事务各自独立，没有跨库原子性**：一个库的写事务未结束时另一个库仍可写入。**不得在一个库的写事务里再开另一个库的写事务**（两处按相反顺序嵌套会死锁），也不得在任一库的写事务里调用 `Store.Close` 或 `Store.OpenMarket`。
+- **`WriteTx` 类型两个库相同**：不得把 `Market.WithWriteTx` 给出的 `*WriteTx` 传给 `audit.AppendTx` 等主库接口——编译器挡不住，运行时会因行情库没有对应的表而失败并回滚；需要审计时在行情事务结束后另开主库事务。
+- **加锁顺序**固定为：`Store` 的互斥锁（只用于 `OpenMarket` 与 `Close`，读写路径不取它，所以行情迁移较慢时不影响主库读写）→ 单个库的关闭锁 → 该库的写信号量。
 - 实现上写事务不用 `database/sql` 的 `Tx`，而是固定一个 `*sql.Conn` 手动 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`：`COMMIT` 或 `ROLLBACK` 失败时连接会被整个丢弃，不会让还开着事务的连接回到池里。`COMMIT` 不受 `ctx` 取消打断（否则无法判断它是否已生效）。
 - 读者与写者在 WAL 下互不阻塞；读池的读取看到的是已提交的快照。
 
 ## 迁移规则与编号分配
 
-- 迁移文件在 `kernel/internal/store/migrations/`，命名 `NNNN_<名称>.sql`（四位数字 `0001`–`9999`、名称为小写字母 / 数字 / 下划线），用 `//go:embed migrations` **整目录嵌入**（不是 `migrations/*.sql`：没有匹配文件时编译失败；目录里放 `README.md` 保证始终有可嵌入文件，不要用 `.gitkeep`，以 `.` 或 `_` 开头的文件不会被嵌入）。
+- 两个库各有迁移目录与版本表：主库 `kernel/internal/store/migrations/`，行情库 `kernel/internal/store/marketmigrations/`（`//go:embed marketmigrations`）。**编号互不相关**，两边可以有相同的编号；行情库编号预先分配在 [marketmigrations/README.md](../../kernel/internal/store/marketmigrations/README.md)（`0010` K 线与复权因子、`0020` baostock 每日请求计数、`0030` 交易日历、`0040` 沪深 300 成分股、`0050` 历史行情更新进度，目前都尚无迁移文件）。两个目录里的每个 `.sql` 文件名都必须登记在同目录 `README.md`（有测试检查）。以下规则两个库相同。
+- 主库迁移文件在 `kernel/internal/store/migrations/`，命名 `NNNN_<名称>.sql`（四位数字 `0001`–`9999`、名称为小写字母 / 数字 / 下划线），用 `//go:embed migrations` **整目录嵌入**（不是 `migrations/*.sql`：没有匹配文件时编译失败；目录里放 `README.md` 保证始终有可嵌入文件，不要用 `.gitkeep`，以 `.` 或 `_` 开头的文件不会被嵌入）。
 - 迁移器只加载扩展名为 `.sql`（不区分大小写）的条目，`README.md` 等其他文件被忽略；**凡扩展名是 `.sql` 的条目**，文件名不合规、版本重复、版本为 `0000`、是目录或内容为空，`Open` 一律报错（`ErrInvalidMigration`），不会因拼错大小写之类被静默忽略。版本严格唯一、按数字升序应用，不要求连续。
 - 版本表 `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)` 由迁移器自己创建。
 - **每个迁移一个写事务**：任何一条语句失败，整个迁移回滚、不记入版本表，`Open` 返回错误（带迁移名），后续迁移不再执行。因此迁移文件里不要写 `BEGIN` / `COMMIT` / `ROLLBACK`；`PRAGMA foreign_keys` 在事务内是空操作，`VACUUM` 不能在事务内执行。
@@ -112,9 +129,11 @@
 
 ## 失败与兼容行为
 
+- `OpenMarket` 的错误都带 `marketdata.db`，`errors.Is` 仍能认出 `ErrClosed`、`ErrInvalidMigration`、`ErrSchemaTooNew`、`ErrMigrationConflict`。失败时行情库的句柄全部关闭，主库照常可用、锁仍持有，解决原因后可再次调用。版本过高、迁移改名或缺失时不应用任何迁移；文件不是有效的 SQLite 时返回错误，**不删除、不重建、不覆盖**；把主库文件误拷成 `marketdata.db` 会因迁移版本对不上而拒绝打开。
+- **版本回退**：没有行情库功能的旧版本内核忽略 `marketdata.db`；以后有了行情迁移，退回到只认识较低行情版本的内核会被拒绝启动，与主库规则相同。
 - `Open` 失败返回的哨兵错误：`ErrLocked`（数据目录已被占用）、`ErrDataDir`、`ErrInvalidMigration`、`ErrSchemaTooNew`、`ErrMigrationConflict`；`Close` 之后的 `WithWriteTx` 返回 `ErrClosed`。
 - 迁移失败的错误带迁移名并包装底层 SQLite 错误；失败的迁移已整体回滚。
-- `Close` 可重复调用，会等待在途写事务结束。
+- `Close` 可重复调用，会等待两个库的在途写事务结束。
 
 ## 包依赖方向（archtest R9–R15）
 
@@ -125,7 +144,7 @@ M2 本地基础设施层（`store`、`audit`、`config`、`secrets`、`eventbus`
 | R9 | 基础设施层六个包不得依赖插件运行时层 `supervisor`、`proctree`、`pluginipc` |
 | R10 | `eventbus` 是叶子包，不得依赖任何 `kernel/internal` 包（它必须保持单个包：它的子包依赖 `eventbus` 本身也会被判为违规） |
 | R11 | **反向禁止**：`supervisor`、`proctree`、`pluginipc`、`manifest` 不得依赖任何基础设施包；`supervisor` 与事件总线、审计的连接只在 daemon（`kernel/cmd/duohelm`）里经 `OnStateChange` 回调完成 |
-| R12 | `store` 是最底层，不得依赖 `audit`、`config`、`secrets`、`eventbus`、`scheduler` |
+| R12 | `store` 是最底层，不得依赖 `audit`、`config`、`secrets`、`eventbus`、`scheduler`（含传递依赖），也不得**直接**导入 `kernel/` 下除自身以外的任何包（含测试文件；将来新增的行情包同样被覆盖） |
 | R13 | `audit` 只依赖 `store`，不得依赖 `config`、`secrets`、`scheduler`、`eventbus` |
 | R14 | `secrets` 不得依赖 `audit`、`config`、`scheduler` |
 | R15 | 只有 `kernel/internal/store`（精确匹配，不含子包）可以**直接**导入 `modernc.org/sqlite`（含 `/lib` 等子路径）；其他包经 `store` 间接使用是合法的。来源是整个根模块，所以新增的顶层目录同样受约束 |
@@ -144,7 +163,9 @@ task lint
 task test
 ```
 
-测试覆盖：单实例锁（同进程二次 `Open` 被拒且不影响已打开的 `Store`；测试二进制自身作辅助子进程持锁时本进程被拒，子进程正常退出与被强杀后都可重新 `Open`；`Close` 与 `Open` 中途失败后锁已释放且锁文件保留；锁文件是目录 / 符号链接（含悬空链接）被拒）；数据目录创建 / 拒绝（相对路径、含 `?`、普通文件、符号链接；POSIX 上的权限过宽、过窄、属主不符、状态未知）；多连接下 PRAGMA 逐个读回（读池与写池各同时持有 4 个连接）；`DB()` 只读；`WithWriteTx` 提交、出错回滚、panic 回滚并继续向上抛、`fn` 返回后不可再用、开始即取写锁（另一连接此时 `BEGIN IMMEDIATE` 必须得到 `SQLITE_BUSY`）、进程内互斥（写池多连接且 `busy_timeout=0` 时第二个写事务只会因 `ctx` 超时返回）、并发写加并发读无 `SQLITE_BUSY` 且无重复值；迁移器用 `fstest.MapFS` 注入迁移集（按序应用与记录、多语句迁移、忽略非 `.sql` 文件、非法迁移集一律报错、中途失败回滚并停止、高版本 / 未知版本 / 改名拒开、迟到的较低版本被应用、迁移内外键生效）。
+行情库的测试覆盖：与主库是两个独立文件且可用相同迁移编号、`Open` 不创建 `marketdata.db`、提交 / 回滚 / `DB()` 只读、逐连接 PRAGMA、两个库的写事务互不阻塞、版本过高 / 改名 / 缺失 / 误拷主库文件时拒开且不应用迁移、迁移失败与文件损坏后主库可用且锁仍持有、重复打开与关闭后打开、`Close` 等行情库在途写事务提交后才放锁、内嵌迁移集不含主库的表、迁移文件登记检查；daemon 层另测打开与关闭、版本过高时拒绝启动且不写审计。
+
+主库与底座的测试覆盖：单实例锁（同进程二次 `Open` 被拒且不影响已打开的 `Store`；测试二进制自身作辅助子进程持锁时本进程被拒，子进程正常退出与被强杀后都可重新 `Open`；`Close` 与 `Open` 中途失败后锁已释放且锁文件保留；锁文件是目录 / 符号链接（含悬空链接）被拒）；数据目录创建 / 拒绝（相对路径、含 `?`、普通文件、符号链接；POSIX 上的权限过宽、过窄、属主不符、状态未知）；多连接下 PRAGMA 逐个读回（读池与写池各同时持有 4 个连接）；`DB()` 只读；`WithWriteTx` 提交、出错回滚、panic 回滚并继续向上抛、`fn` 返回后不可再用、开始即取写锁（另一连接此时 `BEGIN IMMEDIATE` 必须得到 `SQLITE_BUSY`）、进程内互斥（写池多连接且 `busy_timeout=0` 时第二个写事务只会因 `ctx` 超时返回）、并发写加并发读无 `SQLITE_BUSY` 且无重复值；迁移器用 `fstest.MapFS` 注入迁移集（按序应用与记录、多语句迁移、忽略非 `.sql` 文件、非法迁移集一律报错、中途失败回滚并停止、高版本 / 未知版本 / 改名拒开、迟到的较低版本被应用、迁移内外键生效）。
 
 ## 审计日志（M2.4a：表结构、哈希、脱敏与追加写入；M2.4b：链校验与链尾锚点）
 

@@ -2,6 +2,8 @@
 
 本目录由 `kernel/internal/store` 用 `//go:embed migrations` **整目录嵌入**，启动时 `store.Open` 按版本顺序应用全部未应用的迁移。契约与失败行为见 [存储子系统](../../../../docs/subsystems/storage.md)。
 
+本目录只属于主库 `duohelm.db`；行情表放到行情库的 [marketmigrations/](../marketmigrations/README.md)。
+
 ## 命名规则
 
 - 文件名严格为 `NNNN_<名称>.sql`：四位数字版本号（`0001`–`9999`，`0000` 不允许）、下划线、名称（小写字母、数字、下划线），扩展名小写 `.sql`。

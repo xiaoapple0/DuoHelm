@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -91,40 +90,9 @@ func TestOpenAcceptsExistingOwnPrivateDir(t *testing.T) {
 // 每个连接（读池、写池里同时持有的多个连接）都必须带上 PRAGMA：只在第一个连接上设置的实现会在这里失败。
 func TestPragmasHoldOnEveryConnection(t *testing.T) {
 	s, _ := openStore(t, options{migrations: emptyMigrations(), writerConns: 4})
-	ctx := context.Background()
-
-	check := func(name string, db *sql.DB, wantQueryOnly string) {
-		const n = 4
-		conns := make([]*sql.Conn, 0, n)
-		for range n { // 同时持有 n 个连接，迫使连接池打开 n 个不同的物理连接
-			c, err := db.Conn(ctx)
-			if err != nil {
-				t.Fatalf("%s: Conn: %v", name, err)
-			}
-			conns = append(conns, c)
-		}
-		defer func() {
-			for _, c := range conns {
-				_ = c.Close()
-			}
-		}()
-		for i, c := range conns {
-			for pragma, want := range map[string]string{
-				"journal_mode": "wal", "foreign_keys": "1", "busy_timeout": "5000", "synchronous": "2", "query_only": wantQueryOnly,
-			} {
-				var got string
-				if err := c.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil {
-					t.Fatalf("%s 连接 %d: PRAGMA %s: %v", name, i, pragma, err)
-				}
-				if got != want {
-					t.Errorf("%s 连接 %d: PRAGMA %s = %q，期望 %q", name, i, pragma, got, want)
-				}
-			}
-		}
-	}
-	check("读池", s.DB(), "1")
+	checkPragmas(t, "读池", s.DB(), "1")
 	// 写池同时持有多个连接只在测试注入 writerConns>1 时可能；生产里写池只有 1 个连接。
-	check("写池", s.wdb, "0")
+	checkPragmas(t, "写池", s.wdb, "0")
 }
 
 func TestOpenFailsWhenPragmaCannotBeVerified(t *testing.T) {

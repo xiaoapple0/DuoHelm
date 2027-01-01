@@ -230,14 +230,14 @@
 
 `duohelm daemon`（`kernel/cmd/duohelm`）在 M2 的装配顺序上插入全局急停与控制 API。完整顺序（粗体为 M3.3 新增）：
 
-`store.Open`（数据目录单实例锁 + 迁移）→ `audit.Verify`（失败拒绝启动）→ 密钥库 → 写审计 `kernel.start` → 创建事件总线 → **`halt.Open`（行不合法即拒绝启动）** → **读取 `kernel/plugins.disabled`（值非法即拒绝启动）** → 调度引擎（**`Options.Gate` 为急停控制器**） → 插件托管（**`plugins.disabled` 中的插件仍登记进 `Manager`、状态为 `off`，但不启动**） → **控制 API 启动并写 `api.json`**。
+`store.Open`（数据目录单实例锁 + 迁移）→ `audit.Verify`（失败拒绝启动）→ `store.OpenMarket`（行情库，失败拒绝启动）→ 密钥库 → 写审计 `kernel.start` → 创建事件总线 → **`halt.Open`（行不合法即拒绝启动）** → **读取 `kernel/plugins.disabled`（值非法即拒绝启动）** → 调度引擎（**`Options.Gate` 为急停控制器**） → 插件托管（**`plugins.disabled` 中的插件仍登记进 `Manager`、状态为 `off`，但不启动**） → **控制 API 启动并写 `api.json`**。
 
 - **`halt.Open` 失败拒绝启动（Fail-Closed）**：`halt_state` 读不出或行不合法意味着“是否急停”未知，不当作“未急停”。启动时若处于急停状态，日志记一条警告。因为 `kernel.start` 已写入，拒绝启动也会经收尾路径写 `kernel.stop`（`reason = startup_failed`）。
 - **`plugins.disabled` 的读取口径**：键不存在是空列表；值必须是**元素非空的 JSON 字符串数组**，`null`、对象、非字符串元素、空字符串元素、数组之后的多余内容都是非法值，拒绝启动，错误信息指明配置键 `kernel/plugins.disabled`（`config` 的 `kernel` 命名空间）。列表里有插件目录中不存在的名字时只记警告日志。`api` 的 `LoadDisabled` 用同一个解析函数，所以运行期读到非法值同样是错误而不是空列表。
 - **被停用的插件**：用目录名登记进 `Manager`（客户端能看到它处于 `off` 且 `disabled = true`，并能 `StartPlugin`），但不参与 `StartAll`。因为 `Manager.StartAll` 会启动全部已登记的插件，这些插件在 `StartAll` 之后才登记；此前没有任何东西能操作它们（控制 API 在最后才启动），所以不存在被误启动的窗口。
 - **控制 API 最后启动**：全部插件与调度器就绪之后才开放，客户端看到的是装配完整的内核。监听 `127.0.0.1` 的随机端口，不提供修改监听地址的参数（远程访问由 [远程网页管理](remote-web.md) 另行提供，不经本回环 API）。启动失败（监听、状态文件写入）拒绝整个 daemon 启动。
 - **`--api=false`**：不启动控制 API、不监听端口、不写状态文件，日志写明“控制 API 已关闭”；其余装配（含急停与停用列表）照常。默认开启。`--api false`（空格分隔）不是合法写法（布尔参数只认 `--api`、`--api=true`、`--api=false`），会作为多余的位置参数被拒绝。
-- **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后才是原有顺序——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
+- **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后才是原有顺序——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`（行情库随它一起关闭）。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
 - **状态文件残留**：内核崩溃后 `api.json` 会留下；新实例启动时 `apistate.Write` 原子覆盖它（数据目录单实例锁保证不会覆盖仍在运行的实例）。客户端对“文件在但进程已退出”的处理：连接被拒绝时 `kernel/client` 返回 `ErrNotRunning` 并提示状态文件可能残留，CLI 退出码为 3（见 [CLI 与 TUI](cli-tui.md)）。
 
 ### 适配器
@@ -255,7 +255,7 @@
 
 ### 测试钩子
 
-`daemonConfig.ready` 的参数从 `*supervisor.Manager` 扩展为 `daemonReady`：`Manager`、`APIState`（地址与 Token，`--api=false` 时为零值）、`DataDir`、`Tasks`（`scheduler.Store`）与 `Engine`；它在全部插件已发起启用、控制 API 已启动之后调用一次。`daemonConfig.setupScheduler` 在调度器启动之前交出 handler 注册表，供测试注册测试 handler（daemon 自身不注册任何业务 handler）；`daemonConfig.DisableAPI` 对应 `--api=false`。
+`daemonConfig.ready` 的参数从 `*supervisor.Manager` 扩展为 `daemonReady`：`Manager`、`APIState`（地址与 Token，`--api=false` 时为零值）、`DataDir`、`Market`（已打开的行情库）、`Tasks`（`scheduler.Store`）与 `Engine`；它在全部插件已发起启用、控制 API 已启动之后调用一次。`daemonConfig.setupScheduler` 在调度器启动之前交出 handler 注册表，供测试注册测试 handler（daemon 自身不注册任何业务 handler）；`daemonConfig.DisableAPI` 对应 `--api=false`。
 
 ### 端到端测试
 

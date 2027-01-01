@@ -20,6 +20,11 @@ import (
 //go:embed migrations
 var embeddedMigrations embed.FS
 
+// 行情库 marketdata.db 的迁移目录：编号与主库互不相关。
+//
+//go:embed marketmigrations
+var embeddedMarketMigrations embed.FS
+
 var (
 	// ErrInvalidMigration 表示迁移集本身不合规（文件名不合规、版本重复、内容为空等）。
 	ErrInvalidMigration = errors.New("store: 迁移集不合规")
@@ -40,8 +45,12 @@ type migration struct {
 
 func (m migration) String() string { return fmt.Sprintf("%04d_%s", m.version, m.name) }
 
-func builtinMigrations() fs.FS {
-	sub, err := fs.Sub(embeddedMigrations, "migrations")
+func builtinMigrations() fs.FS { return subDir(embeddedMigrations, "migrations") }
+
+func builtinMarketMigrations() fs.FS { return subDir(embeddedMarketMigrations, "marketmigrations") }
+
+func subDir(fsys fs.FS, dir string) fs.FS {
+	sub, err := fs.Sub(fsys, dir)
 	if err != nil {
 		panic(err) // 嵌入目录由编译器保证存在
 	}
@@ -92,7 +101,7 @@ func loadMigrations(fsys fs.FS) ([]migration, error) {
 // 做完一致性校验（高版本 / 未知版本 / 名称不符一律拒绝，此时尚未应用任何迁移），
 // 再按版本升序逐个应用，每个迁移一个写事务；失败即回滚该迁移并返回，不继续后续迁移。
 // 低于已应用最高版本但尚未应用的迁移（编号预先分配、合入顺序不一定递增）同样会被应用。
-func (s *Store) migrate(ctx context.Context, fsys fs.FS, now func() time.Time) error {
+func (d *database) migrate(ctx context.Context, fsys fs.FS, now func() time.Time) error {
 	migs, err := loadMigrations(fsys)
 	if err != nil {
 		return err
@@ -103,7 +112,7 @@ func (s *Store) migrate(ctx context.Context, fsys fs.FS, now func() time.Time) e
 	}
 
 	var applied map[int]string
-	err = s.WithWriteTx(ctx, func(tx *WriteTx) error {
+	err = d.withWriteTx(ctx, func(tx *WriteTx) error {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 	version INTEGER PRIMARY KEY,
 	name TEXT NOT NULL,
@@ -144,7 +153,7 @@ func (s *Store) migrate(ctx context.Context, fsys fs.FS, now func() time.Time) e
 		if _, done := applied[m.version]; done {
 			continue
 		}
-		err := s.WithWriteTx(ctx, func(tx *WriteTx) error {
+		err := d.withWriteTx(ctx, func(tx *WriteTx) error {
 			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 				return err
 			}

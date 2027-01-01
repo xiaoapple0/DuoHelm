@@ -31,7 +31,8 @@
 //   - R10：eventbus 是叶子包，不得依赖任何 kernel/internal 包（因此它必须保持单个包）；
 //   - R11：反向禁止——supervisor、proctree、pluginipc、manifest 不得依赖任何基础设施包，supervisor 与事件总线、审计的
 //     连接只在 daemon（kernel/cmd/duohelm）里经 OnStateChange 回调完成；
-//   - R12：store 是最底层，不得依赖 audit、config、secrets、eventbus、scheduler；
+//   - R12：store 是最底层，不得依赖 audit、config、secrets、eventbus、scheduler（含传递依赖），
+//     也不得直接导入 kernel/ 下除自身以外的任何包（含测试文件）；
 //   - R13：audit 只依赖 store，不得依赖 config、secrets、scheduler、eventbus；
 //   - R14：secrets 不得依赖 audit、config、scheduler；
 //   - R15：只有 kernel/internal/store（精确匹配，不含子包）可以直接导入 modernc.org/sqlite（含其子路径），只检查直接

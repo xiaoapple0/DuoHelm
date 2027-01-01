@@ -30,6 +30,14 @@ func TestOpenCreatesPrivateDataDirOnWindows(t *testing.T) {
 		t.Errorf("数据库文件应继承私有 DACL: %s", db.Describe())
 	}
 	execW(t, s, "CREATE TABLE t(x)")
+
+	if _, err := s.OpenMarket(t.Context()); err != nil {
+		t.Fatalf("OpenMarket: %v", err)
+	}
+	market := winacltest.ReadDACL(t, filepath.Join(dir, MarketDBFileName))
+	if slices.Contains(market.SIDs, winacltest.UsersSID) || len(market.SIDs) != 2 {
+		t.Errorf("行情库文件应继承私有 DACL（只允许本人与 SYSTEM）: %s", market.Describe())
+	}
 }
 
 // 再次打开自己创建的数据目录（已存在分支）通过校验。

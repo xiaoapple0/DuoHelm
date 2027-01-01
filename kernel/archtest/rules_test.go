@@ -206,11 +206,18 @@ var importRules = []importRule{
 	},
 	{
 		ID:   ruleStoreBottom,
-		Desc: "store 是最底层，不得依赖其他 M2 基础设施包",
+		Desc: "store 是最底层，不得依赖其他 M2 基础设施包，也不得直接导入 kernel/ 下除自身以外的任何包（含测试文件）",
+		// 第一组按黑名单查传递依赖；第二组按白名单查直接 import，将来新增的包（如行情包）同样被覆盖。
 		importClause: importClause{
 			From:      []string{"kernel/internal/store/..."},
 			Forbidden: []string{"kernel/internal/audit/...", "kernel/internal/config/...", "kernel/internal/secrets/...", "kernel/internal/eventbus/...", "kernel/internal/scheduler/..."},
 		},
+		Also: []importClause{{
+			From:      []string{"kernel/internal/store/..."},
+			Forbidden: []string{"kernel/..."},
+			Allow:     []string{"kernel/internal/store/..."},
+			Direct:    true,
+		}},
 	},
 	{
 		ID:   ruleAuditScope,
