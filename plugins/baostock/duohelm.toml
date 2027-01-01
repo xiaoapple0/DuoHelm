@@ -1,0 +1,25 @@
+# baostock 历史行情插件：实现 duohelm.marketdata.history.v1，经匿名账号访问 baostock，不使用任何密钥。
+
+[plugin]
+id = "cn.duohelm.marketdata.baostock"
+name = "baostock 历史行情插件"
+version = "0.1.0"
+kind = "infrastructure"
+tier = 2
+contracts = [
+  "duohelm.plugin.v1 ^1.0",
+  "duohelm.marketdata.history.v1 ^1.0",
+]
+runtime = "python"
+entrypoint = "duohelm_baostock"
+requires-python = ">=3.11"
+
+[platform]
+native = ["windows", "macos", "linux"]
+gateway = false
+
+[permissions]
+# 取自锁定版本 baostock 库的常量；task py:check-baostock 核对两者一致。
+network = ["tcp://public-api.baostock.com:10030"]
+secrets = []
+config = []
