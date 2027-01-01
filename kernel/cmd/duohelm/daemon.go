@@ -363,7 +363,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 // 转给它，急停与解除时向在线网关推送 SyncSafetyState；控制 API 的 ListGateways / PairGateway / UnpairGateway 经 gatewayAdapter 接到它。
 // --api=false 时仍保持已配对网关的连接与急停同步，只是没有配对入口。
 //
-// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 →排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
+// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
 // → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（依次关闭行情库、主库，再释放锁）。
 // 以后使用行情库的服务必须在 st.Close() 之前停止。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
