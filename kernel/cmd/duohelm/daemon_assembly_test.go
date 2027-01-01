@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -260,17 +259,7 @@ func TestDaemonRefusesIncompatibleMarketDB(t *testing.T) {
 
 // 用真实的 sim-echo：审计依次是 kernel.start、该插件的 plugin.state 序列、kernel.stop，且 Verify 通过。
 func TestDaemonAssemblySimEcho(t *testing.T) {
-	pluginsDir, err := filepath.Abs("../../../plugins")
-	if err != nil {
-		t.Fatal(err)
-	}
-	py := filepath.Join(pluginsDir, "sim-echo", ".venv", "bin", "python")
-	if runtime.GOOS == "windows" {
-		py = filepath.Join(pluginsDir, "sim-echo", ".venv", "Scripts", "python.exe")
-	}
-	if _, err := os.Stat(py); err != nil {
-		t.Fatalf("sim-echo 的 .venv 解释器不可用（%v）：请先执行 uv sync --frozen --directory plugins/sim-echo", err)
-	}
+	pluginsDir := simEchoPluginsDir(t)
 	sb := testsandbox.New(t)
 	t.Setenv("PYTHONDONTWRITEBYTECODE", "1")
 	dataDir := filepath.Join(t.TempDir(), "data")
