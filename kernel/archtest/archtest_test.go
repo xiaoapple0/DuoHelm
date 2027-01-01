@@ -123,6 +123,10 @@ func cleanFiles() map[string]string {
 		// R37：runver 只依赖 store、audit（测试文件可以用 testsandbox），只被 daemon 导入（daemon 的合法导入在 TestAllowedRuntimeEdgesAreNotFlagged 与干净模块的 main.go 里）。
 		"kernel/internal/runver/r.go":      importsOf("runver", "kernel/internal/store", "kernel/internal/audit"),
 		"kernel/internal/runver/r_test.go": impAs("runver", "internal/testsandbox"),
+		// R39：barstore 只依赖 store、marketdata、civil（测试文件可以用 testsandbox）。
+		"kernel/internal/marketdata/m.go":               impAs("marketdata", "kernel/internal/scheduler/civil"),
+		"kernel/internal/marketdata/barstore/b.go":      importsOf("barstore", "kernel/internal/store", "kernel/internal/marketdata", "kernel/internal/scheduler/civil"),
+		"kernel/internal/marketdata/barstore/b_test.go": impAs("barstore", "internal/testsandbox"),
 		// Issue #85 G4b（R25–R30）：gatewayclient 的依赖恰好是 R26 允许的范围（经 secrets 间接依赖 manifest 不被误报）；
 		// gwcrypto 只用标准库，测试文件可以用根 internal 的辅助包；网关各包的依赖恰好是 R30 允许的分层（host 是叶子）。
 		// host 依赖 proctree 与 pluginipc（R29 唯一允许的方向）与 cmd 依赖 host、kernel/apistate 的正向对照放在 TestAllowedRuntimeEdgesAreNotFlagged 里：
@@ -914,6 +918,12 @@ var violationCases = []struct {
 	{"R38 其他包的测试文件导入 builtin（同时违反 R36）", "R36+R38", map[string]string{"internal/lib/x_test.go": impAs("lib", "internal/updatecli/builtin")}, "internal/lib → internal/updatecli/builtin"},
 	{"R38 名字相近的 builtinx 不在豁免范围", "R38", map[string]string{"internal/updatecli/builtinx/x.go": impAs("builtinx", "internal/updatecli/builtin")}, "internal/updatecli/builtinx → internal/updatecli/builtin"},
 	{"R37 名字相近的 runverx 不在豁免范围", "R37", map[string]string{"kernel/internal/runverx/x.go": impAs("runverx", "kernel/internal/runver")}, "kernel/internal/runverx → kernel/internal/runver"},
+	// R39：barstore 只依赖标准库、store、marketdata、civil 与 testsandbox（白名单）。
+	{"R39 barstore 依赖 audit", "R39", map[string]string{"kernel/internal/marketdata/barstore/x.go": impAs("barstore", "kernel/internal/audit")}, "kernel/internal/marketdata/barstore → kernel/internal/audit"},
+	{"R39 barstore 依赖调度器本体（只允许子包 civil）", "R39", map[string]string{"kernel/internal/marketdata/barstore/x.go": impAs("barstore", "kernel/internal/scheduler")}, "kernel/internal/marketdata/barstore → kernel/internal/scheduler"},
+	{"R39 barstore 依赖生成契约", "R39", map[string]string{"kernel/internal/marketdata/barstore/x.go": impAs("barstore", "gen/go/duohelm/v1")}, "kernel/internal/marketdata/barstore → gen/go/duohelm/v1"},
+	{"R39 barstore 的测试文件依赖 eventbus", "R39", map[string]string{"kernel/internal/marketdata/barstore/x_test.go": impAs("barstore", "kernel/internal/eventbus")}, "kernel/internal/marketdata/barstore → kernel/internal/eventbus"},
+	{"R39 barstore 直接导入 SQLite 驱动（同时违反 R15）", "R15+R39", map[string]string{"kernel/internal/marketdata/barstore/x.go": impExt("barstore", "modernc.org/sqlite")}, "kernel/internal/marketdata/barstore → modernc.org/sqlite"},
 }
 
 // TestRulesRejectViolations 是每条规则的反例：违规必须被抓到，且只被对应的规则抓到。

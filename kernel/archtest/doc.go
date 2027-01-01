@@ -115,6 +115,8 @@
 //   - R38：internal/updatecli/builtin（Issue #151 U1：按发布渠道写死的内置更新源白名单、默认清单地址与信任公钥，渠道名由 -ldflags 注入；含子包与测试文件）只能依赖标准库、internal/update 与 internal/updatecli；
 //     且只有 kernel/cmd/duohelm、gateway/cmd/duohelm-gateway（均精确匹配，不含子包）与 builtin 自身可以直接导入它：kernel/cli 与 updatecli 只消费入口装配好的 Env，内置信任集只在二进制入口装配。
 //     两组分开列出，第一组的来源模式在目录消失时会自行报“没有匹配到任何包”；独立模块 desktop/ 由 desktopRules 对 internal/updatecli/... 的禁止覆盖。只检查直接 import。
+//   - R39：kernel/internal/marketdata/barstore（行情库的 K 线与复权因子存取，Issue #196；含子包与测试文件）只能依赖标准库、kernel/internal/store、kernel/internal/marketdata、
+//     kernel/internal/scheduler/civil 与 internal/testsandbox（与 R33 同型的白名单，只检查直接 import）。
 //
 // 允许的方向：audit → store；config、scheduler → store、audit；config、secrets、scheduler → manifest（只用它导出的校验函数）；
 // scheduler → eventbus。基础设施包依赖 manifest，所以 manifest 的主包文件（而不是无人导入的子包）依赖运行时层时，

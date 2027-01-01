@@ -101,6 +101,9 @@ const (
 // 内置更新配置的架构守卫规则 ID（Issue #151 U1，接在 R37 之后；设计见 docs/subsystems/packaging-update.md）。
 const ruleUpdateBuiltin = "R38"
 
+// 行情库存取包的架构守卫规则 ID（Issue #196，接在 R38 之后；设计见 docs/subsystems/marketdata.md）。
+const ruleBarstoreScope = "R39"
+
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
 	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
@@ -590,6 +593,19 @@ var importRules = []importRule{
 			Forbidden: []string{"internal/updatecli/builtin/..."},
 			Direct:    true,
 		}},
+	},
+	{
+		// barstore 只做本地存取：放在子包里是为了让行情基础包 marketdata 不依赖存储，它自己也不接审计、事件、调度与插件调用。
+		// 与 R37 同型的白名单；自身子包放行；只检查直接 import（含测试文件）：白名单里的包各自的依赖由它们自己的规则与评审把关。
+		ID:   ruleBarstoreScope,
+		Desc: "kernel/internal/marketdata/barstore 只能依赖标准库、kernel/internal/store、kernel/internal/marketdata、kernel/internal/scheduler/civil 与 internal/testsandbox",
+		importClause: importClause{
+			From:      []string{"kernel/internal/marketdata/barstore/..."},
+			Forbidden: []string{nonStdlibPattern},
+			Allow: []string{"kernel/internal/marketdata/barstore/...", "kernel/internal/marketdata", "kernel/internal/store",
+				"kernel/internal/scheduler/civil", "internal/testsandbox/..."},
+			Direct: true,
+		},
 	},
 	{
 		// Wails 需要 CGO 与系统 WebView，只能出现在独立模块 desktop/（它不属于根模块，扫描不进入）；根 go.mod 的 require 由 checkGoMod 检查。
