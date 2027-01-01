@@ -104,6 +104,9 @@ const ruleUpdateBuiltin = "R38"
 // 行情库存取包的架构守卫规则 ID（Issue #196，接在 R38 之后；设计见 docs/subsystems/marketdata.md）。
 const ruleBarstoreScope = "R39"
 
+// 历史行情唯一入口的依赖边界规则 ID（Issue #196，接在 R39 之后；设计见 docs/subsystems/marketdata.md）。绕过入口的源码扫描在 marketdata_test.go。
+const ruleHistoryScope = "R40"
+
 // infraPackages 是 M2 本地基础设施层的六个包（含各自的子包，如 scheduler/civil）。
 var infraPackages = []string{
 	"kernel/internal/store/...", "kernel/internal/audit/...", "kernel/internal/config/...",
@@ -605,6 +608,16 @@ var importRules = []importRule{
 			Allow: []string{"kernel/internal/marketdata/barstore/...", "kernel/internal/marketdata", "kernel/internal/store",
 				"kernel/internal/scheduler/civil", "internal/testsandbox/..."},
 			Direct: true,
+		},
+	},
+	{
+		// 历史行情入口的连接由 daemon 注入（不需要进程就能测试）；调度器以后经它取数，反向导入会成环。检查传递依赖。
+		// scheduler 精确匹配：叶子子包 scheduler/civil 不会成环。
+		ID:   ruleHistoryScope,
+		Desc: "kernel/internal/marketdata/history 不得（直接或间接）依赖 kernel/internal/supervisor 与 kernel/internal/scheduler",
+		importClause: importClause{
+			From:      []string{"kernel/internal/marketdata/history/..."},
+			Forbidden: []string{"kernel/internal/supervisor/...", "kernel/internal/scheduler"},
 		},
 	},
 	{
