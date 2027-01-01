@@ -10,6 +10,7 @@
 //   - 并发消费 stdout / stderr，逐行脱敏 Token 后转发到 log/slog。
 //
 // [Manager] 管理一组插件：每个插件有自己的 Supervisor、会话与协程，互不影响；批量停用并发进行。
+// 内核的其他模块经 [Manager.Conn] / [Manager.WaitConn] 按契约名取得 [PluginConn] 调用插件的业务接口。
 //
 // 并发约定：Start / Stop / Pause 由 ctl 互斥串行；状态与句柄由 mu 保护，持有 mu 时从不做阻塞 I/O；
 // 每次拉起创建的全部协程（运行协程、日志读取协程）都在对应的清理步骤里被等待，Stop 返回时没有残留。
@@ -22,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
@@ -37,9 +39,12 @@ type Supervisor struct {
 	// Stop / Start 都先重试清理，成功才继续，所以不会在旧进程树还活着时拉起第二个实例，也不会泄漏句柄。
 	orphan *orphan
 
-	mu      sync.Mutex // 保护 st 与 changed；持有期间不做阻塞 I/O
+	mu      sync.Mutex // 保护 st、changed、contracts 与 conn；持有期间不做阻塞 I/O
 	st      Status
-	changed chan struct{} // 每次状态变化时关闭并替换，供 WaitFor 等待
+	changed chan struct{} // 每次状态更新或连接失效时关闭并替换，供 WaitFor 与 Manager.WaitConn 等待
+	// contracts 是本次启动所用清单声明的契约名，与转为 starting 在同一次 update 里写入（写入后不再修改切片内容）。
+	contracts []string
+	conn      *liveConn // 当前可用的业务连接；与转为 active 在同一次 update 里写入，清理之前摘下
 }
 
 // runHandle 是一次 Start 创建的运行协程的句柄。
@@ -68,6 +73,13 @@ func (s *Supervisor) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.st
+}
+
+// provider 在同一次持有 mu 时读出按契约取连接所需的全部信息：状态、是否声明了该契约、当前连接和变化通道。
+func (s *Supervisor) provider(contract string) (st Status, declares bool, conn *liveConn, changed <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st, slices.Contains(s.contracts, contract), s.conn, s.changed
 }
 
 // update 在 mu 下修改状态并唤醒 WaitFor 的等待者；状态值（State）变化时写一条日志。
@@ -170,12 +182,21 @@ func (s *Supervisor) Start() error {
 	if err := manifest.CheckCompatibility(m, s.cfg.KernelContracts); err != nil {
 		return s.reject(StateIncompatible, IncompatibleContract, id, err)
 	}
+	reqs, err := m.ContractRequirements()
+	if err != nil {
+		return s.reject(StateFailed, IncompatibleNone, id, err)
+	}
+	contracts := make([]string, len(reqs))
+	for i, r := range reqs {
+		contracts[i] = r.Name
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &runHandle{cancel: cancel, done: make(chan struct{})}
 	s.run = h
 	s.update(func(st *Status) {
 		*st = Status{State: StateStarting, Reason: "正在启动", PluginID: id, Launches: st.Launches}
+		s.contracts = contracts
 	})
 	go s.loop(ctx, h, m)
 	return nil

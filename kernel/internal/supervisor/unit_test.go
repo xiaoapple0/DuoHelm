@@ -289,6 +289,11 @@ func TestHandshakeRequestCarriesKernelContracts(t *testing.T) {
 	if got := req.GetKernelContracts()["duohelm.echo.v1"]; got != "1.0.0" {
 		t.Errorf("kernel_contracts[echo] = %q，期望 1.0.0", got)
 	}
+	for _, name := range []string{"duohelm.marketdata.realtime.v1", "duohelm.marketdata.history.v1"} {
+		if got := req.GetKernelContracts()[name]; got != "1.0.0" {
+			t.Errorf("kernel_contracts[%s] = %q，期望 1.0.0", name, got)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -550,3 +550,63 @@ func TestSimEchoShutdownResponseIsDeliveredBeforeTheProcessExits(t *testing.T) {
 		t.Errorf("插件应以退出码 0 自行退出，实际：\n%s", logs[i:min(len(logs), i+200)])
 	}
 }
+
+// 经 Manager 按契约取得的连接调用真实 SDK 插件；流没有关闭时停用，连接先失效，插件不必等满宽限期就能退出。
+func TestSimEchoBusinessConn(t *testing.T) {
+	e := newSimEcho(t)
+	// SDK 用内核给的宽限期的 0.8 倍调用 server.stop。时限取清单上限 30s（宽限期 24s），下面“Stop 少于 15s”两边都留足余量：
+	// 连接若没有在 Shutdown 之前失效，挂着的流会让插件等满宽限期才退出，而那时并不会触发强杀。
+	e.s.cfg.ShutdownTimeout = time.Duration(manifest.MaxShutdownMS) * time.Millisecond
+	m := NewManager()
+	if err := m.Add("sim-echo", e.s); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	conn, err := m.WaitConn(rpcCtx(t, 90*time.Second), "duohelm.echo.v1")
+	if err != nil {
+		t.Fatalf("WaitConn: %v\n%s", err, e.logsText())
+	}
+	if conn.PluginID() != simEchoID {
+		t.Errorf("PluginID = %q", conn.PluginID())
+	}
+	resp, err := e.echo(rpcCtx(t, 10*time.Second), conn, "business", 0)
+	if err != nil || resp.GetMessage() != "business" {
+		t.Fatalf("Echo = %v, %v", resp, err)
+	}
+	stream, err := echov1.NewEchoServiceClient(conn).EchoStream(rpcCtx(t, 90*time.Second))
+	if err != nil {
+		t.Fatalf("EchoStream: %v", err)
+	}
+	if err := stream.Send(&echov1.EchoStreamRequest{Message: "open"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got, err := stream.Recv(); err != nil || got.GetMessage() != "open" {
+		t.Fatalf("Recv = %v, %v", got, err)
+	}
+	ended := make(chan error, 1)
+	go func() {
+		_, err := stream.Recv()
+		ended <- err
+	}()
+
+	began := time.Now()
+	if err := e.s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if took := time.Since(began); took > 15*time.Second {
+		t.Errorf("流未关闭时 Stop 用了 %v：插件像是在等满宽限期", took)
+	}
+	select {
+	case err := <-ended:
+		if !errors.Is(err, ErrPluginUnavailable) {
+			t.Errorf("流应以 ErrPluginUnavailable 结束，实际 %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop 返回后流仍未结束")
+	}
+	if logs := e.logsText(); strings.Contains(logs, "Shutdown RPC 失败") || strings.Contains(logs, "未在 Shutdown 时限内退出") {
+		t.Errorf("停用不应触发强杀：\n%s", logs)
+	}
+}

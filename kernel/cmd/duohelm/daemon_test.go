@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	echov1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/echo/v1"
 	"github.com/xiaoapple0/duohelm/internal/testproc"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/internal/supervisor"
@@ -317,6 +318,7 @@ func TestDaemonWithNoPluginsRunsUntilCancelled(t *testing.T) {
 
 // 信号停机：ctx 取消（main 里由 SIGINT / SIGTERM 触发）后，必须停用全部插件并回收整棵进程树。
 // 用真实的 sim-echo 插件（plugins/sim-echo，离线）：先等它 active 并记下进程，取消后断言状态 off 且进程已消失。
+// 同时确认装配出来的 Manager 能按契约调用插件，停机后取得的连接失效。
 // .venv 缺失时直接失败并给出准备命令，不跳过。
 func TestDaemonStopsAllPluginsOnShutdown(t *testing.T) {
 	pluginsDir, err := filepath.Abs("../../../plugins")
@@ -360,6 +362,17 @@ func TestDaemonStopsAllPluginsOnShutdown(t *testing.T) {
 		t.Fatalf("登记期间插件进程换了（%d → %d），引用可能指向别的进程", pid, now.LauncherPID)
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := h.mgr.WaitConn(ctx, "duohelm.echo.v1")
+	if err != nil {
+		t.Fatalf("WaitConn: %v", err)
+	}
+	echo := echov1.NewEchoServiceClient(conn)
+	if resp, err := echo.Echo(ctx, &echov1.EchoRequest{Message: "daemon"}); err != nil || resp.GetMessage() != "daemon" {
+		t.Fatalf("经 daemon 的 Manager 调用 Echo = %v, %v", resp, err)
+	}
+
 	if err := h.stop(t); err != nil {
 		t.Fatalf("停机返回错误: %v", err)
 	}
@@ -371,4 +384,8 @@ func TestDaemonStopsAllPluginsOnShutdown(t *testing.T) {
 	testproc.RequireGone(t, []*testproc.Ref{launcher}, 10*time.Second, func() string {
 		return "停机后插件进程仍在运行：进程树没有被回收"
 	})
+	if _, err := echo.Echo(ctx, &echov1.EchoRequest{Message: "late"}); !errors.Is(err, supervisor.ErrPluginUnavailable) ||
+		!errors.Is(conn.Err(), supervisor.ErrPluginUnavailable) {
+		t.Errorf("停机后的连接应返回 ErrPluginUnavailable: Echo=%v Err=%v", err, conn.Err())
+	}
 }

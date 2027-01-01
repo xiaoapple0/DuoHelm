@@ -3,6 +3,12 @@ package manifest
 import (
 	"strings"
 	"testing"
+
+	"google.golang.org/protobuf/reflect/protoreflect"
+
+	historyv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/marketdata/history/v1"
+	realtimev1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/marketdata/realtime/v1"
+	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 )
 
 func withContracts(t *testing.T, items string) string {
@@ -202,5 +208,41 @@ func TestSupportsPlatform(t *testing.T) {
 	}
 	if SupportsPlatform(&Manifest{}, "linux") {
 		t.Error("没有 native 的清单必须不支持任何平台")
+	}
+}
+
+// 登记的契约名必须与生成代码里的 proto 包名一致，否则插件按包名声明的契约永远对不上。
+func TestMarketDataContractsRegistered(t *testing.T) {
+	testsandbox.New(t)
+	for name, file := range map[string]protoreflect.FileDescriptor{
+		RealtimeMarketDataContract: realtimev1.File_duohelm_marketdata_realtime_v1_realtime_proto,
+		HistoryMarketDataContract:  historyv1.File_duohelm_marketdata_history_v1_history_proto,
+	} {
+		if got := string(file.Package()); got != name {
+			t.Errorf("契约常量 %q 与 proto 包名 %q 不一致", name, got)
+		}
+		if got, ok := KernelContracts()[string(file.Package())]; !ok || got != (SemVer{Major: 1}) {
+			t.Errorf("内核契约表 %s = %v（存在 %v），期望 1.0.0", file.Package(), got, ok)
+		}
+	}
+}
+
+func TestMarketDataManifestCompatibility(t *testing.T) {
+	testsandbox.New(t)
+	for _, name := range []string{"duohelm.marketdata.realtime.v1", "duohelm.marketdata.history.v1"} {
+		t.Run(name, func(t *testing.T) {
+			ok := mustParse(t, withContracts(t, `["duohelm.plugin.v1", "`+name+`"]`))
+			if err := CheckCompatibility(ok, KernelContracts()); err != nil {
+				t.Errorf("声明行情契约的清单应兼容：%v", err)
+			}
+			newer := mustParse(t, withContracts(t, `["duohelm.plugin.v1", "`+name+` ^1.1"]`))
+			err := CheckCompatibility(newer, KernelContracts())
+			if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "^1.1") {
+				t.Errorf("要求 ^1.1 应因次版本不足被拒绝：%v", err)
+			}
+			if err != nil && strings.Contains(err.Error(), "内核不支持") {
+				t.Errorf("应按版本拒绝而不是当作未登记：%v", err)
+			}
+		})
 	}
 }
