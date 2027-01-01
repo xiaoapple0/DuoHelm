@@ -11,7 +11,7 @@
   - 迁移器：嵌入的 `NNNN_<名称>.sql`（主库 `migrations/`、行情库 `marketmigrations/`）、每个库各自的 `schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
   - 数据目录单实例锁：同一目录同一时刻只允许一个 `Store`，两个库共用这一把锁（见下文“单实例锁”）；
 - **不负责**：
-  - 行情业务表与行情读写逻辑：行情库目前只有 `schema_migrations`；两个库之间的跨库事务（不用 `ATTACH`）；备份、清理、压缩或自动修复损坏的行情库；
+  - 行情业务表与行情读写逻辑：行情库的 K 线与复权因子表由 `kernel/internal/marketdata/barstore` 带迁移 `0010_bars.sql`，表结构与读写规则见 [行情契约与基础类型](marketdata.md)；两个库之间的跨库事务（不用 `ATTACH`）；备份、清理、压缩或自动修复损坏的行情库；
   - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度、急停各自在自己的包里带迁移文件（审计的 `audit_log` 见“审计日志”一节，配置的 `config_kv` 见“配置存储”一节，急停的 `halt_state` 见 [halt.md](halt.md)，内核版本记录的 `kernel_run_version` 见末尾“内核版本记录”一节），编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
   - 备份、降级迁移、跨进程并发写入（有意不支持：一个数据目录一个内核进程）。
 
@@ -101,7 +101,7 @@
 
 ## 迁移规则与编号分配
 
-- 两个库各有迁移目录与版本表：主库 `kernel/internal/store/migrations/`，行情库 `kernel/internal/store/marketmigrations/`（`//go:embed marketmigrations`）。**编号互不相关**，两边可以有相同的编号；行情库编号预先分配在 [marketmigrations/README.md](../../kernel/internal/store/marketmigrations/README.md)（`0010` K 线与复权因子、`0020` baostock 每日请求计数、`0030` 交易日历、`0040` 沪深 300 成分股、`0050` 历史行情更新进度，目前都尚无迁移文件）。两个目录里的每个 `.sql` 文件名都必须登记在同目录 `README.md`（有测试检查）。以下规则两个库相同。
+- 两个库各有迁移目录与版本表：主库 `kernel/internal/store/migrations/`，行情库 `kernel/internal/store/marketmigrations/`（`//go:embed marketmigrations`）。**编号互不相关**，两边可以有相同的编号；行情库编号预先分配在 [marketmigrations/README.md](../../kernel/internal/store/marketmigrations/README.md)（`0010` K 线与复权因子、`0020` baostock 每日请求计数、`0030` 交易日历、`0040` 沪深 300 成分股、`0050` 历史行情更新进度）。已落地的只有 `0010_bars.sql`（`barstore`，四张表见 [行情契约与基础类型](marketdata.md)），其余尚无迁移文件。两个目录里的每个 `.sql` 文件名都必须登记在同目录 `README.md`（有测试检查）。以下规则两个库相同。
 - 主库迁移文件在 `kernel/internal/store/migrations/`，命名 `NNNN_<名称>.sql`（四位数字 `0001`–`9999`、名称为小写字母 / 数字 / 下划线），用 `//go:embed migrations` **整目录嵌入**（不是 `migrations/*.sql`：没有匹配文件时编译失败；目录里放 `README.md` 保证始终有可嵌入文件，不要用 `.gitkeep`，以 `.` 或 `_` 开头的文件不会被嵌入）。
 - 迁移器只加载扩展名为 `.sql`（不区分大小写）的条目，`README.md` 等其他文件被忽略；**凡扩展名是 `.sql` 的条目**，文件名不合规、版本重复、版本为 `0000`、是目录或内容为空，`Open` 一律报错（`ErrInvalidMigration`），不会因拼错大小写之类被静默忽略。版本严格唯一、按数字升序应用，不要求连续。
 - 版本表 `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)` 由迁移器自己创建。
@@ -130,7 +130,7 @@
 ## 失败与兼容行为
 
 - `OpenMarket` 的错误都带 `marketdata.db`，`errors.Is` 仍能认出 `ErrClosed`、`ErrInvalidMigration`、`ErrSchemaTooNew`、`ErrMigrationConflict`。失败时行情库的句柄全部关闭，主库照常可用、锁仍持有，解决原因后可再次调用。版本过高、迁移改名或缺失时不应用任何迁移；文件不是有效的 SQLite 时返回错误，**不删除、不重建、不覆盖**；把主库文件误拷成 `marketdata.db` 会因迁移版本对不上而拒绝打开。
-- **版本回退**：没有行情库功能的旧版本内核忽略 `marketdata.db`；以后有了行情迁移，退回到只认识较低行情版本的内核会被拒绝启动，与主库规则相同。
+- **版本回退**：没有行情库功能的旧版本内核忽略 `marketdata.db`；应用过 `0010_bars.sql` 之后，退回到只认识较低行情版本的内核会被拒绝启动，与主库规则相同。
 - `Open` 失败返回的哨兵错误：`ErrLocked`（数据目录已被占用）、`ErrDataDir`、`ErrInvalidMigration`、`ErrSchemaTooNew`、`ErrMigrationConflict`；`Close` 之后的 `WithWriteTx` 返回 `ErrClosed`。
 - 迁移失败的错误带迁移名并包装底层 SQLite 错误；失败的迁移已整体回滚。
 - `Close` 可重复调用，会等待两个库的在途写事务结束。
