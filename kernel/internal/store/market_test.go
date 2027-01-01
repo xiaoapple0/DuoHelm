@@ -221,6 +221,7 @@ func TestOpenMarketRejectsIncompatibleSchema(t *testing.T) {
 }
 
 // 把主库文件误拷成 marketdata.db：迁移版本对不上，拒绝打开。
+// 注入固定的迁移集：返回哪个哨兵取决于行情库认识哪些版本，不能随内嵌行情目录的内容变化。
 func TestOpenMarketRejectsCopiedMainDB(t *testing.T) {
 	dir := sandboxDir(t)
 	ctx := context.Background()
@@ -239,7 +240,9 @@ func TestOpenMarketRejectsCopiedMainDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	s = openStoreAt(t, dir, options{})
-	marketOpenErr(t, s, builtinMarketMigrations(), ErrSchemaTooNew)
+	marketOpenErr(t, s, emptyMigrations(), ErrSchemaTooNew)
+	// 行情库认识的版本号与主库相同时，按名称不符拒绝。
+	marketOpenErr(t, s, mig("0010_market.sql", "CREATE TABLE market_only (x);"), ErrMigrationConflict)
 }
 
 func TestOpenMarketFailureKeepsMainStoreUsable(t *testing.T) {

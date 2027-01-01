@@ -137,7 +137,7 @@
 
 ## 包依赖方向（archtest R9–R15）
 
-M2 本地基础设施层（`store`、`audit`、`config`、`secrets`、`eventbus`、`scheduler`）的单向依赖由 [`kernel/archtest`](../../kernel/archtest) 机械锁定（规则表见 [`rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules`，说明见 [`doc.go`](../../kernel/archtest/doc.go)；每条规则都有只触发它自己的反例）。`/...` 范围包含子包，如 `scheduler/civil`；“依赖”含传递依赖与来源包自己的测试文件，R15 例外（只看直接 import）。
+M2 本地基础设施层（`store`、`audit`、`config`、`secrets`、`eventbus`、`scheduler`）的单向依赖由 [`kernel/archtest`](../../kernel/archtest) 机械锁定（规则表见 [`rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules`，说明见 [`doc.go`](../../kernel/archtest/doc.go)；每条规则都有只触发它自己的反例）。`/...` 范围包含子包，如 `scheduler/civil`；“依赖”含传递依赖与来源包自己的测试文件，R15 与 R12 的第二组检查例外（只看直接 import）。
 
 | 规则 | 约束 |
 | --- | --- |
