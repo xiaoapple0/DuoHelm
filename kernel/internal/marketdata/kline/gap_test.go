@@ -301,4 +301,28 @@ func TestTakeClosed(t *testing.T) {
 	}
 	h.expect("10:03:03", map[string]string{"10:01": "101/101/101/101 0", "10:02": ""})
 	h.expectGaps("10:03:03", "10:01", "10:02", "10:02")
+
+	// now 回退（本机往回校时）时末尾平线暂时算作没走完，不是撤销，之后不重复交付。
+	h = connected(t)
+	take(h, "10:02:03")
+	take(h, "10:01:00")
+	if got := take(h, "10:02:03"); len(got) != 0 {
+		t.Fatalf("now 回退后重复交付：%v", got)
+	}
+
+	// 真正撤销过的平线再出现时要重新交付：校时后缺口变窄。
+	h = newHarness(t)
+	h.skew = 2 * time.Minute
+	h.resume("09:00:00")
+	h.add("10:00:00", 101, 1000)
+	take(h, "10:05:00")
+	h.interrupt("10:04:00")
+	h.resume("10:04:10")
+	take(h, "10:05:00")
+	h.expectGaps("10:05:00", "10:02", "10:03", "10:02 10:03")
+	h.skew = 0
+	h.add("10:04:20", 101, 1000)
+	if got := take(h, "10:05:00"); len(got) != 2 || got["10:02"] == "" || got["10:03"] == "" {
+		t.Fatalf("撤销后再出现：%v", got)
+	}
 }

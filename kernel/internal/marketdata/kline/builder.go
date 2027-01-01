@@ -331,11 +331,13 @@ func (b *Builder) Bars(now time.Time) []Bar {
 // 被撤销的平线不会在这里返回，从 Gaps 里查。
 func (b *Builder) TakeClosed(now time.Time) []Bar {
 	var out []Bar
-	for i, bar := range b.compute(now).bars {
+	v := b.compute(now)
+	for i, bar := range v.bars {
 		switch {
-		case bar == nil:
+		case v.missing[i]:
 			b.delivered[i] = nil // 撤销后如果再出现，要重新交付
-		case bar.Closed && (b.delivered[i] == nil || *b.delivered[i] != *bar):
+		// now 回退时末尾平线只是暂时算作没走完，bar 为 nil，但保留交付记录。
+		case bar != nil && bar.Closed && (b.delivered[i] == nil || *b.delivered[i] != *bar):
 			b.delivered[i] = bar
 			out = append(out, *bar)
 		}
