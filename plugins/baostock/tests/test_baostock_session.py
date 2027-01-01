@@ -31,6 +31,8 @@ from duohelm_baostock.session import Kind, Session, SessionError, Table
 # 7 行、每页 3 行：一次完整查询是 3 个请求。
 ROWS = [[f"2030-01-{day:02d}", "1"] for day in range(1, 8)]
 NETWORK_ERROR = "10002001"
+# 超时用例的响应时限：要远大于慢 runner 上一次本机往返，否则超时会落在前一个请求（登录）上。
+SHORT_TIMEOUT = 1.0
 
 
 def trade_dates(api: Api) -> Result | None:
@@ -155,7 +157,7 @@ def test_a_fresh_login_is_not_retried(session: Session, server: Server) -> None:
 def test_transport_failures_are_unavailable_and_do_not_hang(
     session: Session, server: Server, reply: Reply, request_number: int
 ) -> None:
-    session.response_timeout = 0.3
+    session.response_timeout = SHORT_TIMEOUT
     server.script = [None] * (request_number - 1) + [reply]
     failure = fails(session, Kind.UNAVAILABLE)
     assert failure.upstream_requests == len(server.requests) == request_number
@@ -171,7 +173,7 @@ def test_half_a_response_then_close(session: Session, server: Server) -> None:
 def test_timeout_on_an_existing_session_is_not_retried(session: Session, server: Server) -> None:
     fetch(session)
     before = len(server.requests)
-    session.response_timeout = 0.3
+    session.response_timeout = SHORT_TIMEOUT
     server.script = [None, HANG]
     failure = fails(session, Kind.UNAVAILABLE)
     assert failure.upstream_requests == len(server.requests) - before == 2
@@ -179,8 +181,8 @@ def test_timeout_on_an_existing_session_is_not_retried(session: Session, server:
 
 def test_late_response_does_not_leak_into_the_next_call(session: Session, server: Server) -> None:
     stale = encode(fields=["calendar_date", "is_trading_day"], rows=[["1999-01-01", "0"]])
-    session.response_timeout = 0.2
-    server.script = [None, Reply(stale, delay=0.6)]
+    session.response_timeout = SHORT_TIMEOUT
+    server.script = [None, Reply(stale, delay=SHORT_TIMEOUT * 2)]
     fails(session, Kind.UNAVAILABLE)
     session.response_timeout = 10
     assert fetch(session).rows == ROWS
