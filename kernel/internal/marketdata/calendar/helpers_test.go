@@ -233,6 +233,7 @@ type env struct {
 	src    *fakeSource
 	logs   *logBuffer
 	wake   time.Time // 更新协程当前在等的时刻
+	tune   func(*Options)
 
 	mu       sync.Mutex
 	changes  []time.Time // onChange 被调用的时刻
@@ -272,7 +273,11 @@ func (e *env) openStore(t *testing.T) {
 // open 构造日历服务（读本地日历，不启动更新）。
 func (e *env) open(t *testing.T) *Service {
 	t.Helper()
-	svc, err := Open(ctx, Options{Market: e.market, Source: e.src, Clock: e.clk, Logger: slog.New(slog.NewTextHandler(e.logs, nil))})
+	o := Options{Market: e.market, Source: e.src, Clock: e.clk, Logger: slog.New(slog.NewTextHandler(e.logs, nil))}
+	if e.tune != nil {
+		e.tune(&o)
+	}
+	svc, err := Open(ctx, o)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

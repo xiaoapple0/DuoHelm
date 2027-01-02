@@ -11,6 +11,9 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/supervisor"
 )
 
+// historySourceStarting 报告错误是否只是历史行情插件还没启动好（含崩溃后的退避）；没有启用的提供者不算。
+func historySourceStarting(err error) bool { return errors.Is(err, supervisor.ErrPluginUnavailable) }
+
 // historyConnect 把 [supervisor.Manager.Conn] 适配成历史行情入口的取连接函数；用不会等待的 Conn，不用 WaitConn。
 //
 // 没有启用的提供者或插件暂时不可用归为 [history.ErrUnavailable]；其他错误（如多个插件提供同一契约，要由使用者停用

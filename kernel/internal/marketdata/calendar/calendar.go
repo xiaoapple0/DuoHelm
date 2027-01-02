@@ -16,7 +16,8 @@
 // 两段检查：格式问题（非法日期、重复、乱序、超出请求范围）和今年及以前的内容问题整份拒绝；明年的内容问题
 // 只丢弃明年整段。写入与合并在一个行情库事务里完成，提交成功后才替换内存快照。
 //
-// 时间只经 [scheduler.Clock] 取得（guard_test.go 机械检查）；“今天”按北京时间。
+// 时间只经 [scheduler.Clock] 取得（guard_test.go 机械检查）；“今天”按北京时间。取到的时间去掉单调时钟读数，
+// 一律按墙钟比较：系统时间被改、机器休眠之后，“满 24 小时”仍按日历时间算。
 package calendar
 
 import (
@@ -55,6 +56,9 @@ type Options struct {
 	Clock scheduler.Clock
 	// Logger 为 nil 时用 slog.Default()。
 	Logger *slog.Logger
+	// SourceStarting 判断一个取数错误是否只是来源还在启动（daemon 传“插件启动中”）。本进程第一次成功取数之前、
+	// 启动后的宽限期内，这类错误只记普通日志、不发缺失告警。为 nil 时一律不算。
+	SourceStarting func(error) bool
 }
 
 // State 是日历相对今天（北京日期）的状态。
@@ -82,11 +86,12 @@ type Status struct {
 
 // Service 是交易日历。零值不可用，用 [Open] 构造；方法可并发调用。
 type Service struct {
-	market *store.Market
-	source Source
-	clock  scheduler.Clock
-	logger *slog.Logger
-	loc    *time.Location
+	market   *store.Market
+	source   Source
+	starting func(error) bool // Options.SourceStarting，可为 nil
+	clock    scheduler.Clock
+	logger   *slog.Logger
+	loc      *time.Location
 
 	// snap 是当前的不可变快照，nil 表示没有可用日历。
 	snap atomic.Pointer[snapshot]
@@ -115,7 +120,7 @@ func Open(ctx context.Context, o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Service{market: o.Market, source: o.Source, clock: o.Clock, logger: o.Logger, loc: loc, done: make(chan struct{})}
+	s := &Service{market: o.Market, source: o.Source, starting: o.SourceStarting, clock: o.Clock, logger: o.Logger, loc: loc, done: make(chan struct{})}
 	if s.clock == nil {
 		s.clock = scheduler.SystemClock
 	}
@@ -198,12 +203,16 @@ func (s *Service) Close(ctx context.Context) error {
 // Status 返回当前状态。
 func (s *Service) Status() Status {
 	snap := s.snap.Load()
-	st := Status{State: stateOf(snap, s.today(s.clock.Now())), LastError: s.lastError()}
+	st := Status{State: stateOf(snap, s.today(s.now())), LastError: s.lastError()}
 	if snap != nil {
 		st.First, st.Last, st.LastSuccess = snap.first, snap.last, snap.updatedAt
 	}
 	return st
 }
+
+// now 返回不带单调时钟读数的当前时间，包内取时间只经这里。两个都带单调读数的时间只按单调时钟比较：系统时间
+// 被调回时看不出来，Linux、macOS 休眠的时长也不算在内。
+func (s *Service) now() time.Time { return s.clock.Now().Round(0) }
 
 // today 返回 t 对应的北京日期。
 func (s *Service) today(t time.Time) civil.Date { return civil.DateOf(t.In(s.loc)) }

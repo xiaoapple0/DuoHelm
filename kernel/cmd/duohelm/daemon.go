@@ -633,7 +633,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		return fail(fmt.Errorf("创建历史行情入口: %w", err))
 	}
 	// 交易日历在调度器启动之前读好（调度器启动时要据它做恢复判断）；更新协程等插件发起启用之后才启动。
-	calOpts := calendar.Options{Market: market, Source: hist, Logger: logger}
+	calOpts := calendar.Options{Market: market, Source: hist, Logger: logger, SourceStarting: historySourceStarting}
 	if cfg.calendarTune != nil {
 		cfg.calendarTune(&calOpts)
 	}

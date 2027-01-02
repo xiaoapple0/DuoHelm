@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/history"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler/civil"
+	"github.com/xiaoapple0/duohelm/kernel/internal/supervisor"
 )
 
 // calendarSourceFunc 把函数当作交易日历来源。
@@ -153,6 +155,35 @@ func TestDaemonUsesStoredCalendar(t *testing.T) {
 	}
 	if n := calls.Load(); n != 0 {
 		t.Errorf("24 小时内重启不应重复取数: %d 次", n)
+	}
+}
+
+// 插件还在启动时的取数失败不是故障：走真实的托管器与历史入口，不发缺失告警。
+func TestDaemonCalendarWaitsForStartingPlugin(t *testing.T) {
+	testsandbox.New(t)
+	plugins := t.TempDir()
+	writePlugin(t, plugins, "history", strings.Replace(manifestFor("example.duohelm.history"),
+		`"duohelm.plugin.v1 ^1.0"`, `"duohelm.plugin.v1 ^1.0", "duohelm.marketdata.history.v1 ^1.0"`, 1))
+	release := make(chan struct{})
+	logs := &logBuf{}
+	h := startDaemonLogged(t, daemonConfig{
+		PluginsDir: plugins, DataDir: filepath.Join(t.TempDir(), "data"),
+		// 构造启动命令时停住，插件就一直处于 starting；停用插件之前放行。
+		tune: tuneBuilder(func(supervisor.LaunchSpec) (*exec.Cmd, error) {
+			<-release
+			return nil, errors.New("测试结束")
+		}),
+		beforeStopPlugins: func() { close(release) },
+	}, logs.logger())
+	eventually(t, 30*time.Second, "等待插件启动的日志", func() bool { return strings.Contains(logs.String(), "插件还在启动") })
+	if st := h.ready.Calendar.Status(); !errors.Is(st.LastError, supervisor.ErrPluginUnavailable) {
+		t.Errorf("Status = %+v", st)
+	}
+	if err := h.stop(t); err != nil {
+		t.Fatalf("停机: %v", err)
+	}
+	if got := logs.String(); strings.Contains(got, "交易日历缺失") || strings.Contains(got, "取交易日历失败") {
+		t.Errorf("插件启动中不应告警:\n%s", got)
 	}
 }
 

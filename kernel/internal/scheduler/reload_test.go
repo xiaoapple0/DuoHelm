@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,6 +41,22 @@ func (ee *engineEnv) reload(t *testing.T) {
 	if err := ee.eng.Reload(context.Background()); err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
+}
+
+// reloadAndWait 调用 Reload 并等触发循环为 at 换上新的定时器；调用前循环须已在等某个定时器。Reload 只是唤醒循环，
+// WaitTimerAt 又会匹配到重载前的旧定时器：循环换好之前就用 setSilently 改时间，它新建的定时器会立即到点，
+// 抢在测试的下一步之前按旧日历处理掉触发。
+func (ee *engineEnv) reloadAndWait(t *testing.T, at time.Time) {
+	t.Helper()
+	ee.clk.mu.Lock()
+	old := slices.Clone(ee.clk.timers)
+	ee.clk.mu.Unlock()
+	ee.reload(t)
+	ee.clk.waitFor(t, "Reload 之后的定时器 "+at.String(), func() bool {
+		return slices.ContainsFunc(ee.clk.timers, func(tm *fakeTimer) bool {
+			return tm.active && tm.at.Equal(at) && !slices.Contains(old, tm)
+		})
+	})
 }
 
 func (ee *engineEnv) planned() map[string]Occurrence {
@@ -97,7 +114,7 @@ func TestReloadKeepsDueOccurrence(t *testing.T) {
 	ee.clk.WaitTimerAt(t, wed)
 
 	before := ee.planned()
-	ee.reload(t)
+	ee.reloadAndWait(t, wed)
 	after := ee.planned()
 	if len(before) != 2 || len(after) != 2 {
 		t.Fatalf("计划 = %v / %v", before, after)
@@ -120,8 +137,7 @@ func TestReloadKeepsDueOccurrence(t *testing.T) {
 		t.Fatalf("两个到点的任务都应成功运行：%v", finished)
 	}
 	ee.clk.WaitTimerAt(t, thu)
-	ee.reload(t) // 处理完再 Reload：不能把刚跑过的这次重新排上
-	ee.clk.WaitTimerAt(t, thu)
+	ee.reloadAndWait(t, thu) // 处理完再 Reload：不能把刚跑过的这次重新排上
 	ee.noMoreEvents(t)
 	for _, id := range []string{"once", "t1"} {
 		if runs := ee.runs(t, id); len(runs) != 1 || runs[0].ScheduledForNs != wed.UnixNano() || runs[0].Status != RunSucceeded {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,6 +197,118 @@ func TestCalendarAlerts(t *testing.T) {
 		e.nextCall(t)
 		count(t, e, 0, 1, 0)
 	})
+}
+
+func TestAlertGraceWhileSourceStarting(t *testing.T) {
+	const missing, failed, waiting = "交易日历缺失", "取交易日历失败", "插件还在启动"
+	errBoot := fmt.Errorf("%w: 插件启动中", history.ErrUnavailable)
+	newStarting := func(t *testing.T, first respondFunc) (*env, *Service) {
+		t.Helper()
+		e := newEnv(t, testStart)
+		e.tune = func(o *Options) { o.SourceStarting = func(err error) bool { return errors.Is(err, errBoot) } }
+		e.src.set(first)
+		return e, e.start(t)
+	}
+	t.Run("启动完成后取到，不告警", func(t *testing.T) {
+		e, s := newStarting(t, failing(errBoot))
+		e.nextCall(t)
+		e.src.set(publishedThrough(date(2028, time.December, 31), trading))
+		e.nextCall(t)
+		wantTrading(t, s, date(2027, time.March, 1), true)
+		if a, b, c := e.logs.count(missing), e.logs.count(failed), e.logs.count(waiting); a != 0 || b != 0 || c != 2 {
+			t.Errorf("缺失 %d、失败 %d、等待 %d，期望 0、0、2", a, b, c)
+		}
+	})
+	t.Run("超过宽限期仍在启动则告警", func(t *testing.T) {
+		e, _ := newStarting(t, failing(errBoot))
+		e.runUntil(t, testStart.Add(2*time.Minute))
+		if n := e.logs.count(missing); n != 0 {
+			t.Errorf("宽限期内告警了 %d 次", n)
+		}
+		e.nextCall(t)
+		if a, b := e.logs.count(missing), e.logs.count(failed); a != 1 || b != 1 {
+			t.Errorf("缺失 %d、失败 %d，期望 1、1", a, b)
+		}
+	})
+	t.Run("别的错误不宽限", func(t *testing.T) {
+		e, _ := newStarting(t, failing(history.ErrBadUsage))
+		if a, b := e.logs.count(missing), e.logs.count(failed); a != 1 || b != 1 {
+			t.Errorf("缺失 %d、失败 %d，期望 1、1", a, b)
+		}
+	})
+	t.Run("成功过一次之后不再宽限", func(t *testing.T) {
+		// 取到的日历只到今天，次日就缺失了。
+		e, _ := newStarting(t, publishedThrough(date(2027, time.March, 1), trading))
+		e.src.set(failing(errBoot))
+		e.runUntil(t, testStart.Add(24*time.Hour))
+		if a, b := e.logs.count(missing), e.logs.count(waiting); a != 1 || b != 0 {
+			t.Errorf("缺失 %d、等待 %d，期望 1、0", a, b)
+		}
+	})
+}
+
+func TestFailureLogPerCause(t *testing.T) {
+	e := newEnv(t, testStart)
+	e.src.set(failing(errPluginStarting))
+	e.start(t)
+	count := func(want int) {
+		t.Helper()
+		if n := e.logs.count("取交易日历失败"); n != want {
+			t.Errorf("失败日志 %d 次，期望 %d", n, want)
+		}
+	}
+	e.nextCall(t)
+	count(1)                                                            // 同一原因一天一次
+	e.src.set(publishedThrough(date(2027, time.February, 28), trading)) // 不含今天，整份拒绝
+	e.nextCall(t)
+	count(2)
+	e.nextCall(t)
+	count(2)
+	e.src.set(failing(history.ErrBadUsage))
+	e.nextCall(t)
+	count(3)
+}
+
+// monoClock 像生产时钟一样返回带单调时钟读数的时间，墙钟仍由假时钟决定。
+type monoClock struct{ *fakeClock }
+
+func (c monoClock) Now() time.Time {
+	now := time.Now()
+	return now.Add(c.fakeClock.Now().Sub(now))
+}
+
+// hasMonotonic 靠 String 的文档约定：带单调时钟读数的时间在末尾多出 m=±<秒> 一段。
+func hasMonotonic(at time.Time) bool { return strings.Contains(at.String(), " m=") }
+
+// 两个都带单调读数的时间只按单调时钟比较：系统时间被调回看不出来，休眠的时长也不算。
+// 所以本包保存下来的时刻都必须已经去掉单调读数。
+func TestStoredTimesAreWallClock(t *testing.T) {
+	e := newEnv(t, testStart)
+	e.tune = func(o *Options) { o.Clock = monoClock{e.clk} }
+	if !hasMonotonic(monoClock{e.clk}.Now()) {
+		t.Fatal("测试时钟没有单调读数，本用例失效")
+	}
+	wall := func(name string, at time.Time) {
+		t.Helper()
+		if at.IsZero() || hasMonotonic(at) {
+			t.Errorf("%s = %s：应非零且不带单调读数", name, at)
+		}
+	}
+	e.src.set(failing(errPluginStarting))
+	s := e.start(t)
+	e.close(t, s) // 协程退出后才能读它的状态
+	wall("fetch.failedAt", s.upd.fetch.failedAt)
+	wall("fetch.at", s.upd.fetch.at)
+
+	e.src.set(publishedThrough(date(2028, time.December, 31), trading))
+	e.setChangeError(errors.New("任务行损坏"))
+	s = e.start(t)
+	e.close(t, s)
+	wall("快照的 updatedAt", s.snap.Load().updatedAt)
+	wall("Status.LastSuccess", s.Status().LastSuccess)
+	wall("fetchedAt", s.upd.fetchedAt)
+	wall("change.failedAt", s.upd.change.failedAt)
+	wall("change.at", s.upd.change.at)
 }
 
 func TestOnChangeRetriedWithoutRefetch(t *testing.T) {

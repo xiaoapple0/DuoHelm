@@ -27,6 +27,8 @@ const (
 	usageRetry = 24 * time.Hour
 	// expiringDays 是“即将到期”的天数：今天距最后一天不超过它就告警。
 	expiringDays = 14
+	// startGrace 是启动后对“来源还在启动”的宽限期：插件在后台拉起，第一次取数几乎总是早于它就绪。
+	startGrace = 2 * time.Minute
 )
 
 // retry 是一项失败后的退避状态。零值表示没有待重试。
@@ -69,6 +71,7 @@ func (d *dedup) should(key string, today civil.Date) bool {
 
 // updaterState 只由更新协程访问（onChange 在协程启动前写入）。
 type updaterState struct {
+	startedAt time.Time // 协程启动的时刻
 	fetch     retry
 	fetchedAt time.Time // 本进程最近一次成功取数的时刻
 
@@ -84,8 +87,9 @@ type updaterState struct {
 // run 是更新协程：到点取数、把变化通知出去、告警，然后睡到下一个时刻。
 func (s *Service) run() {
 	defer close(s.done)
+	s.upd.startedAt = s.now()
 	for s.closing.Err() == nil {
-		if now := s.clock.Now(); !s.fetchDue(now).After(now) && !s.update() {
+		if now := s.now(); !s.fetchDue(now).After(now) && !s.update() {
 			return
 		}
 		s.notify()
@@ -94,7 +98,7 @@ func (s *Service) run() {
 		}
 		s.alert()
 
-		now := s.clock.Now()
+		now := s.now()
 		wake := now.Add(maxSleep)
 		if due := s.fetchDue(now); due.Before(wake) {
 			wake = due
@@ -135,11 +139,11 @@ func (s *Service) fetchDue(now time.Time) time.Time {
 // update 取一次日历并保存。返回 false 表示更新协程应当结束。
 func (s *Service) update() bool {
 	ctx := s.closing
-	today := s.today(s.clock.Now()) // 取数中途跨日不改变“今天”
+	today := s.today(s.now()) // 取数中途跨日不改变“今天”
 
 	stored, err := load(ctx, s.market.DB())
 	if err != nil && !errors.Is(err, errDamaged) {
-		return s.fetchFailed(err)
+		return s.fetchFailed("storage", err)
 	}
 	start := newYear(today.Year - 1)
 	if stored != nil { // 本地日历结束得更早时从它的次日取起，避免断档
@@ -155,15 +159,15 @@ func (s *Service) update() bool {
 		return false
 	}
 	if err != nil {
-		return s.fetchFailed(err)
+		return s.fetchFailed("source", err)
 	}
 	fresh, dropped, err := validate(resp.GetDays(), start, end, today)
 	if err != nil {
-		return s.fetchFailed(err)
+		return s.fetchFailed("rejected", err)
 	}
-	merged, damaged, err := save(ctx, s.market, fresh, s.clock.Now())
+	merged, damaged, err := save(ctx, s.market, fresh, s.now())
 	if err != nil {
-		return s.fetchFailed(err)
+		return s.fetchFailed("storage", err)
 	}
 
 	// 与内存快照比较（而不是与库里原内容）：启动时读库失败后，取到与库里相同的内容也要生效。
@@ -171,7 +175,7 @@ func (s *Service) update() bool {
 	s.snap.Store(merged)
 	s.setLastError(nil)
 	s.upd.fetch, s.upd.failLog = retry{}, dedup{}
-	s.upd.fetchedAt = s.clock.Now()
+	s.upd.fetchedAt = s.now()
 	if damaged != nil {
 		s.logger.Warn("calendar: 本地交易日历损坏，已用新取到的数据整体替换", "error", damaged)
 	}
@@ -191,12 +195,31 @@ func (s *Service) update() bool {
 	return true
 }
 
+// sourceStarting 报告 err 是否只是启动阶段的正常现象：本进程还没成功取过数、仍在宽限期内，且来源说自己还在启动。
+func (s *Service) sourceStarting(err error, now time.Time) bool {
+	if err == nil || s.starting == nil || !s.upd.fetchedAt.IsZero() || !s.starting(err) {
+		return false
+	}
+	elapsed := now.Sub(s.upd.startedAt) // 负数表示系统时间被调回，不再宽限
+	return elapsed >= 0 && elapsed < startGrace
+}
+
+// failureKind 是失败日志的去重键：原因的类别变了要立即再写，同一类每天一次。stage 是出错的步骤。
+func failureKind(stage string, err error) string {
+	for _, sentinel := range []error{history.ErrUnavailable, history.ErrDailyLimit, history.ErrBadUsage, history.ErrInvalidRequest} {
+		if errors.Is(err, sentinel) {
+			return sentinel.Error()
+		}
+	}
+	return stage
+}
+
 // fetchFailed 记录一次失败并安排重试。本地日历与内存快照不变。返回 false 表示更新协程应当结束。
-func (s *Service) fetchFailed(err error) bool {
+func (s *Service) fetchFailed(stage string, err error) bool {
 	if s.closing.Err() != nil || errors.Is(err, history.ErrClosed) {
 		return false
 	}
-	now := s.clock.Now()
+	now := s.now()
 	s.setLastError(err)
 	var limit *history.DailyLimitError
 	switch {
@@ -207,7 +230,10 @@ func (s *Service) fetchFailed(err error) bool {
 	default:
 		s.upd.fetch.backoff(now)
 	}
-	if s.upd.failLog.should("failed", s.today(now)) {
+	switch {
+	case s.sourceStarting(err, now):
+		s.logger.Info("calendar: 插件还在启动，稍后重试取交易日历", "error", err, "retry_at", s.upd.fetch.at)
+	case s.upd.failLog.should(failureKind(stage, err), s.today(now)):
 		s.logger.Warn("calendar: 取交易日历失败，继续使用本地已有的日历", "error", err, "retry_at", s.upd.fetch.at)
 	}
 	return true
@@ -215,7 +241,7 @@ func (s *Service) fetchFailed(err error) bool {
 
 // notify 在快照变化后调用 onChange，失败按退避单独重试。
 func (s *Service) notify() {
-	now := s.clock.Now()
+	now := s.now()
 	if !s.upd.changePending || s.upd.change.due(now).After(now) {
 		return
 	}
@@ -227,7 +253,7 @@ func (s *Service) notify() {
 		s.upd.changePending = false
 		s.logger.Info("calendar: 调度器未在运行，不再通知日历变化")
 	case s.closing.Err() == nil:
-		now = s.clock.Now()
+		now = s.now()
 		s.upd.change.backoff(now)
 		if s.upd.changeLog.should("failed", s.today(now)) {
 			s.logger.Warn("calendar: 新日历尚未生效，稍后重试", "error", err, "retry_at", s.upd.change.at)
@@ -246,10 +272,12 @@ func stateOf(snap *snapshot, today civil.Date) State {
 	return StateOK
 }
 
-// alert 写缺失与即将到期的告警。它排在取数之后，所以首次启动的缺失告警反映第一次取数的结果。
+// alert 写缺失与即将到期的告警。它排在取数之后，所以首次启动的缺失告警反映第一次取数的结果；来源还在启动时
+// 缺失告警先不发，宽限期过后仍取不到的那次失败再发。
 func (s *Service) alert() {
 	snap := s.snap.Load()
-	today := s.today(s.clock.Now())
+	now := s.now()
+	today := s.today(now)
 	state := stateOf(snap, today)
 	if state == StateOK {
 		if s.upd.alertLog.key != "" {
@@ -258,11 +286,15 @@ func (s *Service) alert() {
 		}
 		return
 	}
+	err := s.lastError()
+	if state == StateMissing && s.sourceStarting(err, now) {
+		return
+	}
 	if !s.upd.alertLog.should(string(state), today) {
 		return
 	}
 	lastError := "无"
-	if err := s.lastError(); err != nil {
+	if err != nil {
 		lastError = err.Error()
 	}
 	if state == StateMissing {
