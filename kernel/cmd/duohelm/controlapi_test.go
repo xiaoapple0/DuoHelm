@@ -41,15 +41,14 @@ func TestTriggerSummary(t *testing.T) {
 
 // next_run_ns：未启用、Next 失败与日历不可用一律留空，不让整个请求失败。
 func TestTaskAdapterNextRunNs(t *testing.T) {
-	now := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC) // 周一
-	cal, err := calendarFor(now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	now := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC) // 周一，北京时间 17:00
+	// 周二是节假日，周三是下一个交易日。
+	cal := scheduler.FixedCalendar{"sse": {{Year: 2026, Month: 12, Day: 14}: true, {Year: 2026, Month: 12, Day: 16}: true}}
 	a := &taskAdapter{cal: cal, now: func() time.Time { return now }}
 	tdAt := scheduler.TradingDayAt{Exchange: "sse", At: civil.TimeOfDay{Hour: 14, Minute: 57}}
-	if got := a.nextRunNs(scheduler.Task{Enabled: true, Trigger: tdAt}); got == nil || *got <= now.UnixNano() {
-		t.Errorf("启用的交易日任务应有晚于 now 的下一次触发: %v", got)
+	want := time.Date(2026, 12, 16, 6, 57, 0, 0, time.UTC).UnixNano()
+	if got := a.nextRunNs(scheduler.Task{Enabled: true, Trigger: tdAt}); got == nil || *got != want {
+		t.Errorf("下一次触发应跳过节假日: %v，期望 %d", got, want)
 	}
 	if got := a.nextRunNs(scheduler.Task{Enabled: false, Trigger: tdAt}); got != nil {
 		t.Errorf("未启用的任务应留空: %v", *got)
@@ -58,9 +57,9 @@ func TestTaskAdapterNextRunNs(t *testing.T) {
 	if got := a.nextRunNs(scheduler.Task{Enabled: true, Trigger: past}); got != nil {
 		t.Errorf("Next 返回错误（一次性任务已过期）应留空: %v", *got)
 	}
-	// 日历覆盖范围之外：Next 返回带 CalendarErr 的触发，At 不可信，必须留空。
-	far := &taskAdapter{cal: cal, now: func() time.Time { return now.AddDate(5, 0, 0) }}
-	if got := far.nextRunNs(scheduler.Task{Enabled: true, Trigger: tdAt}); got != nil {
+	// 日历未知：Next 返回带 CalendarErr 的触发，At 不可信，必须留空。
+	unknown := &taskAdapter{cal: scheduler.FixedCalendar{}, now: a.now}
+	if got := unknown.nextRunNs(scheduler.Task{Enabled: true, Trigger: tdAt}); got != nil {
 		t.Errorf("日历不可用时应留空: %v", *got)
 	}
 }

@@ -93,6 +93,12 @@ type Engine struct {
 	stopCh chan struct{} // Stop 时关闭
 	wake   chan struct{} // Reload 唤醒循环（容量 1）
 
+	// reloadMu 让 Reload 之间整体串行（读任务、重算、替换计划），否则先读到旧任务列表的一方可能后写，
+	// 覆盖掉新任务。加锁顺序固定为 reloadMu → mu；持有 mu 时不读库、也不取 reloadMu。
+	reloadMu sync.Mutex
+	// reloadListed 只供测试：在 Reload 读完任务之后、取 mu 之前调用。
+	reloadListed func()
+
 	mu        sync.Mutex
 	state     engineState
 	plans     map[string]plan
@@ -228,9 +234,14 @@ func (e *Engine) Stop(ctx context.Context) error {
 	}
 }
 
-// Reload 重新读取全部任务并重新计划触发：Store 的 Upsert / Delete 不通知引擎，之后调用 Reload 才会生效
-// （触发时刻本身由读取时的规格决定；已计划且规格未变的任务保持原计划）。任一行损坏时返回错误且保持原计划不变。
+// Reload 重新读取全部任务并按当前日历重新计划触发：Store 的 Upsert / Delete 不通知引擎，日历内容变化也不通知，
+// 之后调用 Reload 才会生效。任一行损坏时返回错误且保持原计划不变。
+//
+// 规格没变的任务同样重算（日历可能变了）：原计划的时刻还没到就从现在往后算；已经到点但还没处理的，
+// 从该时刻前 1 纳秒算起——日历仍判定为交易日时这次触发不会丢。已经写入的运行记录不受影响。
 func (e *Engine) Reload(ctx context.Context) error {
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
 	e.mu.Lock()
 	running := e.state == stateRunning
 	e.mu.Unlock()
@@ -241,22 +252,26 @@ func (e *Engine) Reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	now := e.clock.Now()
+	if e.reloadListed != nil {
+		e.reloadListed()
+	}
 	e.mu.Lock()
 	if e.state != stateRunning {
 		e.mu.Unlock()
 		return ErrNotRunning
 	}
+	// 在锁内读时间：锁外读到的旧时间可能早于刚被处理掉的触发，把它重新排一次。
+	now := e.clock.Now()
 	next := make(map[string]plan, len(rows))
 	for _, r := range rows {
 		if !r.task.Enabled {
 			continue
 		}
-		if old, ok := e.plans[r.task.ID]; ok && reflect.DeepEqual(old.task, r.task) {
-			next[r.task.ID] = old
-			continue
+		after := now
+		if old, ok := e.plans[r.task.ID]; ok && !old.next.At.After(now) && reflect.DeepEqual(old.task, r.task) {
+			after = old.next.At.Add(-time.Nanosecond)
 		}
-		if p, ok := e.planFrom(r.task, now); ok {
+		if p, ok := e.planFrom(r.task, after); ok {
 			next[r.task.ID] = p
 		}
 	}

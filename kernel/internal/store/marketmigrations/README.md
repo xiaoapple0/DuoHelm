@@ -12,6 +12,6 @@
 | --- | --- | --- |
 | `0010` | `0010_bars.sql`（已落地） | K 线与复权因子，所属包 `kernel/internal/marketdata/barstore` |
 | `0020` | `0020_history_request_usage.sql`（已落地） | baostock 每日请求计数，所属包 `kernel/internal/marketdata/history` |
-| `0030` | — | 交易日历 |
+| `0030` | `0030_trading_calendar.sql`（已落地） | 交易日历，所属包 `kernel/internal/marketdata/calendar` |
 | `0040` | — | 沪深 300 成分股 |
 | `0050` | — | 历史行情更新进度 |
