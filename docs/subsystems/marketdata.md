@@ -1,8 +1,8 @@
 # 行情契约与基础类型（Market Data）
 
-本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`，以及内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`。
+本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，以及历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)。
 
-> **现状**：目前只有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore` 和历史行情入口 `history`。**没有任何行情插件实现**。`duohelm daemon` 创建了唯一的 `history.Client`，但**目前没有业务调用方**，所以运行中的内核不会调用历史契约；实时契约还没有任何调用代码。导入 `marketdata` 包的只有 `kline` 与 `barstore` 两个子包，它们互不导入，也都没有调用方。
+> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history` 和历史行情插件 `plugins/baostock`。**没有实时行情插件实现**。`duohelm daemon` 创建了唯一的 `history.Client`，但**目前没有业务调用方**，所以运行中的内核不会调用历史契约；实时契约还没有任何调用代码。导入 `marketdata` 包的只有 `kline` 与 `barstore` 两个子包，它们互不导入，也都没有调用方。
 
 ## 职责与边界
 
@@ -11,11 +11,12 @@
   - 统一证券代码（只收沪深股票与 ETF）的唯一解析入口；
   - 快照、K 线、复权因子的内核类型与单条数据校验；
   - 在内核契约表登记两份契约（均为 1.0.0）；
+  - 经 baostock 查询日线、5 分钟线、后复权因子（只开放沪市股票）、交易日历与沪深 300 名单（`plugins/baostock`，见下文）；
   - 用一只证券一天的快照合成 1 分钟 K 线，再合成 5、15、30、60 分钟 K 线（`kline` 子包，只做计算）；
   - 在行情库 `marketdata.db` 里保存和查询 1 分钟线、5 分钟历史线、日线与复权因子（`barstore` 子包）；
   - 作为内核调用历史契约的唯一入口：调用排队、按北京日期记录请求次数、达到每日上限前停止发送（`history` 子包，见“历史行情入口”）。
 - **不负责**（均未实现）：
-  - 行情插件；实时契约的订阅与调用；
+  - 实时行情插件；实时契约的订阅与调用；
   - proto 消息与 Go 类型之间的转换（由以后实际调用契约的代码负责，转换后必须调用 `Validate()`）；
   - “快照是否仍算实时价”的判断、发送缓冲、缺口补齐（只在契约里定了规则；`kline` 只列出缺哪些分钟）；
   - 把 `kline` 合成的结果写入 `barstore`；
@@ -30,6 +31,7 @@
 | --- | --- |
 | 实时契约：字段、单位、快照不能丢、积压超限、缺口补齐、生效与实时价、发送顺序、错误码 | [`realtime.proto`](../../proto/duohelm/marketdata/realtime/v1/realtime.proto) 的注释 |
 | 历史契约：四个查询、请求次数、复权因子语义 | [`history.proto`](../../proto/duohelm/marketdata/history/v1/history.proto) 的注释 |
+| baostock 插件：连接接管、次数与重登、转换与校验、错误映射、库检查 | [`session.py`](../../plugins/baostock/duohelm_baostock/session.py)、[`convert.py`](../../plugins/baostock/duohelm_baostock/convert.py)、[`service.py`](../../plugins/baostock/duohelm_baostock/service.py)、[`library.py`](../../plugins/baostock/duohelm_baostock/library.py) |
 | 契约名常量与内核契约表 | [`kernel/internal/manifest/contracts.go`](../../kernel/internal/manifest/contracts.go)（`RealtimeMarketDataContract`、`HistoryMarketDataContract`、`KernelContracts`） |
 | 证券代码、号段表与两种错误 | [`kernel/internal/marketdata/symbol.go`](../../kernel/internal/marketdata/symbol.go) |
 | `Price`、`Interval`、`Snapshot`、`Bar`、`AdjustFactor` 与校验 | [`kernel/internal/marketdata/types.go`](../../kernel/internal/marketdata/types.go) |
@@ -104,13 +106,75 @@ baostock 每天最多 5 万次请求、不能并发，超限会封 IP。内核�
 - 重置时间没有向 baostock 核实：若来源按其他时间或滚动 24 小时计算，余量不一定够。0 点前发出、0 点后才到达来源的请求记在前一天。
 - 内核看不到同一 IP 上其他程序或其他数据目录的用量，不要同时使用它们访问 baostock。
 - 把系统时间调到第二天会得到新的额度，离线状态下无法可靠识别。
-- 内核超时后插件里的旧请求可能还没停：插件必须自己串行执行、不超过单次上限，并且不在调用之外访问来源（目前没有插件实现）。
+- 内核超时后插件里的旧请求可能还没停：插件必须自己串行执行、不超过单次上限，并且不在调用之外访问来源（`plugins/baostock` 已按此实现）。
 
 ### 停机与绕过检查
 
 daemon 在断开网关之后、停用插件之前调用 `Close`：拒绝新调用、唤醒排队者、取消进行中的调用并等它结束；可重复调用，超时只记入停机错误。
 
 `archtest` 的 `TestHistoryServiceHasSingleEntry` 扫描根模块非测试 Go 代码（入口包与 `gen/` 除外），禁止标识符 `NewHistoryServiceClient` 或 `HistoryService_` 开头的标识符、导入 `historyv1connect`、以 `/duohelm.marketdata.history.v1.` 开头的字符串字面量；只用请求与响应类型不受限制。运行时拼接的方法名、反射与独立模块不在检查范围内。`archtest` R40 禁止 `history` 依赖 `supervisor` 与 `scheduler`。
+
+## baostock 历史行情插件
+
+`plugins/baostock`（插件 ID `cn.duohelm.marketdata.baostock`）实现 `HistoryService` 的四个方法，用匿名账号访问 `public-api.baostock.com:10030`，不读任何密钥。依赖库用 `==` 固定为 `baostock==0.9.4`。
+
+安装：`uv sync --frozen --directory plugins/baostock`。内核不自动建环境：直接用仓库的 `plugins/` 启动 daemon 而没有执行这条命令时，本插件显示 `failed`，不影响其他插件。发布包不带本插件。
+
+### 连接、串行与请求次数
+
+- 不改写库的协议代码，只把 `SocketUtil.connect` 换成插件自己的实现，给连接套一层守卫：库每条消息调用一次 `send`（登录、翻页都算一次请求），守卫在发送前检查上限并计数；建立连接时限 15 秒，从发送到收完一次响应共 60 秒，期间每 0.5 秒检查 RPC 是否已取消。
+- 库会吞异常，每次库调用返回后先看守卫记下的原因，再看库的错误码。翻页停在满页（一页 2000 行）上按“结果不完整”处理：下一页在库内解码失败时 `next()` 返回 `False`，错误码仍是成功。结果行数恰为 2000 的整数倍时，库会多请求一次空页（计入次数），空页把当页数据换成空列表，查询正常成功（按 0.9.4 源码和本机假服务端核对；没有在真实服务上试过超过 2000 行的翻页）。
+- 四个方法共用一把锁，同一时刻只有一个在访问来源；最多接纳 4 个（1 个执行、3 个等待），超出立即返回 `UNAVAILABLE`。
+- 登录状态跨调用保留。沿用的会话返回“未登录”或连接已断时，丢弃已读内容，重新登录一次并从第一页重来，全部计入同一个上限。刚登录就失败、响应超时的不重试。
+- 发出请求后的超时、取消、断开会关闭连接；退出时只断开连接，不调用库的 `logout()`。
+- 任何情况下发出的请求都不超过 `max_upstream_requests`；不够时返回 `RESOURCE_EXHAUSTED`，不返回部分数据。
+
+### 失败时的次数
+
+契约没有定义失败时的回报方式，插件只把已用次数写进日志。内核的请求入口 `history.Client` 在调用前按 `max_upstream_requests` 预扣，成功后按响应的 `upstream_requests` 退回差额，没有成功的调用一律不退回，所以失败与重试的请求不会漏计（见上文“计数与结算”）。
+
+插件不做跨调用的每日上限。上限应按查询的实际需要给，不要一律给很大的值。实测冷启动查一次是 2 次请求（登录 + 一页），之后每页 1 次：日线 366 天、复权因子、2000 天以内的交易日历、沪深 300 都是一页；5 分钟线每个交易日 48 行，一页约 41 个交易日，查满 366 天约 6 页。
+
+### 错误与校验
+
+| 情况 | gRPC 状态 |
+| --- | --- |
+| 参数不合法、来源不支持该品种、未开放的查询（ETF 与深市股票的复权因子） | `INVALID_ARGUMENT` |
+| 连不上、断开、超时、来源的网络类错误码、排队已满 | `UNAVAILABLE` |
+| 次数用完 | `RESOURCE_EXHAUSTED` |
+| 返回内容无法解析或校验不过、库加载失败、其他来源错误码 | `INTERNAL` |
+
+来源返回的列名、代码、日期范围、顺序、价格关系任一不合要求就整次失败，不跳过坏行；来源偶尔一行坏数据会让整个查询报错。沪深 300 名单必须恰好 300 只、不重复、更新日期一致。
+
+### 空结果与“无交易”认定
+
+成功的空结果只表示来源成功答复并读完了所有页、请求区间内没有可返回的数据（没有行，或全部是停牌日）。契约没有停牌日期字段，停牌日一律不返回。
+
+**空结果不等于“当天无交易”**：插件分不清停牌和“数据还没发布”。内核侧后续的历史更新（**尚未实现**）必须按下面处理，日线和 5 分钟线分开判断，每只证券只看自己的数据：
+
+1. 每次更新从该证券本地最后一根 K 线所在日期（含当天）查到今天，按日期覆盖写入。
+2. 只有同一轮成功查过 D 日，且该证券自己返回了比 D 更晚日期的 K 线，才认定 D 日无交易。
+3. 其余都是未知：保持“待查”，不记为无交易，也不记为已查完。
+4. 不因为某一只证券没有新数据就当晚反复重查。
+5. 待查超过 366 天时分段查，各段都成功才能按第 2 条认定，任何一段失败就都保持待查。
+
+这套规则假定来源对同一只证券按日期先后发布；若先发布较晚日期、再补较早日期，较早那天会被误认定为无交易。
+
+### 来源核对结论
+
+2027-01-01 用 `baostock` 0.9.4 经插件会话层连真实服务核对（只记录结论，不保存数据）：
+
+| 编号 | 结论 |
+| --- | --- |
+| S1 成交量单位 | 日线与 5 分钟线都是股（ETF 为份）：成交额 / 成交量落在当日价格区间内。 |
+| S2 时间标记 | 5 分钟线标记结束时刻，`09:35` 至 `15:00` 共 48 根；首根开盘价等于日线开盘价，末根收盘价等于日线收盘价，开、收盘集合竞价在首末两根。 |
+| S3 复权因子 | `backAdjustFactor` 是累计后复权因子，换查询起始日期值不变；只以沪市的 600000 核对，自上市起从 1 开始（深市股票的基数没有核对、没有结论，查询未开放）；除权除息日当天起生效（比值等于前一日收盘价 / 当日前收盘价）。**ETF 不一定成立**：159919 的首个因子是 0.43858，而当日价格给出的分红比值约 1.033，基数不是 1。 |
+| S4 停牌 | 停牌日日线：价格填前收盘价，`volume` 为空串，`tradestatus` 为 0。5 分钟线：48 根全部为 0，`volume` 是 `"0"`。盘中临时停牌的那几根价格非零、量为 0，按正常 K 线返回。 |
+| S5 盘后定价 | 科创板：日线量**计入**盘后定价成交，5 分钟线**不计入**（688981 单日差额对应的成交额恰好是差额股数 × 收盘价）。创业板：日线量和 5 分钟线都**不计入**（300059 在 2026-12-31 的日线量与 48 根合计都是 154,656,742 股，按手取整后等于行情网站 15:00 的累计量；当天盘后另有 92,500 股，没有出现在任何一边；只核对了这一天，此前抽查的 15 个股票日里两边也只差几十股）。两个板块口径不同，不能假设日线量都含盘后成交。 |
+
+ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权因子虽能取到数据（510300、159919），但 159919 的基数不符合契约“首个事件之前按 1 处理”，**所有 ETF 的复权因子查询返回 `INVALID_ARGUMENT`**。ETF 只核对了 510300、159915 这两只股票 ETF 的日线和 5 分钟线，货币、债券、黄金、跨境等其他类型没有核对；来源若不收录某一类，可能返回成功的空结果。
+
+深市股票（0、30 开头）的复权因子基数没有核对，`ListAdjustFactors` 同样返回 `INVALID_ARGUMENT`、不访问来源；日线和 5 分钟线不受影响。内核对失败的调用按 `max_upstream_requests` 扣减，以后的历史更新应跳过上述未开放的查询。
 
 ## 本地存储（`barstore`）
 
@@ -228,7 +292,7 @@ daemon 在断开网关之后、停用插件之前调用 `Close`：拒绝新调�
 - 号段表只应增加号段：删除号段后无法再构造该号段的 `Symbol`，旧数据仍在库里但读不出来，恢复号段后可以重新读出。
 - 行情库不清理旧数据；`0010_bars.sql`、`0020_history_request_usage.sql` 合入后只能用新迁移调整表结构，应用过它的行情库会被不认识它的旧内核拒绝打开。
 - 两份契约只追加字段，不改号、不删字段（`task buf:breaking`）。
-- 盘后固定价格交易是否计入日线量与快照累计量、订阅答复方式、成交量单位与复权因子精度等来源行为尚未核实，由各插件用真实返回核对。
+- 历史来源的核对结论见上文“来源核对结论”（仅 baostock）；快照累计量是否包含盘后量、订阅答复方式等尚未核实，由各插件用真实返回核对。
 
 ## 失败与兼容行为
 
@@ -247,7 +311,8 @@ daemon 在断开网关之后、停用插件之前调用 `Close`：拒绝新调�
 go test ./kernel/internal/marketdata/... ./kernel/internal/manifest/ ./kernel/internal/supervisor/
 go test ./kernel/internal/store/ ./kernel/archtest/
 go test ./kernel/cmd/duohelm/ -run 'History'
-uv run --frozen --directory sdk/python pytest -q tests/test_smoke.py
+uv run --frozen --directory sdk/python pytest -q tests/test_smoke.py ../../plugins/baostock/tests
+task py:check-baostock
 task buf:lint
 task buf:breaking
 task generate:check

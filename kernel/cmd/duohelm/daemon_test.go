@@ -321,18 +321,7 @@ func TestDaemonWithNoPluginsRunsUntilCancelled(t *testing.T) {
 // 同时确认装配出来的 Manager 能按契约调用插件，停机后取得的连接失效。
 // .venv 缺失时直接失败并给出准备命令，不跳过。
 func TestDaemonStopsAllPluginsOnShutdown(t *testing.T) {
-	pluginsDir, err := filepath.Abs("../../../plugins")
-	if err != nil {
-		t.Fatal(err)
-	}
-	py := filepath.Join(pluginsDir, "sim-echo", ".venv", "bin", "python")
-	if runtime.GOOS == "windows" {
-		py = filepath.Join(pluginsDir, "sim-echo", ".venv", "Scripts", "python.exe")
-	}
-	if _, err := os.Stat(py); err != nil {
-		t.Fatalf("sim-echo 的 .venv 解释器不可用（%v）：请先执行 uv sync --frozen --directory plugins/sim-echo", err)
-	}
-
+	pluginsDir := simEchoPluginsDir(t)
 	sb := testsandbox.New(t)
 	t.Setenv("PYTHONDONTWRITEBYTECODE", "1") // 不往仓库工作区里写 __pycache__
 	h := startDaemon(t, daemonConfig{

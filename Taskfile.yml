@@ -76,18 +76,23 @@ tasks:
     cmds:
       - 'uv sync --frozen --directory plugins/sim-echo'
 
-  py:lint:
-    desc: 运行 ruff check 与 ruff format --check（sdk/python 与 plugins/sim-echo，固定版本见 sdk/python/pyproject.toml）
+  py:check-baostock:
+    desc: 在 plugins/baostock 自己的虚拟环境里检查锁定版本的 baostock 库仍有插件用到的函数与常量、服务器地址与清单一致（需要联网下载依赖；只导入库，不连接 baostock 服务器）
     cmds:
-      - '{{.UV_RUN}} ruff check . ../../plugins/sim-echo'
-      - '{{.UV_RUN}} ruff format --check . ../../plugins/sim-echo'
+      - 'uv run --frozen --directory plugins/baostock python -m duohelm_baostock.library'
+
+  py:lint:
+    desc: 运行 ruff check 与 ruff format --check（sdk/python、plugins/sim-echo 与 plugins/baostock，固定版本见 sdk/python/pyproject.toml）
+    cmds:
+      - '{{.UV_RUN}} ruff check . ../../plugins/sim-echo ../../plugins/baostock'
+      - '{{.UV_RUN}} ruff format --check . ../../plugins/sim-echo ../../plugins/baostock'
 
   py:typecheck:
-    desc: 运行 pyright（sdk/python 与 plugins/sim-echo）
+    desc: 运行 pyright（sdk/python、plugins/sim-echo 与 plugins/baostock）
     cmds:
       - '{{.UV_RUN}} pyright'
 
   py:test:
-    desc: 运行 pytest（sdk/python 与 plugins/sim-echo/tests；没有收集到用例时 pytest 以退出码 5 失败，不会静默通过）
+    desc: 运行 pytest（sdk/python、plugins/sim-echo/tests 与 plugins/baostock/tests；没有收集到用例时 pytest 以退出码 5 失败，不会静默通过）
     cmds:
       - '{{.UV_RUN}} pytest'

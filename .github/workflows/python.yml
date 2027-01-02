@@ -132,6 +132,10 @@ jobs:
         if: needs.changes.outputs.code != 'false'
         run: uv lock --check --directory plugins/sim-echo
 
+      - name: plugins/baostock uv.lock is up to date
+        if: needs.changes.outputs.code != 'false'
+        run: uv lock --check --directory plugins/baostock
+
       - name: ruff check and format check
         if: needs.changes.outputs.code != 'false'
         run: $TASK py:lint
@@ -143,3 +147,8 @@ jobs:
       - name: pytest
         if: needs.changes.outputs.code != 'false'
         run: $TASK py:test
+
+      # 测试里用的是假 baostock；这一步在插件自己的环境里导入锁定版本的真实库，防止两者脱节。不连接 baostock 服务器。
+      - name: baostock library still has what the plugin uses
+        if: needs.changes.outputs.code != 'false'
+        run: $TASK py:check-baostock

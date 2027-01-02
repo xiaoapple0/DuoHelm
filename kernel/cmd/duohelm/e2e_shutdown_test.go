@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -27,17 +26,7 @@ import (
 // 状态文件消失、插件进程树无残留。全程离线、只用沙箱里的临时目录。
 
 func TestShutdownCLIEndToEnd(t *testing.T) {
-	pluginsDir, err := filepath.Abs("../../../plugins")
-	if err != nil {
-		t.Fatal(err)
-	}
-	py := filepath.Join(pluginsDir, "sim-echo", ".venv", "bin", "python")
-	if runtime.GOOS == "windows" {
-		py = filepath.Join(pluginsDir, "sim-echo", ".venv", "Scripts", "python.exe")
-	}
-	if _, err := os.Stat(py); err != nil {
-		t.Fatalf("sim-echo 的 .venv 解释器不可用（%v）：请先执行 task py:sync-plugins", err)
-	}
+	pluginsDir := simEchoPluginsDir(t)
 	bin, _ := e2eBinaries(t) // 必须在 testsandbox.New 之前：构建需要宿主的 Go 环境
 	sb := testsandbox.New(t)
 	t.Setenv("PYTHONDONTWRITEBYTECODE", "1")

@@ -94,19 +94,23 @@ func cliClient(t *testing.T, h *daemonHarness) kernelv1connect.KernelServiceClie
 	return newAPIClient(t, h.ready.APIState, h.ready.APIState.Token, "cli")
 }
 
+// simEchoPluginsDir 返回只含 sim-echo 的临时插件目录（里面是指向 plugins/sim-echo 的链接）：仓库的 plugins/
+// 还有别的插件，直接用它会把它们一起拉起。必须在 testsandbox.New 之前调用。
 func simEchoPluginsDir(t *testing.T) string {
 	t.Helper()
-	pluginsDir, err := filepath.Abs("../../../plugins")
+	simEcho, err := filepath.Abs("../../../plugins/" + simEchoName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	py := filepath.Join(pluginsDir, simEchoName, ".venv", "bin", "python")
+	py := filepath.Join(simEcho, ".venv", "bin", "python")
 	if runtime.GOOS == "windows" {
-		py = filepath.Join(pluginsDir, simEchoName, ".venv", "Scripts", "python.exe")
+		py = filepath.Join(simEcho, ".venv", "Scripts", "python.exe")
 	}
 	if _, err := os.Stat(py); err != nil {
 		t.Fatalf("sim-echo 的 .venv 解释器不可用（%v）：请先执行 uv sync --frozen --directory plugins/sim-echo", err)
 	}
+	pluginsDir := t.TempDir()
+	linkPluginDir(t, filepath.Join(pluginsDir, simEchoName), simEcho)
 	return pluginsDir
 }
 
