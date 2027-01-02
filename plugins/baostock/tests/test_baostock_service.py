@@ -222,6 +222,18 @@ def test_etf_bars_are_open_and_factors_are_refused(history: Any, server: Server,
     assert call(history.ListBars, five).bars
 
 
+@pytest.mark.parametrize("symbol", ["000001.SZ", "300059.SZ"])
+def test_shenzhen_stock_factors_are_refused_without_touching_the_source(
+    history: Any, server: Server, symbol: str
+) -> None:
+    assert code_of(history.ListAdjustFactors, factors_request(symbol=symbol)) == grpc.StatusCode.INVALID_ARGUMENT
+    assert server.requests == []
+    # 只关复权因子，日线照常开放。
+    code = convert.source_code(symbol)
+    server.tables[DAILY_QUERY] = (convert.DAILY_FIELDS, [[DAYS[0], code, "4", "4", "4", "4", "1", "1"]])
+    assert call(history.ListBars, bars_request(symbol=symbol)).bars
+
+
 @pytest.mark.parametrize("symbol", ["510300.SH", "159915.SZ"])
 def test_unverified_etf_queries_are_refused_without_touching_the_source(
     history: Any, server: Server, symbol: str, monkeypatch: pytest.MonkeyPatch

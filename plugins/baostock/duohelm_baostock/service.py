@@ -60,8 +60,12 @@ def _check(context: grpc.ServicerContext, build: Callable[[], _T]) -> _T:
 
 def _source_code(symbol: str, operation: str) -> str:
     code = convert.source_code(symbol)
-    if convert.is_etf(symbol) and operation not in ETF_SUPPORTED:
-        raise ValueError(f"本插件不提供 ETF 的{operation}（来源数据未核实或不符合契约）：{symbol}")
+    if convert.is_etf(symbol):
+        if operation not in ETF_SUPPORTED:
+            raise ValueError(f"本插件不提供 ETF 的{operation}（来源数据未核实或不符合契约）：{symbol}")
+    elif operation == FACTORS and symbol.endswith(".SZ"):
+        # 股票的“首个事件之前为 1”只在沪市核对过；深市股票没有结论，不开放。
+        raise ValueError(f"本插件不提供深市股票的{operation}（基数未核对）：{symbol}")
     return code
 
 
