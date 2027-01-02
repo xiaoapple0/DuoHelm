@@ -1,6 +1,6 @@
 // Package kline 用一只证券某个交易日的实时快照合成 1 分钟 K 线，并把 1 分钟 K 线合成 5、15、30、60
 // 分钟 K 线。它只做计算：不读写库、不联网、不读系统时间、不启动协程。非测试代码只依赖标准库、
-// marketdata 与 scheduler/civil。目前没有运行时调用方。
+// marketdata 与 scheduler/civil。运行时调用方是盘中行情服务 intraday（只用 Builder；Aggregate 目前没有调用方）。
 //
 // # 两个时钟
 //
