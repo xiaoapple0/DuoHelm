@@ -121,7 +121,7 @@ func TestWatchlistRejectsInvalidBatch(t *testing.T) {
 func TestWatchlistUpdateIsIdempotent(t *testing.T) {
 	r := newRig(t)
 	sets := 0
-	s := r.open(t, Options{Config: &hookStore{ConfigStore: r.cfg, beforeSet: func() { sets++ }}})
+	s := r.open(t, r.optionsWith(&hookStore{ConfigStore: r.cfg, beforeSet: func() { sets++ }}))
 	mustUpdate(t, s, []string{"600001.SH"}, nil)
 	audits := r.auditCount(t)
 	_, changed := s.Current()
@@ -158,7 +158,7 @@ func TestConcurrentWatchlistUpdates(t *testing.T) {
 		var gets, sets atomic.Int32
 		inSet, release, secondGot := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		hook := &hookStore{ConfigStore: r.cfg}
-		s := r.open(t, Options{Config: hook})
+		s := r.open(t, r.optionsWith(hook))
 		hook.afterGet = func() {
 			if gets.Add(1) == 2 {
 				close(secondGot)
@@ -218,7 +218,7 @@ func TestConcurrentWatchlistUpdates(t *testing.T) {
 func TestWatchlistWriteFailureKeepsState(t *testing.T) {
 	r := newRig(t)
 	hook := &hookStore{ConfigStore: r.cfg}
-	s := r.open(t, Options{Config: hook})
+	s := r.open(t, r.optionsWith(hook))
 	mustUpdate(t, s, []string{"600001.SH"}, nil)
 	_, changed := s.Current()
 	boom := errors.New("磁盘写满")

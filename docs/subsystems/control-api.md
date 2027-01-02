@@ -233,14 +233,14 @@
 
 `duohelm daemon`（`kernel/cmd/duohelm`）在 M2 的装配顺序上插入全局急停与控制 API。完整顺序（粗体为 M3.3 新增）：
 
-`store.Open`（数据目录单实例锁 + 迁移）→ `audit.Verify`（失败拒绝启动）→ `store.OpenMarket`（行情库，失败拒绝启动）→ 密钥库 → 写审计 `kernel.start` → 创建事件总线 → **`halt.Open`（行不合法即拒绝启动）** → **读取 `kernel/plugins.disabled`（值非法即拒绝启动）** → 创建历史行情入口（只构造，不调用插件） → 打开名单服务（`universe.Open`，只读本地；自选名单的配置值不合法即拒绝启动） → 打开交易日历（只读本地，不联网） → 调度引擎（**`Options.Gate` 为急停控制器**） → 插件托管（**`plugins.disabled` 中的插件仍登记进 `Manager`、状态为 `off`，但不启动**） → **控制 API 启动并写 `api.json`**。
+`store.Open`（数据目录单实例锁 + 迁移）→ `audit.Verify`（失败拒绝启动）→ `store.OpenMarket`（行情库，失败拒绝启动）→ 密钥库 → 写审计 `kernel.start` → 创建事件总线 → **`halt.Open`（行不合法即拒绝启动）** → **读取 `kernel/plugins.disabled`（值非法即拒绝启动）** → 创建历史行情入口（只构造，不调用插件） → 打开名单服务（`universe.Open`，只读本地；自选名单的配置值不合法或行情库读取失败即拒绝启动） → 打开交易日历（只读本地，不联网） → 调度引擎（**`Options.Gate` 为急停控制器**） → 插件托管（**`plugins.disabled` 中的插件仍登记进 `Manager`、状态为 `off`，但不启动**） → 启动交易日历与名单服务的后台协程（`calendar.Start`、`universe.Start`） → **控制 API 启动并写 `api.json`**。
 
 - **`halt.Open` 失败拒绝启动（Fail-Closed）**：`halt_state` 读不出或行不合法意味着“是否急停”未知，不当作“未急停”。启动时若处于急停状态，日志记一条警告。因为 `kernel.start` 已写入，拒绝启动也会经收尾路径写 `kernel.stop`（`reason = startup_failed`）。
 - **`plugins.disabled` 的读取口径**：键不存在是空列表；值必须是**元素非空的 JSON 字符串数组**，`null`、对象、非字符串元素、空字符串元素、数组之后的多余内容都是非法值，拒绝启动，错误信息指明配置键 `kernel/plugins.disabled`（`config` 的 `kernel` 命名空间）。列表里有插件目录中不存在的名字时只记警告日志。`api` 的 `LoadDisabled` 用同一个解析函数，所以运行期读到非法值同样是错误而不是空列表。
 - **被停用的插件**：用目录名登记进 `Manager`（客户端能看到它处于 `off` 且 `disabled = true`，并能 `StartPlugin`），但不参与 `StartAll`。因为 `Manager.StartAll` 会启动全部已登记的插件，这些插件在 `StartAll` 之后才登记；此前没有任何东西能操作它们（控制 API 在最后才启动），所以不存在被误启动的窗口。
 - **控制 API 最后启动**：全部插件与调度器就绪之后才开放，客户端看到的是装配完整的内核。监听 `127.0.0.1` 的随机端口，不提供修改监听地址的参数（远程访问由 [远程网页管理](remote-web.md) 另行提供，不经本回环 API）。启动失败（监听、状态文件写入）拒绝整个 daemon 启动。
 - **`--api=false`**：不启动控制 API、不监听端口、不写状态文件，日志写明“控制 API 已关闭”；其余装配（含急停与停用列表）照常。默认开启。`--api false`（空格分隔）不是合法写法（布尔参数只认 `--api`、`--api=true`、`--api=false`），会作为多余的位置参数被拒绝。
-- **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后停急停转发并断开网关，再关闭交易日历服务、历史行情入口（见 [行情契约与基础类型](marketdata.md)），之后才是——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`（行情库随它一起关闭）。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
+- **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后停急停转发并断开网关，再关闭交易日历服务、名单服务、历史行情入口（见 [行情契约与基础类型](marketdata.md)），之后才是——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`（行情库随它一起关闭）。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
 - **状态文件残留**：内核崩溃后 `api.json` 会留下；新实例启动时 `apistate.Write` 原子覆盖它（数据目录单实例锁保证不会覆盖仍在运行的实例）。客户端对“文件在但进程已退出”的处理：连接被拒绝时 `kernel/client` 返回 `ErrNotRunning` 并提示状态文件可能残留，CLI 退出码为 3（见 [CLI 与 TUI](cli-tui.md)）。
 
 ### 适配器
@@ -258,7 +258,7 @@
 
 ### 测试钩子
 
-`daemonConfig.ready` 的参数从 `*supervisor.Manager` 扩展为 `daemonReady`：`Manager`、`APIState`（地址与 Token，`--api=false` 时为零值）、`DataDir`、`Market`（已打开的行情库）、`History`（历史行情入口）、`Calendar`（交易日历服务）、`Universe`（名单服务）、`Tasks`（`scheduler.Store`）与 `Engine`；它在全部插件已发起启用、控制 API 已启动之后调用一次。`daemonConfig.setupScheduler` 在调度器启动之前交出 handler 注册表，供测试注册测试 handler（daemon 自身不注册任何业务 handler）；`daemonConfig.DisableAPI` 对应 `--api=false`。`daemonConfig.calendarTune` 在打开交易日历前调整它的选项（测试用它替换数据来源），只作用于日历服务，引擎与任务适配器仍用系统时间。
+`daemonConfig.ready` 的参数从 `*supervisor.Manager` 扩展为 `daemonReady`：`Manager`、`APIState`（地址与 Token，`--api=false` 时为零值）、`DataDir`、`Market`（已打开的行情库）、`History`（历史行情入口）、`Calendar`（交易日历服务）、`Universe`（名单服务）、`Tasks`（`scheduler.Store`）与 `Engine`；它在全部插件已发起启用、控制 API 已启动之后调用一次。`daemonConfig.setupScheduler` 在调度器启动之前交出 handler 注册表，供测试注册测试 handler（daemon 自身不注册任何业务 handler）；`daemonConfig.DisableAPI` 对应 `--api=false`。`daemonConfig.calendarTune` 在打开交易日历前调整它的选项（测试用它替换数据来源），只作用于日历服务，引擎与任务适配器仍用系统时间。`daemonConfig.universeTune` 在打开名单服务前调整它的选项（测试用它替换成分股来源、时间与节拍）。
 
 ### 端到端测试
 
@@ -293,7 +293,7 @@
 
 **操作与客户端连接脱钩**：`PairGateway` / `UnpairGateway` 的 context 脱离客户端请求的取消（客户端 Ctrl+C 或断线不会把操作中断在“网关已消耗配对码、内核尚未持久化”的半途），但在服务端 `Shutdown` 时取消，并有 60 秒总时限。
 
-**daemon 装配顺序**：`halt.Open` 之后创建 `gatewayclient.Manager`（`HaltState` 取急停控制器的当前状态）→ 启动 `haltForwarder`（订阅 `kernel.halt`，每条事件调用 `Manager.HaltChanged`）→ `Manager.Start`（读出 `gateway_peers`，为每个已启用网关启动连接；读不到或行不合法**拒绝启动 daemon**，状态未知不等于没有网关；密钥库不可用时全部为 `locked`，不连接）→ 控制 API（`Options.Gateways` 必填）。`--api=false` 时已配对的网关仍保持连接与急停同步，只是没有配对入口。**停机顺序**：控制 API 先关闭 → `haltForwarder` 停止 → `Manager.Close`（有序断开全部网关连接并等常驻协程退出）→ 关闭历史行情入口 → 停用插件 → …… → 关闭密钥库 → 关闭 `store`；`Manager` 在密钥库与存储关闭之前停止，之后没有任何东西再使用它们。网关侧检测到心跳中断后自行进入失联保护，这是停机时期望的结果。
+**daemon 装配顺序**：`halt.Open` 之后创建 `gatewayclient.Manager`（`HaltState` 取急停控制器的当前状态）→ 启动 `haltForwarder`（订阅 `kernel.halt`，每条事件调用 `Manager.HaltChanged`）→ `Manager.Start`（读出 `gateway_peers`，为每个已启用网关启动连接；读不到或行不合法**拒绝启动 daemon**，状态未知不等于没有网关；密钥库不可用时全部为 `locked`，不连接）→ 控制 API（`Options.Gateways` 必填）。`--api=false` 时已配对的网关仍保持连接与急停同步，只是没有配对入口。**停机顺序**：控制 API 先关闭 → `haltForwarder` 停止 → `Manager.Close`（有序断开全部网关连接并等常驻协程退出）→ 关闭历史行情入口 → 停用插件 → …… → 关闭密钥库 → 关闭 `store`（历史行情入口之前还有交易日历与名单服务的关闭）；`Manager` 在密钥库与存储关闭之前停止，之后没有任何东西再使用它们。网关侧检测到心跳中断后自行进入失联保护，这是停机时期望的结果。
 
 **急停同步**：急停 / 解除后，转发器通知 `Manager`，它重读当前急停状态并向每个在线网关推送 `SyncSafetyState`（上线 / 重连对账时同样带上当时的状态）。事件总线至多一次且缓冲满会丢弃：`Manager` 每次推送都重读急停状态，通知被合并也不会推旧值；即使通知被丢，会话在下一次心跳的 Pong 里发现网关回报的 `halted` 与内核不一致时同样重新同步，最长延迟一个心跳间隔（5 秒）。
 

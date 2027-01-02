@@ -9,12 +9,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 
 	kernelv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1"
+	historyv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/marketdata/history/v1"
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/apistate"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/history"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/universe"
 )
 
 // 经控制 API 添加的自选名单重启后仍在；没有历史插件时 daemon 正常运行；审计链校验通过；错误映射到对应的状态码。
@@ -84,5 +88,50 @@ func TestDaemonRefusesInvalidWatchlist(t *testing.T) {
 	}
 	if rows := readAudit(t, dataDir); countAction(rows, "kernel.start") != 1 || countAction(rows, "kernel.stop") != 1 {
 		t.Errorf("拒绝启动也必须写 kernel.stop: %v", actions(rows))
+	}
+}
+
+// constituentSourceFunc 把函数当作成分股来源。
+type constituentSourceFunc func(context.Context, *historyv1.ListIndexConstituentsRequest) (*historyv1.ListIndexConstituentsResponse, error)
+
+func (f constituentSourceFunc) ListIndexConstituents(ctx context.Context, req *historyv1.ListIndexConstituentsRequest) (*historyv1.ListIndexConstituentsResponse, error) {
+	return f(ctx, req)
+}
+
+// 停机时先停名单刷新，再关历史行情入口：取数替身被取消之后再调一次真实的历史入口，得到的不是 ErrClosed。
+func TestDaemonStopsUniverseBeforeHistory(t *testing.T) {
+	testsandbox.New(t)
+	entered, after := make(chan struct{}, 1), make(chan error, 1)
+	h := startDaemon(t, daemonConfig{
+		PluginsDir: t.TempDir(), DataDir: filepath.Join(t.TempDir(), "data"),
+		universeTune: func(o *universe.Options) {
+			entry := o.Source
+			o.Source = constituentSourceFunc(func(ctx context.Context, req *historyv1.ListIndexConstituentsRequest) (*historyv1.ListIndexConstituentsResponse, error) {
+				entered <- struct{}{}
+				<-ctx.Done()
+				_, err := entry.ListIndexConstituents(context.Background(), req)
+				after <- err
+				return nil, ctx.Err()
+			})
+		},
+	})
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("daemon 没有启动名单刷新")
+	}
+	if snap, _ := h.ready.Universe.Current(); snap.IndexReady {
+		t.Error("还没取到成分股")
+	}
+	if err := h.stop(t); err != nil {
+		t.Fatalf("停机: %v", err)
+	}
+	select {
+	case err := <-after:
+		if !errors.Is(err, history.ErrUnavailable) || errors.Is(err, history.ErrClosed) {
+			t.Errorf("名单刷新被取消时历史行情入口应还开着: %v", err)
+		}
+	default:
+		t.Error("停机返回时名单刷新应已结束")
 	}
 }

@@ -1,8 +1,8 @@
 # 行情契约与基础类型（Market Data）
 
-本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，以及历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)。
+本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护沪深 300 成分股与自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，以及历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)。
 
-> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、交易日历 `calendar`、自选名单 `universe` 和历史行情插件 `plugins/baostock`。**没有实时行情插件实现**。`duohelm daemon` 创建了唯一的 `history.Client`，它目前唯一的调用方是交易日历（只调 `ListCalendarDays`）；K 线、复权因子与成分股三个查询没有调用方，实时契约还没有任何调用代码。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe` 与 daemon 的自选名单适配器；`kline` 与 `barstore` 互不导入，也都没有调用方。`universe` 由 daemon 装配，经控制 API 读写自选名单；按名单订阅实时行情、更新历史数据的使用方尚未实现。
+> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、交易日历 `calendar`、名单 `universe` 和历史行情插件 `plugins/baostock`。**没有实时行情插件实现**。`duohelm daemon` 创建了唯一的 `history.Client`，它的调用方是交易日历（只调 `ListCalendarDays`）与名单服务（只调 `ListIndexConstituents`）；K 线与复权因子两个查询没有调用方，实时契约还没有任何调用代码。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe` 与 daemon 的自选名单适配器；`kline` 与 `barstore` 互不导入，也都没有调用方。`universe` 由 daemon 装配：刷新成分股，经控制 API 读写自选名单；按名单订阅实时行情、更新历史数据的使用方尚未实现。
 
 ## 职责与边界
 
@@ -16,13 +16,14 @@
   - 在行情库 `marketdata.db` 里保存和查询 1 分钟线、5 分钟历史线、日线与复权因子（`barstore` 子包）；
   - 作为内核调用历史契约的唯一入口：调用排队、按北京日期记录请求次数、达到每日上限前停止发送（`history` 子包，见“历史行情入口”）；
   - 在行情库里保存、更新和查询交易日历，供调度引擎判断交易日（`calendar` 子包，见“交易日历”）；
-  - 维护最多 100 只的自选名单，并在名单变化时通知使用方（`universe` 子包，见“名单”）。
+  - 维护沪深 300 成分股与最多 100 只的自选名单，给出合并结果并在名单变化时通知使用方（`universe` 子包，见“名单”）。
 - **不负责**（均未实现）：
   - 实时行情插件；实时契约的订阅与调用；
   - proto 消息与 Go 类型之间的转换（由以后实际调用契约的代码负责，转换后必须调用 `Validate()`）；
   - “快照是否仍算实时价”的判断、发送缓冲、缺口补齐（只在契约里定了规则；`kline` 只列出缺哪些分钟）；
   - 把 `kline` 合成的结果写入 `barstore`；
-  - 决定取哪些证券和指数、注册定时任务、保存 K 线等取到的数据（`history` 只负责调用，落地的只有交易日历）；
+  - 按名单取行情、注册定时任务、保存 K 线等取到的数据（`history` 只负责调用，落地的只有交易日历与沪深 300 成分股）；
+  - 成分股的历史变动、其他指数、查看或手动刷新成分股的接口；
   - 日线合成、盘中临时停市与半天交易（`kline` 不判断某天是不是交易日）；
   - 保存快照、成交额、15 / 30 / 60 分钟线和由 1 分钟合成的 5 分钟线，计算复权价，清理或删除旧数据。
 - **网关不装行情插件**：网关有自己的契约表（[`gateway/internal/host/host.go`](../../gateway/internal/host/host.go)），只登记能转发的契约，行情契约不在其中，网关继续拒绝它们。
@@ -46,7 +47,8 @@
 | 请求计数表 | [`0020_history_request_usage.sql`](../../kernel/internal/store/marketmigrations/0020_history_request_usage.sql) |
 | 交易日历：查询与生命周期、存取与损坏判定、内容检查、更新与告警 | [`calendar.go`](../../kernel/internal/marketdata/calendar/calendar.go)、[`storage.go`](../../kernel/internal/marketdata/calendar/storage.go)、[`validate.go`](../../kernel/internal/marketdata/calendar/validate.go)、[`updater.go`](../../kernel/internal/marketdata/calendar/updater.go) |
 | 交易日历表 | [`0030_trading_calendar.sql`](../../kernel/internal/store/marketmigrations/0030_trading_calendar.sql) |
-| 名单：快照、变化通知与锁的顺序；自选名单的读写与校验 | [`universe/service.go`](../../kernel/internal/marketdata/universe/service.go)（包注释）、[`universe/watchlist.go`](../../kernel/internal/marketdata/universe/watchlist.go) |
+| 名单：快照、变化通知、启停与锁的顺序；自选名单的读写与校验；成分股的校验、存取与刷新 | [`universe/service.go`](../../kernel/internal/marketdata/universe/service.go)（包注释）、[`universe/watchlist.go`](../../kernel/internal/marketdata/universe/watchlist.go)、[`universe/constituents.go`](../../kernel/internal/marketdata/universe/constituents.go) |
+| 成分股两张表 | [`0040_index_constituents.sql`](../../kernel/internal/store/marketmigrations/0040_index_constituents.sql) |
 | daemon 取连接的适配 | [`kernel/cmd/duohelm/history.go`](../../kernel/cmd/duohelm/history.go) |
 | 生成代码 | `gen/go/duohelm/marketdata/`、`gen/python/duohelm/marketdata/`（只经 `task generate` 更新） |
 
@@ -59,7 +61,7 @@
 1. `manifest.CheckCompatibility` 用 `KernelContracts()` 比对插件清单声明的契约；
 2. 握手请求把内核契约表（含两份行情契约）发给插件，握手校验见 [插件进程托管引擎](plugin-supervisor.md)。
 
-daemon 启动时用 `calendar.Open` 读出本地日历（不联网），插件发起启用后 `calendar.Start`，之后按下文的时机经入口 → `supervisor.Manager.Conn` → 插件取日历；其他历史查询没有调用方。`barstore` 只提供内核内部的存取接口，目前没有运行时调用方。
+daemon 启动时用 `calendar.Open` 读出本地日历（不联网），插件发起启用后 `calendar.Start`，之后按下文的时机经入口 → `supervisor.Manager.Conn` → 插件取日历；名单服务在插件发起启用后经同一入口取沪深 300 成分股（见“名单”）；其他历史查询没有调用方。`barstore` 只提供内核内部的存取接口，目前没有运行时调用方。
 
 ## 历史行情入口（`history`）
 
@@ -115,7 +117,7 @@ baostock 每天最多 5 万次请求、不能并发，超限会封 IP。内核�
 
 ### 停机与绕过检查
 
-daemon 在断开网关之后、停用插件之前，先关闭交易日历服务、再调用入口的 `Close`：拒绝新调用、唤醒排队者、取消进行中的调用并等它结束；可重复调用，超时只记入停机错误。
+daemon 在断开网关之后、停用插件之前，先关闭交易日历服务与名单服务、再调用入口的 `Close`：拒绝新调用、唤醒排队者、取消进行中的调用并等它结束；可重复调用，超时只记入停机错误。
 
 `archtest` 的 `TestHistoryServiceHasSingleEntry` 扫描根模块非测试 Go 代码（入口包与 `gen/` 除外），禁止标识符 `NewHistoryServiceClient` 或 `HistoryService_` 开头的标识符、导入 `historyv1connect`、以 `/duohelm.marketdata.history.v1.` 开头的字符串字面量；只用请求与响应类型不受限制。运行时拼接的方法名、反射与独立模块不在检查范围内。`archtest` R40 禁止 `history` 依赖 `supervisor` 与 `scheduler`。
 
@@ -191,7 +193,24 @@ daemon 在断开网关之后、停用插件之前，先关闭交易日历服务�
 
 ## 名单（`universe`）
 
-`kernel/internal/marketdata/universe` 回答“要处理哪些证券”。它不依赖 `scheduler`、`supervisor` 和控制 API。
+`kernel/internal/marketdata/universe` 回答“要处理哪些证券”：维护沪深 300 成分股与自选名单，给出合并去重的结果。它不依赖调度引擎、`supervisor` 和控制 API（只用 `scheduler/civil` 的日期类型）。
+
+### 沪深 300 成分股
+
+- **来源与保存**：经历史行情入口的 `ListIndexConstituents` 取得（每次 `max_upstream_requests = 10`），保存在行情库的 `index_snapshot`（指数代码、来源的名单日期、取得时间）与 `index_constituent`（指数代码、证券代码）两张表，只经本包读写。只保存最近一份名单。
+- **校验**：正好 300 只、不重复、都是沪深股票（不含 ETF、指数与北交所），来源日期是合法的 `YYYY-MM-DD`、不晚于北京时间今天、也不早于本地已有的日期。整份通过才在一个写事务里整体替换；任何一条不满足就算本次失败，本地名单不变。插件做类似检查，内核仍自己检查。
+- **启动时读取**（不联网）：没有数据时 `IndexReady` 为假、不报错；内容不合法（与上面同一套规则，含日期晚于今天）时记错误日志、`IndexReady` 为假并视为需要刷新，此时不与损坏的日期比较，所以能从来源恢复；读库本身失败则拒绝启动。
+- **刷新**：只有一个协程。`Start` 后立即检查一次，之后每收到一次节拍（daemon 用 10 分钟的定时器）再检查一次：没有可用名单、取得时间晚于当前时间（系统时间被改过），或最近一次成功早于最近的北京时间 08:00（固定 UTC+8），就取一次。正常情况下每天早上取一次；错过 08:00、电脑休眠、当天反复重启、改系统时间都由这一条规则覆盖。不注册定时任务，也不判断交易日。
+- **失败不分类**：插件不可用、达到每日上限、内容校验不过、写库失败都保留旧名单、记一条警告（写明是否还有旧名单及其日期，不输出整份名单），等下一次节拍；入口返回 `ErrClosed` 或服务正在关闭时协程退出。单次调用的时限由入口保证（从发送起 3 分钟）。
+- **关闭**：`Close` 取消进行中的取数并等协程退出，可重复调用，没有 `Start` 过也可以；它不关闭通知通道。
+
+已知限制：
+
+- 来源长期取不到时一直用旧名单，快照带名单日期、日志会提示，但没有对外接口显示这个状态。
+- 首次安装时第一次检查通常早于历史插件就绪，要到 10 分钟后的下一次节拍才取到。
+- 来源当天的更新时间没有核实：若在 08:00 之后才更新，次日才用上。
+- 来源某天返回的不是 300 只时会一直用旧名单。
+- 固定按 UTC+8 判断刷新时间与名单日期。
 
 ### 自选名单
 
@@ -210,13 +229,13 @@ daemon 在断开网关之后、停用插件之前，先关闭交易日历服务�
 
 ### 快照与使用方循环
 
-`Service.Current()` 返回当前快照的副本，以及一个在下一次名单变化时关闭的通道，只读内存。快照里的名单按代码升序；`Watchlist` 是自选名单，`All` 是全部名单合并去重。`IndexReady` 为假时没有可用的沪深 300 成分股名单，使用方必须把它当作“成分股未知”，不能当作“没有成分股”；目前它恒为假。
+`Service.Current()` 返回当前快照的副本，以及一个在下一次名单变化时关闭的通道，只读内存。快照里的名单按代码升序；`Index` / `IndexDate` / `IndexFetchedAt` 是成分股、来源的名单日期与最近一次成功取得的时间，`Watchlist` 是自选名单，`All` 是两份名单合并去重。**`IndexReady` 为假时没有可用的成分股名单，`All` 只含自选名单：使用方必须把它当作“成分股未知”，不能当作“没有成分股”。** 成分股重新取得但内容相同时只更新日期与时间，不关闭通道。
 
 使用方循环：调用 `Current`，按快照处理，等通道关闭或自己的 `ctx` 结束，再调用 `Current`。快照与通道在同一把锁内取得，所以不会漏掉变化；处理期间的多次变化合并成一次。通知不经过事件总线（总线至多送达一次，丢一次就会一直少订阅）。
 
 ### 锁的顺序
 
-操作锁（只用于修改自选名单，持有期间读写配置库）→ 状态锁（只保护内存中的快照和通道，持有期间不做任何 I/O）。只按这个顺序取锁。
+操作锁（只用于修改自选名单，持有期间读写配置库）→ 状态锁（只保护内存中的快照、通道与启停标志，持有期间不做任何 I/O）。只按这个顺序取锁。刷新协程写完行情库后只取状态锁；不在行情库的写事务里写配置，反过来也不行。
 
 ## baostock 历史行情插件
 
@@ -396,7 +415,7 @@ ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权
 - `barstore` 只依赖标准库、`store`、`marketdata` 与 `scheduler/civil`（`archtest` R39）。
 - `history` 除 `clock.go` 外不直接读取系统时间（`TestNoDirectSystemTimeOutsideClockFile`）；`calendar` 只经注入的 `scheduler.Clock` 取时间（该包的 `TestNoDirectSystemTime`，没有豁免文件）。
 - 号段表只应增加号段：删除号段后无法再构造该号段的 `Symbol`，旧数据仍在库里但读不出来，恢复号段后可以重新读出。
-- 行情库不清理旧数据；`0010_bars.sql`、`0020_history_request_usage.sql`、`0030_trading_calendar.sql` 合入后只能用新迁移调整表结构，应用过它的行情库会被不认识它的旧内核拒绝打开。
+- 行情库不清理旧数据；`0010_bars.sql`、`0020_history_request_usage.sql`、`0030_trading_calendar.sql`、`0040_index_constituents.sql` 合入后只能用新迁移调整表结构，应用过它的行情库会被不认识它的旧内核拒绝打开。
 - 两份契约只追加字段，不改号、不删字段（`task buf:breaking`）。
 - 历史来源的核对结论见上文“来源核对结论”（仅 baostock）；快照累计量是否包含盘后量、订阅答复方式等尚未核实，由各插件用真实返回核对。
 
@@ -415,8 +434,8 @@ ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权
 
 ```sh
 go test ./kernel/internal/marketdata/... ./kernel/internal/manifest/ ./kernel/internal/supervisor/
-go test ./kernel/internal/store/ ./kernel/archtest/
-go test ./kernel/cmd/duohelm/ -run 'History|Calendar|TaskAdapter|Watchlist'
+go test ./kernel/internal/store/ ./kernel/archtest/   # 名单包的测试在第一条命令里
+go test ./kernel/cmd/duohelm/ -run 'History|Calendar|TaskAdapter|Watchlist|Universe'
 uv run --frozen --directory sdk/python pytest -q tests/test_smoke.py ../../plugins/baostock/tests
 task py:check-baostock
 task buf:lint

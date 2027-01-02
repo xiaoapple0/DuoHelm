@@ -101,7 +101,7 @@
 
 ## 迁移规则与编号分配
 
-- 两个库各有迁移目录与版本表：主库 `kernel/internal/store/migrations/`，行情库 `kernel/internal/store/marketmigrations/`（`//go:embed marketmigrations`）。**编号互不相关**，两边可以有相同的编号；行情库编号预先分配在 [marketmigrations/README.md](../../kernel/internal/store/marketmigrations/README.md)（`0010` K 线与复权因子、`0020` baostock 每日请求计数、`0030` 交易日历、`0040` 沪深 300 成分股、`0050` 历史行情更新进度）。已落地的是 `0020_history_request_usage.sql`（`history`，每日请求次数）、`0010_bars.sql`（`barstore`，四张表见 [行情契约与基础类型](marketdata.md)）与 `0030_trading_calendar.sql`（`calendar`，两张表），其余尚无迁移文件。两个目录里的每个 `.sql` 文件名都必须登记在同目录 `README.md`（有测试检查）。以下规则两个库相同。
+- 两个库各有迁移目录与版本表：主库 `kernel/internal/store/migrations/`，行情库 `kernel/internal/store/marketmigrations/`（`//go:embed marketmigrations`）。**编号互不相关**，两边可以有相同的编号；行情库编号预先分配在 [marketmigrations/README.md](../../kernel/internal/store/marketmigrations/README.md)（`0010` K 线与复权因子、`0020` baostock 每日请求计数、`0030` 交易日历、`0040` 沪深 300 成分股、`0050` 历史行情更新进度）。已落地的是 `0040_index_constituents.sql`（`universe`，指数快照与成分股两张表，见 [行情契约与基础类型](marketdata.md)）、 `0020_history_request_usage.sql`（`history`，每日请求次数）、`0010_bars.sql`（`barstore`，四张表见 [行情契约与基础类型](marketdata.md)）与 `0030_trading_calendar.sql`（`calendar`，两张表），其余尚无迁移文件。两个目录里的每个 `.sql` 文件名都必须登记在同目录 `README.md`（有测试检查）。以下规则两个库相同。
 - 主库迁移文件在 `kernel/internal/store/migrations/`，命名 `NNNN_<名称>.sql`（四位数字 `0001`–`9999`、名称为小写字母 / 数字 / 下划线），用 `//go:embed migrations` **整目录嵌入**（不是 `migrations/*.sql`：没有匹配文件时编译失败；目录里放 `README.md` 保证始终有可嵌入文件，不要用 `.gitkeep`，以 `.` 或 `_` 开头的文件不会被嵌入）。
 - 迁移器只加载扩展名为 `.sql`（不区分大小写）的条目，`README.md` 等其他文件被忽略；**凡扩展名是 `.sql` 的条目**，文件名不合规、版本重复、版本为 `0000`、是目录或内容为空，`Open` 一律报错（`ErrInvalidMigration`），不会因拼错大小写之类被静默忽略。版本严格唯一、按数字升序应用，不要求连续。
 - 版本表 `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)` 由迁移器自己创建。
