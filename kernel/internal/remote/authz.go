@@ -16,24 +16,26 @@ type rule struct {
 // 没有登记的方法对所有角色一律拒绝，所以将来给 KernelService 新增的方法在登记之前对远程设备都是不可用的；
 // authz_test.go 遍历 KernelService 描述符，要求每个方法都在这里有明确结论（新增方法未登记时测试失败）。
 //
-//   - readonly：只读查询、事件流，以及急停 Halt（急停只会让系统更安全，对所有已认证角色开放）；
-//   - ops：readonly 加插件启停与暂停；
+//   - readonly：只读查询（含查看自选名单）、事件流，以及急停 Halt（急停只会让系统更安全，对所有已认证角色开放）；
+//   - ops：readonly 加插件启停与暂停、修改自选名单（只影响取哪些行情，不涉及交易，且可以改回来）；
 //   - admin：ops 加高危操作，每项都要求二次验证（requireReauth）：解除急停、网关配对与解绑、解锁密钥库。
 var rules = map[string]rule{
-	kernelv1connect.KernelServiceGetStatusProcedure:    {RoleReadonly, false},
-	kernelv1connect.KernelServiceListPluginsProcedure:  {RoleReadonly, false},
-	kernelv1connect.KernelServiceListTasksProcedure:    {RoleReadonly, false},
-	kernelv1connect.KernelServiceListTaskRunsProcedure: {RoleReadonly, false},
-	kernelv1connect.KernelServiceListAuditProcedure:    {RoleReadonly, false},
-	kernelv1connect.KernelServiceVerifyAuditProcedure:  {RoleReadonly, false},
-	kernelv1connect.KernelServiceGetHaltProcedure:      {RoleReadonly, false},
-	kernelv1connect.KernelServiceWatchEventsProcedure:  {RoleReadonly, false},
-	kernelv1connect.KernelServiceListGatewaysProcedure: {RoleReadonly, false},
-	kernelv1connect.KernelServiceHaltProcedure:         {RoleReadonly, false},
+	kernelv1connect.KernelServiceGetStatusProcedure:     {RoleReadonly, false},
+	kernelv1connect.KernelServiceListPluginsProcedure:   {RoleReadonly, false},
+	kernelv1connect.KernelServiceListTasksProcedure:     {RoleReadonly, false},
+	kernelv1connect.KernelServiceListTaskRunsProcedure:  {RoleReadonly, false},
+	kernelv1connect.KernelServiceListAuditProcedure:     {RoleReadonly, false},
+	kernelv1connect.KernelServiceVerifyAuditProcedure:   {RoleReadonly, false},
+	kernelv1connect.KernelServiceGetHaltProcedure:       {RoleReadonly, false},
+	kernelv1connect.KernelServiceWatchEventsProcedure:   {RoleReadonly, false},
+	kernelv1connect.KernelServiceListGatewaysProcedure:  {RoleReadonly, false},
+	kernelv1connect.KernelServiceHaltProcedure:          {RoleReadonly, false},
+	kernelv1connect.KernelServiceListWatchlistProcedure: {RoleReadonly, false},
 
-	kernelv1connect.KernelServiceStartPluginProcedure: {RoleOps, false},
-	kernelv1connect.KernelServiceStopPluginProcedure:  {RoleOps, false},
-	kernelv1connect.KernelServicePausePluginProcedure: {RoleOps, false},
+	kernelv1connect.KernelServiceStartPluginProcedure:     {RoleOps, false},
+	kernelv1connect.KernelServiceStopPluginProcedure:      {RoleOps, false},
+	kernelv1connect.KernelServicePausePluginProcedure:     {RoleOps, false},
+	kernelv1connect.KernelServiceUpdateWatchlistProcedure: {RoleOps, false},
 
 	kernelv1connect.KernelServiceResumeProcedure:        {RoleAdmin, true},
 	kernelv1connect.KernelServicePairGatewayProcedure:   {RoleAdmin, true},

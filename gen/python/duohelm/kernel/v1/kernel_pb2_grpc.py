@@ -121,6 +121,16 @@ class KernelServiceStub:
                 request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownRequest.SerializeToString,
                 response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownResponse.FromString,
                 _registered_method=True)
+        self.ListWatchlist = channel.unary_unary(
+                '/duohelm.kernel.v1.KernelService/ListWatchlist',
+                request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListWatchlistRequest.SerializeToString,
+                response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListWatchlistResponse.FromString,
+                _registered_method=True)
+        self.UpdateWatchlist = channel.unary_unary(
+                '/duohelm.kernel.v1.KernelService/UpdateWatchlist',
+                request_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UpdateWatchlistRequest.SerializeToString,
+                response_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UpdateWatchlistResponse.FromString,
+                _registered_method=True)
 
 
 class KernelServiceServicer:
@@ -287,6 +297,24 @@ class KernelServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListWatchlist(self, request, context):
+        """ListWatchlist 返回自选名单（按代码升序）与名单上限。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UpdateWatchlist(self, request, context):
+        """UpdateWatchlist 添加与删除自选证券。整个请求全部成功或全部不生效，请求里的重复项只算一次；添加已有的、
+        删除不在名单里的代码不算错误。代码形如 600000.SH、510300.SH，只接受沪深股票与 ETF。
+        add 与 remove 都为空、任一超过 100 项、代码不合法或同一代码既添加又删除时返回 InvalidArgument；
+        操作后超过上限返回 ResourceExhausted。名单真的变化时写 watchlist.update 审计；审计写入失败返回 Internal，
+        此时名单已经生效。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_KernelServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -374,6 +402,16 @@ def add_KernelServiceServicer_to_server(servicer, server):
                     servicer.Shutdown,
                     request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownRequest.FromString,
                     response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownResponse.SerializeToString,
+            ),
+            'ListWatchlist': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListWatchlist,
+                    request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListWatchlistRequest.FromString,
+                    response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListWatchlistResponse.SerializeToString,
+            ),
+            'UpdateWatchlist': grpc.unary_unary_rpc_method_handler(
+                    servicer.UpdateWatchlist,
+                    request_deserializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UpdateWatchlistRequest.FromString,
+                    response_serializer=duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UpdateWatchlistResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -837,6 +875,60 @@ class KernelService:
             '/duohelm.kernel.v1.KernelService/Shutdown',
             duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownRequest.SerializeToString,
             duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ShutdownResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListWatchlist(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/duohelm.kernel.v1.KernelService/ListWatchlist',
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListWatchlistRequest.SerializeToString,
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.ListWatchlistResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UpdateWatchlist(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/duohelm.kernel.v1.KernelService/UpdateWatchlist',
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UpdateWatchlistRequest.SerializeToString,
+            duohelm_dot_kernel_dot_v1_dot_kernel__pb2.UpdateWatchlistResponse.FromString,
             options,
             channel_credentials,
             insecure,

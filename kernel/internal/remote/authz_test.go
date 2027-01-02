@@ -18,6 +18,7 @@ var expectedMatrix = map[string]struct {
 	"GetStatus": {RoleReadonly, false}, "ListPlugins": {RoleReadonly, false}, "ListTasks": {RoleReadonly, false},
 	"ListTaskRuns": {RoleReadonly, false}, "ListAudit": {RoleReadonly, false}, "VerifyAudit": {RoleReadonly, false},
 	"GetHalt": {RoleReadonly, false}, "WatchEvents": {RoleReadonly, false}, "ListGateways": {RoleReadonly, false},
+	"ListWatchlist": {RoleReadonly, false}, "UpdateWatchlist": {RoleOps, false},
 	"Halt":        {RoleReadonly, false}, // 急停对所有已认证角色开放
 	"StartPlugin": {RoleOps, false}, "StopPlugin": {RoleOps, false}, "PausePlugin": {RoleOps, false},
 	"Resume": {RoleAdmin, true}, "PairGateway": {RoleAdmin, true}, "UnpairGateway": {RoleAdmin, true},

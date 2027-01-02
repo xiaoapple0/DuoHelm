@@ -111,6 +111,9 @@ type Options struct {
 	// Gateways 提供跨机网关的列表、配对与解除配对（Issue #85 G3b-1），必填。
 	Gateways GatewayController
 
+	// Watchlist 提供自选名单的读写（ListWatchlist、UpdateWatchlist），必填。
+	Watchlist WatchlistController
+
 	// RemoteAdmin 提供远程网页管理的本机管理面 RemoteAdminService（Issue #86 R3b）；nil 表示不挂载该服务（路径返回 404）。
 	// 它只会被 Serve 挂在本机回环控制 API 上；NewServiceHandler（远程端口复用）不接受也不挂载它。
 	RemoteAdmin RemoteAdminController
@@ -122,6 +125,10 @@ type Options struct {
 	// PluginLock 串行化 StartPlugin / StopPlugin（停用列表的读改写）；nil 为服务自带的互斥锁。
 	// 同一进程里另有经 [NewServiceHandler] 构造的 handler 与本服务共用同一份停用列表时，必须传同一把锁，否则两边的读改写会丢更新。
 	PluginLock sync.Locker
+
+	// WatchlistLock 串行化 UpdateWatchlist 及其审计；nil 为服务自带的互斥锁。
+	// 与经 [NewServiceHandler] 构造的 handler 共用同一份自选名单时必须传同一把锁，否则两边审计的先后可能与生效顺序相反。
+	WatchlistLock sync.Locker
 
 	// tokenSource 是 Token 随机源，nil 为 crypto/rand.Reader；仅供测试注入失败。
 	tokenSource io.Reader
@@ -139,6 +146,8 @@ type Server struct {
 
 	// pluginMu 串行化 StartPlugin / StopPlugin：插件操作、停用列表的读改写与审计整体在锁内完成。
 	pluginMu sync.Locker
+	// watchlistMu 串行化 UpdateWatchlist：名单修改与审计整体在锁内完成。
+	watchlistMu sync.Locker
 
 	streamCtx    context.Context
 	cancelStream context.CancelFunc

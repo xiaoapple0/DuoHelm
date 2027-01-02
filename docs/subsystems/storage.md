@@ -257,7 +257,7 @@ CGO_ENABLED=1 go test -race ./kernel/internal/audit/   # Linux / macOS
 
 ## 配置存储（M2.5：config_kv 与同事务审计）
 
-`kernel/internal/config` 在 `store` 与 `audit` 之上提供按命名空间分组的 JSON 键值配置，每次变更与一条审计记录在**同一个写事务**里提交。它依赖 `store`、`audit` 与 `manifest`（只用 `manifest` 导出的校验函数），不依赖 `secrets`、`scheduler`、`eventbus` 与插件运行时层；目前唯一的调用方是 daemon（M3.3）：`kernel` 命名空间下的 `plugins.disabled`（停用插件列表）由启动时读取、并经控制 API 的 `StopPlugin` / `StartPlugin` 以 `actor = user` 写入，其余键与插件命名空间尚无调用方。
+`kernel/internal/config` 在 `store` 与 `audit` 之上提供按命名空间分组的 JSON 键值配置，每次变更与一条审计记录在**同一个写事务**里提交。它依赖 `store`、`audit` 与 `manifest`（只用 `manifest` 导出的校验函数），不依赖 `secrets`、`scheduler`、`eventbus` 与插件运行时层；目前的调用方是 daemon：`kernel` 命名空间下的 `plugins.disabled`（停用插件列表，M3.3）由启动时读取、并经控制 API 的 `StopPlugin` / `StartPlugin` 以 `actor = user` 写入；`marketdata.watchlist`（自选名单，升序、去重的 JSON 字符串数组，见 [行情契约与基础类型](marketdata.md) 的“名单”）只经 `kernel/internal/marketdata/universe` 读写，经控制 API 的 `UpdateWatchlist` 以 `actor = user` 写入。其余键与插件命名空间尚无调用方。
 
 > **严禁在配置存储里存放密钥。** 值以明文保存在 `duohelm.db` 里，会随数据库文件被备份与拷贝。密钥、口令、令牌、私钥一律走密钥库（`secrets`，M2.6），不得写入配置。审计只记值的 SHA-256 摘要而不记原值，是避免误存的敏感配置再被复制进审计日志的兜底，不是许可；本包无法也不尝试识别值是否敏感。
 

@@ -34,23 +34,25 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	KernelService_GetStatus_FullMethodName     = "/duohelm.kernel.v1.KernelService/GetStatus"
-	KernelService_ListPlugins_FullMethodName   = "/duohelm.kernel.v1.KernelService/ListPlugins"
-	KernelService_StartPlugin_FullMethodName   = "/duohelm.kernel.v1.KernelService/StartPlugin"
-	KernelService_StopPlugin_FullMethodName    = "/duohelm.kernel.v1.KernelService/StopPlugin"
-	KernelService_PausePlugin_FullMethodName   = "/duohelm.kernel.v1.KernelService/PausePlugin"
-	KernelService_ListTasks_FullMethodName     = "/duohelm.kernel.v1.KernelService/ListTasks"
-	KernelService_ListTaskRuns_FullMethodName  = "/duohelm.kernel.v1.KernelService/ListTaskRuns"
-	KernelService_ListAudit_FullMethodName     = "/duohelm.kernel.v1.KernelService/ListAudit"
-	KernelService_VerifyAudit_FullMethodName   = "/duohelm.kernel.v1.KernelService/VerifyAudit"
-	KernelService_GetHalt_FullMethodName       = "/duohelm.kernel.v1.KernelService/GetHalt"
-	KernelService_Halt_FullMethodName          = "/duohelm.kernel.v1.KernelService/Halt"
-	KernelService_Resume_FullMethodName        = "/duohelm.kernel.v1.KernelService/Resume"
-	KernelService_WatchEvents_FullMethodName   = "/duohelm.kernel.v1.KernelService/WatchEvents"
-	KernelService_ListGateways_FullMethodName  = "/duohelm.kernel.v1.KernelService/ListGateways"
-	KernelService_PairGateway_FullMethodName   = "/duohelm.kernel.v1.KernelService/PairGateway"
-	KernelService_UnpairGateway_FullMethodName = "/duohelm.kernel.v1.KernelService/UnpairGateway"
-	KernelService_Shutdown_FullMethodName      = "/duohelm.kernel.v1.KernelService/Shutdown"
+	KernelService_GetStatus_FullMethodName       = "/duohelm.kernel.v1.KernelService/GetStatus"
+	KernelService_ListPlugins_FullMethodName     = "/duohelm.kernel.v1.KernelService/ListPlugins"
+	KernelService_StartPlugin_FullMethodName     = "/duohelm.kernel.v1.KernelService/StartPlugin"
+	KernelService_StopPlugin_FullMethodName      = "/duohelm.kernel.v1.KernelService/StopPlugin"
+	KernelService_PausePlugin_FullMethodName     = "/duohelm.kernel.v1.KernelService/PausePlugin"
+	KernelService_ListTasks_FullMethodName       = "/duohelm.kernel.v1.KernelService/ListTasks"
+	KernelService_ListTaskRuns_FullMethodName    = "/duohelm.kernel.v1.KernelService/ListTaskRuns"
+	KernelService_ListAudit_FullMethodName       = "/duohelm.kernel.v1.KernelService/ListAudit"
+	KernelService_VerifyAudit_FullMethodName     = "/duohelm.kernel.v1.KernelService/VerifyAudit"
+	KernelService_GetHalt_FullMethodName         = "/duohelm.kernel.v1.KernelService/GetHalt"
+	KernelService_Halt_FullMethodName            = "/duohelm.kernel.v1.KernelService/Halt"
+	KernelService_Resume_FullMethodName          = "/duohelm.kernel.v1.KernelService/Resume"
+	KernelService_WatchEvents_FullMethodName     = "/duohelm.kernel.v1.KernelService/WatchEvents"
+	KernelService_ListGateways_FullMethodName    = "/duohelm.kernel.v1.KernelService/ListGateways"
+	KernelService_PairGateway_FullMethodName     = "/duohelm.kernel.v1.KernelService/PairGateway"
+	KernelService_UnpairGateway_FullMethodName   = "/duohelm.kernel.v1.KernelService/UnpairGateway"
+	KernelService_Shutdown_FullMethodName        = "/duohelm.kernel.v1.KernelService/Shutdown"
+	KernelService_ListWatchlist_FullMethodName   = "/duohelm.kernel.v1.KernelService/ListWatchlist"
+	KernelService_UpdateWatchlist_FullMethodName = "/duohelm.kernel.v1.KernelService/UpdateWatchlist"
 )
 
 // KernelServiceClient is the client API for KernelService service.
@@ -134,6 +136,14 @@ type KernelServiceClient interface {
 	// 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
 	// 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
 	Shutdown(ctx context.Context, in *ShutdownRequest, opts ...grpc.CallOption) (*ShutdownResponse, error)
+	// ListWatchlist 返回自选名单（按代码升序）与名单上限。
+	ListWatchlist(ctx context.Context, in *ListWatchlistRequest, opts ...grpc.CallOption) (*ListWatchlistResponse, error)
+	// UpdateWatchlist 添加与删除自选证券。整个请求全部成功或全部不生效，请求里的重复项只算一次；添加已有的、
+	// 删除不在名单里的代码不算错误。代码形如 600000.SH、510300.SH，只接受沪深股票与 ETF。
+	// add 与 remove 都为空、任一超过 100 项、代码不合法或同一代码既添加又删除时返回 InvalidArgument；
+	// 操作后超过上限返回 ResourceExhausted。名单真的变化时写 watchlist.update 审计；审计写入失败返回 Internal，
+	// 此时名单已经生效。
+	UpdateWatchlist(ctx context.Context, in *UpdateWatchlistRequest, opts ...grpc.CallOption) (*UpdateWatchlistResponse, error)
 }
 
 type kernelServiceClient struct {
@@ -323,6 +333,26 @@ func (c *kernelServiceClient) Shutdown(ctx context.Context, in *ShutdownRequest,
 	return out, nil
 }
 
+func (c *kernelServiceClient) ListWatchlist(ctx context.Context, in *ListWatchlistRequest, opts ...grpc.CallOption) (*ListWatchlistResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListWatchlistResponse)
+	err := c.cc.Invoke(ctx, KernelService_ListWatchlist_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *kernelServiceClient) UpdateWatchlist(ctx context.Context, in *UpdateWatchlistRequest, opts ...grpc.CallOption) (*UpdateWatchlistResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateWatchlistResponse)
+	err := c.cc.Invoke(ctx, KernelService_UpdateWatchlist_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // KernelServiceServer is the server API for KernelService service.
 // All implementations must embed UnimplementedKernelServiceServer
 // for forward compatibility.
@@ -404,6 +434,14 @@ type KernelServiceServer interface {
 	// 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
 	// 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
 	Shutdown(context.Context, *ShutdownRequest) (*ShutdownResponse, error)
+	// ListWatchlist 返回自选名单（按代码升序）与名单上限。
+	ListWatchlist(context.Context, *ListWatchlistRequest) (*ListWatchlistResponse, error)
+	// UpdateWatchlist 添加与删除自选证券。整个请求全部成功或全部不生效，请求里的重复项只算一次；添加已有的、
+	// 删除不在名单里的代码不算错误。代码形如 600000.SH、510300.SH，只接受沪深股票与 ETF。
+	// add 与 remove 都为空、任一超过 100 项、代码不合法或同一代码既添加又删除时返回 InvalidArgument；
+	// 操作后超过上限返回 ResourceExhausted。名单真的变化时写 watchlist.update 审计；审计写入失败返回 Internal，
+	// 此时名单已经生效。
+	UpdateWatchlist(context.Context, *UpdateWatchlistRequest) (*UpdateWatchlistResponse, error)
 	mustEmbedUnimplementedKernelServiceServer()
 }
 
@@ -464,6 +502,12 @@ func (UnimplementedKernelServiceServer) UnpairGateway(context.Context, *UnpairGa
 }
 func (UnimplementedKernelServiceServer) Shutdown(context.Context, *ShutdownRequest) (*ShutdownResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Shutdown not implemented")
+}
+func (UnimplementedKernelServiceServer) ListWatchlist(context.Context, *ListWatchlistRequest) (*ListWatchlistResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListWatchlist not implemented")
+}
+func (UnimplementedKernelServiceServer) UpdateWatchlist(context.Context, *UpdateWatchlistRequest) (*UpdateWatchlistResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateWatchlist not implemented")
 }
 func (UnimplementedKernelServiceServer) mustEmbedUnimplementedKernelServiceServer() {}
 func (UnimplementedKernelServiceServer) testEmbeddedByValue()                       {}
@@ -785,6 +829,42 @@ func _KernelService_Shutdown_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _KernelService_ListWatchlist_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListWatchlistRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(KernelServiceServer).ListWatchlist(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: KernelService_ListWatchlist_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(KernelServiceServer).ListWatchlist(ctx, req.(*ListWatchlistRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _KernelService_UpdateWatchlist_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateWatchlistRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(KernelServiceServer).UpdateWatchlist(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: KernelService_UpdateWatchlist_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(KernelServiceServer).UpdateWatchlist(ctx, req.(*UpdateWatchlistRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // KernelService_ServiceDesc is the grpc.ServiceDesc for KernelService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -855,6 +935,14 @@ var KernelService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Shutdown",
 			Handler:    _KernelService_Shutdown_Handler,
+		},
+		{
+			MethodName: "ListWatchlist",
+			Handler:    _KernelService_ListWatchlist_Handler,
+		},
+		{
+			MethodName: "UpdateWatchlist",
+			Handler:    _KernelService_UpdateWatchlist_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

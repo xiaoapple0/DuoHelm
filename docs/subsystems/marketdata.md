@@ -1,8 +1,8 @@
 # 行情契约与基础类型（Market Data）
 
-本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，以及历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)。
+本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，以及历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)。
 
-> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、交易日历 `calendar` 和历史行情插件 `plugins/baostock`。**没有实时行情插件实现**。`duohelm daemon` 创建了唯一的 `history.Client`，它目前唯一的调用方是交易日历（只调 `ListCalendarDays`）；K 线、复权因子与成分股三个查询没有调用方，实时契约还没有任何调用代码。导入 `marketdata` 包的只有 `kline` 与 `barstore` 两个子包，它们互不导入，也都没有调用方。
+> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、交易日历 `calendar`、自选名单 `universe` 和历史行情插件 `plugins/baostock`。**没有实时行情插件实现**。`duohelm daemon` 创建了唯一的 `history.Client`，它目前唯一的调用方是交易日历（只调 `ListCalendarDays`）；K 线、复权因子与成分股三个查询没有调用方，实时契约还没有任何调用代码。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe` 与 daemon 的自选名单适配器；`kline` 与 `barstore` 互不导入，也都没有调用方。`universe` 由 daemon 装配，经控制 API 读写自选名单；按名单订阅实时行情、更新历史数据的使用方尚未实现。
 
 ## 职责与边界
 
@@ -15,7 +15,8 @@
   - 用一只证券一天的快照合成 1 分钟 K 线，再合成 5、15、30、60 分钟 K 线（`kline` 子包，只做计算）；
   - 在行情库 `marketdata.db` 里保存和查询 1 分钟线、5 分钟历史线、日线与复权因子（`barstore` 子包）；
   - 作为内核调用历史契约的唯一入口：调用排队、按北京日期记录请求次数、达到每日上限前停止发送（`history` 子包，见“历史行情入口”）；
-  - 在行情库里保存、更新和查询交易日历，供调度引擎判断交易日（`calendar` 子包，见“交易日历”）。
+  - 在行情库里保存、更新和查询交易日历，供调度引擎判断交易日（`calendar` 子包，见“交易日历”）；
+  - 维护最多 100 只的自选名单，并在名单变化时通知使用方（`universe` 子包，见“名单”）。
 - **不负责**（均未实现）：
   - 实时行情插件；实时契约的订阅与调用；
   - proto 消息与 Go 类型之间的转换（由以后实际调用契约的代码负责，转换后必须调用 `Validate()`）；
@@ -45,6 +46,7 @@
 | 请求计数表 | [`0020_history_request_usage.sql`](../../kernel/internal/store/marketmigrations/0020_history_request_usage.sql) |
 | 交易日历：查询与生命周期、存取与损坏判定、内容检查、更新与告警 | [`calendar.go`](../../kernel/internal/marketdata/calendar/calendar.go)、[`storage.go`](../../kernel/internal/marketdata/calendar/storage.go)、[`validate.go`](../../kernel/internal/marketdata/calendar/validate.go)、[`updater.go`](../../kernel/internal/marketdata/calendar/updater.go) |
 | 交易日历表 | [`0030_trading_calendar.sql`](../../kernel/internal/store/marketmigrations/0030_trading_calendar.sql) |
+| 名单：快照、变化通知与锁的顺序；自选名单的读写与校验 | [`universe/service.go`](../../kernel/internal/marketdata/universe/service.go)（包注释）、[`universe/watchlist.go`](../../kernel/internal/marketdata/universe/watchlist.go) |
 | daemon 取连接的适配 | [`kernel/cmd/duohelm/history.go`](../../kernel/cmd/duohelm/history.go) |
 | 生成代码 | `gen/go/duohelm/marketdata/`、`gen/python/duohelm/marketdata/`（只经 `task generate` 更新） |
 
@@ -186,6 +188,35 @@ daemon 在断开网关之后、停用插件之前，先关闭交易日历服务�
 - 来源公布次年日历的时间没有观察到（2027-01-01 时还查不到 2028 年）。到 12 月下旬仍未公布时每天提示即将到期，12 月 31 日起本地日历不含明天、每小时取一次。
 - 跨年后来源仍只给到去年年底时，返回内容不含今天，按取数失败处理（10 秒起、最长 30 分钟的退避，不是每小时一次）；原来的“明年”变成“今年”后，占位值会让整份被拒绝。两种情况下本地旧日历保留，新一年按未知处理并告警。
 - 没装 baostock 插件时每天有一条日历缺失告警；目前没有交易日任务，不影响其他功能。
+
+## 名单（`universe`）
+
+`kernel/internal/marketdata/universe` 回答“要处理哪些证券”。它不依赖 `scheduler`、`supervisor` 和控制 API。
+
+### 自选名单
+
+- **保存**：配置存储的 `kernel/marketdata.watchlist`，值是升序、去重的 JSON 字符串数组，空名单是 `[]`；最多 100 只。名单以明文保存在配置库与审计里。
+- **启动时读取**：键不存在是空名单。不是字符串数组、有无法识别的代码、有重复或超过 100 只，daemon 都拒绝启动，错误里写明配置键。以后收紧证券代码规则时要考虑已保存的名单。
+- **只接受股票与 ETF**：代码经 `marketdata.ParseSymbol` 解析，指数（如 `000300.SH`、`399006.SZ`）与北交所证券不在号段表里，一律拒绝。不检查代码是否真实存在或已退市。
+- **修改**：添加和删除走同一个 `UpdateWatchlist`，一把操作锁把“读配置 → 校验 → 写配置 → 更新内存”整体串行。每次都以库里的值为准（没有变化时也据此校正内存）；库里的值损坏时返回错误、不覆盖。写配置失败时内存与通知都不变。
+
+| 情况 | 结果 |
+| --- | --- |
+| 要添加与要删除的都为空，或任一超过 100 项 | `ErrInvalid` |
+| 任何一个代码不合法，或同一代码既添加又删除 | `ErrInvalid`，错误指出是哪一只，整批不生效 |
+| 操作后超过 100 只 | `ErrLimit`，错误写明当前数量与上限，整批不生效 |
+| 添加已有的、删除不在名单里的 | 忽略这一只；它不出现在“实际新增 / 删除”里 |
+| 整个请求没有带来变化 | 成功，不写配置和审计，不通知 |
+
+### 快照与使用方循环
+
+`Service.Current()` 返回当前快照的副本，以及一个在下一次名单变化时关闭的通道，只读内存。快照里的名单按代码升序；`Watchlist` 是自选名单，`All` 是全部名单合并去重。`IndexReady` 为假时没有可用的沪深 300 成分股名单，使用方必须把它当作“成分股未知”，不能当作“没有成分股”；目前它恒为假。
+
+使用方循环：调用 `Current`，按快照处理，等通道关闭或自己的 `ctx` 结束，再调用 `Current`。快照与通道在同一把锁内取得，所以不会漏掉变化；处理期间的多次变化合并成一次。通知不经过事件总线（总线至多送达一次，丢一次就会一直少订阅）。
+
+### 锁的顺序
+
+操作锁（只用于修改自选名单，持有期间读写配置库）→ 状态锁（只保护内存中的快照和通道，持有期间不做任何 I/O）。只按这个顺序取锁。
 
 ## baostock 历史行情插件
 
@@ -385,7 +416,7 @@ ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权
 ```sh
 go test ./kernel/internal/marketdata/... ./kernel/internal/manifest/ ./kernel/internal/supervisor/
 go test ./kernel/internal/store/ ./kernel/archtest/
-go test ./kernel/cmd/duohelm/ -run 'History|Calendar|TaskAdapter'
+go test ./kernel/cmd/duohelm/ -run 'History|Calendar|TaskAdapter|Watchlist'
 uv run --frozen --directory sdk/python pytest -q tests/test_smoke.py ../../plugins/baostock/tests
 task py:check-baostock
 task buf:lint

@@ -93,6 +93,7 @@ type svcRig struct {
 	src    *fakeSources
 	w      *fakeWriter
 	ev     *fakeEvents
+	wl     *fakeWatchlist
 	opts   HandlerOptions
 	logs   *logCapture
 	cancel context.CancelFunc
@@ -101,7 +102,7 @@ type svcRig struct {
 func newSvcRig(t *testing.T, names ...string) *svcRig {
 	t.Helper()
 	testsandbox.New(t)
-	r := &svcRig{src: &fakeSources{}, w: newFakeWriter(names...), ev: newFakeEvents(), logs: &logCapture{}}
+	r := &svcRig{src: &fakeSources{}, w: newFakeWriter(names...), ev: newFakeEvents(), wl: &fakeWatchlist{}, logs: &logCapture{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	r.cancel = cancel
@@ -109,7 +110,7 @@ func newSvcRig(t *testing.T, names ...string) *svcRig {
 		KernelVersion: "v-test", Clock: newFakeClock(testStart),
 		Logger: slog.New(slog.NewTextHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Halt:   r.src, Plugins: r.src, Tasks: r.src, Audit: r.src,
-		PluginCtl: r.w, Disabled: r.w, Recorder: r.w, HaltCtl: r.w, Events: r.ev, Gateways: r.w,
+		PluginCtl: r.w, Disabled: r.w, Recorder: r.w, HaltCtl: r.w, Events: r.ev, Gateways: r.w, Watchlist: r.wl,
 		StreamContext: ctx,
 	}
 	return r
@@ -143,6 +144,7 @@ func TestNewServiceHandlerValidate(t *testing.T) {
 		"PluginCtl": func(o *HandlerOptions) { o.PluginCtl = nil }, "Disabled": func(o *HandlerOptions) { o.Disabled = nil },
 		"Recorder": func(o *HandlerOptions) { o.Recorder = nil }, "HaltCtl": func(o *HandlerOptions) { o.HaltCtl = nil },
 		"Events": func(o *HandlerOptions) { o.Events = nil }, "Gateways": func(o *HandlerOptions) { o.Gateways = nil },
+		"Watchlist": func(o *HandlerOptions) { o.Watchlist = nil },
 	} {
 		o := r.opts
 		mut(&o)

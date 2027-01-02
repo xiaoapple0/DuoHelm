@@ -2991,6 +2991,222 @@ func (x *WatchEventsResponse) GetEvent() *Event {
 	return nil
 }
 
+type ListWatchlistRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListWatchlistRequest) Reset() {
+	*x = ListWatchlistRequest{}
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListWatchlistRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListWatchlistRequest) ProtoMessage() {}
+
+func (x *ListWatchlistRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListWatchlistRequest.ProtoReflect.Descriptor instead.
+func (*ListWatchlistRequest) Descriptor() ([]byte, []int) {
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{48}
+}
+
+type ListWatchlistResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 自选名单，按代码升序。
+	Symbols []string `protobuf:"bytes,1,rep,name=symbols,proto3" json:"symbols,omitempty"`
+	// 名单最多可以有多少只。
+	Limit         int32 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListWatchlistResponse) Reset() {
+	*x = ListWatchlistResponse{}
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListWatchlistResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListWatchlistResponse) ProtoMessage() {}
+
+func (x *ListWatchlistResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListWatchlistResponse.ProtoReflect.Descriptor instead.
+func (*ListWatchlistResponse) Descriptor() ([]byte, []int) {
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *ListWatchlistResponse) GetSymbols() []string {
+	if x != nil {
+		return x.Symbols
+	}
+	return nil
+}
+
+func (x *ListWatchlistResponse) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type UpdateWatchlistRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 要添加的证券代码。
+	Add []string `protobuf:"bytes,1,rep,name=add,proto3" json:"add,omitempty"`
+	// 要删除的证券代码。
+	Remove        []string `protobuf:"bytes,2,rep,name=remove,proto3" json:"remove,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateWatchlistRequest) Reset() {
+	*x = UpdateWatchlistRequest{}
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateWatchlistRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateWatchlistRequest) ProtoMessage() {}
+
+func (x *UpdateWatchlistRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateWatchlistRequest.ProtoReflect.Descriptor instead.
+func (*UpdateWatchlistRequest) Descriptor() ([]byte, []int) {
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *UpdateWatchlistRequest) GetAdd() []string {
+	if x != nil {
+		return x.Add
+	}
+	return nil
+}
+
+func (x *UpdateWatchlistRequest) GetRemove() []string {
+	if x != nil {
+		return x.Remove
+	}
+	return nil
+}
+
+type UpdateWatchlistResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 操作后的自选名单，按代码升序。
+	Symbols []string `protobuf:"bytes,1,rep,name=symbols,proto3" json:"symbols,omitempty"`
+	// 名单最多可以有多少只。
+	Limit int32 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
+	// 本次实际新增的代码，按代码升序。
+	Added []string `protobuf:"bytes,3,rep,name=added,proto3" json:"added,omitempty"`
+	// 本次实际删除的代码，按代码升序。
+	Removed       []string `protobuf:"bytes,4,rep,name=removed,proto3" json:"removed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateWatchlistResponse) Reset() {
+	*x = UpdateWatchlistResponse{}
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[51]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateWatchlistResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateWatchlistResponse) ProtoMessage() {}
+
+func (x *UpdateWatchlistResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_duohelm_kernel_v1_kernel_proto_msgTypes[51]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateWatchlistResponse.ProtoReflect.Descriptor instead.
+func (*UpdateWatchlistResponse) Descriptor() ([]byte, []int) {
+	return file_duohelm_kernel_v1_kernel_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *UpdateWatchlistResponse) GetSymbols() []string {
+	if x != nil {
+		return x.Symbols
+	}
+	return nil
+}
+
+func (x *UpdateWatchlistResponse) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+func (x *UpdateWatchlistResponse) GetAdded() []string {
+	if x != nil {
+		return x.Added
+	}
+	return nil
+}
+
+func (x *UpdateWatchlistResponse) GetRemoved() []string {
+	if x != nil {
+		return x.Removed
+	}
+	return nil
+}
+
 var File_duohelm_kernel_v1_kernel_proto protoreflect.FileDescriptor
 
 const file_duohelm_kernel_v1_kernel_proto_rawDesc = "" +
@@ -3173,7 +3389,19 @@ const file_duohelm_kernel_v1_kernel_proto_rawDesc = "" +
 	"\x12WatchEventsRequest\x12%\n" +
 	"\x0etopic_prefixes\x18\x01 \x03(\tR\rtopicPrefixes\"E\n" +
 	"\x13WatchEventsResponse\x12.\n" +
-	"\x05event\x18\x01 \x01(\v2\x18.duohelm.kernel.v1.EventR\x05event*\xc6\x01\n" +
+	"\x05event\x18\x01 \x01(\v2\x18.duohelm.kernel.v1.EventR\x05event\"\x16\n" +
+	"\x14ListWatchlistRequest\"G\n" +
+	"\x15ListWatchlistResponse\x12\x18\n" +
+	"\asymbols\x18\x01 \x03(\tR\asymbols\x12\x14\n" +
+	"\x05limit\x18\x02 \x01(\x05R\x05limit\"B\n" +
+	"\x16UpdateWatchlistRequest\x12\x10\n" +
+	"\x03add\x18\x01 \x03(\tR\x03add\x12\x16\n" +
+	"\x06remove\x18\x02 \x03(\tR\x06remove\"y\n" +
+	"\x17UpdateWatchlistResponse\x12\x18\n" +
+	"\asymbols\x18\x01 \x03(\tR\asymbols\x12\x14\n" +
+	"\x05limit\x18\x02 \x01(\x05R\x05limit\x12\x14\n" +
+	"\x05added\x18\x03 \x03(\tR\x05added\x12\x18\n" +
+	"\aremoved\x18\x04 \x03(\tR\aremoved*\xc6\x01\n" +
 	"\vPluginState\x12\x1c\n" +
 	"\x18PLUGIN_STATE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10PLUGIN_STATE_OFF\x10\x01\x12\x19\n" +
@@ -3187,7 +3415,7 @@ const file_duohelm_kernel_v1_kernel_proto_rawDesc = "" +
 	"\x14GATEWAY_STATE_LOCKED\x10\x01\x12\x19\n" +
 	"\x15GATEWAY_STATE_OFFLINE\x10\x02\x12\x1d\n" +
 	"\x19GATEWAY_STATE_RECONCILING\x10\x03\x12\x18\n" +
-	"\x14GATEWAY_STATE_ONLINE\x10\x042\x8d\f\n" +
+	"\x14GATEWAY_STATE_ONLINE\x10\x042\xdb\r\n" +
 	"\rKernelService\x12V\n" +
 	"\tGetStatus\x12#.duohelm.kernel.v1.GetStatusRequest\x1a$.duohelm.kernel.v1.GetStatusResponse\x12\\\n" +
 	"\vListPlugins\x12%.duohelm.kernel.v1.ListPluginsRequest\x1a&.duohelm.kernel.v1.ListPluginsResponse\x12\\\n" +
@@ -3206,7 +3434,9 @@ const file_duohelm_kernel_v1_kernel_proto_rawDesc = "" +
 	"\fListGateways\x12&.duohelm.kernel.v1.ListGatewaysRequest\x1a'.duohelm.kernel.v1.ListGatewaysResponse\x12\\\n" +
 	"\vPairGateway\x12%.duohelm.kernel.v1.PairGatewayRequest\x1a&.duohelm.kernel.v1.PairGatewayResponse\x12b\n" +
 	"\rUnpairGateway\x12'.duohelm.kernel.v1.UnpairGatewayRequest\x1a(.duohelm.kernel.v1.UnpairGatewayResponse\x12S\n" +
-	"\bShutdown\x12\".duohelm.kernel.v1.ShutdownRequest\x1a#.duohelm.kernel.v1.ShutdownResponseB\xcb\x01\n" +
+	"\bShutdown\x12\".duohelm.kernel.v1.ShutdownRequest\x1a#.duohelm.kernel.v1.ShutdownResponse\x12b\n" +
+	"\rListWatchlist\x12'.duohelm.kernel.v1.ListWatchlistRequest\x1a(.duohelm.kernel.v1.ListWatchlistResponse\x12h\n" +
+	"\x0fUpdateWatchlist\x12).duohelm.kernel.v1.UpdateWatchlistRequest\x1a*.duohelm.kernel.v1.UpdateWatchlistResponseB\xcb\x01\n" +
 	"\x15com.duohelm.kernel.v1B\vKernelProtoP\x01Z?github.com/xiaoapple0/duohelm/gen/go/duohelm/kernel/v1;kernelv1\xa2\x02\x03DKX\xaa\x02\x11Duohelm.Kernel.V1\xca\x02\x11Duohelm\\Kernel\\V1\xe2\x02\x1dDuohelm\\Kernel\\V1\\GPBMetadata\xea\x02\x13Duohelm::Kernel::V1b\x06proto3"
 
 var (
@@ -3222,58 +3452,62 @@ func file_duohelm_kernel_v1_kernel_proto_rawDescGZIP() []byte {
 }
 
 var file_duohelm_kernel_v1_kernel_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_duohelm_kernel_v1_kernel_proto_msgTypes = make([]protoimpl.MessageInfo, 48)
+var file_duohelm_kernel_v1_kernel_proto_msgTypes = make([]protoimpl.MessageInfo, 52)
 var file_duohelm_kernel_v1_kernel_proto_goTypes = []any{
-	(PluginState)(0),              // 0: duohelm.kernel.v1.PluginState
-	(GatewayState)(0),             // 1: duohelm.kernel.v1.GatewayState
-	(*HaltState)(nil),             // 2: duohelm.kernel.v1.HaltState
-	(*PluginCounts)(nil),          // 3: duohelm.kernel.v1.PluginCounts
-	(*PluginInfo)(nil),            // 4: duohelm.kernel.v1.PluginInfo
-	(*GetStatusRequest)(nil),      // 5: duohelm.kernel.v1.GetStatusRequest
-	(*GetStatusResponse)(nil),     // 6: duohelm.kernel.v1.GetStatusResponse
-	(*ListPluginsRequest)(nil),    // 7: duohelm.kernel.v1.ListPluginsRequest
-	(*ListPluginsResponse)(nil),   // 8: duohelm.kernel.v1.ListPluginsResponse
-	(*StartPluginRequest)(nil),    // 9: duohelm.kernel.v1.StartPluginRequest
-	(*StartPluginResponse)(nil),   // 10: duohelm.kernel.v1.StartPluginResponse
-	(*StopPluginRequest)(nil),     // 11: duohelm.kernel.v1.StopPluginRequest
-	(*StopPluginResponse)(nil),    // 12: duohelm.kernel.v1.StopPluginResponse
-	(*PausePluginRequest)(nil),    // 13: duohelm.kernel.v1.PausePluginRequest
-	(*PausePluginResponse)(nil),   // 14: duohelm.kernel.v1.PausePluginResponse
-	(*TaskInfo)(nil),              // 15: duohelm.kernel.v1.TaskInfo
-	(*ListTasksRequest)(nil),      // 16: duohelm.kernel.v1.ListTasksRequest
-	(*ListTasksResponse)(nil),     // 17: duohelm.kernel.v1.ListTasksResponse
-	(*TaskRun)(nil),               // 18: duohelm.kernel.v1.TaskRun
-	(*ListTaskRunsRequest)(nil),   // 19: duohelm.kernel.v1.ListTaskRunsRequest
-	(*ListTaskRunsResponse)(nil),  // 20: duohelm.kernel.v1.ListTaskRunsResponse
-	(*AuditRecord)(nil),           // 21: duohelm.kernel.v1.AuditRecord
-	(*ListAuditRequest)(nil),      // 22: duohelm.kernel.v1.ListAuditRequest
-	(*ListAuditResponse)(nil),     // 23: duohelm.kernel.v1.ListAuditResponse
-	(*VerifyAuditRequest)(nil),    // 24: duohelm.kernel.v1.VerifyAuditRequest
-	(*VerifyAuditResponse)(nil),   // 25: duohelm.kernel.v1.VerifyAuditResponse
-	(*GetHaltRequest)(nil),        // 26: duohelm.kernel.v1.GetHaltRequest
-	(*GetHaltResponse)(nil),       // 27: duohelm.kernel.v1.GetHaltResponse
-	(*HaltRequest)(nil),           // 28: duohelm.kernel.v1.HaltRequest
-	(*HaltResponse)(nil),          // 29: duohelm.kernel.v1.HaltResponse
-	(*ResumeRequest)(nil),         // 30: duohelm.kernel.v1.ResumeRequest
-	(*ResumeResponse)(nil),        // 31: duohelm.kernel.v1.ResumeResponse
-	(*GatewayInfo)(nil),           // 32: duohelm.kernel.v1.GatewayInfo
-	(*ListGatewaysRequest)(nil),   // 33: duohelm.kernel.v1.ListGatewaysRequest
-	(*ListGatewaysResponse)(nil),  // 34: duohelm.kernel.v1.ListGatewaysResponse
-	(*PairGatewayRequest)(nil),    // 35: duohelm.kernel.v1.PairGatewayRequest
-	(*PairGatewayResponse)(nil),   // 36: duohelm.kernel.v1.PairGatewayResponse
-	(*UnpairGatewayRequest)(nil),  // 37: duohelm.kernel.v1.UnpairGatewayRequest
-	(*UnpairGatewayResponse)(nil), // 38: duohelm.kernel.v1.UnpairGatewayResponse
-	(*ShutdownRequest)(nil),       // 39: duohelm.kernel.v1.ShutdownRequest
-	(*ShutdownResponse)(nil),      // 40: duohelm.kernel.v1.ShutdownResponse
-	(*PluginStateChanged)(nil),    // 41: duohelm.kernel.v1.PluginStateChanged
-	(*TaskRunEvent)(nil),          // 42: duohelm.kernel.v1.TaskRunEvent
-	(*HaltChanged)(nil),           // 43: duohelm.kernel.v1.HaltChanged
-	(*GatewayStateChanged)(nil),   // 44: duohelm.kernel.v1.GatewayStateChanged
-	(*EventsDropped)(nil),         // 45: duohelm.kernel.v1.EventsDropped
-	(*Heartbeat)(nil),             // 46: duohelm.kernel.v1.Heartbeat
-	(*Event)(nil),                 // 47: duohelm.kernel.v1.Event
-	(*WatchEventsRequest)(nil),    // 48: duohelm.kernel.v1.WatchEventsRequest
-	(*WatchEventsResponse)(nil),   // 49: duohelm.kernel.v1.WatchEventsResponse
+	(PluginState)(0),                // 0: duohelm.kernel.v1.PluginState
+	(GatewayState)(0),               // 1: duohelm.kernel.v1.GatewayState
+	(*HaltState)(nil),               // 2: duohelm.kernel.v1.HaltState
+	(*PluginCounts)(nil),            // 3: duohelm.kernel.v1.PluginCounts
+	(*PluginInfo)(nil),              // 4: duohelm.kernel.v1.PluginInfo
+	(*GetStatusRequest)(nil),        // 5: duohelm.kernel.v1.GetStatusRequest
+	(*GetStatusResponse)(nil),       // 6: duohelm.kernel.v1.GetStatusResponse
+	(*ListPluginsRequest)(nil),      // 7: duohelm.kernel.v1.ListPluginsRequest
+	(*ListPluginsResponse)(nil),     // 8: duohelm.kernel.v1.ListPluginsResponse
+	(*StartPluginRequest)(nil),      // 9: duohelm.kernel.v1.StartPluginRequest
+	(*StartPluginResponse)(nil),     // 10: duohelm.kernel.v1.StartPluginResponse
+	(*StopPluginRequest)(nil),       // 11: duohelm.kernel.v1.StopPluginRequest
+	(*StopPluginResponse)(nil),      // 12: duohelm.kernel.v1.StopPluginResponse
+	(*PausePluginRequest)(nil),      // 13: duohelm.kernel.v1.PausePluginRequest
+	(*PausePluginResponse)(nil),     // 14: duohelm.kernel.v1.PausePluginResponse
+	(*TaskInfo)(nil),                // 15: duohelm.kernel.v1.TaskInfo
+	(*ListTasksRequest)(nil),        // 16: duohelm.kernel.v1.ListTasksRequest
+	(*ListTasksResponse)(nil),       // 17: duohelm.kernel.v1.ListTasksResponse
+	(*TaskRun)(nil),                 // 18: duohelm.kernel.v1.TaskRun
+	(*ListTaskRunsRequest)(nil),     // 19: duohelm.kernel.v1.ListTaskRunsRequest
+	(*ListTaskRunsResponse)(nil),    // 20: duohelm.kernel.v1.ListTaskRunsResponse
+	(*AuditRecord)(nil),             // 21: duohelm.kernel.v1.AuditRecord
+	(*ListAuditRequest)(nil),        // 22: duohelm.kernel.v1.ListAuditRequest
+	(*ListAuditResponse)(nil),       // 23: duohelm.kernel.v1.ListAuditResponse
+	(*VerifyAuditRequest)(nil),      // 24: duohelm.kernel.v1.VerifyAuditRequest
+	(*VerifyAuditResponse)(nil),     // 25: duohelm.kernel.v1.VerifyAuditResponse
+	(*GetHaltRequest)(nil),          // 26: duohelm.kernel.v1.GetHaltRequest
+	(*GetHaltResponse)(nil),         // 27: duohelm.kernel.v1.GetHaltResponse
+	(*HaltRequest)(nil),             // 28: duohelm.kernel.v1.HaltRequest
+	(*HaltResponse)(nil),            // 29: duohelm.kernel.v1.HaltResponse
+	(*ResumeRequest)(nil),           // 30: duohelm.kernel.v1.ResumeRequest
+	(*ResumeResponse)(nil),          // 31: duohelm.kernel.v1.ResumeResponse
+	(*GatewayInfo)(nil),             // 32: duohelm.kernel.v1.GatewayInfo
+	(*ListGatewaysRequest)(nil),     // 33: duohelm.kernel.v1.ListGatewaysRequest
+	(*ListGatewaysResponse)(nil),    // 34: duohelm.kernel.v1.ListGatewaysResponse
+	(*PairGatewayRequest)(nil),      // 35: duohelm.kernel.v1.PairGatewayRequest
+	(*PairGatewayResponse)(nil),     // 36: duohelm.kernel.v1.PairGatewayResponse
+	(*UnpairGatewayRequest)(nil),    // 37: duohelm.kernel.v1.UnpairGatewayRequest
+	(*UnpairGatewayResponse)(nil),   // 38: duohelm.kernel.v1.UnpairGatewayResponse
+	(*ShutdownRequest)(nil),         // 39: duohelm.kernel.v1.ShutdownRequest
+	(*ShutdownResponse)(nil),        // 40: duohelm.kernel.v1.ShutdownResponse
+	(*PluginStateChanged)(nil),      // 41: duohelm.kernel.v1.PluginStateChanged
+	(*TaskRunEvent)(nil),            // 42: duohelm.kernel.v1.TaskRunEvent
+	(*HaltChanged)(nil),             // 43: duohelm.kernel.v1.HaltChanged
+	(*GatewayStateChanged)(nil),     // 44: duohelm.kernel.v1.GatewayStateChanged
+	(*EventsDropped)(nil),           // 45: duohelm.kernel.v1.EventsDropped
+	(*Heartbeat)(nil),               // 46: duohelm.kernel.v1.Heartbeat
+	(*Event)(nil),                   // 47: duohelm.kernel.v1.Event
+	(*WatchEventsRequest)(nil),      // 48: duohelm.kernel.v1.WatchEventsRequest
+	(*WatchEventsResponse)(nil),     // 49: duohelm.kernel.v1.WatchEventsResponse
+	(*ListWatchlistRequest)(nil),    // 50: duohelm.kernel.v1.ListWatchlistRequest
+	(*ListWatchlistResponse)(nil),   // 51: duohelm.kernel.v1.ListWatchlistResponse
+	(*UpdateWatchlistRequest)(nil),  // 52: duohelm.kernel.v1.UpdateWatchlistRequest
+	(*UpdateWatchlistResponse)(nil), // 53: duohelm.kernel.v1.UpdateWatchlistResponse
 }
 var file_duohelm_kernel_v1_kernel_proto_depIdxs = []int32{
 	0,  // 0: duohelm.kernel.v1.PluginInfo.state:type_name -> duohelm.kernel.v1.PluginState
@@ -3321,25 +3555,29 @@ var file_duohelm_kernel_v1_kernel_proto_depIdxs = []int32{
 	35, // 42: duohelm.kernel.v1.KernelService.PairGateway:input_type -> duohelm.kernel.v1.PairGatewayRequest
 	37, // 43: duohelm.kernel.v1.KernelService.UnpairGateway:input_type -> duohelm.kernel.v1.UnpairGatewayRequest
 	39, // 44: duohelm.kernel.v1.KernelService.Shutdown:input_type -> duohelm.kernel.v1.ShutdownRequest
-	6,  // 45: duohelm.kernel.v1.KernelService.GetStatus:output_type -> duohelm.kernel.v1.GetStatusResponse
-	8,  // 46: duohelm.kernel.v1.KernelService.ListPlugins:output_type -> duohelm.kernel.v1.ListPluginsResponse
-	10, // 47: duohelm.kernel.v1.KernelService.StartPlugin:output_type -> duohelm.kernel.v1.StartPluginResponse
-	12, // 48: duohelm.kernel.v1.KernelService.StopPlugin:output_type -> duohelm.kernel.v1.StopPluginResponse
-	14, // 49: duohelm.kernel.v1.KernelService.PausePlugin:output_type -> duohelm.kernel.v1.PausePluginResponse
-	17, // 50: duohelm.kernel.v1.KernelService.ListTasks:output_type -> duohelm.kernel.v1.ListTasksResponse
-	20, // 51: duohelm.kernel.v1.KernelService.ListTaskRuns:output_type -> duohelm.kernel.v1.ListTaskRunsResponse
-	23, // 52: duohelm.kernel.v1.KernelService.ListAudit:output_type -> duohelm.kernel.v1.ListAuditResponse
-	25, // 53: duohelm.kernel.v1.KernelService.VerifyAudit:output_type -> duohelm.kernel.v1.VerifyAuditResponse
-	27, // 54: duohelm.kernel.v1.KernelService.GetHalt:output_type -> duohelm.kernel.v1.GetHaltResponse
-	29, // 55: duohelm.kernel.v1.KernelService.Halt:output_type -> duohelm.kernel.v1.HaltResponse
-	31, // 56: duohelm.kernel.v1.KernelService.Resume:output_type -> duohelm.kernel.v1.ResumeResponse
-	49, // 57: duohelm.kernel.v1.KernelService.WatchEvents:output_type -> duohelm.kernel.v1.WatchEventsResponse
-	34, // 58: duohelm.kernel.v1.KernelService.ListGateways:output_type -> duohelm.kernel.v1.ListGatewaysResponse
-	36, // 59: duohelm.kernel.v1.KernelService.PairGateway:output_type -> duohelm.kernel.v1.PairGatewayResponse
-	38, // 60: duohelm.kernel.v1.KernelService.UnpairGateway:output_type -> duohelm.kernel.v1.UnpairGatewayResponse
-	40, // 61: duohelm.kernel.v1.KernelService.Shutdown:output_type -> duohelm.kernel.v1.ShutdownResponse
-	45, // [45:62] is the sub-list for method output_type
-	28, // [28:45] is the sub-list for method input_type
+	50, // 45: duohelm.kernel.v1.KernelService.ListWatchlist:input_type -> duohelm.kernel.v1.ListWatchlistRequest
+	52, // 46: duohelm.kernel.v1.KernelService.UpdateWatchlist:input_type -> duohelm.kernel.v1.UpdateWatchlistRequest
+	6,  // 47: duohelm.kernel.v1.KernelService.GetStatus:output_type -> duohelm.kernel.v1.GetStatusResponse
+	8,  // 48: duohelm.kernel.v1.KernelService.ListPlugins:output_type -> duohelm.kernel.v1.ListPluginsResponse
+	10, // 49: duohelm.kernel.v1.KernelService.StartPlugin:output_type -> duohelm.kernel.v1.StartPluginResponse
+	12, // 50: duohelm.kernel.v1.KernelService.StopPlugin:output_type -> duohelm.kernel.v1.StopPluginResponse
+	14, // 51: duohelm.kernel.v1.KernelService.PausePlugin:output_type -> duohelm.kernel.v1.PausePluginResponse
+	17, // 52: duohelm.kernel.v1.KernelService.ListTasks:output_type -> duohelm.kernel.v1.ListTasksResponse
+	20, // 53: duohelm.kernel.v1.KernelService.ListTaskRuns:output_type -> duohelm.kernel.v1.ListTaskRunsResponse
+	23, // 54: duohelm.kernel.v1.KernelService.ListAudit:output_type -> duohelm.kernel.v1.ListAuditResponse
+	25, // 55: duohelm.kernel.v1.KernelService.VerifyAudit:output_type -> duohelm.kernel.v1.VerifyAuditResponse
+	27, // 56: duohelm.kernel.v1.KernelService.GetHalt:output_type -> duohelm.kernel.v1.GetHaltResponse
+	29, // 57: duohelm.kernel.v1.KernelService.Halt:output_type -> duohelm.kernel.v1.HaltResponse
+	31, // 58: duohelm.kernel.v1.KernelService.Resume:output_type -> duohelm.kernel.v1.ResumeResponse
+	49, // 59: duohelm.kernel.v1.KernelService.WatchEvents:output_type -> duohelm.kernel.v1.WatchEventsResponse
+	34, // 60: duohelm.kernel.v1.KernelService.ListGateways:output_type -> duohelm.kernel.v1.ListGatewaysResponse
+	36, // 61: duohelm.kernel.v1.KernelService.PairGateway:output_type -> duohelm.kernel.v1.PairGatewayResponse
+	38, // 62: duohelm.kernel.v1.KernelService.UnpairGateway:output_type -> duohelm.kernel.v1.UnpairGatewayResponse
+	40, // 63: duohelm.kernel.v1.KernelService.Shutdown:output_type -> duohelm.kernel.v1.ShutdownResponse
+	51, // 64: duohelm.kernel.v1.KernelService.ListWatchlist:output_type -> duohelm.kernel.v1.ListWatchlistResponse
+	53, // 65: duohelm.kernel.v1.KernelService.UpdateWatchlist:output_type -> duohelm.kernel.v1.UpdateWatchlistResponse
+	47, // [47:66] is the sub-list for method output_type
+	28, // [28:47] is the sub-list for method input_type
 	28, // [28:28] is the sub-list for extension type_name
 	28, // [28:28] is the sub-list for extension extendee
 	0,  // [0:28] is the sub-list for field type_name
@@ -3366,7 +3604,7 @@ func file_duohelm_kernel_v1_kernel_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_duohelm_kernel_v1_kernel_proto_rawDesc), len(file_duohelm_kernel_v1_kernel_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   48,
+			NumMessages:   52,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

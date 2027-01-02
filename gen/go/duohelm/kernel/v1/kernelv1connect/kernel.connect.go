@@ -91,6 +91,12 @@ const (
 	KernelServiceUnpairGatewayProcedure = "/duohelm.kernel.v1.KernelService/UnpairGateway"
 	// KernelServiceShutdownProcedure is the fully-qualified name of the KernelService's Shutdown RPC.
 	KernelServiceShutdownProcedure = "/duohelm.kernel.v1.KernelService/Shutdown"
+	// KernelServiceListWatchlistProcedure is the fully-qualified name of the KernelService's
+	// ListWatchlist RPC.
+	KernelServiceListWatchlistProcedure = "/duohelm.kernel.v1.KernelService/ListWatchlist"
+	// KernelServiceUpdateWatchlistProcedure is the fully-qualified name of the KernelService's
+	// UpdateWatchlist RPC.
+	KernelServiceUpdateWatchlistProcedure = "/duohelm.kernel.v1.KernelService/UpdateWatchlist"
 )
 
 // KernelServiceClient is a client for the duohelm.kernel.v1.KernelService service.
@@ -169,6 +175,14 @@ type KernelServiceClient interface {
 	// 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
 	// 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
 	Shutdown(context.Context, *connect.Request[v1.ShutdownRequest]) (*connect.Response[v1.ShutdownResponse], error)
+	// ListWatchlist 返回自选名单（按代码升序）与名单上限。
+	ListWatchlist(context.Context, *connect.Request[v1.ListWatchlistRequest]) (*connect.Response[v1.ListWatchlistResponse], error)
+	// UpdateWatchlist 添加与删除自选证券。整个请求全部成功或全部不生效，请求里的重复项只算一次；添加已有的、
+	// 删除不在名单里的代码不算错误。代码形如 600000.SH、510300.SH，只接受沪深股票与 ETF。
+	// add 与 remove 都为空、任一超过 100 项、代码不合法或同一代码既添加又删除时返回 InvalidArgument；
+	// 操作后超过上限返回 ResourceExhausted。名单真的变化时写 watchlist.update 审计；审计写入失败返回 Internal，
+	// 此时名单已经生效。
+	UpdateWatchlist(context.Context, *connect.Request[v1.UpdateWatchlistRequest]) (*connect.Response[v1.UpdateWatchlistResponse], error)
 }
 
 // NewKernelServiceClient constructs a client for the duohelm.kernel.v1.KernelService service. By
@@ -284,28 +298,42 @@ func NewKernelServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(kernelServiceMethods.ByName("Shutdown")),
 			connect.WithClientOptions(opts...),
 		),
+		listWatchlist: connect.NewClient[v1.ListWatchlistRequest, v1.ListWatchlistResponse](
+			httpClient,
+			baseURL+KernelServiceListWatchlistProcedure,
+			connect.WithSchema(kernelServiceMethods.ByName("ListWatchlist")),
+			connect.WithClientOptions(opts...),
+		),
+		updateWatchlist: connect.NewClient[v1.UpdateWatchlistRequest, v1.UpdateWatchlistResponse](
+			httpClient,
+			baseURL+KernelServiceUpdateWatchlistProcedure,
+			connect.WithSchema(kernelServiceMethods.ByName("UpdateWatchlist")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // kernelServiceClient implements KernelServiceClient.
 type kernelServiceClient struct {
-	getStatus     *connect.Client[v1.GetStatusRequest, v1.GetStatusResponse]
-	listPlugins   *connect.Client[v1.ListPluginsRequest, v1.ListPluginsResponse]
-	startPlugin   *connect.Client[v1.StartPluginRequest, v1.StartPluginResponse]
-	stopPlugin    *connect.Client[v1.StopPluginRequest, v1.StopPluginResponse]
-	pausePlugin   *connect.Client[v1.PausePluginRequest, v1.PausePluginResponse]
-	listTasks     *connect.Client[v1.ListTasksRequest, v1.ListTasksResponse]
-	listTaskRuns  *connect.Client[v1.ListTaskRunsRequest, v1.ListTaskRunsResponse]
-	listAudit     *connect.Client[v1.ListAuditRequest, v1.ListAuditResponse]
-	verifyAudit   *connect.Client[v1.VerifyAuditRequest, v1.VerifyAuditResponse]
-	getHalt       *connect.Client[v1.GetHaltRequest, v1.GetHaltResponse]
-	halt          *connect.Client[v1.HaltRequest, v1.HaltResponse]
-	resume        *connect.Client[v1.ResumeRequest, v1.ResumeResponse]
-	watchEvents   *connect.Client[v1.WatchEventsRequest, v1.WatchEventsResponse]
-	listGateways  *connect.Client[v1.ListGatewaysRequest, v1.ListGatewaysResponse]
-	pairGateway   *connect.Client[v1.PairGatewayRequest, v1.PairGatewayResponse]
-	unpairGateway *connect.Client[v1.UnpairGatewayRequest, v1.UnpairGatewayResponse]
-	shutdown      *connect.Client[v1.ShutdownRequest, v1.ShutdownResponse]
+	getStatus       *connect.Client[v1.GetStatusRequest, v1.GetStatusResponse]
+	listPlugins     *connect.Client[v1.ListPluginsRequest, v1.ListPluginsResponse]
+	startPlugin     *connect.Client[v1.StartPluginRequest, v1.StartPluginResponse]
+	stopPlugin      *connect.Client[v1.StopPluginRequest, v1.StopPluginResponse]
+	pausePlugin     *connect.Client[v1.PausePluginRequest, v1.PausePluginResponse]
+	listTasks       *connect.Client[v1.ListTasksRequest, v1.ListTasksResponse]
+	listTaskRuns    *connect.Client[v1.ListTaskRunsRequest, v1.ListTaskRunsResponse]
+	listAudit       *connect.Client[v1.ListAuditRequest, v1.ListAuditResponse]
+	verifyAudit     *connect.Client[v1.VerifyAuditRequest, v1.VerifyAuditResponse]
+	getHalt         *connect.Client[v1.GetHaltRequest, v1.GetHaltResponse]
+	halt            *connect.Client[v1.HaltRequest, v1.HaltResponse]
+	resume          *connect.Client[v1.ResumeRequest, v1.ResumeResponse]
+	watchEvents     *connect.Client[v1.WatchEventsRequest, v1.WatchEventsResponse]
+	listGateways    *connect.Client[v1.ListGatewaysRequest, v1.ListGatewaysResponse]
+	pairGateway     *connect.Client[v1.PairGatewayRequest, v1.PairGatewayResponse]
+	unpairGateway   *connect.Client[v1.UnpairGatewayRequest, v1.UnpairGatewayResponse]
+	shutdown        *connect.Client[v1.ShutdownRequest, v1.ShutdownResponse]
+	listWatchlist   *connect.Client[v1.ListWatchlistRequest, v1.ListWatchlistResponse]
+	updateWatchlist *connect.Client[v1.UpdateWatchlistRequest, v1.UpdateWatchlistResponse]
 }
 
 // GetStatus calls duohelm.kernel.v1.KernelService.GetStatus.
@@ -393,6 +421,16 @@ func (c *kernelServiceClient) Shutdown(ctx context.Context, req *connect.Request
 	return c.shutdown.CallUnary(ctx, req)
 }
 
+// ListWatchlist calls duohelm.kernel.v1.KernelService.ListWatchlist.
+func (c *kernelServiceClient) ListWatchlist(ctx context.Context, req *connect.Request[v1.ListWatchlistRequest]) (*connect.Response[v1.ListWatchlistResponse], error) {
+	return c.listWatchlist.CallUnary(ctx, req)
+}
+
+// UpdateWatchlist calls duohelm.kernel.v1.KernelService.UpdateWatchlist.
+func (c *kernelServiceClient) UpdateWatchlist(ctx context.Context, req *connect.Request[v1.UpdateWatchlistRequest]) (*connect.Response[v1.UpdateWatchlistResponse], error) {
+	return c.updateWatchlist.CallUnary(ctx, req)
+}
+
 // KernelServiceHandler is an implementation of the duohelm.kernel.v1.KernelService service.
 type KernelServiceHandler interface {
 	// GetStatus 返回内核整体状态摘要：版本、API 契约版本、启动时刻、急停状态、插件按状态的计数与调度任务数量。
@@ -469,6 +507,14 @@ type KernelServiceHandler interface {
 	// 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
 	// 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
 	Shutdown(context.Context, *connect.Request[v1.ShutdownRequest]) (*connect.Response[v1.ShutdownResponse], error)
+	// ListWatchlist 返回自选名单（按代码升序）与名单上限。
+	ListWatchlist(context.Context, *connect.Request[v1.ListWatchlistRequest]) (*connect.Response[v1.ListWatchlistResponse], error)
+	// UpdateWatchlist 添加与删除自选证券。整个请求全部成功或全部不生效，请求里的重复项只算一次；添加已有的、
+	// 删除不在名单里的代码不算错误。代码形如 600000.SH、510300.SH，只接受沪深股票与 ETF。
+	// add 与 remove 都为空、任一超过 100 项、代码不合法或同一代码既添加又删除时返回 InvalidArgument；
+	// 操作后超过上限返回 ResourceExhausted。名单真的变化时写 watchlist.update 审计；审计写入失败返回 Internal，
+	// 此时名单已经生效。
+	UpdateWatchlist(context.Context, *connect.Request[v1.UpdateWatchlistRequest]) (*connect.Response[v1.UpdateWatchlistResponse], error)
 }
 
 // NewKernelServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -580,6 +626,18 @@ func NewKernelServiceHandler(svc KernelServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(kernelServiceMethods.ByName("Shutdown")),
 		connect.WithHandlerOptions(opts...),
 	)
+	kernelServiceListWatchlistHandler := connect.NewUnaryHandler(
+		KernelServiceListWatchlistProcedure,
+		svc.ListWatchlist,
+		connect.WithSchema(kernelServiceMethods.ByName("ListWatchlist")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kernelServiceUpdateWatchlistHandler := connect.NewUnaryHandler(
+		KernelServiceUpdateWatchlistProcedure,
+		svc.UpdateWatchlist,
+		connect.WithSchema(kernelServiceMethods.ByName("UpdateWatchlist")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/duohelm.kernel.v1.KernelService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case KernelServiceGetStatusProcedure:
@@ -616,6 +674,10 @@ func NewKernelServiceHandler(svc KernelServiceHandler, opts ...connect.HandlerOp
 			kernelServiceUnpairGatewayHandler.ServeHTTP(w, r)
 		case KernelServiceShutdownProcedure:
 			kernelServiceShutdownHandler.ServeHTTP(w, r)
+		case KernelServiceListWatchlistProcedure:
+			kernelServiceListWatchlistHandler.ServeHTTP(w, r)
+		case KernelServiceUpdateWatchlistProcedure:
+			kernelServiceUpdateWatchlistHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -691,4 +753,12 @@ func (UnimplementedKernelServiceHandler) UnpairGateway(context.Context, *connect
 
 func (UnimplementedKernelServiceHandler) Shutdown(context.Context, *connect.Request[v1.ShutdownRequest]) (*connect.Response[v1.ShutdownResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.Shutdown is not implemented"))
+}
+
+func (UnimplementedKernelServiceHandler) ListWatchlist(context.Context, *connect.Request[v1.ListWatchlistRequest]) (*connect.Response[v1.ListWatchlistResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.ListWatchlist is not implemented"))
+}
+
+func (UnimplementedKernelServiceHandler) UpdateWatchlist(context.Context, *connect.Request[v1.UpdateWatchlistRequest]) (*connect.Response[v1.UpdateWatchlistResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duohelm.kernel.v1.KernelService.UpdateWatchlist is not implemented"))
 }

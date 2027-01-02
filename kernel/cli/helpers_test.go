@@ -65,7 +65,11 @@ type fakeKernel struct {
 	// 网关（gateway_test.go）：ListGateways 的数据，PairGateway 返回的响应。
 	gateways []*kernelv1.GatewayInfo
 	pairResp *kernelv1.PairGatewayResponse
-	watch    func(ctx context.Context, req *kernelv1.WatchEventsRequest, send func(*kernelv1.WatchEventsResponse) error) error
+
+	// 自选名单（watchlist_test.go）：ListWatchlist 与 UpdateWatchlist 返回的响应。
+	watchlist       *kernelv1.ListWatchlistResponse
+	watchlistUpdate *kernelv1.UpdateWatchlistResponse
+	watch           func(ctx context.Context, req *kernelv1.WatchEventsRequest, send func(*kernelv1.WatchEventsResponse) error) error
 }
 
 func startFakeKernel(t *testing.T) *fakeKernel {

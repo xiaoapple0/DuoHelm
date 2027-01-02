@@ -28,6 +28,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/calendar"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/history"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/universe"
 	"github.com/xiaoapple0/duohelm/kernel/internal/remote"
 	"github.com/xiaoapple0/duohelm/kernel/internal/runver"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
@@ -120,6 +121,8 @@ type daemonReady struct {
 	History *history.Client
 	// Calendar 是交易日历服务（调度引擎与任务适配器共用），停机时在历史行情入口之前关闭。
 	Calendar *calendar.Service
+	// Universe 是名单服务（沪深 300 成分股与自选名单）。
+	Universe *universe.Service
 	// Tasks 与 Engine 让测试登记任务并让引擎重新装载（Reload）。
 	Tasks  *scheduler.Store
 	Engine *scheduler.Engine
@@ -342,6 +345,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //     再写审计 kernel.start（version、schema_version、keyring_backend）；
 //  5. 创建事件总线，halt.Open 读出全局急停状态（行不合法即拒绝启动，Fail-Closed），读取 config 的 kernel/plugins.disabled
 //     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），创建历史行情入口（history.Client，此时只构造、不调用插件），
+//     打开名单服务（universe.Open，只读本地数据；自选名单的配置值不合法即拒绝启动），
 //     打开交易日历（calendar.Open，只读本地行情库、不联网；日历缺失或损坏不拒绝启动），
 //     启动调度器（日历为上述交易日历、Gate 为急停控制器、不注册任何任务）；
 //  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
@@ -632,6 +636,11 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	if err != nil {
 		return fail(fmt.Errorf("创建历史行情入口: %w", err))
 	}
+	// 名单服务同样先于调度器打开，之后的定时任务可以直接使用。
+	uni, err := universe.Open(ctx, universe.Options{Config: cfgStore})
+	if err != nil {
+		return fail(fmt.Errorf("打开名单服务，拒绝启动: %w", err))
+	}
 	// 交易日历在调度器启动之前读好（调度器启动时要据它做恢复判断）；更新协程等插件发起启用之后才启动。
 	calOpts := calendar.Options{Market: market, Source: hist, Logger: logger, SourceStarting: historySourceStarting}
 	if cfg.calendarTune != nil {
@@ -720,7 +729,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	}
 
 	// 7. 控制 API：全部插件与调度器就绪之后才开放，客户端看到的永远是完整装配好的内核。
-	// 本机控制 API 与远程网页管理共用同一套适配器与同一把 PluginLock（二者读改写同一份停用列表）。
+	// 本机控制 API 与远程网页管理共用同一套适配器、同一把 PluginLock（二者读改写同一份停用列表）与同一把 WatchlistLock。
 	plugins := &pluginAdapter{mgr: mgr, disabled: disabled}
 	auditor := &auditAdapter{log: alog}
 	halts := &haltAdapter{ctl: haltCtl}
@@ -731,6 +740,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		Halt: halts, Plugins: plugins, Tasks: &taskAdapter{store: taskStore, cal: cal, now: time.Now}, Audit: auditor,
 		PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: &eventAdapter{bus: bus},
 		Gateways: &gatewayAdapter{mgr: gwMgr, log: logger}, PluginLock: pluginLock,
+		Watchlist: &watchlistAdapter{uni: uni}, WatchlistLock: &sync.Mutex{},
 	}
 	// 8a. 远程网页管理（Issue #86）的存储与热生效控制器（先于本机控制 API 创建：RemoteAdminService 经它启停；此时只构造，不读库、不监听）。
 	// remote_settings.enabled == 1 才监听（8b），默认关闭、不占任何端口。
@@ -769,6 +779,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 			Halt: halts, Plugins: plugins, Tasks: handlerOpts.Tasks, Audit: auditor,
 			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: handlerOpts.Events,
 			Gateways: handlerOpts.Gateways, PluginLock: pluginLock,
+			Watchlist: handlerOpts.Watchlist, WatchlistLock: handlerOpts.WatchlistLock,
 			// Shutdown RPC 只挂在本机回环控制 API 上：它取消 ctx 触发与 SIGTERM 相同的有序停机；远程端口复用的 NewServiceHandler 没有它。
 			Shutdown: shutdownTrigger{cancel: cancelCause},
 			// 本机专用的 RemoteAdminService 只挂在这个回环 API 上；远程端口复用的 NewServiceHandler 不含它。
@@ -789,7 +800,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs), "api_addr", apiState.Addr)
 	if cfg.ready != nil {
 		cfg.ready(daemonReady{
-			Manager: mgr, APIState: apiState, DataDir: dataDir, Market: market, History: hist, Calendar: cal, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
+			Manager: mgr, APIState: apiState, DataDir: dataDir, Market: market, History: hist, Calendar: cal, Universe: uni, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
 			Remote: rctl, RemoteStore: remoteStore,
 		})
 	}
