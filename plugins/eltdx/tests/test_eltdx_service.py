@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import grpc
@@ -567,6 +568,35 @@ def test_queries_queue_up_to_four_and_cancelling_returns_at_once(
         release.set()
 
 
+def test_cancelling_does_not_wait_for_a_stuck_close(make_plugin: Callable[..., Plugin], enabled: None) -> None:
+    plugin = make_plugin()
+    asked, release, closing = threading.Event(), threading.Event(), threading.Event()
+
+    def connect(transport: FakeTransport) -> None:
+        def stuck() -> None:
+            closing.set()
+            release.wait(10)
+
+        transport.close = stuck
+
+    def bars(transport: FakeTransport, start: int, count: int) -> list[Bar]:
+        asked.set()
+        release.wait(10)
+        return []
+
+    plugin.source.on_connect, plugin.source.bars = connect, bars
+    try:
+        running = plugin.start_bars()
+        assert asked.wait(5)
+        started = time.monotonic()
+        running.cancel()
+        assert closing.wait(5)
+        eventually(lambda: plugin.admitted() == 0, "处理函数返回")
+        assert time.monotonic() - started < 2
+    finally:
+        release.set()
+
+
 # -- 清单、库与子进程 ---------------------------------------------------------------------------------
 
 
@@ -589,6 +619,19 @@ def test_library_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     del source.modules["eltdx.protocol.commands"].command_code
     assert main(source.import_module) == 1
     assert "command_code" in capsys.readouterr().err
+    # 超过 100 个代码时插件靠记录标记挑代码：库换了记录布局，检查要能发现。
+    source = FakeSource()
+
+    def parse_nothing(command: int, data: bytes, payload: dict[str, Any]) -> object:
+        return []
+
+    source.modules["eltdx.transport.native"].native_module = lambda: SimpleNamespace(
+        parse_command_response=parse_nothing
+    )
+    assert main(source.import_module) == 1
+    assert "解析入口" in capsys.readouterr().err
+    assert main(lambda name: (_ for _ in ()).throw(ImportError(name))) == 1
+    assert capsys.readouterr().err.count("uv sync --frozen --directory plugins/eltdx") == 1
 
 
 @pytest.mark.parametrize("missing", ["sdk_bars", "poll_push", "diagnostics"])
@@ -612,7 +655,7 @@ def test_both_rpcs_name_the_install_command_when_eltdx_cannot_be_imported(
             action()
         assert isinstance(info.value, grpc.Call)
         assert info.value.code() == grpc.StatusCode.INTERNAL
-        assert "uv sync --frozen --directory plugins/eltdx" in (info.value.details() or "")
+        assert (info.value.details() or "").count("uv sync --frozen --directory plugins/eltdx") == 1
     assert plugin.healthy()
 
 

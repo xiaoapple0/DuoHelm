@@ -89,6 +89,28 @@ def symbol_from_wire(code: str) -> str:
     return f"{code[2:]}.{code[:2].upper()}"
 
 
+def _xor(data: bytes) -> bytes:
+    return bytes(byte ^ 0x93 for byte in data)
+
+
+def _marker(code: str) -> bytes:
+    """载荷里一条记录的开头：市场字节（深 0、沪 1）加六位代码。"""
+    return bytes([{"sz": 0, "sh": 1}[code[:2]]]) + code[2:].encode()
+
+
+class Payload(bytes):
+    """一帧推送的载荷：字节按真实布局带条数和各记录的标记（整体异或 0x93），记录内容另挂在属性上。"""
+
+    records: list[Quote]
+
+    @classmethod
+    def of(cls, records: Sequence[Quote]) -> Payload:
+        body = b"".join(_marker(record.exchange + record.code) + bytes(8) for record in records)
+        payload = cls(_xor(len(records).to_bytes(2, "little") + body))
+        payload.records = list(records)
+        return payload
+
+
 class FakeTransport:
     """假的 SocketTransport。"""
 
@@ -161,10 +183,10 @@ class FakeTransport:
     # -- 测试控制 --------------------------------------------------------------------------------
 
     def push(self, *records: Quote) -> None:
-        self.pushes.put(list(records))
+        self.pushes.put(Payload.of(records))
 
     def push_broken(self) -> None:
-        self.pushes.put("broken")
+        self.pushes.put(b"broken")
 
     def drop(self) -> None:
         self.state = "DOWN"
@@ -212,12 +234,25 @@ def call_native(function: Callable[..., Any], /, *args: Any) -> Any:
     return function(*args)
 
 
-def parse(command: int, response: object, payload: dict[str, Any] | None = None) -> object:
-    assert command == REFRESH
-    if response == "broken":
+def parse(command: int, response: bytes, payload: dict[str, Any] | None = None) -> object:
+    """照库的解析规则：代码最多 100 个；第一条记录不用代码切分，之后的每条都要在代码里，否则整帧失败。"""
+    assert command == REFRESH and payload is not None
+    codes: list[str] = payload["codes"]
+    if len(codes) > 100:
+        raise ValueError("codes contains too many items")
+    if response == b"broken":
+        raise ValueError("unexpected end of payload")
+    body = _xor(response)
+    count = int.from_bytes(body[:2], "little")
+    if isinstance(response, Payload):
+        if any(record.exchange + record.code not in codes for record in response.records[1:]):
+            raise ValueError("refresh record marker not found")
+        return response.records
+    # 接口检查自己构造的载荷：只按标记切出代码。
+    found = sorted((body.find(_marker(code)), code) for code in codes if _marker(code) in body)
+    if len(found) != count:
         raise ValueError("refresh record marker not found")
-    # 空载荷（接口检查用）解析出空记录。
-    return [] if isinstance(response, bytes) else response
+    return [SimpleNamespace(exchange=code[:2], code=code[2:]) for _, code in found]
 
 
 def response_from_dto(dto: Any) -> Any:

@@ -10,6 +10,11 @@
   由调用方关闭整个连接，重连和选服务器只由插件决定。
 - 订阅是 0x0547：请求返回各代码自游标以来的数据，服务端之后主动推帧；续期就是带整组代码再发一次。协议没有退订命令，
   退订只是续期时不再带上，之后迟到的推送由调用方丢弃。
+- 原生解析靠传入的代码表切分一帧里的记录（最多 100 个）：第一条不用匹配，之后每条都要在表里，否则整帧报
+  marker not found（不会静默并进相邻记录）。记录以市场字节（深 0、沪 1）加六位代码开头，载荷整体异或 0x93。
+  满 100 只的连接换过名单后，当前代码和退订代码放不进一张表，这时只传这一帧里实际出现的那些。
+- 沪市代码表的价格精度登记在原生扩展里，整个进程共用：任一连接拉过一次，其他连接、重连后的连接和推送帧的
+  解析都用得到（对照本机回环上的假服务器实测）。
 - 推送队列有界，满了丢最旧的帧，下一次 poll 会抛错（不是静默丢弃）。
 - 库解析推送帧时不带代码列表，一帧多条记录就会失败，所以这里取原始帧，带上本连接的代码列表自己调解析。
 
@@ -50,7 +55,9 @@ _SECURITY_PAGE_SIZE = 1600
 _HEARTBEAT_SECONDS = 30.0
 _PUSH_QUEUE_FRAMES = 8192
 _PUSH_QUEUE_BYTES = 32 * 1024 * 1024
-_MARKER_LIMIT = 100  # 库的刷新解析器一次最多接受的代码数
+_CODE_LIMIT = 100  # 库的刷新解析器一次最多接受的代码数
+_RETIRED_LIMIT = 400  # 一个连接上记住的最近退订代码数
+_CURSOR_REWIND_SECONDS = 3600
 
 
 class LibraryError(Exception):
@@ -117,8 +124,8 @@ class Link(Protocol):
         """订阅并续期整组代码（最多 100 只）。fresh 里的代码从头订阅；返回服务端这次答复的行情。"""
         ...
 
-    def poll(self, timeout: float) -> list[Quote]:
-        """取一帧推送；没有时返回空列表。"""
+    def poll(self, timeout: float) -> list[Quote] | None:
+        """取一帧推送；没有时返回 None，空帧返回空列表。"""
         ...
 
     def alive(self) -> bool:
@@ -140,6 +147,20 @@ def _wire_code(symbol: str) -> str:
     return exchange.lower() + digits
 
 
+def _record_marker(code: str) -> bytes:
+    return (b"\x00" if code.startswith("sz") else b"\x01") + code[2:].encode()
+
+
+def _mask(data: bytes) -> bytes:
+    """刷新载荷的异或掩码，正反相同。"""
+    return bytes(byte ^ 0x93 for byte in data)
+
+
+def _day_seconds(raw: int) -> int:
+    """HHMMSS → 当天第几秒。"""
+    return raw // 10_000 * 3600 + raw // 100 % 100 * 60 + raw % 100
+
+
 class _Eltdx:
     """加载到的 eltdx 接口；[open] 建一个连接对象（不联网，connect 才联网）。"""
 
@@ -150,7 +171,7 @@ class _Eltdx:
             try:
                 return import_module(name)
             except Exception as exc:  # 缺包是 ImportError；本地扩展损坏等还可能抛别的
-                raise LibraryError(f"eltdx 没有安装或不完整（{exc}），安装：{INSTALL_COMMAND}") from exc
+                raise LibraryError(f"eltdx 没有安装或不完整（{exc}）") from exc
 
         transport = module("eltdx.transport")
         native = module("eltdx.transport.native")
@@ -233,8 +254,8 @@ class _EltdxLink:
         self._transport = transport
         self._generation: int | None = None
         self._cursors: dict[str, int] = {}
-        # 解析推送帧时用来切分记录的代码：当前订阅的加上最近退订的（它们的推送可能还会来）。
-        self._markers: dict[str, None] = {}
+        # 最近退订的代码：协议没有退订命令，之后的帧里仍可能有它们，解析时要认得。
+        self._retired: dict[str, None] = {}
 
     def connect(self) -> None:
         try:
@@ -259,12 +280,12 @@ class _EltdxLink:
         codes = [_wire_code(symbol) for symbol in symbols]
         for symbol in fresh:
             self._cursors.pop(_wire_code(symbol), None)
+        self._retired.update(dict.fromkeys(code for code in self._cursors if code not in codes))
         self._cursors = {code: self._cursors.get(code, 0) for code in codes}
         for code in codes:
-            self._markers.pop(code, None)
-            self._markers[code] = None
-        for code in list(self._markers)[:-_MARKER_LIMIT]:
-            del self._markers[code]
+            self._retired.pop(code, None)
+        for code in list(self._retired)[:-_RETIRED_LIMIT]:
+            del self._retired[code]
         try:
             self._load_metadata(codes)
             page = self._transport.sdk_quotes(
@@ -284,22 +305,35 @@ class _EltdxLink:
                 self._library.metadata_loaded = True
 
     def _remember(self, records: list[Quote]) -> list[Quote]:
-        """记下各代码的续期游标（服务端的更新时间原始值）。"""
+        """记下各代码的续期游标（服务端的更新时间原始值，HHMMSS）。"""
         for record in records:
             code = record.exchange + record.code
-            if code in self._cursors:
-                self._cursors[code] = record.update_time_raw
+            old = self._cursors.get(code)
+            if old is None:
+                continue
+            new = record.update_time_raw
+            # 排队的旧推送在订阅答复之后才处理，不能让游标后退；后退超过一小时是换了交易日，照常更新。
+            if new >= old or _day_seconds(old) - _day_seconds(new) > _CURSOR_REWIND_SECONDS:
+                self._cursors[code] = new
         return records
 
-    def poll(self, timeout: float) -> list[Quote]:
+    def _split_codes(self, data: bytes) -> list[str]:
+        """切分这一帧用的代码表。"""
+        known = [*self._cursors, *self._retired]
+        if len(known) <= _CODE_LIMIT:
+            return known
+        body = _mask(data)
+        return [code for code in known if _record_marker(code) in body]
+
+    def poll(self, timeout: float) -> list[Quote] | None:
         try:
             frame = self._transport.poll_push(timeout, parse=False)
             if frame is None:
-                return []
+                return None
             if frame.msg_type != self._library.refresh_command:
                 raise LinkError(f"收到认不出的推送类型 {frame.msg_type:#06x}")
             return self._remember(
-                self._library.parse_quotes(self._library.refresh_command, frame.data, list(self._markers))
+                self._library.parse_quotes(self._library.refresh_command, frame.data, self._split_codes(frame.data))
             )
         except LinkError:
             raise
@@ -342,13 +376,14 @@ def check_manifest(manifest: Path = MANIFEST) -> None:
 
 
 def check_parsers(library: _Eltdx) -> None:
-    """用空载荷走一遍库的解析入口和连接对象的构造（不联网），确认参数形状仍被接受。"""
+    """用构造的两条记录走一遍库的解析入口和连接对象的构造（不联网），确认参数形状和记录开头的布局没有变。"""
     try:
         library.transport(SERVERS[0], 1.0).diagnostics  # noqa: B018 - 只要求可读
-        empty_refresh = b"\x93\x93"  # 条数 0，按 0x93 异或
-        records = library.parse_quotes(library.refresh_command, empty_refresh, ["sh600000", "sz000001"])
-        if records:
-            raise LibraryError("空的刷新载荷解析出了记录")
+        sample = ["sh600000", "sz000001"]
+        body = len(sample).to_bytes(2, "little") + b"".join(_record_marker(code) + b"\x01" * 80 for code in sample)
+        records = library.parse_quotes(library.refresh_command, _mask(body), sample)
+        if [record.exchange + record.code for record in records] != sample:
+            raise LibraryError("eltdx 的解析入口与插件用法不符：构造的两条记录没有按代码切开")
     except LibraryError:
         raise
     except Exception as exc:
@@ -370,7 +405,7 @@ def main(import_module: Callable[[str], Any] = importlib.import_module, manifest
         check_parsers(library)
         check_manifest(manifest)
     except LibraryError as exc:
-        print(f"eltdx 检查失败：{exc}", file=sys.stderr)
+        print(f"eltdx 检查失败：{exc}（安装：{INSTALL_COMMAND}）", file=sys.stderr)
         return 1
     print(f"eltdx 检查通过：用到的接口都在，{len(SERVERS)} 个服务器地址与清单一致")
     return 0

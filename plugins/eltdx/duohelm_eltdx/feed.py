@@ -28,8 +28,8 @@ MAX_CONNECTIONS = 4
 SYMBOLS_PER_CONNECTION = 100
 MAX_SYMBOLS = MAX_CONNECTIONS * SYMBOLS_PER_CONNECTION
 MAX_BATCH = 200
-# 一次请求返回后最多先取这么多帧已排队的推送，防止推送不断时取不完。
-_DRAIN_FRAMES = 1024
+# 一次请求返回后最多先取这么多帧已排队的推送（等于库的队列帧数），防止推送不断时取不完。
+_DRAIN_FRAMES = 8192
 _LOG_EVERY_SECONDS = 60.0
 _CLOSE_WAIT = 5.0
 
@@ -97,8 +97,8 @@ def bounded(
     return results[0]
 
 
-def close_link(link: Link) -> None:
-    """关闭连接；库的关闭卡住时最多等几秒。"""
+def close_link(link: Link, *, wait: bool = True) -> None:
+    """关闭连接；库的关闭卡住时最多等几秒，wait=False 时完全不等。"""
 
     def run() -> None:
         try:
@@ -108,7 +108,27 @@ def close_link(link: Link) -> None:
 
     thread = threading.Thread(target=run, name="eltdx-close", daemon=True)
     thread.start()
-    thread.join(_CLOSE_WAIT)
+    if wait:
+        thread.join(_CLOSE_WAIT)
+
+
+def _order_key(record: Quote) -> tuple[int, int]:
+    return record.update_time_raw, record.total_hand
+
+
+def _interleave(frame: Sequence[Quote], waiting: dict[str, deque[Quote]]) -> list[Quote]:
+    """把还没投递的答复记录插到这一帧里同一代码比它新的推送之前；用掉的从 waiting 里取走。
+
+    推送帧没有接收时间，只能按更新时间（秒）和累计成交量区分先后；两者都相同时认为推送在前。
+    整帧取完后 waiting 里剩下的比所有推送都新（或那只代码没有推送），最后投递。
+    """
+    merged: list[Quote] = []
+    for record in frame:
+        earlier = waiting.get(record.exchange + record.code)
+        while earlier and _order_key(record) > _order_key(earlier[0]):
+            merged.append(earlier.popleft())
+        merged.append(record)
+    return merged
 
 
 def _wait(event: threading.Event, seconds: float) -> None:
@@ -135,6 +155,10 @@ class _Connection:
     staged: list[realtime_pb2.Snapshot] = field(default_factory=list[realtime_pb2.Snapshot])
     # 连接退役（代码全部退订）或流结束时置位。
     cancel: threading.Event = field(default_factory=threading.Event)
+    # 建连前要等它们置位：旧流和同编号的退役连接都关闭了。
+    after: tuple[threading.Event, ...] = ()
+    # 这个连接的线程退出（连接已关闭）时置位。
+    done: threading.Event = field(default_factory=threading.Event)
 
 
 class Feed:
@@ -162,13 +186,14 @@ class Feed:
         self._ready = threading.Condition(self._lock)
         self._queue: deque[realtime_pb2.SourceStatus | realtime_pb2.Snapshot] = deque()
         self._connections: dict[int, _Connection] = {}
+        self._retired: dict[int, threading.Event] = {}  # 连接编号 → 最近一个退役连接的 done
         self._last_status: bytes | None = None
         self._workers = 0
         self._logged: dict[str, float] = {}
         self.failure: tuple[grpc.StatusCode, str] | None = None
         # 流决定结束（失败或停止）。
         self.ended = threading.Event()
-        # 流已结束且全部连接线程都退出了：新流等它，避免新旧连接同时占着来源。
+        # 流已结束、全部连接线程都退出且更早的流也已关闭：新流等它，避免新旧连接同时占着来源。
         self.closed = threading.Event()
 
     # -- 对外 --------------------------------------------------------------------------------------
@@ -195,7 +220,12 @@ class Feed:
                     conn = self._connections.get(number)
                     if conn is None:
                         # 起始服务器错开。
-                        conn = _Connection(number=number, server=(number - 1) * 2, state_changed_at_ns=self._now_ns())
+                        conn = _Connection(
+                            number=number,
+                            server=(number - 1) * 2,
+                            state_changed_at_ns=self._now_ns(),
+                            after=tuple(e for e in (self._previous, self._retired.get(number)) if e is not None),
+                        )
                         self._connections[number] = conn
                         started.append(conn)
                     if len(conn.symbols) < SYMBOLS_PER_CONNECTION:
@@ -204,6 +234,7 @@ class Feed:
             for number, conn in list(self._connections.items()):
                 if not conn.symbols:
                     conn.cancel.set()
+                    self._retired[number] = conn.done
                     del self._connections[number]
             self._push_status_locked()
             self._workers += len(started)
@@ -255,7 +286,20 @@ class Feed:
             conn.cancel.set()
         self._ready.notify_all()
         if self._workers == 0:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        """本流没有连接线程了。更早的流还没关闭时等它（有时限），新流才不会跳过它。"""
+        previous = self._previous
+        if previous is None or previous.is_set():
             self.closed.set()
+            return
+
+        def follow() -> None:
+            previous.wait(self.timing.old_close_wait)
+            self.closed.set()
+
+        threading.Thread(target=follow, name="eltdx-closing", daemon=True).start()
 
     def _put_locked(self, item: realtime_pb2.SourceStatus | realtime_pb2.Snapshot) -> None:
         self._queue.append(item)
@@ -302,10 +346,10 @@ class Feed:
 
     def _run(self, conn: _Connection) -> None:
         try:
+            # 已经取消也要等：done 和 closed 置位代表更早的连接同样关完了。
             deadline = time.monotonic() + self.timing.old_close_wait
-            while self._previous is not None and not self._previous.wait(0.02):
-                if self._gone(conn) or time.monotonic() >= deadline:
-                    break
+            for event in conn.after:
+                event.wait(max(0.0, deadline - time.monotonic()))
             while not self._gone(conn):
                 reason = self._connect_and_serve(conn)
                 if self._gone(conn):
@@ -313,10 +357,11 @@ class Feed:
                 delay = self._failed(conn, reason)
                 self._wait(conn.cancel, delay)
         finally:
+            conn.done.set()
             with self._lock:
                 self._workers -= 1
                 if self._workers == 0 and self.ended.is_set():
-                    self.closed.set()
+                    self._close_locked()
 
     def _connect_and_serve(self, conn: _Connection) -> str:
         """建一个连接并用到它出错或不再需要为止；返回出错原因。"""
@@ -383,14 +428,19 @@ class Feed:
                     conn.cancel.is_set,
                 )
                 self._check_alive(link)
-                # 先取请求期间已排队的推送：它们大多早于答复到达。待答复的代码此时仍在暂存。
-                for _ in range(_DRAIN_FRAMES):
-                    pushed = link.poll(0)
-                    if not pushed:
-                        break
-                    self._check_alive(link)
-                    self._deliver(conn, pushed)
-                self._deliver(conn, records)
+                # 取走已排队的推送，和答复按新旧归并：有的早于答复，有的是答复之后才到的。待答复的代码仍在暂存。
+                waiting: dict[str, deque[Quote]] = {}
+                for record in records:
+                    waiting.setdefault(record.exchange + record.code, deque()).append(record)
+                try:
+                    for _ in range(_DRAIN_FRAMES):
+                        pushed = link.poll(0)
+                        if pushed is None:
+                            break
+                        self._check_alive(link)
+                        self._deliver(conn, _interleave(pushed, waiting))
+                finally:  # 取到一半连接出错，收到的答复照常投递
+                    self._deliver(conn, [record for rest in waiting.values() for record in rest])
                 self._answered(conn, fresh)
                 sent = desired
                 next_renew = self._clock() + timing.renew_interval
@@ -432,12 +482,22 @@ class Feed:
                 if self._gone(conn) or conn.symbols.get(symbol) is not state:
                     continue
                 if error is not None:
-                    self._log_bad_locked(symbol, error)
+                    self._log_locked(symbol, "%s 的快照内容有问题，丢弃（每分钟最多记一次）：%s", symbol, error)
                     # 已生效的代码失效；未生效的只丢这一份，不算第一份行情。
                     if state.live:
                         state.live = False
                         self._push_status_locked()
                     continue
+                if snapshot is None:
+                    # 开盘前大量代码同时如此，按连接限频。
+                    self._log_locked(
+                        f"stale:{conn.number}",
+                        "连接 %d 丢弃了 %s 等代码的快照：来源时刻比本机时刻晚 %d 分钟以上，按之前交易日的数据处理"
+                        "（每分钟最多记一次）；交易时段出现时请检查系统对时",
+                        conn.number,
+                        symbol,
+                        convert.STALE_AHEAD.total_seconds() // 60,
+                    )
                 if state.pending:
                     state.replied = True
                     if snapshot is not None:
@@ -473,8 +533,9 @@ class Feed:
                 if snapshot.symbol in live:
                     self._put_locked(snapshot)
 
-    def _log_bad_locked(self, symbol: str, error: Exception) -> None:
+    def _log_locked(self, key: str, message: str, *args: object) -> None:
+        """同一个 key 的告警每分钟最多记一次。"""
         now = time.monotonic()
-        if now - self._logged.get(symbol, -_LOG_EVERY_SECONDS) >= _LOG_EVERY_SECONDS:
-            self._logged[symbol] = now
-            logger.warning("%s 的快照内容有问题，丢弃（每分钟最多记一次）：%s", symbol, error)
+        if now - self._logged.get(key, -_LOG_EVERY_SECONDS) >= _LOG_EVERY_SECONDS:
+            self._logged[key] = now
+            logger.warning(message, *args)

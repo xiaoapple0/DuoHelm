@@ -127,7 +127,8 @@ class QueryClient:
                 as_of = self._now_ns()
                 return self._pages(link, symbol, day, cancelled), as_of
             except Cancelled:
-                self._drop(advance=False)  # 查询可能还在守护线程里执行，这个连接不再复用
+                # 查询可能还在守护线程里执行，这个连接不再复用；处理函数要立即返回，不等关闭。
+                self._drop(advance=False, wait=False)
                 raise
             except LinkError as exc:
                 reason = f"{self._servers[self._server % len(self._servers)]}：{exc}"[:200]
@@ -160,12 +161,12 @@ class QueryClient:
                 return collected
         raise QueryError(grpc.StatusCode.INTERNAL, "分页超过上限，取不全所要求日期的 K 线")
 
-    def _drop(self, *, advance: bool) -> None:
+    def _drop(self, *, advance: bool, wait: bool = True) -> None:
         link, self._link = self._link, None
         if advance:
             self._server += 1
         if link is not None:
-            close_link(link)
+            close_link(link, wait=wait)
 
     def _disarm_idle(self) -> None:
         if self._idle_timer is not None:

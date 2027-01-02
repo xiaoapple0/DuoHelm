@@ -596,3 +596,175 @@ def test_only_ambiguous_fund_codes_need_the_security_list(make_rig: Callable[...
     rig.start(*symbols, "551000.SH", "551001.SH")
     rig.pump(lambda: "551001.SH" in rig.live())
     assert rig.source.security_requests == ["sh"]
+
+
+def test_replacing_symbols_on_a_full_connection_does_not_break_it(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    first = codes(100)
+    rig.start(*first)
+    rig.pump(lambda: rig.live() == set(first))
+    link = rig.link()
+    rig.drain()
+    rig.events.clear()
+    # 没有退订命令：被换掉的代码仍可能出现在之后的帧里，而且不在第一条。
+    once, twice = [*first[1:], "688000.SH"], [*first[2:], "688000.SH", "000001.SZ"]
+    original = rig.source.answer
+
+    def answer(transport: FakeTransport, wanted: list[str]) -> list[Quote]:
+        if first[0] not in wanted:  # 换名单的请求期间已经排队的帧
+            transport.push(priced(first[2], 121_000), priced(first[0], 454_000))
+        return original(transport, wanted)
+
+    rig.source.answer = answer
+    rig.start(*once)
+    rig.pump(lambda: rig.live() == set(once))
+    rig.start(*twice)  # 再换一次：更早退订的代码也要认得
+    rig.pump(lambda: rig.live() == set(twice))
+    link.push(
+        priced(first[2], 123_000), priced(first[0], 456_000), priced(first[1], 457_000), priced(first[3], 124_000)
+    )
+    rig.pump(lambda: 124_000 in rig.prices(first[3]))
+    rig.drain()
+    assert rig.prices(first[2])[-1] == 123_000 and 121_000 in rig.prices(first[2])
+    assert {454_000, 456_000}.isdisjoint(rig.prices(first[0])) and 457_000 not in rig.prices(first[1])
+    assert len(rig.source.transports) == 1 and rig.delays == []
+    for status in rig.statuses():
+        assert set(first[2:]) <= set(status[1].live_symbols)
+
+
+@pytest.mark.parametrize("empty_frame", [False, True], ids=["直接排队", "中间夹空帧"])
+def test_pushes_are_ordered_around_the_reply(make_rig: Callable[..., Rig], empty_frame: bool) -> None:
+    """取队列时既有早于答复的推送，也有答复到达之后才来的：按更新时间归并，不把答复固定放最后。"""
+    rig = make_rig()
+
+    def answer(transport: FakeTransport, wanted: list[str]) -> list[Quote]:
+        transport.push(quote(A, last=10.1, clock=95_957, hand=100))
+        if empty_frame:
+            transport.push()
+        transport.push(quote(A, last=10.2, clock=95_958, hand=200))
+        transport.push(quote(A, last=10.4, clock=100_000, hand=400))  # 比答复新
+        transport.push(quote(A, last=10.5, clock=100_001, hand=500))
+        return [quote(A, last=10.3, clock=95_959, hand=300)]
+
+    rig.source.answer = answer
+    rig.start(A)
+    rig.pump(lambda: len(rig.prices()) == 5)
+    assert rig.prices() == [101_000, 102_000, 103_000, 104_000, 105_000]
+
+
+def test_a_push_in_the_same_second_as_the_reply_is_ordered_by_volume(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+
+    def answer(transport: FakeTransport, wanted: list[str]) -> list[Quote]:
+        transport.push(quote(A, last=10.2, clock=100_000, hand=200))
+        return [quote(A, last=10.1, clock=100_000, hand=100)]
+
+    rig.source.answer = answer
+    rig.start(A)
+    rig.pump(lambda: len(rig.prices()) == 2)
+    assert rig.prices() == [101_000, 102_000]
+
+
+@pytest.mark.parametrize(
+    ("reply", "push", "cursor"),
+    [(100_000, 95_959, 100_000), (100_000, 100_003, 100_003), (150_000, 93_000, 93_000)],
+    ids=["排队的旧推送不让游标后退", "更新的推送让游标前进", "跨交易日后重新从小值开始"],
+)
+def test_the_renewal_cursor(make_rig: Callable[..., Rig], reply: int, push: int, cursor: int) -> None:
+    rig = make_rig()
+
+    def answer(transport: FakeTransport, wanted: list[str]) -> list[Quote]:
+        if len(transport.refreshes) > 1:
+            return []
+        transport.push(quote(A, clock=push))
+        return [quote(A, clock=reply)]
+
+    rig.source.answer = answer
+    rig.start(A)
+    link = rig.link()
+    rig.pump(lambda: rig.live() == {A})
+    rig.drain()
+    rig.clock.now += 8  # 到了续期时间
+    rig.pump(lambda: len(link.refreshes) >= 2)
+    assert link.refreshes[1][1] == {"sh600000": cursor}
+
+
+def test_stale_quotes_are_reported_once_per_connection(
+    make_rig: Callable[..., Rig], caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = make_rig()
+    rig.source.answer = lambda transport, wanted: [quote(symbol, clock=150_000) for symbol in wanted]  # 现在是 10:00
+    rig.start(A, B)
+    link = rig.link()
+    rig.pump(lambda: rig.live() == {A, B})
+    link.push(quote(A, clock=150_000), quote(B, clock=150_000))
+    link.push(quote(A, last=10.1, clock=100_000))
+    rig.pump(lambda: bool(rig.prices()))
+    warnings = [r.getMessage() for r in caplog.records if "之前交易日" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "对时" in warnings[0] and "5 分钟" in warnings[0]
+
+
+def _blocked_close(rig: Rig, release: threading.Event) -> None:
+    def connect(transport: FakeTransport) -> None:
+        if len(rig.source.transports) == 1:
+            close = transport.close
+
+            def blocked() -> None:
+                release.wait(10)
+                close()
+
+            transport.close = blocked
+
+    rig.source.on_connect = connect
+
+
+@pytest.mark.parametrize("middle", [[A], []], ids=["中间的流有代码", "中间的流是空名单"])
+def test_a_stream_waits_for_every_older_connection_to_close(make_rig: Callable[..., Rig], middle: list[str]) -> None:
+    rig, release = make_rig(), threading.Event()
+    _blocked_close(rig, release)
+    rig.start(A)
+    rig.link()
+    newer: list[Feed] = []
+    older = rig.feed
+    try:
+        # 连续两次取代：第三条流不能因为第二条流没建过连接就不等第一条。
+        older.stop()
+        for symbols in (middle, [A]):
+            feed = Feed(rig.source.load(), timing=rig.feed.timing, servers=SERVERS, previous=older.closed)
+            feed.update(symbols)
+            if symbols is middle:
+                feed.stop()
+            newer.append(feed)
+            older = feed
+        time.sleep(0.3)
+        assert len(rig.source.transports) == 1 and not newer[0].closed.is_set()
+        release.set()
+        assert newer[0].closed.wait(5)
+        deadline = time.monotonic() + 5
+        while len(rig.source.transports) < 2:
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+    finally:
+        release.set()
+        for feed in newer:
+            feed.stop()
+            assert feed.closed.wait(10)
+
+
+def test_resubscribing_waits_for_the_retired_connection_to_close(make_rig: Callable[..., Rig]) -> None:
+    rig, release = make_rig(), threading.Event()
+    _blocked_close(rig, release)
+    rig.start(A)
+    rig.link()
+    try:
+        rig.start()
+        rig.start(A)
+        rig.start()  # 还没建连就又退订：下一个仍要等最早那个
+        rig.start(A)
+        time.sleep(0.3)
+        assert len(rig.source.transports) == 1
+        release.set()
+        rig.pump(lambda: rig.live() == {A} and len(rig.source.transports) == 2)
+    finally:
+        release.set()
