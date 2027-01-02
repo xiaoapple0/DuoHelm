@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"regexp"
 	"runtime"
 	"strings"
@@ -122,6 +123,166 @@ func TestEngineCalendarOutOfRangeSkipsEveryDay(t *testing.T) {
 		t.Fatalf("handler 被调用 %d 次，期望只有范围内的 3 次", n)
 	}
 	ee.noMoreEvents(t)
+}
+
+// syncBuffer 是可并发写入与读取的日志缓冲。
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// 排计划时日历出错的触发，到点时再查一次日历（不调用 Reload）。
+func TestEngineRechecksCalendarAtFire(t *testing.T) {
+	// 引擎按 planned 排好周三 09:30 的计划后返回；之后用 cal.set 换掉日历。
+	setup := func(t *testing.T, planned Calendar, mod func(*Options)) (*engineEnv, *swapCalendar, *recorder) {
+		t.Helper()
+		cal := &swapCalendar{cur: planned}
+		ee := newEngineEnv(t, func(o *Options) {
+			o.Calendar = cal
+			if mod != nil {
+				mod(o)
+			}
+		})
+		rec := ee.okHandler(t)
+		ee.upsert(t, t1Task())
+		ee.start(t)
+		ee.clk.WaitTimerAt(t, dayAt(t, 0, 9, 30))
+		cal.takeQueries()
+		return ee, cal, rec
+	}
+	missing := WeekdayCalendar{} // 不覆盖任何日期
+	wedHoliday := FixedCalendar{"XSHG": {date(2023, 11, 16): true, date(2023, 11, 17): true}}
+	wedDate := date(2023, 11, 15)
+	askedWed := func(qs []calendarQuery) []string {
+		var exchanges []string
+		for _, q := range qs {
+			if q.date == wedDate {
+				exchanges = append(exchanges, q.exchange)
+			}
+		}
+		return exchanges
+	}
+	// fireWed 推进到周三并等引擎处理完（换上周四的定时器时，本次触发的记录已经写入）。
+	fireWed := func(t *testing.T, ee *engineEnv) {
+		t.Helper()
+		ee.clk.AdvanceTo(dayAt(t, 0, 9, 30))
+		ee.clk.WaitTimerAt(t, dayAt(t, 1, 9, 30))
+	}
+	wantOneRun := func(t *testing.T, ee *engineEnv, status RunStatus, reason string) {
+		t.Helper()
+		runs := ee.runs(t, "t1")
+		if len(runs) != 1 || runs[0].ScheduledForNs != dayAt(t, 0, 9, 30).UnixNano() {
+			t.Fatalf("周三应恰有一条记录：%+v", runs)
+		}
+		// running 会在 handler 返回后变为终态，所以成功的情形由事件确认。
+		if status != RunSucceeded && (runs[0].Status != status || runs[0].Reason != reason) {
+			t.Fatalf("记录 = %+v，期望 %s / %q", runs[0], status, reason)
+		}
+		if status == RunSucceeded {
+			if runs[0].Status != RunRunning && runs[0].Status != RunSucceeded {
+				t.Fatalf("记录 = %+v，期望已开始运行", runs[0])
+			}
+			ee.expect(t, TopicRunStarted, "t1", RunRunning)
+			ee.expect(t, TopicRunFinished, "t1", RunSucceeded)
+		}
+	}
+
+	t.Run("交易日运行一次", func(t *testing.T) {
+		ee, cal, rec := setup(t, missing, nil)
+		cal.set(yearCal(t))
+		fireWed(t, ee)
+		wantOneRun(t, ee, RunSucceeded, "")
+		ee.noMoreEvents(t)
+		if len(rec.all()) != 1 {
+			t.Fatalf("handler 调用 = %+v", rec.all())
+		}
+	})
+	t.Run("休市不留记录，下一个交易日照常运行", func(t *testing.T) {
+		ee, cal, rec := setup(t, missing, nil)
+		cal.set(wedHoliday)
+		fireWed(t, ee)
+		if runs := ee.runs(t, "t1"); len(runs) != 0 {
+			t.Fatalf("休市日不应有记录：%+v", runs)
+		}
+		ee.noMoreEvents(t)
+		if len(rec.all()) != 0 {
+			t.Fatalf("休市日不应调用 handler：%+v", rec.all())
+		}
+		ee.clk.AdvanceTo(dayAt(t, 1, 9, 30))
+		ee.expect(t, TopicRunStarted, "t1", RunRunning)
+		ee.expect(t, TopicRunFinished, "t1", RunSucceeded)
+		if runs := ee.runs(t, "t1"); len(runs) != 1 || runs[0].ScheduledForNs != dayAt(t, 1, 9, 30).UnixNano() {
+			t.Fatalf("只应有周四的记录：%+v", runs)
+		}
+	})
+	t.Run("复查确认交易日后放行检查仍生效", func(t *testing.T) {
+		gate := &fakeGate{deny: true, reason: "global_pause"}
+		ee, cal, rec := setup(t, missing, func(o *Options) { o.Gate = gate })
+		cal.set(yearCal(t))
+		fireWed(t, ee)
+		wantOneRun(t, ee, RunSkipped, "gate_denied: global_pause")
+		if len(rec.all()) != 0 {
+			t.Fatalf("Gate 拒绝时不得运行：%+v", rec.all())
+		}
+	})
+	t.Run("任务已停用时不查日历", func(t *testing.T) {
+		ee, cal, _ := setup(t, missing, nil)
+		off := t1Task()
+		off.Enabled = false
+		ee.upsert(t, off) // 不 Reload：计划里仍是启用的任务
+		cal.set(wedHoliday)
+		fireWed(t, ee)
+		wantOneRun(t, ee, RunSkipped, ReasonTaskDisabled)
+		if got := askedWed(cal.takeQueries()); len(got) != 0 {
+			t.Fatalf("停用的任务不应复查日历，查了 %v", got)
+		}
+	})
+	t.Run("触发器改了而没有Reload时按计划里的交易所查", func(t *testing.T) {
+		ee, cal, _ := setup(t, missing, nil)
+		moved := t1Task()
+		moved.Trigger = TradingDayAt{Exchange: "XSHE", At: tod(14, 0, 0)}
+		ee.upsert(t, moved)
+		cal.set(FixedCalendar{"XSHG": {wedDate: true, date(2023, 11, 16): true}, "XSHE": {}})
+		fireWed(t, ee)
+		wantOneRun(t, ee, RunSucceeded, "")
+		if got := askedWed(cal.takeQueries()); len(got) != 1 || got[0] != "XSHG" {
+			t.Fatalf("周三应只按 XSHG 复查一次，查了 %v", got)
+		}
+	})
+	t.Run("复查仍出错时记跳过且日志是这次的错误", func(t *testing.T) {
+		var logs syncBuffer
+		ee, cal, rec := setup(t, missing, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
+		cal.set(FixedCalendar{}) // 换一种错误：未列出交易所
+		fireWed(t, ee)
+		wantOneRun(t, ee, RunSkipped, ReasonCalendarUnavailable)
+		if !strings.Contains(logs.String(), "未列出交易所") {
+			t.Fatalf("日志应带复查得到的错误：%s", logs.String())
+		}
+		if len(rec.all()) != 0 {
+			t.Fatalf("日历未知时不得运行：%+v", rec.all())
+		}
+	})
+	t.Run("计划没有日历错误时不复查", func(t *testing.T) {
+		ee, cal, _ := setup(t, yearCal(t), nil)
+		cal.set(missing)
+		fireWed(t, ee)
+		wantOneRun(t, ee, RunSucceeded, "")
+		if got := askedWed(cal.takeQueries()); len(got) != 0 {
+			t.Fatalf("不应复查日历，查了 %v", got)
+		}
+	})
 }
 
 type fakeGate struct {

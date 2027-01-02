@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,7 +14,7 @@ import (
 )
 
 const (
-	// AuditActor 是调度任务变更写入审计日志的 actor。Upsert / Delete 没有 actor 参数：任务变更固定记为内核所为。
+	// AuditActor 是调度任务变更写入审计日志的 actor。Upsert / Ensure / Delete 没有 actor 参数：任务变更固定记为内核所为。
 	AuditActor = "kernel"
 	// ActionUpsert 与 ActionDelete 是任务变更写入审计日志的 action。
 	ActionUpsert = "scheduler.task.upsert"
@@ -65,12 +66,9 @@ func validateID(id string) error {
 // 不写库也不写审计。随后在同一个 store.WithWriteTx 里写 sched_task 并调用 audit.AppendTx 追加一条
 // scheduler.task.upsert 审计，任一步失败整个事务回滚。不检查 Handler 是否已注册。
 func (s *Store) Upsert(ctx context.Context, t Task) error {
-	if err := t.Validate(); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalid, err)
-	}
-	spec, err := encodeSpec(t)
+	spec, err := validSpec(t)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalid, err)
+		return err
 	}
 	return s.st.WithWriteTx(ctx, func(tx *store.WriteTx) error {
 		var one int
@@ -81,15 +79,65 @@ func (s *Store) Upsert(ctx context.Context, t Task) error {
 		case err != nil:
 			return fmt.Errorf("scheduler: 读取旧任务: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO sched_task (id, spec, enabled, updated_at_ns) VALUES (?, ?, ?, ?)
-			 ON CONFLICT (id) DO UPDATE SET spec = excluded.spec, enabled = excluded.enabled, updated_at_ns = excluded.updated_at_ns`,
-			t.ID, spec, boolToInt(t.Enabled), s.clock.Now().UnixNano()); err != nil {
-			return fmt.Errorf("scheduler: 写入任务: %w", err)
+		return s.writeTask(ctx, tx, t.ID, spec, t.Enabled, created)
+	})
+}
+
+// Ensure 保证任务存在且规格与 t 一致：不存在就新建（启用状态用 t.Enabled），规格不同才更新，相同时不写任何内容
+// （updated_at_ns 与审计都不变，所以重启时再次登记不影响错过补偿）。更新时保留库里的启用状态；只有 Enabled 不同
+// 算规格相同，要改启用状态用 [Store.Upsert]。读取、比较与写入在同一个写事务里。
+//
+// 校验与 Upsert 相同（不合法返回 [ErrInvalid]）。已有的行读取失败、规格损坏或 enabled 非法时返回错误且不覆盖：
+// 读不出来是“未知”，不是“没有这个任务”。
+//
+// 与 Upsert 一样不通知 [Engine]：应在 [Engine.Start] 之前调用，之后调用要再 [Engine.Reload]。
+func (s *Store) Ensure(ctx context.Context, t Task) error {
+	spec, err := validSpec(t)
+	if err != nil {
+		return err
+	}
+	return s.st.WithWriteTx(ctx, func(tx *store.WriteTx) error {
+		var old []byte
+		var enabled int
+		switch err := tx.QueryRowContext(ctx, `SELECT spec, enabled FROM sched_task WHERE id = ?`, t.ID).Scan(&old, &enabled); {
+		case errors.Is(err, sql.ErrNoRows):
+			return s.writeTask(ctx, tx, t.ID, spec, t.Enabled, true)
+		case err != nil:
+			return fmt.Errorf("scheduler: 读取旧任务 %q: %w", t.ID, err)
 		}
-		return s.appendAudit(ctx, tx, ActionUpsert, map[string]any{
-			"task_id": t.ID, "enabled": t.Enabled, "created": created, "spec": json.RawMessage(spec),
-		})
+		if _, err := rowToTask(t.ID, enabled, old); err != nil {
+			return err
+		}
+		// 严格解码保证了库里是规范编码，字节相同即规格相同。
+		if bytes.Equal(old, spec) {
+			return nil
+		}
+		return s.writeTask(ctx, tx, t.ID, spec, enabled == 1, false)
+	})
+}
+
+// validSpec 校验 t 并编码其规格；不合法返回包装了 [ErrInvalid] 的错误。
+func validSpec(t Task) ([]byte, error) {
+	if err := t.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	spec, err := encodeSpec(t)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	return spec, nil
+}
+
+// writeTask 在 tx 里写入任务行并追加 scheduler.task.upsert 审计。
+func (s *Store) writeTask(ctx context.Context, tx *store.WriteTx, id string, spec []byte, enabled, created bool) error {
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO sched_task (id, spec, enabled, updated_at_ns) VALUES (?, ?, ?, ?)
+		 ON CONFLICT (id) DO UPDATE SET spec = excluded.spec, enabled = excluded.enabled, updated_at_ns = excluded.updated_at_ns`,
+		id, spec, boolToInt(enabled), s.clock.Now().UnixNano()); err != nil {
+		return fmt.Errorf("scheduler: 写入任务: %w", err)
+	}
+	return s.appendAudit(ctx, tx, ActionUpsert, map[string]any{
+		"task_id": id, "enabled": enabled, "created": created, "spec": json.RawMessage(spec),
 	})
 }
 

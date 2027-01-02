@@ -19,6 +19,32 @@ func withRunUntil(task Task, deadline [3]int) Task {
 	return task
 }
 
+// 重启时先再次 Ensure 再启动：内容没变就不刷新写入时间，停机期间错过的触发仍补跑一次。
+func TestRecoverAfterEnsureUnchanged(t *testing.T) {
+	ee := newEngineEnv(t, nil)
+	rec := ee.okHandler(t)
+	task := withRunUntil(t1Task(), [3]int{15, 0, 0})
+	ensure := func() {
+		t.Helper()
+		if err := ee.s.Ensure(context.Background(), task); err != nil {
+			t.Fatalf("Ensure: %v", err)
+		}
+	}
+	ensure()                             // 周三 06:13 首次登记
+	ee.clk.AdvanceTo(dayAt(t, 0, 10, 0)) // 停机期间错过 09:30
+	ensure()
+	ee.start(t)
+
+	if runs := ee.runs(t, "t1"); len(runs) != 1 || runs[0].ScheduledForNs != dayAt(t, 0, 9, 30).UnixNano() {
+		t.Fatalf("错过的触发应补跑一次：%+v", runs)
+	}
+	ee.expect(t, TopicRunStarted, "t1", RunRunning)
+	ee.expect(t, TopicRunFinished, "t1", RunSucceeded)
+	if len(rec.all()) != 1 {
+		t.Fatalf("handler 调用 = %+v", rec.all())
+	}
+}
+
 // 启动时遗留的 running 记录改为 failed / kernel_restarted，并发布 finished；其他状态的记录不动。
 func TestRecoverMarksLeftoverRunningFailed(t *testing.T) {
 	ee := newEngineEnv(t, nil)

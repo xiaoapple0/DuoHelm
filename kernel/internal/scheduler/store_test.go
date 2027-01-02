@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -479,6 +480,19 @@ func TestCorruptRowsFailClosed(t *testing.T) {
 			if _, err := e.s.Get(ctx, "a-open"); err != nil {
 				t.Errorf("好行读取失败: %v", err)
 			}
+			// Ensure 读不出旧行时报错，不覆盖、不写审计。
+			fixed := sampleTasks()[0]
+			fixed.ID = "bad"
+			audits := e.count(t, "audit_log")
+			if err := e.s.Ensure(ctx, fixed); err == nil || !strings.Contains(err.Error(), `"bad"`) {
+				t.Errorf("Ensure 损坏行 = %v，期望指出损坏任务的错误", err)
+			}
+			if got, _, _ := e.taskRow(t, "bad"); !bytes.Equal(got, []byte(spec)) {
+				t.Errorf("Ensure 改动了损坏行: %s", got)
+			}
+			if n := e.count(t, "audit_log"); n != audits {
+				t.Errorf("Ensure 损坏行写了审计: %d → %d", audits, n)
+			}
 			// 损坏的任务仍可删除：不是 JSON 的规格在审计里记 spec_corrupt，是 JSON 但不合法的规格原样记录。
 			if err := e.s.Delete(ctx, "bad"); err != nil {
 				t.Fatalf("Delete 损坏行: %v", err)
@@ -820,4 +834,215 @@ func TestListRunsDesc(t *testing.T) {
 	if err != nil || len(asc) != 3 || asc[0].RunID != run1 || asc[2].RunID != run3 {
 		t.Fatalf("ListRuns 升序应保持不变: %+v, %v", asc, err)
 	}
+}
+
+// taskRow 读出任务行的原始内容。enabled 用 any：有的用例故意写入非整数。
+func (e *env) taskRow(t *testing.T, id string) (spec []byte, enabled any, updatedAtNs int64) {
+	t.Helper()
+	if err := e.st.DB().QueryRow(`SELECT spec, enabled, updated_at_ns FROM sched_task WHERE id = ?`, id).Scan(&spec, &enabled, &updatedAtNs); err != nil {
+		t.Fatalf("读取任务行 %s: %v", id, err)
+	}
+	return spec, enabled, updatedAtNs
+}
+
+func mustEnsure(t *testing.T, e *env, task Task) {
+	t.Helper()
+	if err := e.s.Ensure(context.Background(), task); err != nil {
+		t.Fatalf("Ensure(%+v): %v", task, err)
+	}
+}
+
+// upsertAudit 是 scheduler.task.upsert 审计 payload 里本组测试关心的字段。
+type upsertAudit struct {
+	TaskID  string `json:"task_id"`
+	Created bool   `json:"created"`
+	Enabled bool   `json:"enabled"`
+}
+
+func (e *env) upsertAudits(t *testing.T) []upsertAudit {
+	t.Helper()
+	var out []upsertAudit
+	for _, r := range e.auditRows(t) {
+		var p upsertAudit
+		if r.action != ActionUpsert {
+			t.Fatalf("意外的审计 action %s", r.action)
+		}
+		if err := json.Unmarshal(r.payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func TestEnsureCreatesUpdatesOrSkips(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	tasks := sampleTasks() // [0] 启用、[1] 停用、[2] Once
+	for _, task := range tasks {
+		mustEnsure(t, e, task)
+		got, err := e.s.Get(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTaskEqual(t, got, task)
+	}
+	want := []upsertAudit{{"a-open", true, true}, {"b-close", true, false}, {"c-once", true, true}}
+	if got := e.upsertAudits(t); !reflect.DeepEqual(got, want) {
+		t.Fatalf("新建的审计 = %+v，期望 %+v", got, want)
+	}
+
+	// 规格相同时不执行写语句：任何写入都会被触发器拒绝。
+	e.clk.Advance(time.Hour)
+	for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
+		e.exec(t, fmt.Sprintf(`CREATE TRIGGER no_task_%s BEFORE %s ON sched_task BEGIN SELECT RAISE(ABORT, 'unexpected write'); END`, op, op))
+	}
+	flipped := tasks[0]
+	flipped.Enabled = false
+	enabledAgain := tasks[1]
+	enabledAgain.Enabled = true
+	zoned := tasks[2]
+	zoned.Trigger = Once{At: tasks[2].Trigger.(Once).At.In(time.FixedZone("CST", 8*3600))}
+	for name, task := range map[string]Task{
+		"完全相同":            tasks[0],
+		"只有 Enabled 改为停用": flipped,
+		"只有 Enabled 改为启用": enabledAgain,
+		"Once 只是时区写法不同":   zoned,
+	} {
+		spec, enabled, updated := e.taskRow(t, task.ID)
+		if err := e.s.Ensure(ctx, task); err != nil {
+			t.Errorf("%s: Ensure = %v", name, err)
+		}
+		gotSpec, gotEnabled, gotUpdated := e.taskRow(t, task.ID)
+		if !bytes.Equal(gotSpec, spec) || gotEnabled != enabled || gotUpdated != updated || updated != baseNs {
+			t.Errorf("%s: 任务行被改动: %s %v %d", name, gotSpec, gotEnabled, gotUpdated)
+		}
+	}
+	e.mustVerify(t, 3)
+	for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
+		e.exec(t, "DROP TRIGGER no_task_"+op)
+	}
+
+	// 规格不同：更新规格与写入时间，保留库里的启用状态（两个方向）。
+	for _, c := range []struct {
+		task    Task
+		enabled bool
+	}{{tasks[0], false}, {tasks[1], true}} {
+		stored := c.task
+		stored.Enabled = c.enabled
+		mustUpsert(t, e, stored)
+		e.clk.Advance(time.Minute)
+		changed := c.task
+		changed.Handler = "h.changed"
+		changed.Enabled = !c.enabled
+		mustEnsure(t, e, changed)
+
+		got, err := e.s.Get(ctx, changed.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed.Enabled = c.enabled
+		assertTaskEqual(t, got, changed)
+		if _, _, updated := e.taskRow(t, changed.ID); updated != e.clk.Now().UnixNano() {
+			t.Errorf("%s: updated_at_ns = %d，期望刷新为 %d", changed.ID, updated, e.clk.Now().UnixNano())
+		}
+		audits := e.upsertAudits(t)
+		if last, want := audits[len(audits)-1], (upsertAudit{changed.ID, false, c.enabled}); last != want {
+			t.Errorf("更新的审计 = %+v，期望 %+v", last, want)
+		}
+	}
+	e.mustVerify(t, 7) // 3 次新建 + 2 次 Upsert + 2 次 Ensure 更新
+}
+
+// Ensure 的失败路径：非法任务、读不出旧行、审计写不进去，都不改动任何内容。
+func TestEnsureFailsClosed(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	invalid := sampleTasks()[0]
+	invalid.Handler = ""
+	if err := e.s.Ensure(ctx, invalid); !errors.Is(err, ErrInvalid) {
+		t.Errorf("非法任务: %v，期望 ErrInvalid", err)
+	}
+	if e.count(t, "sched_task") != 0 || e.count(t, "audit_log") != 0 {
+		t.Fatal("非法任务不得写入")
+	}
+
+	existing := sampleTasks()[0]
+	mustEnsure(t, e, existing)
+	spec, _, _ := e.taskRow(t, existing.ID)
+	changed := existing
+	changed.Handler = "h.changed"
+	// 绕过 CHECK 写入非法的 enabled。'abc' 让读取那一步就失败而写入仍能成功：读取失败若被当作“不存在”，
+	// Ensure 会覆盖掉这一行并返回 nil。
+	for _, c := range []struct {
+		value   any
+		wantErr string
+	}{{"abc", "读取旧任务"}, {2, "enabled"}} {
+		if err := e.st.WithWriteTx(ctx, func(tx *store.WriteTx) error {
+			for _, q := range []string{"PRAGMA ignore_check_constraints = ON", "", "PRAGMA ignore_check_constraints = OFF"} {
+				var err error
+				if q == "" {
+					_, err = tx.ExecContext(ctx, `UPDATE sched_task SET enabled = ? WHERE id = ?`, c.value, existing.ID)
+				} else {
+					_, err = tx.ExecContext(ctx, q)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, before, _ := e.taskRow(t, existing.ID)
+		if err := e.s.Ensure(ctx, changed); err == nil || !strings.Contains(err.Error(), c.wantErr) {
+			t.Errorf("enabled = %v: Ensure = %v，期望含 %q 的错误", c.value, err, c.wantErr)
+		}
+		if got, after, _ := e.taskRow(t, existing.ID); !bytes.Equal(got, spec) || after != before {
+			t.Errorf("enabled = %v: 任务行被改动: %s %v", c.value, got, after)
+		}
+	}
+	e.mustVerify(t, 1)
+
+	// 审计写入失败：新建与更新都回滚。
+	e.exec(t, `UPDATE sched_task SET enabled = 1`)
+	e.exec(t, failAuditTrigger)
+	fresh := sampleTasks()[1]
+	for _, task := range []Task{fresh, changed} {
+		if err := e.s.Ensure(ctx, task); err == nil || !strings.Contains(err.Error(), "injected audit failure") {
+			t.Errorf("%s: Ensure = %v，期望审计失败", task.ID, err)
+		}
+	}
+	if _, err := e.s.Get(ctx, fresh.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("审计失败后新建的任务不应落库: %v", err)
+	}
+	got, err := e.s.Get(ctx, existing.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTaskEqual(t, got, existing)
+	e.mustVerify(t, 1)
+}
+
+// 多个协程同时登记同一个新任务：读取与写入在同一个写事务里，只新建一次。
+func TestEnsureConcurrent(t *testing.T) {
+	e := newEnv(t)
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = e.s.Ensure(context.Background(), sampleTasks()[0])
+		}()
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+	if c := e.count(t, "sched_task"); c != 1 {
+		t.Fatalf("sched_task 有 %d 行", c)
+	}
+	e.mustVerify(t, 1)
 }
