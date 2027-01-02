@@ -2,9 +2,9 @@
 
 本参考文档描述内核的调度引擎 `kernel/internal/scheduler`。它描述 M2.7a 的纯逻辑与类型、M2.7b 的任务持久化与审计、运行记录读写与进程内回调注册，以及 M2.7c 的运行引擎、放行检查、事件发布与重启恢复。
 
-> **现状**：本包只定义日历接口 `Calendar` 与测试实现 `FixedCalendar`；daemon 用的日历是 [`marketdata/calendar`](marketdata.md) 保存在行情库里的 baostock 交易日历。没有任何生产环境的 handler；调度器不调用插件（调度目标只会是内核进程内注册的 Go 回调）。
+> **现状**：本包只定义日历接口 `Calendar` 与测试实现 `FixedCalendar`；daemon 用的日历是 [`marketdata/calendar`](marketdata.md) 保存在行情库里的 baostock 交易日历。目前只有一个生产任务：历史行情更新 `marketdata.history_update`（见 [行情契约与基础类型](marketdata.md) 的“历史更新任务”）；调度器不调用插件（调度目标只会是内核进程内注册的 Go 回调）。
 >
-> **只有 daemon 一个调用方，且不注册任何任务**：`duohelm daemon`（M2.8b）在启动时创建引擎（日历为本地保存的交易日历、事件总线、空的 `Registry`）并 `Start`，插件发起启用后启动日历更新，日历内容变化时调用 `Reload`，停机时在停用插件之后 `Stop`；顺序见 [plugin-supervisor.md](plugin-supervisor.md) 的“daemon 装配与信号停机”。M3.3 起 `Gate` 是全局急停的 `halt.Controller`（急停时触发被拦截、记为跳过，原因 `halted`），详见 [控制 API](control-api.md) 的“daemon 中的装配（M3.3）”。daemon 自身不注册任何业务 handler，所以引擎只做重启恢复与空转；只有测试经 `daemonConfig.setupScheduler` 注册测试 handler。
+> **只有 daemon 一个调用方**：`duohelm daemon`（M2.8b）在启动时创建引擎（日历为本地保存的交易日历、事件总线、handler 注册表）：先注册历史行情更新的 handler 并用 `Ensure` 登记任务，再 `Start`；插件发起启用后启动日历更新，日历内容变化时调用 `Reload`，停机时在停用插件之后 `Stop`；顺序见 [plugin-supervisor.md](plugin-supervisor.md) 的“daemon 装配与信号停机”。M3.3 起 `Gate` 是全局急停的 `halt.Controller`（急停时触发被拦截、记为跳过，原因 `halted`），详见 [控制 API](control-api.md) 的“daemon 中的装配（M3.3）”。历史行情更新任务使用任务级超时（4 小时，其他任务仍是默认 5 分钟）；测试另经 `daemonConfig.setupScheduler` 注册测试 handler。
 
 ## 职责与边界
 
@@ -68,8 +68,8 @@
 
 **与 Issue #36 草案写法的差异**：
 
-- 任务级超时：草案写“任务级可配置，默认 5 分钟”，但任务规格 JSON 已固化为 v1，不为超时新增字段；因此用 `Options.DefaultTimeout`（默认 5 分钟）与可选的 `Options.TaskTimeout func(Task) time.Duration`（每次运行先问它，返回值大于 0 则覆盖默认值）实现。
-- 引擎方法 `Reload`：草案没有。`Store.Upsert` / `Ensure` / `Delete` 不通知引擎，所以 `Start` 之后任务有变更时调用 `Reload`（触发时仍会重新读取任务，见下文）；daemon 不注册任务，只在交易日历内容变化时调用 `Reload`（重算规则见下文“Reload”）。
+- 任务级超时：草案写“任务级可配置，默认 5 分钟”，但任务规格 JSON 已固化为 v1，不为超时新增字段；因此用 `Options.DefaultTimeout`（默认 5 分钟）与可选的 `Options.TaskTimeout func(Task) time.Duration`（每次运行先问它，返回值大于 0 则覆盖默认值）实现；daemon 用它给历史行情更新任务 4 小时超时。
+- 引擎方法 `Reload`：草案没有。`Store.Upsert` / `Ensure` / `Delete` 不通知引擎，所以 `Start` 之后任务有变更时调用 `Reload`（触发时仍会重新读取任务，见下文）；daemon 的任务登记在 `Start` 之前完成，运行中只在交易日历内容变化时调用 `Reload`（重算规则见下文“Reload”）。
 - 放行检查接口 `Allow(ctx, task) (bool, reason string)` 按草案实现；引擎构造是 `NewEngine(Options)`，`Options` 必填 `Store`、`Registry`、`Calendar`。
 - `Next` / `Prev` 比草案多一个 `cal Calendar` 参数（`Next(cal, task, after)`），因为纯函数没有其他途径取得交易日历。
 - 持久化入口是 `Store` 的方法（`NewStore(st, log, clock)`），`RegisterHandler` 是 `Registry` 的方法而不是包级函数：注册表按实例隔离，测试之间不共享已注册的名字。`Upsert` / `Ensure` / `Delete` 没有 actor 参数，审计 actor 固定为 `kernel`。
@@ -133,7 +133,7 @@
 
 **运行记录**：`InsertRun` 校验 `RunID` / `TaskID`（`manifest.ValidateIdentifier`）、`Status` 是五个已知值之一、`Reason` ≤ `MaxReasonBytes`（1 KiB），并要求状态与时间戳一致：`running` 有 `StartedAtNs` 无 `FinishedAtNs`；`succeeded` / `failed` 两者都有；`skipped` / `missed` 无 `StartedAtNs`、有 `FinishedAtNs`。`run_id`（128 位随机数的十六进制，32 个小写字符）由运行引擎生成并传入。`GetRun` / `FindRun` / `ListRuns` / `ListRunsDesc` 对格式不合规的 `run_id` / `task_id` 返回 `ErrInvalid`（与 `Get` / `Delete` 同一口径，不当作“不存在”或空列表）。运行记录**不写审计**。读取是 `GetRun`、`FindRun`、`ListRuns`、`ListRunsDesc`；`ListRunsDesc(ctx, taskID, limit)`（M3.2b，供控制 API 的 `ListTaskRuns`）按 `scheduled_for_ns` 倒序（最新在前）在 SQL 里 `LIMIT limit` 条，`task_id` 格式不合规或 `limit < 1` 返回 `ErrInvalid`，没有记录返回空切片，**不检查任务是否存在**（要区分“不存在”先 `Get`），只读不写；状态流转是 `FinishRun`（`running` → `succeeded` / `failed`，记录不存在或已不在 `running` 返回包装了 `ErrNotFound` 的错误，不覆盖）与 `FailRunning`（把全部遗留的 `running` 在一个写事务里改为 `failed` 并返回它们）。
 
-**回调注册**：`Registry.RegisterHandler(name, fn)` 的 `name` 与 `Task.Handler` 用同一个校验（`manifest.ValidateIdentifier`），`fn` 不得为 nil，重复注册返回 `ErrHandlerExists` 且**不覆盖**原回调；`Registry` 零值可用、并发安全。`Upsert` / `Ensure` **不检查** `Handler` 是否已注册（启动时任务可能先于回调就绪；M2 没有任何生产 handler）；引擎在触发时发现未注册的 `Handler` 按 fail-closed 处理：记 `skipped / handler_not_registered`，不运行。
+**回调注册**：`Registry.RegisterHandler(name, fn)` 的 `name` 与 `Task.Handler` 用同一个校验（`manifest.ValidateIdentifier`），`fn` 不得为 nil，重复注册返回 `ErrHandlerExists` 且**不覆盖**原回调；`Registry` 零值可用、并发安全。`Upsert` / `Ensure` **不检查** `Handler` 是否已注册（启动时任务可能先于回调就绪；目前唯一的生产 handler 是历史行情更新）；引擎在触发时发现未注册的 `Handler` 按 fail-closed 处理：记 `skipped / handler_not_registered`，不运行。
 
 ## 运行引擎（M2.7c）
 
@@ -219,7 +219,7 @@ Topic 与 Payload（`RunEvent`，按值发布，发布后不再修改）：
 
 ## 已知限制（M2.7c）
 
-- **没有生产任务**：daemon 只装配并启停引擎，M2 没有生产 handler，只有测试注册的回调，调度器不调用插件。
+- **只有一个生产任务**：daemon 注册的历史行情更新；没有创建或修改任务的 API 与命令行，调度器不调用插件。
 - **日历未知期间不补跑**：已记为 `skipped / calendar_unavailable` 的触发，日历到手后不补跑。这包括重启恢复：启动时本地日历不覆盖某次已过时刻的触发日期（例如长期关机后缓存过期），该次就记为跳过，即使几分钟后取到日历也不再运行。daemon 在 `Engine.Start` 之前已读出本地日历。
 - **休市的更正依赖 `Reload`**：计划没有日历错误时到点不复查；日历把某天由交易日改为休市后，若 `Reload` 还没执行或失败（例如任一任务行损坏），任务仍会在该日运行。
 - **长时间休眠后恢复**：几天前因日历未知而排下的触发，复查为交易日后会运行（与没有日历错误时一致），handler 要能接受较早的 `ScheduledFor`。

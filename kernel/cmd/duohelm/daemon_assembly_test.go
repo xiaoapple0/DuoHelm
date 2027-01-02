@@ -126,12 +126,12 @@ func TestDaemonAssemblyEmptyPluginsDir(t *testing.T) {
 		t.Fatalf("数据目录与数据库应已创建: %v", err)
 	}
 	rows := readAudit(t, dataDir)
-	if got := strings.Join(actions(rows), ","); got != "kernel.start,kernel.stop" {
-		t.Fatalf("空插件目录的审计 = %s，期望 kernel.start,kernel.stop", got)
+	if got := strings.Join(actions(rows), ","); got != "kernel.start,scheduler.task.upsert,kernel.stop" {
+		t.Fatalf("空插件目录的审计 = %s，期望 kernel.start,scheduler.task.upsert,kernel.stop", got)
 	}
 	start := rows[0]
-	if start.Actor != "kernel" || rows[1].Actor != "kernel" {
-		t.Errorf("kernel.start / kernel.stop 的 actor 应为 kernel: %q %q", start.Actor, rows[1].Actor)
+	if start.Actor != "kernel" || rows[2].Actor != "kernel" {
+		t.Errorf("kernel.start / kernel.stop 的 actor 应为 kernel: %q %q", start.Actor, rows[2].Actor)
 	}
 	if start.Payload["version"] != version {
 		t.Errorf("payload.version = %v，期望 %q", start.Payload["version"], version)
@@ -193,8 +193,8 @@ func TestDaemonOpensAndClosesMarketDB(t *testing.T) {
 	if err := write(`INSERT INTO probe VALUES (43)`); !errors.Is(err, store.ErrClosed) {
 		t.Errorf("停机后行情库应已关闭: %v", err)
 	}
-	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
-		t.Errorf("审计 = %s，期望 kernel.start,kernel.stop", got)
+	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,scheduler.task.upsert,kernel.stop" {
+		t.Errorf("审计 = %s，期望 kernel.start,scheduler.task.upsert,kernel.stop", got)
 	}
 	st, err := store.Open(ctx, dataDir)
 	if err != nil {
@@ -245,7 +245,7 @@ func TestDaemonRefusesIncompatibleMarketDB(t *testing.T) {
 	if !errors.Is(err, store.ErrSchemaTooNew) || !strings.Contains(err.Error(), store.MarketDBFileName) {
 		t.Errorf("err = %v，期望带 %s 的 ErrSchemaTooNew", err, store.MarketDBFileName)
 	}
-	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
+	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,scheduler.task.upsert,kernel.stop" {
 		t.Errorf("拒绝启动不应新增审计: %s", got)
 	}
 
@@ -279,7 +279,10 @@ func TestDaemonAssemblySimEcho(t *testing.T) {
 	if rows[0].Action != "kernel.start" || rows[len(rows)-1].Action != "kernel.stop" {
 		t.Fatalf("审计应以 kernel.start 开头、kernel.stop 结尾: %v", actions(rows))
 	}
-	states := rows[1 : len(rows)-1]
+	if rows[1].Action != "scheduler.task.upsert" {
+		t.Fatalf("kernel.start 之后应是登记历史行情更新任务: %v", actions(rows))
+	}
+	states := rows[2 : len(rows)-1]
 	prevTo := "off"
 	var sawActive bool
 	for _, r := range states {
@@ -318,7 +321,7 @@ func TestDaemonRejectsSecondInstanceOnSameDataDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 被拒绝的实例没有写入任何审计，第一个实例的链完整。
-	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
+	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,scheduler.task.upsert,kernel.stop" {
 		t.Errorf("审计 = %s", got)
 	}
 }
@@ -366,7 +369,7 @@ func TestDaemonRefusesToStartOnTamperedAuditChain(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	var n int
-	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM audit_log`).Scan(&n); err != nil || n != 2 {
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM audit_log`).Scan(&n); err != nil || n != 3 {
 		t.Errorf("拒绝启动不得新增审计记录：count=%d err=%v", n, err)
 	}
 }
@@ -537,7 +540,7 @@ func TestDaemonDefaultDataDirEndToEnd(t *testing.T) {
 	if err := runDaemon(ctx, cfg, discardLogger()); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
+	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,scheduler.task.upsert,kernel.stop" {
 		t.Errorf("默认数据目录下的审计 = %s", got)
 	}
 }
@@ -597,11 +600,11 @@ func TestDaemonStartupFailureAfterKernelStartWritesKernelStop(t *testing.T) {
 		t.Errorf("应是创建 Supervisor 失败: %v", err)
 	}
 	rows := readAudit(t, dataDir)
-	if got := strings.Join(actions(rows), ","); got != "kernel.start,kernel.stop" {
-		t.Fatalf("审计 = %s，期望 kernel.start,kernel.stop", got)
+	if got := strings.Join(actions(rows), ","); got != "kernel.start,scheduler.task.upsert,kernel.stop" {
+		t.Fatalf("审计 = %s，期望 kernel.start,scheduler.task.upsert,kernel.stop", got)
 	}
-	if rows[1].Payload["reason"] != "startup_failed" {
-		t.Errorf("kernel.stop 的 reason = %v", rows[1].Payload["reason"])
+	if rows[2].Payload["reason"] != "startup_failed" {
+		t.Errorf("kernel.stop 的 reason = %v", rows[2].Payload["reason"])
 	}
 }
 
@@ -692,8 +695,8 @@ func TestDaemonShutdownBudgetStartsAfterPluginsStopped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("慢停插件不应耗尽收尾预算: %v", err)
 	}
-	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,kernel.stop" {
-		t.Errorf("审计 = %s，期望 kernel.start,kernel.stop", got)
+	if got := strings.Join(actions(readAudit(t, dataDir)), ","); got != "kernel.start,scheduler.task.upsert,kernel.stop" {
+		t.Errorf("审计 = %s，期望 kernel.start,scheduler.task.upsert,kernel.stop", got)
 	}
 }
 
@@ -718,15 +721,15 @@ func TestDaemonWritesKernelUpdatedWhenVersionChanges(t *testing.T) {
 	}
 	run("1.1.0")
 	rows := readAudit(t, dataDir)
-	if got := strings.Join(actions(rows), ","); got != "kernel.start,kernel.stop,kernel.start,kernel.stop,kernel.updated,kernel.start,kernel.stop" {
+	if got := strings.Join(actions(rows), ","); got != "kernel.start,scheduler.task.upsert,kernel.stop,kernel.start,kernel.stop,kernel.updated,kernel.start,kernel.stop" {
 		t.Fatalf("审计序列 = %s", got)
 	}
-	up := rows[4]
+	up := rows[5]
 	if up.Actor != "kernel" || up.Payload["from_version"] != "1.0.0" || up.Payload["to_version"] != "1.1.0" {
 		t.Fatalf("kernel.updated 不符合预期: %+v", up)
 	}
-	if rows[5].Payload["version"] != "1.1.0" {
-		t.Errorf("kernel.start 应记录新版本: %+v", rows[5].Payload)
+	if rows[6].Payload["version"] != "1.1.0" {
+		t.Errorf("kernel.start 应记录新版本: %+v", rows[6].Payload)
 	}
 }
 

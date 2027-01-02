@@ -1,8 +1,8 @@
 # 行情契约与基础类型（Market Data）
 
-本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护沪深 300 成分股与自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，取一只证券的历史数据、写入本地并记录更新进度的子包 `kernel/internal/marketdata/histupdate`，历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)，以及实时行情插件 [`plugins/eltdx`](../../plugins/eltdx/duohelm.toml)。
+本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护沪深 300 成分股与自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，取一只证券的历史数据、写入本地并记录更新进度的子包 `kernel/internal/marketdata/histupdate`，每个交易日按名单运行历史更新的子包 `kernel/internal/marketdata/histupdate/runner`，历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)，以及实时行情插件 [`plugins/eltdx`](../../plugins/eltdx/duohelm.toml)。
 
-> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、历史更新 `histupdate`、交易日历 `calendar`、名单 `universe`、历史行情插件 `plugins/baostock` 和实时行情插件 `plugins/eltdx`（**两个接口默认关闭**，来源行为尚未用真实行情核对，见“eltdx 实时行情插件”）。`duohelm daemon` 创建了唯一的 `history.Client`，它的调用方是交易日历（只调 `ListCalendarDays`）与名单服务（只调 `ListIndexConstituents`）；K 线与复权因子两个查询由 `histupdate` 调用，但 **`histupdate` 目前没有运行时调用方**（运行循环、定时任务与 daemon 接线尚未实现），所以运行中不会发出这两个查询；内核里也还没有任何调用实时契约的代码。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe`、`histupdate` 与 daemon 的自选名单适配器；`histupdate` 导入 `barstore`；`kline` 与 `barstore` 互不导入，在运行中都没有调用方。`universe` 由 daemon 装配：刷新成分股，经控制 API 读写自选名单；按名单订阅实时行情、更新历史数据的使用方尚未实现。
+> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、历史更新 `histupdate` 及其定时任务 `histupdate/runner`、交易日历 `calendar`、名单 `universe`、历史行情插件 `plugins/baostock` 和实时行情插件 `plugins/eltdx`（**两个接口默认关闭**，来源行为尚未用真实行情核对，见“eltdx 实时行情插件”）。`duohelm daemon` 创建了唯一的 `history.Client`，它的调用方是交易日历（只调 `ListCalendarDays`）、名单服务（只调 `ListIndexConstituents`）与历史更新（经 `histupdate` 调 `ListBars` 与 `ListAdjustFactors`，由每个交易日 20:00 的定时任务触发，见“历史更新任务”）；内核里也还没有任何调用实时契约的代码。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe`、`histupdate`、`histupdate/runner` 与 daemon 的自选名单适配器；`histupdate` 导入 `barstore`；`kline` 与 `barstore` 互不导入；`kline` 和 `barstore` 的 1 分钟线读写在运行中没有调用方。`universe` 由 daemon 装配：刷新成分股，经控制 API 读写自选名单；历史更新任务每轮读取当前名单；按名单订阅实时行情的使用方尚未实现。
 
 ## 职责与边界
 
@@ -16,7 +16,8 @@
   - 用一只证券一天的快照合成 1 分钟 K 线，再合成 5、15、30、60 分钟 K 线（`kline` 子包，只做计算）；
   - 在行情库 `marketdata.db` 里保存和查询 1 分钟线、5 分钟历史线、日线与复权因子（`barstore` 子包）；
   - 作为内核调用历史契约的唯一入口：调用排队、按北京日期记录请求次数、达到每日上限前停止发送（`history` 子包，见“历史行情入口”）；
-  - 取一只证券的日线、5 分钟线或复权因子，校验后写入行情库并记录更新进度（`histupdate` 子包，见“历史更新”；还没有运行时调用方）；
+  - 取一只证券的日线、5 分钟线或复权因子，校验后写入行情库并记录更新进度（`histupdate` 子包，见“历史更新”）；
+  - 每个交易日 20:00 后按名单更新日线、5 分钟线与复权因子，含重试、提前结束与停机（`histupdate/runner` 子包，见“历史更新任务”）；
   - 在行情库里保存、更新和查询交易日历，供调度引擎判断交易日（`calendar` 子包，见“交易日历”）；
   - 维护沪深 300 成分股与最多 100 只的自选名单，给出合并结果并在名单变化时通知使用方（`universe` 子包，见“名单”）。
 - **不负责**（均未实现）：
@@ -24,7 +25,7 @@
   - proto 消息与 Go 类型之间的通用转换（由实际调用契约的代码各自负责，转换后必须调用 `Validate()`）；
   - “快照是否仍算实时价”的判断、发送缓冲、缺口补齐（只在契约里定了规则；`kline` 只列出缺哪些分钟）；
   - 把 `kline` 合成的结果写入 `barstore`；
-  - 按名单取行情、历史更新的运行循环、定时任务、重试退避与告警（`history` 只负责调用，`histupdate` 只处理调用方指定的一项）；
+  - 按名单订阅实时行情；历史更新的手动触发、进度查询与范围修改（`history` 只负责调用，`histupdate` 只处理调用方指定的一项，运行循环在 `histupdate/runner`，告警只有日志与任务运行记录）；
   - 成分股的历史变动、其他指数、查看或手动刷新成分股的接口；
   - 日线合成、盘中临时停市与半天交易（`kline` 不判断某天是不是交易日）；
   - 保存快照、成交额、15 / 30 / 60 分钟线和由 1 分钟合成的 5 分钟线，计算复权价，清理或删除旧数据。
@@ -50,6 +51,7 @@
 | 请求计数表 | [`0020_history_request_usage.sql`](../../kernel/internal/store/marketmigrations/0020_history_request_usage.sql) |
 | 历史更新：一轮的步骤、分段与进度推进；响应校验与完整日；进度读写与损坏判定；不支持表 | [`histupdate/updater.go`](../../kernel/internal/marketdata/histupdate/updater.go)（包注释）、[`histupdate/response.go`](../../kernel/internal/marketdata/histupdate/response.go)、[`histupdate/progress.go`](../../kernel/internal/marketdata/histupdate/progress.go)、[`histupdate/support.go`](../../kernel/internal/marketdata/histupdate/support.go) |
 | 更新进度表 | [`0050_history_update_progress.sql`](../../kernel/internal/store/marketmigrations/0050_history_update_progress.sql) |
+| 历史更新任务：任务规格与超时、轮次与排序、错误分类、提前结束、重试与关闭 | [`histupdate/runner/runner.go`](../../kernel/internal/marketdata/histupdate/runner/runner.go)（包注释）；装配与停机顺序见 [`daemon.go`](../../kernel/cmd/duohelm/daemon.go) |
 | 交易日历：查询与生命周期、存取与损坏判定、内容检查、更新与告警 | [`calendar.go`](../../kernel/internal/marketdata/calendar/calendar.go)、[`storage.go`](../../kernel/internal/marketdata/calendar/storage.go)、[`validate.go`](../../kernel/internal/marketdata/calendar/validate.go)、[`updater.go`](../../kernel/internal/marketdata/calendar/updater.go) |
 | 交易日历表 | [`0030_trading_calendar.sql`](../../kernel/internal/store/marketmigrations/0030_trading_calendar.sql) |
 | 名单：快照、变化通知、启停与锁的顺序；自选名单的读写与校验；成分股的校验、存取与刷新 | [`universe/service.go`](../../kernel/internal/marketdata/universe/service.go)（包注释）、[`universe/watchlist.go`](../../kernel/internal/marketdata/universe/watchlist.go)、[`universe/constituents.go`](../../kernel/internal/marketdata/universe/constituents.go) |
@@ -66,7 +68,7 @@
 1. `manifest.CheckCompatibility` 用 `KernelContracts()` 比对插件清单声明的契约；
 2. 握手请求把内核契约表（含两份行情契约）发给插件，握手校验见 [插件进程托管引擎](plugin-supervisor.md)。
 
-daemon 启动时用 `calendar.Open` 读出本地日历（不联网），插件发起启用后 `calendar.Start`，之后按下文的时机经入口 → `supervisor.Manager.Conn` → 插件取日历；名单服务在插件发起启用后经同一入口取沪深 300 成分股（见“名单”）。K 线与复权因子的路径是 `histupdate.Updater.Update` → 历史行情入口 → 插件 → 校验 → `barstore` 写入 → 写进度（见“历史更新”），`histupdate` 目前没有运行时调用方，所以 daemon 运行中不会走到；`barstore` 在运行中同样没有调用方。
+daemon 启动时用 `calendar.Open` 读出本地日历（不联网），插件发起启用后 `calendar.Start`，之后按下文的时机经入口 → `supervisor.Manager.Conn` → 插件取日历；名单服务在插件发起启用后经同一入口取沪深 300 成分股（见“名单”）。K 线与复权因子的路径是调度引擎 → `runner.Runner.Run` → `histupdate.Updater.Update` → 历史行情入口 → 插件 → 校验 → `barstore` 写入 → 写进度（见“历史更新任务”与“历史更新”）。
 
 ## 历史行情入口（`history`）
 
@@ -122,7 +124,7 @@ baostock 每天最多 5 万次请求、不能并发，超限会封 IP。内核�
 
 ### 停机与绕过检查
 
-daemon 在断开网关之后、停用插件之前，先关闭交易日历服务与名单服务、再调用入口的 `Close`：拒绝新调用、唤醒排队者、取消进行中的调用并等它结束；可重复调用，超时只记入停机错误。
+daemon 在断开网关之后、停用插件之前，先关闭历史更新任务（`Runner.Close`）、交易日历服务与名单服务、再调用入口的 `Close`：拒绝新调用、唤醒排队者、取消进行中的调用并等它结束；可重复调用，超时只记入停机错误。
 
 `archtest` 的 `TestHistoryServiceHasSingleEntry` 扫描根模块非测试 Go 代码（入口包与 `gen/` 除外），禁止标识符 `NewHistoryServiceClient` 或 `HistoryService_` 开头的标识符、导入 `historyv1connect`、以 `/duohelm.marketdata.history.v1.` 开头的字符串字面量；只用请求与响应类型不受限制。运行时拼接的方法名、反射与独立模块不在检查范围内。`archtest` R40 禁止 `history` 依赖 `supervisor` 与 `scheduler`。
 
@@ -194,7 +196,7 @@ daemon 在断开网关之后、停用插件之前，先关闭交易日历服务�
 - 长期没有启动、本地日历已过期时，启动时已过的那次触发先记为跳过，之后取到日历也不补跑（调度器现有规则）。
 - 来源公布次年日历的时间没有观察到（2027-01-01 时还查不到 2028 年）。到 12 月下旬仍未公布时每天提示即将到期，12 月 31 日起本地日历不含明天、每小时取一次。
 - 跨年后来源仍只给到去年年底时，返回内容不含今天，按取数失败处理（10 秒起、最长 30 分钟的退避，不是每小时一次）；原来的“明年”变成“今年”后，占位值会让整份被拒绝。两种情况下本地旧日历保留，新一年按未知处理并告警。
-- 没装 baostock 插件时每天有一条日历缺失告警；目前没有交易日任务，不影响其他功能。
+- 没装 baostock 插件时每天有一条日历缺失告警；历史更新任务是交易日任务，日历未知时记 `skipped / calendar_unavailable`，不运行。
 
 ## 名单（`universe`）
 
@@ -422,7 +424,7 @@ ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权
 
 ## 历史更新（`histupdate`）
 
-`histupdate.Updater` 做一件事：取一只证券的一类数据，写入本地，再推进进度。`New` 接收行情库与 `Source`（`*history.Client` 满足它）。它不读系统时间、不启动协程、不重试、不写审计。**目前没有运行时调用方**：运行循环、定时任务与 daemon 接线尚未实现。
+`histupdate.Updater` 做一件事：取一只证券的一类数据，写入本地，再推进进度。`New` 接收行情库与 `Source`（`*history.Client` 满足它）。它不读系统时间、不启动协程、不重试、不写审计。运行时调用方是下文的历史更新任务（`histupdate/runner`）。
 
 ### 取数范围与一轮的步骤
 
@@ -478,6 +480,84 @@ K 线按最多 366 天分段，从早到晚首尾相接（首次日线 5 段，�
 - 来源撤销过某次除权除息时，本地多出的日期会让这只证券的因子一直报 `ErrBadResponse`，旧因子仍可查询。
 - 首次取数每项失败时按次数上限扣减，调用方必须退避，不能连续整轮重试。
 - 不删除本地行情或因子，不提供重置进度的入口；首次范围是代码常量。
+
+## 历史更新任务（`histupdate/runner`）
+
+`runner.Runner` 按名单逐项调用 `histupdate.Updater.Update`。“一项”是一只证券的一类数据。取数范围、进度、响应校验与不支持的组合只看上一节“历史更新”：`Runner` 不读进度、不查不支持表，每一项都直接交给 `Update`（复权因子的进度晚于目标日时要重新取，自己另写一份判断容易写错）。
+
+### 任务与装配
+
+- 任务 ID 与 handler 名都是 `marketdata.history_update`；触发器 `TradingDayAt{sse, 20:00:00}`，错过补偿 `MisfireRunUntil{23:59:59}`，启用。daemon 在 `Engine.Start` 之前用 `scheduler.Store.Ensure` 登记：首次启动写一条 `scheduler.task.upsert` 审计，重启不写。
+- 运行超时 4 小时（调度器的任务级超时），其他任务仍是默认值。
+- 目标日是本次触发时刻（`RunInfo.ScheduledFor`）的上海日期，运行过了午夜不变。
+- 同一时间只有一次运行，第二次调用立即返回错误。`Close` 取消正在进行的运行（含等待中的重试）并等它返回，之后 `Run` 立即返回错误。
+- 不启动协程，只经注入的 `scheduler.Clock` 取时间与等待（该包的 `TestNoDirectSystemTime`）。
+
+### 一次运行
+
+按轮进行，逐项串行，每轮每项最多调用一次。每轮开始重新读 `universe.Current()`，去掉本次运行已有结论和不再尝试的项，依次按以下顺序排列：所属类别触发熔断的次数（少的在前）、该项失败次数加不可用次数（少的在前）、类别（日线、复权因子、5 分钟线）、代码升序。所以第一轮先取完全部日线。`IndexReady` 为假时先更新自选名单，本轮视为没有完成。
+
+`Update` 成功返回的 `StateDone`（完成）、`StatePending`（来源暂无，下一个交易日再取）、`StateUnsupported`（不支持）都是结论，本次运行不再调用。其中 `StatePending` 与 `Rows` 大于 0 的 `StateDone` 称为**成功请求**，说明来源确实答复了；`StateUnsupported` 与 `Rows` 为 0 的 `StateDone` 不算（通常没有发请求；从没分红的证券查复权因子也是 0 条，`Runner` 分不清，影响只是偶尔提前结束本轮或多等一会）。
+
+错误按下表从上到下判断：
+
+| 错误 | 处理 |
+| --- | --- |
+| 本次运行的 `ctx` 已取消或已 `Close`（看自己的 `ctx`，不靠错误内容） | 立即结束 |
+| `history.ErrClosed`、`ErrDailyLimit`、`ErrBadUsage`、`ErrInvalidRequest` | 结束本次运行 |
+| `history.ErrUnavailable` | 该项留到下一轮，只计不可用次数，不计失败次数 |
+| `histupdate.ErrInvalid`、`ErrCorrupt` | 该项失败，本次运行不再尝试 |
+| `histupdate.ErrBadResponse`、带 gRPC 状态码的来源错误（`status.FromError` 判断）、其他错误 | 该项失败；每项每次运行最多失败 2 次，第二次在之后的轮次 |
+
+**提前结束本轮**（只结束本轮、进入等待，不结束运行；两个计数每轮归零）：
+
+| 规则 | 计入 | 清零 | 阈值 |
+| --- | --- | --- | --- |
+| 快速停止 | `ErrUnavailable`、其他错误 | 成功请求，或出现 `ErrBadResponse`、带状态码的错误 | 连续 3 项 |
+| 熔断 | 上面两种，加上 `ErrBadResponse` 和带状态码的错误 | 只有成功请求 | 连续 10 项 |
+
+不算成功请求的结论与 `ErrInvalid`、`ErrCorrupt` 既不增加也不清零。熔断时给第 10 项所属的类别记一次，下一轮它排到其他类别后面；快速停止不记（插件刚启动时常见短暂不可用，不应打乱“日线优先”）。需要熔断是因为 baostock 插件把登录被拒、库加载失败与单只证券的坏数据都报成 `INTERNAL`，只能看是否连续出错。
+
+**重试与结束**：一轮结束仍有可重试的项或成分股未知时，依次等待 1、2、5、10、20、30、30 分钟再开始下一轮。某一轮至少有一次成功请求才算有进展，等待从 1 分钟重新算起；连续 7 次等待都没有进展就放弃本次运行。按最后一轮读到的名单，全部项都有结论且成分股已知时返回 `nil`；否则返回写明完成数、未完成数与第一个原因的错误，出现在任务运行记录里。
+
+**整体故障的上界**：从最后一次成功请求之后（或运行开始）算起最多 8 轮、每轮最多 10 项出错，即**最多 80 次出错的 `Update`**，分散在约 98 分钟的等待之间；一次出错的 `Update` 停在第一个失败的查询处，插件也不在同一次调用里重登，所以登录尝试同样最多约 80 次。全部是 `ErrUnavailable` 或其他错误时最多 24 次。
+
+**日志**只有数量、不含行情内容：结束时一条信息（各结论的项数、写入条数、被修订的复权因子条数）；日线或 5 分钟线本次有“来源暂无”却没有一项 `StateDone` 时记一条警告（来源可能还没发布，不算失败）。
+
+### 何时接着做
+
+续跑的粒度是一项：项内某一段失败，前面各段写入的行情保留，但进度不变，下次这一项从头重做（不做段级续取）。
+
+- **同一次运行内**：按上面的等待重试。
+- **放弃、超时、达到每日上限、运行途中重启**：下一个交易日 20:00 从已有进度继续。长期停用后也从上次确认的日期查起，不会因停用留下缺口。
+- **20:00 时内核没有运行**：当天 23:59:59 前启动会补跑，之后启动记 `missed`，由下一次运行补齐。
+- **电脑休眠、内核进程还在**：唤醒后立即执行错过的那次触发，不受 23:59:59 限制，可能发生在盘中；睡过多个交易日时只执行最早的一次（目标日是那一天），其余记 `previous_still_running`，由下一个交易日补齐。这是调度引擎现有规则。
+- **日历到 20:00 仍没有当天数据**：记 `skipped / calendar_unavailable`，由下一个交易日补齐。
+- **首次登记任务时已过 20:00**：当天不补跑。
+- **急停生效时触发**：按调度器现有规则跳过；运行途中急停不中断更新。
+- **停机途中恰好到 20:00**：`Runner` 已关闭，这次记失败，由下一个交易日补齐。
+
+### 请求次数
+
+成功的调用按实际次数结算，只有失败的那一次按上限计（见“计数与结算”）。名单按最多 400 只、并假设每只都取复权因子估算：
+
+| 情况 | 估算 |
+| --- | --- |
+| 首次补历史（正常） | 每只日线 5、5 分钟线约 6、复权因子 1，合计不超过约 4,800 次 |
+| 日常每晚（正常） | 三类各 1，合计不超过约 1,200 次 |
+| 整体故障：来源不可用 | 24 次出错的 `Update`，最多计入 240 次；插件没有连接时不计 |
+| 整体故障：一律返回 `INTERNAL` | 80 次出错的 `Update`，最多计入 800 次，外加首次日线出错前已成功的分段 |
+| 大量失败夹杂成功（每项都失败 2 次，偏大估计） | 首次约 1.9 万次（理论上限约 3.2 万次），日常每晚约 1.2 万次 |
+
+都低于每日 45,000 次。深市股票与 ETF 的复权因子不请求，实际更少。
+
+### 已知限制
+
+- 连续出错的项很多时，每轮只能把 3 项或 10 项移到后面：排在最前的二十多项固定不可用，或某一类里连着几十项固定返回 `INTERNAL`，可能在轮到同类的正常项之前就放弃。这基本等同于来源整体故障，下一个交易日会再试。
+- 来源时好时坏、不断返回“不可用”又不断有成功请求时，重试次数没有单独上限，由 4 小时超时与历史入口的每日上限兜底；用完当天次数后日历和名单也要到次日才能刷新。
+- `StatePending` 的项当晚不再取，来源当晚发布较晚时最多晚一个交易日。
+- 运行时长没有实测：首次可能超过 4 小时，会记超时失败，下次继续。
+- 每天 20:00 到 24:00 都不开机时，历史行情不会更新（不在启动时单独续跑）。
 
 ## K 线合成
 
@@ -558,6 +638,7 @@ K 线按最多 366 天分段，从早到晚首尾相接（首次日线 5 段，�
 - `marketdata` 的非测试代码只依赖标准库与 `scheduler/civil`（目前没有 `archtest` 规则锁定这一点，由评审把关）。
 - `barstore` 只依赖标准库、`store`、`marketdata` 与 `scheduler/civil`（`archtest` R39）。
 - `histupdate` 只依赖标准库、历史契约的生成类型、`store`、`marketdata`、`barstore` 与 `scheduler/civil`，不读系统时间、不启动协程（该包的 `TestPackageGuard`）。
+- `histupdate/runner` 只经注入的 `scheduler.Clock` 取时间与等待、不启动协程（该包的 `TestNoDirectSystemTime`）。它放在子包里，是因为运行循环要导入 `history`、`scheduler` 与 `log/slog`，超出 `histupdate` 的导入白名单。
 - `history` 除 `clock.go` 外不直接读取系统时间（`TestNoDirectSystemTimeOutsideClockFile`）；`calendar` 只经注入的 `scheduler.Clock` 取时间（该包的 `TestNoDirectSystemTime`，没有豁免文件）。
 - 号段表只应增加号段：删除号段后无法再构造该号段的 `Symbol`，旧数据仍在库里但读不出来，恢复号段后可以重新读出。
 - 行情库不清理旧数据；`0010_bars.sql`、`0020_history_request_usage.sql`、`0030_trading_calendar.sql`、`0040_index_constituents.sql`、`0050_history_update_progress.sql` 合入后只能用新迁移调整表结构，应用过它的行情库会被不认识它的旧内核拒绝打开。
