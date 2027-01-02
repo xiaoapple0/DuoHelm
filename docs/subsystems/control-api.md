@@ -293,7 +293,7 @@
 
 **操作与客户端连接脱钩**：`PairGateway` / `UnpairGateway` 的 context 脱离客户端请求的取消（客户端 Ctrl+C 或断线不会把操作中断在“网关已消耗配对码、内核尚未持久化”的半途），但在服务端 `Shutdown` 时取消，并有 60 秒总时限。
 
-**daemon 装配顺序**：`halt.Open` 之后创建 `gatewayclient.Manager`（`HaltState` 取急停控制器的当前状态）→ 启动 `haltForwarder`（订阅 `kernel.halt`，每条事件调用 `Manager.HaltChanged`）→ `Manager.Start`（读出 `gateway_peers`，为每个已启用网关启动连接；读不到或行不合法**拒绝启动 daemon**，状态未知不等于没有网关；密钥库不可用时全部为 `locked`，不连接）→ 控制 API（`Options.Gateways` 必填）。`--api=false` 时已配对的网关仍保持连接与急停同步，只是没有配对入口。**停机顺序**：控制 API 先关闭 → `haltForwarder` 停止 → `Manager.Close`（有序断开全部网关连接并等常驻协程退出）→ 关闭历史行情入口 → 停用插件 → …… → 关闭密钥库 → 关闭 `store`（历史行情入口之前还有交易日历与名单服务的关闭）；`Manager` 在密钥库与存储关闭之前停止，之后没有任何东西再使用它们。网关侧检测到心跳中断后自行进入失联保护，这是停机时期望的结果。
+**daemon 装配顺序**：`halt.Open` 之后创建 `gatewayclient.Manager`（`HaltState` 取急停控制器的当前状态）→ 启动 `haltForwarder`（订阅 `kernel.halt`，每条事件调用 `Manager.HaltChanged`）→ `Manager.Start`（读出 `gateway_peers`，为每个已启用网关启动连接；读不到或行不合法**拒绝启动 daemon**，状态未知不等于没有网关；密钥库不可用时全部为 `locked`，不连接）→ 控制 API（`Options.Gateways` 必填）。`--api=false` 时已配对的网关仍保持连接与急停同步，只是没有配对入口。**停机顺序**：控制 API 先关闭 → `haltForwarder` 停止 → `Manager.Close`（有序断开全部网关连接并等常驻协程退出）→ 关闭历史行情入口 → 停用插件 → …… → 关闭密钥库 → 关闭 `store`（历史行情入口之前还有历史行情更新任务、交易日历服务与名单服务的关闭）；`Manager` 在密钥库与存储关闭之前停止，之后没有任何东西再使用它们。网关侧检测到心跳中断后自行进入失联保护，这是停机时期望的结果。
 
 **急停同步**：急停 / 解除后，转发器通知 `Manager`，它重读当前急停状态并向每个在线网关推送 `SyncSafetyState`（上线 / 重连对账时同样带上当时的状态）。事件总线至多一次且缓冲满会丢弃：`Manager` 每次推送都重读急停状态，通知被合并也不会推旧值；即使通知被丢，会话在下一次心跳的 Pong 里发现网关回报的 `halted` 与内核不一致时同样重新同步，最长延迟一个心跳间隔（5 秒）。
 

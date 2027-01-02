@@ -264,7 +264,8 @@ func (s *session) round(ctx context.Context, snap universe.Snapshot) (progressed
 			st.outcome = res.State
 			s.rows += res.Rows
 			s.revised += res.Revised
-			// 不支持与 Rows 为 0 的完成通常没有发请求，不能当作来源恢复的证据。
+			// 不支持与 Rows 为 0 的完成通常没有发请求，不能当作来源恢复的证据。复权因子查询成功但返回 0 条时
+			// 也是 Rows 为 0，本包分不清，同样不算成功请求：偏差只影响本轮（可能提前结束或多等一会）。
 			if res.State == histupdate.StatePending || (res.State == histupdate.StateDone && res.Rows > 0) {
 				progressed, fast, broad = true, 0, 0
 			}

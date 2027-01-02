@@ -145,7 +145,7 @@ Windows 上读写 Job 信息只能经 `setJobInfo` / `queryJobInfo`：它们在�
 
 ## 调用插件业务接口
 
-内核的其他模块经 `Manager` 按契约名（如 `duohelm.echo.v1`）取得连接，直接交给生成的 gRPC 客户端使用。目前唯一的非测试使用方是 daemon 装配的历史行情入口（经 `Conn` 取 `duohelm.marketdata.history.v1` 的连接，见 [行情契约与基础类型](marketdata.md)），入口的调用方是交易日历与名单服务。真相源是 [`manager.go`](../../kernel/internal/supervisor/manager.go) 与 [`conn.go`](../../kernel/internal/supervisor/conn.go)。
+内核的其他模块经 `Manager` 按契约名（如 `duohelm.echo.v1`）取得连接，直接交给生成的 gRPC 客户端使用。目前唯一的非测试使用方是 daemon 装配的历史行情入口（经 `Conn` 取 `duohelm.marketdata.history.v1` 的连接，见 [行情契约与基础类型](marketdata.md)），入口的调用方是交易日历、名单服务与历史更新。真相源是 [`manager.go`](../../kernel/internal/supervisor/manager.go) 与 [`conn.go`](../../kernel/internal/supervisor/conn.go)。
 
 ```go
 func (m *Manager) Conn(contract string) (*PluginConn, error)                           // 立即返回
