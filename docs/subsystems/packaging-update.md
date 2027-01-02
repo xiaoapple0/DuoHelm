@@ -13,7 +13,7 @@
 | 插件环境准备 `internal/pyenv` | 按插件目录的 `duohelm.toml` + `pyproject.toml` + `uv.lock`，经随附的 `uv sync --frozen --no-dev` 把独立 `.venv` 建到**数据目录**（`<数据目录>/venvs/<plugin_id>-<uv.lock SHA-256 前 12 位>`，该目录属于另一份程序或无法判断时末尾再加 `-<内置 Python 目录哈希前 8 位>`）；幂等、核对环境指向的 Python、失败清理、隔离宿主机 `uv` / `pip` / `PYTHON*` 环境 | 拉起插件进程（`supervisor` 永远不创建环境）；下载 Python；清理旧环境 |
 | 更新模块 `internal/update` | 清单契约与 Ed25519 验签（防降级、防冻结）、更新包安全解压、经 `internal/egress` 的流式下载校验、固定顺序的更新编排、安装渠道判定与四个渠道的替换 / 回滚 | 命令行与终端交互（`internal/updatecli`）；停 daemon 的具体手段与业务门禁（由调用方注入）；写审计 |
 | 更新命令 `internal/updatecli` + `kernel/cli`、`gateway/cmd/duohelm-gateway` | `update check` / `update apply`：来源（镜像站 URL 或离线目录）、信任公钥、确认提示、退出码；经 `kernel/client` 调 `Shutdown` 停内核 | 签名、解压、下载（都在 `internal/update`）；写审计（CLI 受 R1 约束不持有数据库） |
-| 打包 `packaging/` 与发布工作流 | 三平台共用的构建入口、统一产物布局、随附 `uv` 与内置 Python 与预构建 wheel、NSIS / DMG / deb / AppImage / 压缩包、`systemd --user` 单元、发布物“不含 `probes/`”校验、签名清单生成与发布流水线（签名、Draft 发布、发布后自检） | 真实证书与私钥（仓库不保管，签名与公证由环境变量门控）；签名私钥（正式私钥离线保管，测试私钥只在 CI 的 Environment Secret 里） |
+| 打包 `packaging/` 与发布工作流 | 三平台共用的构建入口、统一产物布局、随附 `uv` 与内置 Python 与预构建 wheel、NSIS / DMG / deb / AppImage / 压缩包、`systemd --user` 单元、发布物“不含 `probes/` 与 eltdx”校验、签名清单生成与发布流水线（签名、Draft 发布、发布后自检） | 真实证书与私钥（仓库不保管，签名与公证由环境变量门控）；签名私钥（正式私钥离线保管，测试私钥只在 CI 的 Environment Secret 里） |
 
 不在范围内：deb 渠道与 Windows 桌面绿色版的自动替换（只做“检查与提示”）、把数据放在程序目录里的“便携模式”、Windows MSI（P7 选定 NSIS）、Fedora RPM / Flatpak / Snap、交易日历在线更新、任何业务插件。
 
@@ -217,7 +217,7 @@
 - **出站只经 `egress`**：`internal/netguard` 只允许拨回环，没有“允许 HTTPS 外网”的选项；真实更新下载必须经 `internal/egress`，而回环测试通过**不能**证明真实下载可用。
 - **审计一律由 daemon 写**：CLI 与 `internal/update` 都不写审计。内核运行时由旧 daemon 写 `kernel.shutdown`，新版本启动后由 `runver` 补写 `kernel.updated`；内核没在运行时 `update apply` 没有任何审计可写，`kernel.updated` 是唯一的更新审计。
 - **`Shutdown` 只限本机**：回环控制 API 接受，远程 HTTPS 端口恒拒绝（`remote` 角色表的 `localOnly`，两道门独立）。
-- **发布物绝不含 `probes/`**：`packaging/verify-no-probes.mjs` 递归扫描目录与 `.zip` / `.tar.gz` / `.deb` 内容（含探针二进制名与离线签名工具 `duohelm-sign`），“什么都没测到”与“读不懂”都不算通过；构建期暂存完成后也对整棵树与写入压缩包的条目名各断言一次。
+- **发布物绝不含 `probes/`**：`packaging/verify-no-probes.mjs` 递归扫描目录与 `.zip` / `.tar.gz` / `.deb` 内容（含探针二进制名与离线签名工具 `duohelm-sign`），“什么都没测到”与“读不懂”都不算通过；同一判定还拒绝只许个人使用的 eltdx（路径里任何一段在规范形上是 `eltdx`、`duohelm-eltdx` 或以它们加 `-` 开头，连续的 `-` `_` `.` 视作一个 `-`，覆盖插件目录、入口包、wheel、源码包与 `dist-info`；按名字判断，改名后复制进来的源码拦不住，靠评审），且 `BUNDLED_PLUGINS` 与随包插件的依赖都不含它（`scripts/packaging-stage.test.mjs`）；构建期暂存完成后也对整棵树与写入压缩包的条目名各断言一次。
 - **仓库不保管证书与私钥**：Windows Authenticode（`DUOHELM_SIGN_HOOK`）、macOS 签名与公证（`DUOHELM_MACOS_SIGN_IDENTITY`、`DUOHELM_MACOS_NOTARY_PROFILE`）都由环境变量门控，未设置时产出未签名产物。
 
 ## 失败与兼容行为

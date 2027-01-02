@@ -17,7 +17,7 @@ import { main, parseCli } from '../packaging/build.mjs';
 import { assertLockRelocatable, copyTree, entryPackage, rewritePyproject, stagePluginSources } from '../packaging/lib/pyplugin.mjs';
 import { resolveSignHook, signFiles } from '../packaging/lib/sign.mjs';
 import {
-  GO_PACKAGES, assertUvBin, copyPythonRuntime, goBuildCommand, isExecutablePath, ldflags, listTree, readUvVersion, renderMarker, renderReadme,
+  BUNDLED_PLUGINS, GO_PACKAGES, assertUvBin, copyPythonRuntime, goBuildCommand, isExecutablePath, ldflags, listTree, readUvVersion, renderMarker, renderReadme,
   renderSetupPluginCmd, stageProduct,
 } from '../packaging/lib/stage.mjs';
 import { validateRequest } from '../packaging/lib/validate.mjs';
@@ -90,6 +90,17 @@ test('entryPackage 与 stagePluginSources：只暂存清单、入口包与改写
   assert.ok(files.some((f) => f.startsWith('duohelm_sim_echo/') && f.endsWith('.py')));
   assert.ok(!files.some((f) => /__pycache__|\.pyc$|\.venv|uv\.lock/.test(f)), `不应含缓存 / venv / 开发态锁文件: ${files}`);
   assert.throws(() => stagePluginSources({ repoRoot: REPO, pluginName: '../x', destDir: dest + '2' }), /不合法/);
+});
+
+test('随包插件与它们的依赖都不含 eltdx，暂存 eltdx 插件会直接失败（只许个人使用，不得随包分发）', (t) => {
+  assert.ok(!BUNDLED_PLUGINS.includes('eltdx'), 'eltdx 不得加入 BUNDLED_PLUGINS');
+  for (const name of BUNDLED_PLUGINS) {
+    for (const file of ['pyproject.toml', 'uv.lock']) {
+      const text = fs.readFileSync(path.join(REPO, 'plugins', name, file), 'utf8');
+      assert.doesNotMatch(text, /eltdx/i, `plugins/${name}/${file} 依赖了 eltdx`);
+    }
+  }
+  assert.throws(() => stagePluginSources({ repoRoot: REPO, pluginName: 'eltdx', destDir: path.join(tmp(t), 'eltdx') }), /eltdx 只许个人使用/);
 });
 
 test('assertLockRelocatable：只允许相对 wheels 来源；PyPI、绝对路径、file:// 一律拒绝', () => {

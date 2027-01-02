@@ -1,0 +1,35 @@
+# eltdx 实时行情插件：实现 duohelm.marketdata.realtime.v1，经通达信行情服务器取盘中快照与当天 1 分钟 K 线，不登录账号、不使用密钥。
+# 依赖的 eltdx 只许个人学习研究与非商业使用，本插件不随发布包分发。两个接口默认关闭，见 #221。
+
+[plugin]
+id = "cn.duohelm.marketdata.eltdx"
+name = "eltdx 实时行情插件"
+version = "0.1.0"
+kind = "infrastructure"
+tier = 2
+contracts = [
+  "duohelm.plugin.v1 ^1.0",
+  "duohelm.marketdata.realtime.v1 ^1.0",
+]
+runtime = "python"
+entrypoint = "duohelm_eltdx"
+requires-python = ">=3.11"
+
+[platform]
+native = ["windows", "macos", "linux"]
+gateway = false
+
+[permissions]
+# 与 duohelm_eltdx/library.py 的 SERVERS 一致（task py:check-eltdx 与单元测试核对）。
+network = [
+  "tcp://116.205.183.150:7709",
+  "tcp://111.230.186.52:7709",
+  "tcp://124.71.187.122:7709",
+  "tcp://122.51.120.217:7709",
+  "tcp://124.70.133.119:7709",
+  "tcp://111.229.247.189:7709",
+  "tcp://101.35.121.35:7709",
+  "tcp://81.70.151.186:7709",
+]
+secrets = []
+config = []

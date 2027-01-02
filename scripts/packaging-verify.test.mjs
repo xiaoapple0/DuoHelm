@@ -215,6 +215,52 @@ test('FORBIDDEN_NAMES 覆盖 probes/ 下每个探针模块、p7 的检查程序�
   for (const c of signCmds) assert.ok(names.has(c), `internal/update/cmd/${c} 没有登记到 FORBIDDEN_NAMES`);
 });
 
+const ELTDX_NAMES = [
+  'plugins/eltdx/duohelm.toml',
+  'plugins/Eltdx/x',
+  'plugins\\ELTDX\\x',
+  'x/duohelm_eltdx/__init__.py',
+  'x/DuoHelm.Eltdx/a',
+  'x/duohelm--eltdx/a',
+  'wheels/eltdx-3.4.3-cp310-abi3-win_amd64.whl',
+  'wheels/duohelm_eltdx-0.1.0-py3-none-any.whl',
+  'wheels/eltdx-3.4.3.tar.gz',
+  'site-packages/eltdx-3.4.3.dist-info/METADATA',
+  'site-packages/eltdx/_native.pyd',
+  'a/eltdx./b',
+  'a/eltdx /b',
+  'a/eltdx:stream',
+  'a/eltdx_extra',
+];
+
+test('禁入判定：eltdx 的目录、入口包、wheel、源码包与 dist-info 都被拒绝，大小写与分隔符变体不能绕过', () => {
+  for (const p of ELTDX_NAMES) {
+    assert.match(forbiddenReason(p) ?? '', /eltdx 只许个人使用，不得随包分发/, `应拒绝 ${JSON.stringify(p)}`);
+    assert.throws(() => assertNoForbidden(['a/b', p]), /eltdx 只许个人使用/);
+  }
+  for (const p of ['myeltdx/x', 'eltdxs/x', 'x/eltdx2', 'x/my-eltdx-3.4.3.whl', 'x/duohelm-eltdxs', 'plugins/sim-echo/a.py']) {
+    assert.equal(forbiddenReason(p), null, `不应拒绝 ${JSON.stringify(p)}`);
+  }
+});
+
+test('目录与压缩包里的 eltdx 都被发现，相似名字不误伤', async (t) => {
+  const dir = sandbox(t);
+  const root = path.join(dir, 'out');
+  fs.mkdirSync(path.join(root, 'wheels'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'wheels', 'myeltdx-1.0-py3-none-any.txt'), 'x');
+  assert.equal((await run([root])).code, 0);
+  fs.writeFileSync(path.join(root, 'wheels', 'eltdx-3.4.3-cp310-abi3-win_amd64.whl'), zipBytes([{ name: 'a', data: 'x' }]));
+  const bad = await run([root]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /FORBIDDEN: .*eltdx-3\.4\.3.*只许个人使用/);
+
+  const zip = path.join(dir, 'bad.zip');
+  fs.writeFileSync(zip, zipBytes([{ name: 'duohelm-1.0.0/plugins/eltdx/duohelm.toml', data: 'x' }]));
+  assert.equal((await run([zip])).code, 1);
+  const tar = writeTarGzFile(dir, 'bad.tar.gz', [{ name: 'duohelm-1.0.0/lib/eltdx-3.4.3.dist-info/METADATA', data: 'x' }]);
+  assert.equal((await run([tar])).code, 1);
+});
+
 // ---------------------------------------------------------------- 目录
 
 test('干净的目录通过；放入假 probes/x 必须以退出码 1 失败并指出条目（Red-before-Green 的核心用例）', async (t) => {

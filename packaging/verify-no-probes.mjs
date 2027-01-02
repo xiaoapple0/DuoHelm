@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * 发布物“绝不含 probes/”的机械校验（Issue #87 P8.3b）。
+ * 发布物“绝不含 probes/、探针二进制、duohelm-sign 与 eltdx”的机械校验（Issue #87 P8.3b）。
  *
  *   node packaging/verify-no-probes.mjs <路径>...
  *
  * 每个路径是一个目录（递归扫描）或一个 .zip / .tar.gz / .tgz / .tar / .deb 产物（展开后逐条检查条目名）。
  * 目录里遇到的压缩包（按文件头判定，不看扩展名：.whl 与改了名的压缩包同样展开）也会展开一层。
- * 发现 probes/ 路径段，或探针 / 发布方工具的文件名（packaging/lib/validate.mjs 的 FORBIDDEN_NAMES，含离线签名工具 duohelm-sign）时，
- * 逐条打印违规并以退出码 1 结束。判定与构建期的 assertNoForbidden 同一口径（大小写不敏感、两种分隔符、忽略末尾的点与空格）。
+ * 发现 probes/ 路径段、探针 / 发布方工具的文件名（packaging/lib/validate.mjs 的 FORBIDDEN_NAMES，含离线签名工具 duohelm-sign），
+ * 或只许个人使用的 eltdx（同文件的 forbiddenPersonalUse：插件目录、入口包、wheel、源码包、dist-info）时，逐条打印违规并以退出码 1 结束。判定与构建期的 assertNoForbidden 同一口径（大小写不敏感、两种分隔符、忽略末尾的点与空格）。
  *
  * 退出码：0 通过；1 发现违规；2 没能完成检查（路径不存在、压缩包损坏 / 截断 / 有歧义、格式不支持、外部解压命令缺失、
  * 或一个条目都没扫到）。“什么都没测到”与“读不懂”一律不是通过。
@@ -152,14 +152,14 @@ export async function main(argv, { out = console.log, err = console.error, opts 
   for (const v of res.violations) err(`FORBIDDEN: ${v.where}: ${JSON.stringify(v.entry)}（${v.reason}）`);
   for (const e of res.errors) err(`ERROR: ${e}`);
   if (res.violations.length > 0) {
-    err(`FAIL: 发现 ${res.violations.length} 处违规（发布物不得含 probes/、探针二进制或 duohelm-sign）`);
+    err(`FAIL: 发现 ${res.violations.length} 处违规（发布物不得含 probes/、探针二进制、duohelm-sign 或 eltdx）`);
     return 1;
   }
   if (res.errors.length > 0) {
     err(`FAIL: ${res.errors.length} 个路径没能完成检查，不能当作通过`);
     return 2;
   }
-  out(`PASS: 已检查 ${res.entries} 个条目（展开 ${res.archives} 个压缩包），没有 probes/ 路径段、探针二进制名或 duohelm-sign`);
+  out(`PASS: 已检查 ${res.entries} 个条目（展开 ${res.archives} 个压缩包），没有 probes/ 路径段、探针二进制名、duohelm-sign 或 eltdx`);
   return 0;
 }
 

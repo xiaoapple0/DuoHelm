@@ -207,12 +207,26 @@ export function forbiddenName(entryPath) {
   return null;
 }
 
+/**
+ * eltdx 只许个人学习研究与非商业使用：插件目录、入口包、wheel、源码包与 dist-info 都不得进发布包。带版本号的名字按整段匹配不到，
+ * 所以在规范形上再把连续的 `-` `_` `.` 统一成一个 `-`，拒绝 `eltdx`、`duohelm-eltdx` 以及以它们加 `-` 开头的段。
+ * 有这类段时返回该段（原样），否则返回 null。
+ */
+export function forbiddenPersonalUse(entryPath) {
+  for (const seg of segmentsOf(entryPath)) {
+    if (/^(duohelm-)?eltdx(-|$)/.test(normalizeSegment(seg).replace(/[-_.]+/g, '-'))) return seg;
+  }
+  return null;
+}
+
 /** 条目路径违反禁入规则时返回人读的原因，否则返回 null。 */
 export function forbiddenReason(entryPath) {
   const seg = forbiddenSegment(entryPath);
   if (seg) return `含 ${seg}/ 路径段`;
   const name = forbiddenName(entryPath);
   if (name) return `含探针或发布方工具的文件名 ${name}`;
+  const personal = forbiddenPersonalUse(entryPath);
+  if (personal) return `含 ${personal}：eltdx 只许个人使用，不得随包分发`;
   return null;
 }
 
@@ -223,5 +237,7 @@ export function assertNoForbidden(entryPaths) {
     if (seg) throw new Error(`发布产物不得包含 ${seg}/ 路径段，发现 ${JSON.stringify(p)}`);
     const name = forbiddenName(p);
     if (name) throw new Error(`发布产物不得包含探针或发布方工具 ${name}，发现 ${JSON.stringify(p)}`);
+    const personal = forbiddenPersonalUse(p);
+    if (personal) throw new Error(`eltdx 只许个人使用，不得随包分发，发现 ${JSON.stringify(p)}`);
   }
 }
