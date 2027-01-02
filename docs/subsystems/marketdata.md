@@ -1,8 +1,8 @@
 # 行情契约与基础类型（Market Data）
 
-本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护沪深 300 成分股与自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)，以及实时行情插件 [`plugins/eltdx`](../../plugins/eltdx/duohelm.toml)。
+本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护沪深 300 成分股与自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，取一只证券的历史数据、写入本地并记录更新进度的子包 `kernel/internal/marketdata/histupdate`，历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)，以及实时行情插件 [`plugins/eltdx`](../../plugins/eltdx/duohelm.toml)。
 
-> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、交易日历 `calendar`、名单 `universe`、历史行情插件 `plugins/baostock` 和实时行情插件 `plugins/eltdx`（**两个接口默认关闭**，来源行为尚未用真实行情核对，见“eltdx 实时行情插件”）。`duohelm daemon` 创建了唯一的 `history.Client`，它的调用方是交易日历（只调 `ListCalendarDays`）与名单服务（只调 `ListIndexConstituents`）；K 线与复权因子两个查询没有调用方，内核里也还没有任何调用实时契约的代码。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe` 与 daemon 的自选名单适配器；`kline` 与 `barstore` 互不导入，也都没有调用方。`universe` 由 daemon 装配：刷新成分股，经控制 API 读写自选名单；按名单订阅实时行情、更新历史数据的使用方尚未实现。
+> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、历史更新 `histupdate`、交易日历 `calendar`、名单 `universe`、历史行情插件 `plugins/baostock` 和实时行情插件 `plugins/eltdx`（**两个接口默认关闭**，来源行为尚未用真实行情核对，见“eltdx 实时行情插件”）。`duohelm daemon` 创建了唯一的 `history.Client`，它的调用方是交易日历（只调 `ListCalendarDays`）与名单服务（只调 `ListIndexConstituents`）；K 线与复权因子两个查询由 `histupdate` 调用，但 **`histupdate` 目前没有运行时调用方**（运行循环、定时任务与 daemon 接线尚未实现），所以运行中不会发出这两个查询；内核里也还没有任何调用实时契约的代码。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe`、`histupdate` 与 daemon 的自选名单适配器；`histupdate` 导入 `barstore`；`kline` 与 `barstore` 互不导入，在运行中都没有调用方。`universe` 由 daemon 装配：刷新成分股，经控制 API 读写自选名单；按名单订阅实时行情、更新历史数据的使用方尚未实现。
 
 ## 职责与边界
 
@@ -16,14 +16,15 @@
   - 用一只证券一天的快照合成 1 分钟 K 线，再合成 5、15、30、60 分钟 K 线（`kline` 子包，只做计算）；
   - 在行情库 `marketdata.db` 里保存和查询 1 分钟线、5 分钟历史线、日线与复权因子（`barstore` 子包）；
   - 作为内核调用历史契约的唯一入口：调用排队、按北京日期记录请求次数、达到每日上限前停止发送（`history` 子包，见“历史行情入口”）；
+  - 取一只证券的日线、5 分钟线或复权因子，校验后写入行情库并记录更新进度（`histupdate` 子包，见“历史更新”；还没有运行时调用方）；
   - 在行情库里保存、更新和查询交易日历，供调度引擎判断交易日（`calendar` 子包，见“交易日历”）；
   - 维护沪深 300 成分股与最多 100 只的自选名单，给出合并结果并在名单变化时通知使用方（`universe` 子包，见“名单”）。
 - **不负责**（均未实现）：
   - 内核侧实时契约的订阅与调用；
-  - proto 消息与 Go 类型之间的转换（由以后实际调用契约的代码负责，转换后必须调用 `Validate()`）；
+  - proto 消息与 Go 类型之间的通用转换（由实际调用契约的代码各自负责，转换后必须调用 `Validate()`）；
   - “快照是否仍算实时价”的判断、发送缓冲、缺口补齐（只在契约里定了规则；`kline` 只列出缺哪些分钟）；
   - 把 `kline` 合成的结果写入 `barstore`；
-  - 按名单取行情、注册定时任务、保存 K 线等取到的数据（`history` 只负责调用，落地的只有交易日历与沪深 300 成分股）；
+  - 按名单取行情、历史更新的运行循环、定时任务、重试退避与告警（`history` 只负责调用，`histupdate` 只处理调用方指定的一项）；
   - 成分股的历史变动、其他指数、查看或手动刷新成分股的接口；
   - 日线合成、盘中临时停市与半天交易（`kline` 不判断某天是不是交易日）；
   - 保存快照、成交额、15 / 30 / 60 分钟线和由 1 分钟合成的 5 分钟线，计算复权价，清理或删除旧数据。
@@ -47,6 +48,8 @@
 | 历史行情入口：职责、调用方约定与已知限制 | [`history/doc.go`](../../kernel/internal/marketdata/history/doc.go)（包注释） |
 | 排队、执行时限、错误分类与关闭；计数上限、预留与结算 | [`history/client.go`](../../kernel/internal/marketdata/history/client.go)、[`history/quota.go`](../../kernel/internal/marketdata/history/quota.go) |
 | 请求计数表 | [`0020_history_request_usage.sql`](../../kernel/internal/store/marketmigrations/0020_history_request_usage.sql) |
+| 历史更新：一轮的步骤、分段与进度推进；响应校验与完整日；进度读写与损坏判定；不支持表 | [`histupdate/updater.go`](../../kernel/internal/marketdata/histupdate/updater.go)（包注释）、[`histupdate/response.go`](../../kernel/internal/marketdata/histupdate/response.go)、[`histupdate/progress.go`](../../kernel/internal/marketdata/histupdate/progress.go)、[`histupdate/support.go`](../../kernel/internal/marketdata/histupdate/support.go) |
+| 更新进度表 | [`0050_history_update_progress.sql`](../../kernel/internal/store/marketmigrations/0050_history_update_progress.sql) |
 | 交易日历：查询与生命周期、存取与损坏判定、内容检查、更新与告警 | [`calendar.go`](../../kernel/internal/marketdata/calendar/calendar.go)、[`storage.go`](../../kernel/internal/marketdata/calendar/storage.go)、[`validate.go`](../../kernel/internal/marketdata/calendar/validate.go)、[`updater.go`](../../kernel/internal/marketdata/calendar/updater.go) |
 | 交易日历表 | [`0030_trading_calendar.sql`](../../kernel/internal/store/marketmigrations/0030_trading_calendar.sql) |
 | 名单：快照、变化通知、启停与锁的顺序；自选名单的读写与校验；成分股的校验、存取与刷新 | [`universe/service.go`](../../kernel/internal/marketdata/universe/service.go)（包注释）、[`universe/watchlist.go`](../../kernel/internal/marketdata/universe/watchlist.go)、[`universe/constituents.go`](../../kernel/internal/marketdata/universe/constituents.go) |
@@ -63,7 +66,7 @@
 1. `manifest.CheckCompatibility` 用 `KernelContracts()` 比对插件清单声明的契约；
 2. 握手请求把内核契约表（含两份行情契约）发给插件，握手校验见 [插件进程托管引擎](plugin-supervisor.md)。
 
-daemon 启动时用 `calendar.Open` 读出本地日历（不联网），插件发起启用后 `calendar.Start`，之后按下文的时机经入口 → `supervisor.Manager.Conn` → 插件取日历；名单服务在插件发起启用后经同一入口取沪深 300 成分股（见“名单”）；其他历史查询没有调用方。`barstore` 只提供内核内部的存取接口，目前没有运行时调用方。
+daemon 启动时用 `calendar.Open` 读出本地日历（不联网），插件发起启用后 `calendar.Start`，之后按下文的时机经入口 → `supervisor.Manager.Conn` → 插件取日历；名单服务在插件发起启用后经同一入口取沪深 300 成分股（见“名单”）。K 线与复权因子的路径是 `histupdate.Updater.Update` → 历史行情入口 → 插件 → 校验 → `barstore` 写入 → 写进度（见“历史更新”），`histupdate` 目前没有运行时调用方，所以 daemon 运行中不会走到；`barstore` 在运行中同样没有调用方。
 
 ## 历史行情入口（`history`）
 
@@ -275,15 +278,15 @@ daemon 在断开网关之后、停用插件之前，先关闭交易日历服务�
 
 成功的空结果只表示来源成功答复并读完了所有页、请求区间内没有可返回的数据（没有行，或全部是停牌日）。契约没有停牌日期字段，停牌日一律不返回。
 
-**空结果不等于“当天无交易”**：插件分不清停牌和“数据还没发布”。内核侧后续的历史更新（**尚未实现**）必须按下面处理，日线和 5 分钟线分开判断，每只证券只看自己的数据：
+**空结果不等于“当天无交易”**：插件分不清停牌和“数据还没发布”。内核侧的历史更新（[`histupdate`](../../kernel/internal/marketdata/histupdate/updater.go)，见“历史更新”）按下面处理，日线和 5 分钟线分开判断，每只证券只看自己的数据：
 
-1. 每次更新从该证券本地最后一根 K 线所在日期（含当天）查到今天，按日期覆盖写入。
-2. 只有同一轮成功查过 D 日，且该证券自己返回了比 D 更晚日期的 K 线，才认定 D 日无交易。
+1. 每次更新从进度里最后确认的日期（含当天）查到 `target`，按日期覆盖写入。这一天不晚于本地最后一根 K 线，所以查询范围只会更大。不能用本地最后一根代替它：一轮要分段查，前几段写入后后面失败时，库里已有较新的 K 线，但按第 5 条这一轮仍是待查；5 分钟线还可能只入库了半天。
+2. 只有同一轮成功查过 D 日，且该证券自己返回了比 D 更晚日期的 K 线，才认定 D 日无交易。实现上进度只推进到本轮返回的最后一个**完整日**：日线是有数据的那一天，5 分钟线是含 14:55 这一根的那一天。
 3. 其余都是未知：保持“待查”，不记为无交易，也不记为已查完。
 4. 不因为某一只证券没有新数据就当晚反复重查。
-5. 待查超过 366 天时分段查，各段都成功才能按第 2 条认定，任何一段失败就都保持待查。
+5. 待查超过 366 天时分段查，各段都成功才能按第 2 条认定，任何一段失败就都保持待查。进度在整轮所有分段都成功之后才写一次。
 
-这套规则假定来源对同一只证券按日期先后发布；若先发布较晚日期、再补较早日期，较早那天会被误认定为无交易。
+这套规则假定来源对同一只证券按日期顺序、整天发布。若先发布较晚日期、再补较早日期，较早那天会被误认定为无交易；中间某天缺失或只入库了半天、而更晚的一天完整时，进度会越过它，之后不再重取。
 
 ### 来源核对结论
 
@@ -301,7 +304,7 @@ daemon 在断开网关之后、停用插件之前，先关闭交易日历服务�
 
 ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权因子虽能取到数据（510300、159919），但 159919 的基数不符合契约“首个事件之前按 1 处理”，**所有 ETF 的复权因子查询返回 `INVALID_ARGUMENT`**。ETF 只核对了 510300、159915 这两只股票 ETF 的日线和 5 分钟线，货币、债券、黄金、跨境等其他类型没有核对；来源若不收录某一类，可能返回成功的空结果。
 
-深市股票（0、30 开头）的复权因子基数没有核对，`ListAdjustFactors` 同样返回 `INVALID_ARGUMENT`、不访问来源；日线和 5 分钟线不受影响。内核对失败的调用按 `max_upstream_requests` 扣减，以后的历史更新应跳过上述未开放的查询。
+深市股票（0、30 开头）的复权因子基数没有核对，`ListAdjustFactors` 同样返回 `INVALID_ARGUMENT`、不访问来源；日线和 5 分钟线不受影响。内核对失败的调用按 `max_upstream_requests` 扣减，所以历史更新（`histupdate` 的不支持表）跳过上述未开放的查询。这张表与插件的 `_source_code` 要两边一起改。
 
 ## eltdx 实时行情插件
 
@@ -417,6 +420,65 @@ ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权
 - 没有数据返回空切片和 `nil` 错误。`HistoryBars` 对 5 分钟和日以外的周期返回 `ErrInvalid`。
 - 每次查询只用一条 `SELECT`，不会读到替换了一半的一天。
 
+## 历史更新（`histupdate`）
+
+`histupdate.Updater` 做一件事：取一只证券的一类数据，写入本地，再推进进度。`New` 接收行情库与 `Source`（`*history.Client` 满足它）。它不读系统时间、不启动协程、不重试、不写审计。**目前没有运行时调用方**：运行循环、定时任务与 daemon 接线尚未实现。
+
+### 取数范围与一轮的步骤
+
+类别有三种：日线、5 分钟线、复权因子。每只证券的每类数据各有一条进度，存在 `history_update_progress`（`symbol`、`kind` 联合主键，`from_day` 是首次取数的开始日、之后不变，`through_day` 是确认到哪一天）。没有行表示从没确认过。
+
+`Update(ctx, sym, kind, target)` 的 `target` 由调用方给出，应是“数据应当已经发布的最近一个交易日”，本包不判断交易日。检查顺序固定：证券、类别、`target`（合法且不早于 1990-01-01）→ 不支持表 → 读进度 → 请求。
+
+| 类别 | 首次取数 | 之后 |
+| --- | --- | --- |
+| 日线 | `target` 减 5 年再加 1 天（减整年得不到 2 月 29 日时取 2 月 28 日） | 从 `through_day` 当天查起 |
+| 5 分钟线 | `target` 减 1 年再加 1 天 | 同上 |
+| 复权因子 | 1990-01-01 起的全部历史 | 每次都查全部历史 |
+
+K 线按最多 366 天分段，从早到晚首尾相接（首次日线 5 段，其余通常 1 段），每段依次请求、整份校验、写入 `barstore`；空段不写数据，也不得出任何结论。全部分段成功后按上文“空结果与‘无交易’认定”推进进度；比原进度晚才写，进度不倒退；一轮下来没有完整日就不写行。首次取数不做段级续取。
+
+写入顺序是先行情、后进度（两个写事务），中间退出时下次重做这一轮，`barstore` 按主键覆盖，不会重复。
+
+复权因子进度里的 `through_day` 只表示“已按这个 `target` 查过全部历史”，**不保证**来源当时已经发布当天的因子，晚到的因子在下一个 `target` 补上；这一行的 `from_day` 固定是 1990-01-01。`through_day` 正好等于 `target` 才跳过，晚于 `target`（以前用过偏快的系统时间）要重新取并改回。
+
+### 结果与错误
+
+| `State` | 含义 | 调用方怎么办 |
+| --- | --- | --- |
+| `StateDone` | K 线：已确认到 `target`；复权因子：已按这个 `target` 查过 | 结束这一项 |
+| `StatePending` | 查询都成功，但来源没有 `target` 当天的完整 K 线：停牌或还没发布 | 不算失败；当晚不因这一只证券反复重查 |
+| `StateUnsupported` | 这类数据不请求，原因见 `Unsupported` | 不算失败 |
+
+| 错误 | 说明 |
+| --- | --- |
+| `ErrInvalid` | 参数不合法，不发请求 |
+| `ErrCorrupt` | 进度行的日期不合法或 `from_day` 晚于 `through_day`；不发请求、不改该行，不当作没有进度 |
+| `ErrBadResponse` | 响应不合格；这一份不写入 |
+| 来源与行情库的错误 | 用 `%w` 包装，`history` 的错误哨兵、ctx 错误与 `status.Code` 仍能识别 |
+
+任何错误都不推进进度，本轮前面已写入的合格数据保留。同一项不得并发调用。
+
+### 响应校验
+
+任何一条不满足，整份响应拒绝：日期是严格的 `YYYY-MM-DD`、真实存在、在请求范围内；按日期、开始时刻严格升序且不重复；日线没有开始时刻；5 分钟线必须有，日期与 `trade_date` 一致，并落在 48 个位置之一（09:30 至 11:25、13:00 至 14:55，间隔 5 分钟，固定 +08:00）；转换为内核类型后 `Validate()` 通过。不检查每天是否满 48 根（契约允许来源缺分钟），也不要求复权因子递增（份额合并会让它变小）。复权因子另要求：本地已有且不晚于 `target` 的除权除息日响应里都有（缺了说明响应不完整），所以空响应只在本地也没有时合格；数值不同的旧因子被覆盖并计入 `Result.Revised`。
+
+### 请求次数上限与不支持表
+
+单次上限：日线与复权因子 5；5 分钟线查询不超过 30 天时 5，超过时 10。`RESOURCE_EXHAUSTED` 原样返回，不自动调大。
+
+不请求的组合：沪、深 ETF 的复权因子（来源数据基数不符合契约）与深市股票的复权因子（基数未核对），与插件现状一致；其余组合都支持。从表中删除一项后，这类证券没有进度，会自动按首次范围取数。
+
+### 已知限制
+
+- 停牌和数据未发布分不清，两种都是 `StatePending`；来源当晚整体没更新时大部分证券都是这个状态，是否整体再试由调用方决定。
+- 长期没有数据的证券按待查天数多查（每 366 天 1 次）；来源完全没有日线的证券每次查 5 段。
+- 当天没有 14:55 这一根时 5 分钟线保持待查，直到之后有完整的一天；数据已写入。
+- 依赖来源按日期顺序、整天发布（见“空结果与‘无交易’认定”）。
+- 来源撤销过某次除权除息时，本地多出的日期会让这只证券的因子一直报 `ErrBadResponse`，旧因子仍可查询。
+- 首次取数每项失败时按次数上限扣减，调用方必须退避，不能连续整轮重试。
+- 不删除本地行情或因子，不提供重置进度的入口；首次范围是代码常量。
+
 ## K 线合成
 
 `kline.Builder` 只负责一只证券的一个交易日：`Resume` / `Interrupt` 报告能否收到行情，`Add` 接收快照，`Bars` / `TakeClosed` / `Gaps` 取结果；`kline.Aggregate` 由 1 分钟线合成更大周期。它不读写库、不联网、不读系统时间、不启动协程。
@@ -495,9 +557,10 @@ ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权
 - 分钟线开始时刻必须是 +08:00 的整分钟，UTC 时刻会被拒绝。
 - `marketdata` 的非测试代码只依赖标准库与 `scheduler/civil`（目前没有 `archtest` 规则锁定这一点，由评审把关）。
 - `barstore` 只依赖标准库、`store`、`marketdata` 与 `scheduler/civil`（`archtest` R39）。
+- `histupdate` 只依赖标准库、历史契约的生成类型、`store`、`marketdata`、`barstore` 与 `scheduler/civil`，不读系统时间、不启动协程（该包的 `TestPackageGuard`）。
 - `history` 除 `clock.go` 外不直接读取系统时间（`TestNoDirectSystemTimeOutsideClockFile`）；`calendar` 只经注入的 `scheduler.Clock` 取时间（该包的 `TestNoDirectSystemTime`，没有豁免文件）。
 - 号段表只应增加号段：删除号段后无法再构造该号段的 `Symbol`，旧数据仍在库里但读不出来，恢复号段后可以重新读出。
-- 行情库不清理旧数据；`0010_bars.sql`、`0020_history_request_usage.sql`、`0030_trading_calendar.sql`、`0040_index_constituents.sql` 合入后只能用新迁移调整表结构，应用过它的行情库会被不认识它的旧内核拒绝打开。
+- 行情库不清理旧数据；`0010_bars.sql`、`0020_history_request_usage.sql`、`0030_trading_calendar.sql`、`0040_index_constituents.sql`、`0050_history_update_progress.sql` 合入后只能用新迁移调整表结构，应用过它的行情库会被不认识它的旧内核拒绝打开。
 - 两份契约只追加字段，不改号、不删字段（`task buf:breaking`）。
 - 历史来源的核对结论见上文“来源核对结论”（仅 baostock）；eltdx 的数量单位、时间标记、快照累计量是否包含盘后量等尚未核实（T1–T6，#221）。
 
