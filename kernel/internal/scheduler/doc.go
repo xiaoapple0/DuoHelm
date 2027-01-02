@@ -3,7 +3,7 @@
 //   - M2.7a 的纯逻辑与类型：交易所时区、交易日历接口与测试实现、任务规格与校验、“下一次 / 最近一次应触发时刻”
 //     的纯函数计算；
 //   - M2.7b 的持久化：迁移 0030_scheduler.sql 的 sched_task / sched_run 两张表、[Store]（任务 Upsert / Delete /
-//     Get / List 与运行记录的写入、读取与状态流转）、进程内回调注册 [Registry]；
+//     Ensure / Get / List 与运行记录的写入、读取与状态流转）、进程内回调注册 [Registry]；
 //   - M2.7c 的运行引擎 [Engine]：由可注入的 [Clock] 驱动的触发循环、放行检查 [Gate]、handler 的超时 / panic 处理、
 //     sched_run 的状态流转、事件发布与重启恢复。
 //
@@ -26,13 +26,16 @@
 // scheduler.task.upsert / scheduler.task.delete 审计（actor 固定为 "kernel"），任一步失败整个事务回滚。
 // 任务规格以版本化 JSON 存在 sched_task.spec：id 与 enabled 只存在于表的列里，不进 JSON；读取时严格解码并重新
 // 校验，损坏的行让 Get / List 返回错误（List 整体失败，不跳过），绝不当作“不存在”。
+//
+// [Store.Ensure] 用于每次启动时登记任务：不存在就新建，规格不同才更新（保留库里的启用状态），规格相同时不写任何
+// 内容，所以 updated_at_ns 不变、停机期间错过的触发仍按补偿规则处理。已有的行读不出来时返回错误，不覆盖。
 // sched_run 的 (task_id, scheduled_for_ns) 唯一，保证同一次触发只记一条：重复写入返回 [ErrRunExists]。
 // 不设外键，删除任务保留历史运行记录。运行记录的状态流转由 [Engine] 通过 [Store.FinishRun] / [Store.FailRunning] 完成。
 //
 // # 回调注册
 //
 // [Registry.RegisterHandler] 注册进程内回调（名字与 Task.Handler 用同一个校验，重复注册返回错误且不覆盖）。
-// M2 没有任何生产环境的 handler，只有测试注册的回调；调度器不调用插件。Upsert 不检查 Handler 是否已注册，
+// M2 没有任何生产环境的 handler，只有测试注册的回调；调度器不调用插件。Upsert / Ensure 不检查 Handler 是否已注册，
 // 触发时未注册的 Handler 记 skipped / handler_not_registered（fail-closed）。
 //
 // # 运行引擎

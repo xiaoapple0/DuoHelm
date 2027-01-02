@@ -234,7 +234,7 @@ func (e *Engine) Stop(ctx context.Context) error {
 	}
 }
 
-// Reload 重新读取全部任务并按当前日历重新计划触发：Store 的 Upsert / Delete 不通知引擎，日历内容变化也不通知，
+// Reload 重新读取全部任务并按当前日历重新计划触发：Store 的 Upsert / Ensure / Delete 不通知引擎，日历内容变化也不通知，
 // 之后调用 Reload 才会生效。任一行损坏时返回错误且保持原计划不变。
 //
 // 规格没变的任务同样重算（日历可能变了）：原计划的时刻还没到就从现在往后算；已经到点但还没处理的，
