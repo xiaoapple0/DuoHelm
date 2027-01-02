@@ -11,7 +11,7 @@
   - 迁移器：嵌入的 `NNNN_<名称>.sql`（主库 `migrations/`、行情库 `marketmigrations/`）、每个库各自的 `schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
   - 数据目录单实例锁：同一目录同一时刻只允许一个 `Store`，两个库共用这一把锁（见下文“单实例锁”）；
 - **不负责**：
-  - 行情业务表与行情读写逻辑：行情库的 K 线与复权因子表由 `kernel/internal/marketdata/barstore` 带迁移 `0010_bars.sql`，历史行情请求计数表 `history_request_usage` 由 `kernel/internal/marketdata/history` 带迁移 `0020_history_request_usage.sql`，交易日历表 `trading_calendar_day` / `trading_calendar_state` 由 `kernel/internal/marketdata/calendar` 带迁移 `0030_trading_calendar.sql`，表结构与读写规则见 [行情契约与基础类型](marketdata.md)；两个库之间的跨库事务（不用 `ATTACH`）；备份、清理、压缩或自动修复损坏的行情库；
+  - 行情业务表与行情读写逻辑：行情库的 K 线与复权因子表由 `kernel/internal/marketdata/barstore` 带迁移 `0010_bars.sql`，历史行情请求计数表 `history_request_usage` 由 `kernel/internal/marketdata/history` 带迁移 `0020_history_request_usage.sql`，交易日历表 `trading_calendar_day` / `trading_calendar_state` 由 `kernel/internal/marketdata/calendar` 带迁移 `0030_trading_calendar.sql`，沪深 300 成分股表 `index_snapshot` / `index_constituent` 由 `kernel/internal/marketdata/universe` 带迁移 `0040_index_constituents.sql`，表结构与读写规则见 [行情契约与基础类型](marketdata.md)；两个库之间的跨库事务（不用 `ATTACH`）；备份、清理、压缩或自动修复损坏的行情库；
   - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度、急停各自在自己的包里带迁移文件（审计的 `audit_log` 见“审计日志”一节，配置的 `config_kv` 见“配置存储”一节，急停的 `halt_state` 见 [halt.md](halt.md)，内核版本记录的 `kernel_run_version` 见末尾“内核版本记录”一节），编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
   - 备份、降级迁移、跨进程并发写入（有意不支持：一个数据目录一个内核进程）。
 
@@ -101,7 +101,7 @@
 
 ## 迁移规则与编号分配
 
-- 两个库各有迁移目录与版本表：主库 `kernel/internal/store/migrations/`，行情库 `kernel/internal/store/marketmigrations/`（`//go:embed marketmigrations`）。**编号互不相关**，两边可以有相同的编号；行情库编号预先分配在 [marketmigrations/README.md](../../kernel/internal/store/marketmigrations/README.md)（`0010` K 线与复权因子、`0020` baostock 每日请求计数、`0030` 交易日历、`0040` 沪深 300 成分股、`0050` 历史行情更新进度）。已落地的是 `0020_history_request_usage.sql`（`history`，每日请求次数）、`0010_bars.sql`（`barstore`，四张表见 [行情契约与基础类型](marketdata.md)）与 `0030_trading_calendar.sql`（`calendar`，两张表），其余尚无迁移文件。两个目录里的每个 `.sql` 文件名都必须登记在同目录 `README.md`（有测试检查）。以下规则两个库相同。
+- 两个库各有迁移目录与版本表：主库 `kernel/internal/store/migrations/`，行情库 `kernel/internal/store/marketmigrations/`（`//go:embed marketmigrations`）。**编号互不相关**，两边可以有相同的编号；行情库编号预先分配在 [marketmigrations/README.md](../../kernel/internal/store/marketmigrations/README.md)（`0010` K 线与复权因子、`0020` baostock 每日请求计数、`0030` 交易日历、`0040` 沪深 300 成分股、`0050` 历史行情更新进度）。已落地的是 `0040_index_constituents.sql`（`universe`，指数快照与成分股两张表，见 [行情契约与基础类型](marketdata.md)）、 `0020_history_request_usage.sql`（`history`，每日请求次数）、`0010_bars.sql`（`barstore`，四张表见 [行情契约与基础类型](marketdata.md)）与 `0030_trading_calendar.sql`（`calendar`，两张表），其余尚无迁移文件。两个目录里的每个 `.sql` 文件名都必须登记在同目录 `README.md`（有测试检查）。以下规则两个库相同。
 - 主库迁移文件在 `kernel/internal/store/migrations/`，命名 `NNNN_<名称>.sql`（四位数字 `0001`–`9999`、名称为小写字母 / 数字 / 下划线），用 `//go:embed migrations` **整目录嵌入**（不是 `migrations/*.sql`：没有匹配文件时编译失败；目录里放 `README.md` 保证始终有可嵌入文件，不要用 `.gitkeep`，以 `.` 或 `_` 开头的文件不会被嵌入）。
 - 迁移器只加载扩展名为 `.sql`（不区分大小写）的条目，`README.md` 等其他文件被忽略；**凡扩展名是 `.sql` 的条目**，文件名不合规、版本重复、版本为 `0000`、是目录或内容为空，`Open` 一律报错（`ErrInvalidMigration`），不会因拼错大小写之类被静默忽略。版本严格唯一、按数字升序应用，不要求连续。
 - 版本表 `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)` 由迁移器自己创建。
@@ -257,7 +257,7 @@ CGO_ENABLED=1 go test -race ./kernel/internal/audit/   # Linux / macOS
 
 ## 配置存储（M2.5：config_kv 与同事务审计）
 
-`kernel/internal/config` 在 `store` 与 `audit` 之上提供按命名空间分组的 JSON 键值配置，每次变更与一条审计记录在**同一个写事务**里提交。它依赖 `store`、`audit` 与 `manifest`（只用 `manifest` 导出的校验函数），不依赖 `secrets`、`scheduler`、`eventbus` 与插件运行时层；目前唯一的调用方是 daemon（M3.3）：`kernel` 命名空间下的 `plugins.disabled`（停用插件列表）由启动时读取、并经控制 API 的 `StopPlugin` / `StartPlugin` 以 `actor = user` 写入，其余键与插件命名空间尚无调用方。
+`kernel/internal/config` 在 `store` 与 `audit` 之上提供按命名空间分组的 JSON 键值配置，每次变更与一条审计记录在**同一个写事务**里提交。它依赖 `store`、`audit` 与 `manifest`（只用 `manifest` 导出的校验函数），不依赖 `secrets`、`scheduler`、`eventbus` 与插件运行时层；目前的调用方是 daemon：`kernel` 命名空间下的 `plugins.disabled`（停用插件列表，M3.3）由启动时读取、并经控制 API 的 `StopPlugin` / `StartPlugin` 以 `actor = user` 写入；`marketdata.watchlist`（自选名单，升序、去重的 JSON 字符串数组，见 [行情契约与基础类型](marketdata.md) 的“名单”）只经 `kernel/internal/marketdata/universe` 读写，经控制 API 的 `UpdateWatchlist` 以 `actor = user` 写入。其余键与插件命名空间尚无调用方。
 
 > **严禁在配置存储里存放密钥。** 值以明文保存在 `duohelm.db` 里，会随数据库文件被备份与拷贝。密钥、口令、令牌、私钥一律走密钥库（`secrets`，M2.6），不得写入配置。审计只记值的 SHA-256 摘要而不记原值，是避免误存的敏感配置再被复制进审计日志的兜底，不是许可；本包无法也不尝试识别值是否敏感。
 

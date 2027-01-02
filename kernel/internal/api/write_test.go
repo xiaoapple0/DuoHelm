@@ -858,6 +858,14 @@ func TestWriteRPCsRequireAuth(t *testing.T) {
 			_, err := c.UnpairGateway(ctx, connect.NewRequest(&kernelv1.UnpairGatewayRequest{GatewayId: "x"}))
 			return err
 		},
+		"ListWatchlist": func() error {
+			_, err := c.ListWatchlist(ctx, connect.NewRequest(&kernelv1.ListWatchlistRequest{}))
+			return err
+		},
+		"UpdateWatchlist": func() error {
+			_, err := c.UpdateWatchlist(ctx, connect.NewRequest(&kernelv1.UpdateWatchlistRequest{Add: []string{"600000.SH"}}))
+			return err
+		},
 		"Halt":   func() error { _, err := c.Halt(ctx, connect.NewRequest(&kernelv1.HaltRequest{})); return err },
 		"Resume": func() error { _, err := c.Resume(ctx, connect.NewRequest(&kernelv1.ResumeRequest{})); return err },
 	}
@@ -868,7 +876,7 @@ func TestWriteRPCsRequireAuth(t *testing.T) {
 	e.w.mu.Lock()
 	halts := len(e.w.halts)
 	e.w.mu.Unlock()
-	if e.w.state("a") != PluginOff || len(disabled) != 0 || len(saves) != 0 || len(audits) != 0 || halts != 0 || e.w.gw.callCount() != 0 {
+	if e.w.state("a") != PluginOff || len(disabled) != 0 || len(saves) != 0 || len(audits) != 0 || halts != 0 || e.w.gw.callCount() != 0 || e.wl.callCount() != 0 {
 		t.Error("未鉴权的写操作不得产生任何副作用")
 	}
 }

@@ -2,7 +2,7 @@
 
 本参考文档描述内核对本机客户端开放的控制面：状态文件 `kernel/apistate`（M3.2a）、Connect 服务端 `kernel/internal/api`（M3.2a 骨架、M3.2b 只读查询、M3.2c 写操作、M3.2d 事件流）与 `duohelm daemon` 里的装配（`kernel/cmd/duohelm`，M3.3）。契约本身（`duohelm.kernel.v1.KernelService` 的方法与消息）定义在 [`proto/duohelm/kernel/v1/kernel.proto`](../../proto/duohelm/kernel/v1/kernel.proto)，Go 生成物在 [`gen/go/duohelm/kernel/v1/`](../../gen/go/duohelm/kernel/v1)。
 
-> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、六个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`、Issue #87 P8.0 的本机专用有序停机 `Shutdown`）、三个跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`，Issue #85 G3b-1）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。跨机网关（G3b-1）另装配 `gatewayclient.Manager`，详见下文“跨机网关（Issue #85 G3b-1）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端，M3.4b 起 `plugin` / `task` / `audit` 子命令覆盖全部只读查询与插件写操作，M3.4c 起 `halt` / `resume` / `events` 覆盖急停、解除与事件流；M3.5a 起 `duohelm tui`（`kernel/tui`）提供状态栏与插件卡片墙，M3.5b 起 TUI 另有急停 / 解除、任务面板、`WatchEvents` 事件驱动刷新与断线重连。
+> **目前实现到 daemon 装配（M3.3）**：服务端已实现契约里的全部 RPC：`GetStatus`、六个只读查询 RPC（`ListPlugins`、`ListTasks`、`ListTaskRuns`、`ListAudit`、`VerifyAudit`、`GetHalt`）、六个写 RPC（`StartPlugin` / `StopPlugin` / `PausePlugin`、`Halt` / `Resume`、Issue #87 P8.0 的本机专用有序停机 `Shutdown`）、三个跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`，Issue #85 G3b-1）、两个自选名单 RPC（`ListWatchlist`、`UpdateWatchlist`）与服务端流 `WatchEvents`。`duohelm daemon` 已装配它：默认启动时在 `127.0.0.1` 随机端口启动控制 API 并写状态文件（`--api=false` 关闭），适配器把 `supervisor`、`scheduler`、`audit`、`halt`、`config`、`eventbus` 接到 `api` 的数据来源、执行方与事件源接口上，全局急停控制器同时作为调度器的 `Gate`；详见下文“daemon 中的装配（M3.3）”。跨机网关（G3b-1）另装配 `gatewayclient.Manager`，详见下文“跨机网关（Issue #85 G3b-1）”。客户端侧见 [CLI 与 TUI](cli-tui.md)：`kernel/client` 读取状态文件并拨号（M3.4a），`duohelm status` 已是第一个真实客户端，M3.4b 起 `plugin` / `task` / `audit` 子命令覆盖全部只读查询与插件写操作，M3.4c 起 `halt` / `resume` / `events` 覆盖急停、解除与事件流；M3.5a 起 `duohelm tui`（`kernel/tui`）提供状态栏与插件卡片墙，M3.5b 起 TUI 另有急停 / 解除、任务面板、`WatchEvents` 事件驱动刷新与断线重连。
 
 ## 职责与边界
 
@@ -15,6 +15,7 @@
   - 五个写 RPC（M3.2c；Issue #87 P8.0 另增本机专用的 `Shutdown`，见“有序停机”一节）：插件启停暂停的错误映射、停用列表 `plugins.disabled` 的串行化读改写与持久化失败提示、`StopPlugin` 幂等、插件操作审计；`Halt` / `Resume` 的参数校验与转发；
   - 事件流 `WatchEvents`（M3.2d）：订阅前缀的严格校验与流内过滤、总线事件到契约事件的映射、流内 `seq`、丢弃通知与心跳；
   - 跨机网关三个 RPC 与 `gateway.state` 事件映射（Issue #85 G3b-1）：错误映射、配对码脱敏、与客户端取消脱钩的操作 context；
+  - 自选名单两个 RPC：错误映射与 `watchlist.update` 审计（见“自选名单”一节）；
   - 本机 `RemoteAdminService`（Issue #86 R3b）：独立于 `KernelService` 的远程管理本机管理面，只挂在回环控制 API 的 guard 之后，远程 HTTPS 端口不挂载（见下文“本机 RemoteAdminService（Issue #86 R3b）”）。
 - **不负责**：
   - 与内核各子系统的接线：`api` 只依赖本包里定义的小接口，由 daemon（`kernel/cmd/duohelm/controlapi.go`，M3.3）的适配器把 `supervisor`、`scheduler`、`audit`、`config`、`halt`、`eventbus` 接上；
@@ -51,6 +52,8 @@
 | 有序停机 RPC `Shutdown`（Issue #87 P8.0）：`ShutdownController` 接口、参数校验、`kernel.shutdown` 审计、受理标记；`Options.Shutdown` 只供 `Serve` 注入 | [`kernel/internal/api/shutdown.go`](../../kernel/internal/api/shutdown.go)、[`shutdown_test.go`](../../kernel/internal/api/shutdown_test.go) |
 | 跨机网关 RPC（`ListGateways`、`PairGateway`、`UnpairGateway`）、`GatewayController` 接口、`GatewayInfo` / `GatewayState` / `PairingCode` 与网关错误哨兵、`gateway.state` 的值类型 `GatewayStateEvent`（`events.go`） | [`kernel/internal/api/gateway.go`](../../kernel/internal/api/gateway.go)、[`events.go`](../../kernel/internal/api/events.go) |
 | 本机 `RemoteAdminService`（Issue #86 R3b）：`RemoteAdminController` 接口与值类型、`RemoteCredential`、参数校验与错误映射、`Options.RemoteAdmin` 挂载；契约 `remote_admin.proto` | [`kernel/internal/api/remoteadmin.go`](../../kernel/internal/api/remoteadmin.go)、[`server.go`](../../kernel/internal/api/server.go)、[`proto/duohelm/kernel/v1/remote_admin.proto`](../../proto/duohelm/kernel/v1/remote_admin.proto)；daemon 适配器 [`kernel/cmd/duohelm/remoteadmin.go`](../../kernel/cmd/duohelm/remoteadmin.go)；测试 `kernel/internal/api/remoteadmin_test.go` 与 `kernel/cmd/duohelm/remoteadmin_test.go` |
+| 自选名单 RPC、`WatchlistController` 接口、错误映射与审计 | [`kernel/internal/api/watchlist.go`](../../kernel/internal/api/watchlist.go) |
+| 自选名单适配器 `watchlistAdapter` | [`kernel/cmd/duohelm/watchlist.go`](../../kernel/cmd/duohelm/watchlist.go) |
 | 网关适配器 `gatewayAdapter`、急停转发 `haltForwarder`、daemon 装配 | [`kernel/cmd/duohelm/gateway.go`](../../kernel/cmd/duohelm/gateway.go)、[`daemon.go`](../../kernel/cmd/duohelm/daemon.go) |
 | 网关 RPC 与装配的测试 | [`kernel/internal/api/gateway_test.go`](../../kernel/internal/api/gateway_test.go)、[`kernel/cmd/duohelm/gateway_test.go`](../../kernel/cmd/duohelm/gateway_test.go)、[`kernel/client/gateway_test.go`](../../kernel/client/gateway_test.go) |
 | 依赖方向规则 R1（含 `kernel/apistate`、`kernel/client`）、R16、R17、R18（`halt`）、R19（cobra）、R20（`charmbracelet`） | [`kernel/archtest/rules_test.go`](../../kernel/archtest/rules_test.go) 的 `importRules` |
@@ -230,19 +233,19 @@
 
 `duohelm daemon`（`kernel/cmd/duohelm`）在 M2 的装配顺序上插入全局急停与控制 API。完整顺序（粗体为 M3.3 新增）：
 
-`store.Open`（数据目录单实例锁 + 迁移）→ `audit.Verify`（失败拒绝启动）→ `store.OpenMarket`（行情库，失败拒绝启动）→ 密钥库 → 写审计 `kernel.start` → 创建事件总线 → **`halt.Open`（行不合法即拒绝启动）** → **读取 `kernel/plugins.disabled`（值非法即拒绝启动）** → 创建历史行情入口（只构造，不调用插件） → 打开交易日历（只读本地，不联网） → 调度引擎（**`Options.Gate` 为急停控制器**） → 插件托管（**`plugins.disabled` 中的插件仍登记进 `Manager`、状态为 `off`，但不启动**） → **控制 API 启动并写 `api.json`**。
+`store.Open`（数据目录单实例锁 + 迁移）→ `audit.Verify`（失败拒绝启动）→ `store.OpenMarket`（行情库，失败拒绝启动）→ 密钥库 → 写审计 `kernel.start` → 创建事件总线 → **`halt.Open`（行不合法即拒绝启动）** → **读取 `kernel/plugins.disabled`（值非法即拒绝启动）** → 创建历史行情入口（只构造，不调用插件） → 打开名单服务（`universe.Open`，只读本地；自选名单的配置值不合法或行情库读取失败即拒绝启动） → 打开交易日历（只读本地，不联网） → 调度引擎（**`Options.Gate` 为急停控制器**） → 插件托管（**`plugins.disabled` 中的插件仍登记进 `Manager`、状态为 `off`，但不启动**） → 启动交易日历与名单服务的后台协程（`calendar.Start`、`universe.Start`） → **控制 API 启动并写 `api.json`**。
 
 - **`halt.Open` 失败拒绝启动（Fail-Closed）**：`halt_state` 读不出或行不合法意味着“是否急停”未知，不当作“未急停”。启动时若处于急停状态，日志记一条警告。因为 `kernel.start` 已写入，拒绝启动也会经收尾路径写 `kernel.stop`（`reason = startup_failed`）。
 - **`plugins.disabled` 的读取口径**：键不存在是空列表；值必须是**元素非空的 JSON 字符串数组**，`null`、对象、非字符串元素、空字符串元素、数组之后的多余内容都是非法值，拒绝启动，错误信息指明配置键 `kernel/plugins.disabled`（`config` 的 `kernel` 命名空间）。列表里有插件目录中不存在的名字时只记警告日志。`api` 的 `LoadDisabled` 用同一个解析函数，所以运行期读到非法值同样是错误而不是空列表。
 - **被停用的插件**：用目录名登记进 `Manager`（客户端能看到它处于 `off` 且 `disabled = true`，并能 `StartPlugin`），但不参与 `StartAll`。因为 `Manager.StartAll` 会启动全部已登记的插件，这些插件在 `StartAll` 之后才登记；此前没有任何东西能操作它们（控制 API 在最后才启动），所以不存在被误启动的窗口。
 - **控制 API 最后启动**：全部插件与调度器就绪之后才开放，客户端看到的是装配完整的内核。监听 `127.0.0.1` 的随机端口，不提供修改监听地址的参数（远程访问由 [远程网页管理](remote-web.md) 另行提供，不经本回环 API）。启动失败（监听、状态文件写入）拒绝整个 daemon 启动。
 - **`--api=false`**：不启动控制 API、不监听端口、不写状态文件，日志写明“控制 API 已关闭”；其余装配（含急停与停用列表）照常。默认开启。`--api false`（空格分隔）不是合法写法（布尔参数只认 `--api`、`--api=true`、`--api=false`），会作为多余的位置参数被拒绝。
-- **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后停急停转发并断开网关，再关闭交易日历服务、历史行情入口（见 [行情契约与基础类型](marketdata.md)），之后才是——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`（行情库随它一起关闭）。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
+- **停机顺序**：**最先**关闭控制 API（取消活跃的事件流、关闭 HTTP 服务、删除自己写的状态文件；预算为 `shutdownTimeout`，独立于后面的收尾预算），然后停急停转发并断开网关，再关闭交易日历服务、名单服务、历史行情入口（见 [行情契约与基础类型](marketdata.md)），之后才是——停用插件 → 排空 `plugin.state` 队列 → `scheduler.Stop` → 关闭事件总线 → 写 `kernel.stop` → 关闭密钥库 → 关闭 `store`（行情库随它一起关闭）。这样停机期间不会再有客户端写操作与插件停用、审计收尾交错，有活跃 `WatchEvents` 流时也不会卡到超时。
 - **状态文件残留**：内核崩溃后 `api.json` 会留下；新实例启动时 `apistate.Write` 原子覆盖它（数据目录单实例锁保证不会覆盖仍在运行的实例）。客户端对“文件在但进程已退出”的处理：连接被拒绝时 `kernel/client` 返回 `ErrNotRunning` 并提示状态文件可能残留，CLI 退出码为 3（见 [CLI 与 TUI](cli-tui.md)）。
 
 ### 适配器
 
-`api` 不导入其他 `kernel/internal` 包，适配器全部在 `kernel/cmd/duohelm/controlapi.go`：
+`api` 不导入其他 `kernel/internal` 包，适配器在 `kernel/cmd/duohelm` 的 `controlapi.go`（下表）、`gateway.go` 与 `watchlist.go`（`watchlistAdapter`：`universe.Service` → `WatchlistController`，`ErrInvalid` / `ErrLimit` 映射为 `api.ErrInvalidArgument` / `ErrWatchlistLimit`）：
 
 | 适配器 | 实现的 `api` 接口 | 对接 | 要点 |
 | --- | --- | --- | --- |
@@ -255,7 +258,7 @@
 
 ### 测试钩子
 
-`daemonConfig.ready` 的参数从 `*supervisor.Manager` 扩展为 `daemonReady`：`Manager`、`APIState`（地址与 Token，`--api=false` 时为零值）、`DataDir`、`Market`（已打开的行情库）、`History`（历史行情入口）、`Calendar`（交易日历服务）、`Tasks`（`scheduler.Store`）与 `Engine`；它在全部插件已发起启用、控制 API 已启动之后调用一次。`daemonConfig.setupScheduler` 在调度器启动之前交出 handler 注册表，供测试注册测试 handler（daemon 自身不注册任何业务 handler）；`daemonConfig.DisableAPI` 对应 `--api=false`。`daemonConfig.calendarTune` 在打开交易日历前调整它的选项（测试用它替换数据来源），只作用于日历服务，引擎与任务适配器仍用系统时间。
+`daemonConfig.ready` 的参数从 `*supervisor.Manager` 扩展为 `daemonReady`：`Manager`、`APIState`（地址与 Token，`--api=false` 时为零值）、`DataDir`、`Market`（已打开的行情库）、`History`（历史行情入口）、`Calendar`（交易日历服务）、`Universe`（名单服务）、`Tasks`（`scheduler.Store`）与 `Engine`；它在全部插件已发起启用、控制 API 已启动之后调用一次。`daemonConfig.setupScheduler` 在调度器启动之前交出 handler 注册表，供测试注册测试 handler（daemon 自身不注册任何业务 handler）；`daemonConfig.DisableAPI` 对应 `--api=false`。`daemonConfig.calendarTune` 在打开交易日历前调整它的选项（测试用它替换数据来源），只作用于日历服务，引擎与任务适配器仍用系统时间。`daemonConfig.universeTune` 在打开名单服务前调整它的选项（测试用它替换成分股来源、时间与节拍）。
 
 ### 端到端测试
 
@@ -290,13 +293,29 @@
 
 **操作与客户端连接脱钩**：`PairGateway` / `UnpairGateway` 的 context 脱离客户端请求的取消（客户端 Ctrl+C 或断线不会把操作中断在“网关已消耗配对码、内核尚未持久化”的半途），但在服务端 `Shutdown` 时取消，并有 60 秒总时限。
 
-**daemon 装配顺序**：`halt.Open` 之后创建 `gatewayclient.Manager`（`HaltState` 取急停控制器的当前状态）→ 启动 `haltForwarder`（订阅 `kernel.halt`，每条事件调用 `Manager.HaltChanged`）→ `Manager.Start`（读出 `gateway_peers`，为每个已启用网关启动连接；读不到或行不合法**拒绝启动 daemon**，状态未知不等于没有网关；密钥库不可用时全部为 `locked`，不连接）→ 控制 API（`Options.Gateways` 必填）。`--api=false` 时已配对的网关仍保持连接与急停同步，只是没有配对入口。**停机顺序**：控制 API 先关闭 → `haltForwarder` 停止 → `Manager.Close`（有序断开全部网关连接并等常驻协程退出）→ 关闭历史行情入口 → 停用插件 → …… → 关闭密钥库 → 关闭 `store`；`Manager` 在密钥库与存储关闭之前停止，之后没有任何东西再使用它们。网关侧检测到心跳中断后自行进入失联保护，这是停机时期望的结果。
+**daemon 装配顺序**：`halt.Open` 之后创建 `gatewayclient.Manager`（`HaltState` 取急停控制器的当前状态）→ 启动 `haltForwarder`（订阅 `kernel.halt`，每条事件调用 `Manager.HaltChanged`）→ `Manager.Start`（读出 `gateway_peers`，为每个已启用网关启动连接；读不到或行不合法**拒绝启动 daemon**，状态未知不等于没有网关；密钥库不可用时全部为 `locked`，不连接）→ 控制 API（`Options.Gateways` 必填）。`--api=false` 时已配对的网关仍保持连接与急停同步，只是没有配对入口。**停机顺序**：控制 API 先关闭 → `haltForwarder` 停止 → `Manager.Close`（有序断开全部网关连接并等常驻协程退出）→ 关闭历史行情入口 → 停用插件 → …… → 关闭密钥库 → 关闭 `store`（历史行情入口之前还有交易日历与名单服务的关闭）；`Manager` 在密钥库与存储关闭之前停止，之后没有任何东西再使用它们。网关侧检测到心跳中断后自行进入失联保护，这是停机时期望的结果。
 
 **急停同步**：急停 / 解除后，转发器通知 `Manager`，它重读当前急停状态并向每个在线网关推送 `SyncSafetyState`（上线 / 重连对账时同样带上当时的状态）。事件总线至多一次且缓冲满会丢弃：`Manager` 每次推送都重读急停状态，通知被合并也不会推旧值；即使通知被丢，会话在下一次心跳的 Pong 里发现网关回报的 `halted` 与内核不一致时同样重新同步，最长延迟一个心跳间隔（5 秒）。
 
 **远程角色表**（`Shutdown` 例外：本机专用，登记在 `localOnly`，见下节“有序停机”）：#86 R1c 已在 `kernel/internal/remote/authz.go` 登记：`PairGateway` / `UnpairGateway` 为 `admin` 且需二次验证（`requireReauth`），`ListGateways` 为只读（`readonly` 起）；`remote` 的全方法遍历测试会在 `KernelService` 新增方法而未登记时失败。**客户端**：`kernel/client` 嵌入生成的 `KernelServiceClient`，三个方法随契约自动可用并同样带 Token 与客户端类型；CLI 子命令 `duohelm gateway list|pair|unpair` 由 G3b-2 落地（见 [CLI 与 TUI](cli-tui.md) 的“网关命令”一节）；TUI 没有网关界面。
 
 测试：`kernel/internal/api/gateway_test.go`（假 `GatewayController`：排序与映射、错误映射、配对码在错误 / 日志 / 警告 / 格式化中被抹掉、与客户端取消脱钩与随 `Shutdown` 取消、事件映射与不认识的状态）与 `kernel/cmd/duohelm/gateway_test.go`（真实 daemon + 真实 mTLS gRPC 假网关：配对到上线、急停 / 解除下发、停机时网关连接已断开、解除配对、无密钥库 Fail-Closed 且不联系网关、重启带急停状态对账、行不合法拒绝启动、适配器错误映射与 actor 口径）。
+
+## 自选名单（`ListWatchlist` / `UpdateWatchlist`）
+
+名单本身的保存与校验见 [行情契约与基础类型](marketdata.md) 的“名单”。`api` 经小接口 `WatchlistController` 使用它（R16），`Options` 与 `HandlerOptions` 的 `Watchlist` 都必填。
+
+| 方法 | 请求 | 响应 | 远程角色 |
+| --- | --- | --- | --- |
+| `ListWatchlist` | 无 | 当前名单（内存读取）、上限 | `readonly` |
+| `UpdateWatchlist` | 要添加的代码、要删除的代码 | 操作后的名单、上限、实际新增与实际删除的代码 | `ops`，不需要二次验证 |
+
+- **错误映射**：参数不合法为 `InvalidArgument`，超过上限为 `ResourceExhausted`，说明经 `scrub` 去掉控制字符并截断；其他错误按现有口径（取消或超时 `Canceled`，其余 `Internal`），不回显底层原因。
+- **审计**：名单真的变化后写一条 `watchlist.update`（actor `user`，payload 含 `added`、`removed`、`count`、`client`，并入远程设备信息）；配置存储另写一条 `config.change`，两条不在同一事务里。写审计不受客户端断开影响；审计写入失败不撤销名单，返回 `Internal` 并写明“已生效，但审计记录写入失败”。没有变化或操作失败时不写。
+- **顺序**：修改与写审计整体在 `WatchlistLock` 内，本机与远程并发修改时审计顺序与生效顺序一致。
+- `--api=false` 时名单照常读取与维护，只是不能经本机 API 修改。
+
+测试：`kernel/internal/api/watchlist_test.go` 与 `kernel/cmd/duohelm/watchlist_test.go`。
 
 ## 有序停机 `Shutdown`（Issue #87 P8.0）
 
@@ -323,6 +342,7 @@ daemon 此前只响应 `os.Interrupt` / `SIGTERM`。桌面外壳在 Windows 上�
 - **`NewServiceHandler(HandlerOptions) (path, http.Handler)`**：只有服务实现，**没有**监听、不写状态文件、**不含**任何 Host / Origin / Bearer 校验。`Serve` 内部用同一份实现（`newService` + `kernelService`）再套 guard，所以本机控制 API 的行为与测试不变，两条路径的 RPC 语义一致（`TestServiceHandlerMatchesGuardedServer` 对同样的请求逐字段比较响应与副作用）。调用方必须在它前面自行完成全部认证与请求防护，不得把它直接暴露到任何监听上。`HandlerOptions` 的字段与 `Options` 中同名字段一致（数据来源与执行方全部必填，缺失时 `NewServiceHandler` panic，`HandlerOptions.Validate()` 可先取得错误）。
 - **`HandlerOptions.StreamContext`**：被取消时经该 handler 打开的 `WatchEvents` 流与网关写操作随之结束；调用方关闭自己的 `http.Server` 之前必须先取消它（`nil` 表示永不取消，`Shutdown` 会一直等到长流自己断开）。
 - **`PluginLock`**（`Options` 与 `HandlerOptions` 都有）：串行化 `StartPlugin` / `StopPlugin` 的停用列表读改写。本机 `Serve` 与远程 handler 共用同一份 `plugins.disabled` 时，daemon 必须给两边传**同一把**锁；`nil` 为各自独立的互斥锁。
+- **`WatchlistLock`**（`Options` 与 `HandlerOptions` 都有）：串行化 `UpdateWatchlist` 及其审计，两个 handler 同样必须传同一把锁，否则 `watchlist.update` 审计的先后可能与生效顺序相反。
 - **`WithClient(ctx, client)`**：前置层鉴权后固定客户端类型（远程固定 `web`），经 `ParseClient` 规整。context 里没有标注时，handler 回退到 `DuoHelm-Client` 头（与 guard 同一口径，缺失或不认识为 `unknown`），客户端自报的头不得覆盖前置层固定的值。
 - **`WithAuditMeta(ctx, meta)` / `AuditMetaFrom(ctx)`**：前置层把 `device_id`、`role`、`remote_addr` 等字段放进 context。规则：多次注入合并、同名键以后注入的为准；`meta` 被浅拷贝，`AuditMetaFrom` 返回副本；**合并进 payload 时服务端字段优先**（元数据里与 `name`、`plugin_id`、`client` 同名的键被丢弃，调用方不能借元数据改写服务端字段）；没有元数据时 payload 与改动前逐字节一致。元数据不是认证凭据，不得放入口令、Token、Cookie 等敏感值。
 
@@ -334,7 +354,7 @@ daemon 此前只响应 `os.Interrupt` / `SIGTERM`。桌面外壳在 Windows 上�
 ## 远程网页管理的 daemon 装配（Issue #86 R3a-2）
 
 `duohelm daemon` 创建 `remoteController`（第 8a 步，R3b 起先于本机控制 API 创建，因为 `RemoteAdminService` 经它启停；此时只构造、不读库、不监听；第 8b 步按 `remote_settings` 启动）（`kernel/cmd/duohelm/remotectl.go`），把 R0 的 `api.NewServiceHandler` 注入 `remote.Server`：
-- **共享与隔离**：远程 handler 与本机 `api.Serve` 使用同一份 `api.HandlerOptions`（同一批插件 / 任务 / 审计 / 急停 / 事件 / 网关适配器）与**同一把** `PluginLock`（二者并发 `StartPlugin` / `StopPlugin` 不会互相覆盖 `plugins.disabled`），但各有自己的 `StreamContext`：停止远程只取消远程的 `WatchEvents` 流，不影响本机控制 API。`remoteAuditInjector` 对每个已认证请求执行 `api.WithClient(ctx, web)` 与 `api.WithAuditMeta(ctx, AuditInfo.Meta())`，所以远程操作写入的 `plugin.*` / `kernel.halt` / `kernel.resume` 审计带 `client = web`、`device_id`、`role`、`remote_addr`。
+- **共享与隔离**：远程 handler 与本机 `api.Serve` 使用同一份 `api.HandlerOptions`（同一批插件 / 任务 / 审计 / 急停 / 事件 / 网关适配器）与**同一把** `PluginLock`（二者并发 `StartPlugin` / `StopPlugin` 不会互相覆盖 `plugins.disabled`）和**同一把** `WatchlistLock`，但各有自己的 `StreamContext`：停止远程只取消远程的 `WatchEvents` 流，不影响本机控制 API。`remoteAuditInjector` 对每个已认证请求执行 `api.WithClient(ctx, web)` 与 `api.WithAuditMeta(ctx, AuditInfo.Meta())`，所以远程操作写入的 `plugin.*` / `kernel.halt` / `kernel.resume` 审计带 `client = web`、`device_id`、`role`、`remote_addr`。
 - **`--api=false`**：只关闭本机控制 API，不影响远程按 `remote_settings` 启动；远程默认关闭，`remote_settings.enabled = 0`（或没有该行）时不监听、不占端口。
 - **停机**：收尾最先 `remoteController.Close`（取消远程长流 → 停监听 → 等协程退出），之后才关闭本机控制 API，网关与存储随后关闭。
 - 控制器的启停 / 热生效语义、失败处理与已知边界见 [本地存储](storage.md) 的“daemon 装配与热生效控制器（R3a-2）”要点；测试见 `kernel/cmd/duohelm/remotectl_test.go` 与 `e2e_remote_test.go`。

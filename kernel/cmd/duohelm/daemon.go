@@ -28,6 +28,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/calendar"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/history"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/universe"
 	"github.com/xiaoapple0/duohelm/kernel/internal/remote"
 	"github.com/xiaoapple0/duohelm/kernel/internal/runver"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
@@ -50,6 +51,9 @@ const (
 // 收尾动作必须用脱离取消的上下文，但不能无限等待。
 // 预算在插件停用与 plugin.state 队列排空之后才开始计时，所以慢停的插件不会耗尽它。
 const shutdownTimeout = 30 * time.Second
+
+// universeInterval 是名单服务检查“成分股是否该刷新”的间隔；是否真的取数由名单服务判断。
+const universeInterval = 10 * time.Minute
 
 // daemonConfig 是 daemon 子命令的配置。除命令行参数外的字段只供测试注入，命令行无法设置。
 type daemonConfig struct {
@@ -105,6 +109,8 @@ type daemonConfig struct {
 	// calendarTune 在打开交易日历之前调整它的选项（测试用它替换数据来源与时钟）；nil 表示不调整。
 	// 它只作用于日历服务：调度引擎与任务适配器仍用系统时间。
 	calendarTune func(*calendar.Options)
+	// universeTune 在打开名单服务之前调整它的选项（测试用它替换成分股来源、时间与节拍）；nil 表示不调整。
+	universeTune func(*universe.Options)
 }
 
 // daemonReady 是 ready 钩子交出的、daemon 已装配好的组件（只供测试）。API 未启动（--api=false）时 APIState 为零值。
@@ -120,6 +126,8 @@ type daemonReady struct {
 	History *history.Client
 	// Calendar 是交易日历服务（调度引擎与任务适配器共用），停机时在历史行情入口之前关闭。
 	Calendar *calendar.Service
+	// Universe 是名单服务（沪深 300 成分股与自选名单），停机时在历史行情入口之前关闭。
+	Universe *universe.Service
 	// Tasks 与 Engine 让测试登记任务并让引擎重新装载（Reload）。
 	Tasks  *scheduler.Store
 	Engine *scheduler.Engine
@@ -342,11 +350,13 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //     再写审计 kernel.start（version、schema_version、keyring_backend）；
 //  5. 创建事件总线，halt.Open 读出全局急停状态（行不合法即拒绝启动，Fail-Closed），读取 config 的 kernel/plugins.disabled
 //     （值不是合法的 JSON 字符串数组即拒绝启动，键不存在是空列表），创建历史行情入口（history.Client，此时只构造、不调用插件），
+//     打开名单服务（universe.Open，只读本地数据；自选名单的配置值不合法或行情库读取失败即拒绝启动，本地成分股内容不合法
+//     不拒绝启动），
 //     打开交易日历（calendar.Open，只读本地行情库、不联网；日历缺失或损坏不拒绝启动），
 //     启动调度器（日历为上述交易日历、Gate 为急停控制器、不注册任何任务）；
 //  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
 //     plugins.disabled 里的插件仍登记进 Manager（状态 off），只是不启动；之后启动交易日历的更新协程（calendar.Start），
-//     日历内容变化时它调用 Engine.Reload；
+//     日历内容变化时它调用 Engine.Reload；再启动名单服务的成分股刷新协程（universe.Start，节拍间隔 universeInterval）；
 //  7. 创建远程网页管理的热生效控制器（remoteController，Issue #86 R3a-2；此时只构造，不读库、不监听），随后启动控制 API（kernel/internal/api）并写状态文件
 //     <数据目录>/api.json（--api=false 时跳过）。控制 API 同时挂载本机专用的 RemoteAdminService（Issue #86 R3b，remoteAdminAdapter），它经控制器启停远程服务；
 //  8. 按 remote_settings 启动远程服务：仅当 remote_settings.enabled = 1 才监听 HTTPS，默认不监听；
@@ -357,7 +367,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 // 转给它，急停与解除时向在线网关推送 SyncSafetyState；控制 API 的 ListGateways / PairGateway / UnpairGateway 经 gatewayAdapter 接到它。
 // --api=false 时仍保持已配对网关的连接与急停同步，只是没有配对入口。
 //
-// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭交易日历服务（取消取数并等更新协程退出，之后不再取数、写库或 Reload）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
+// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭交易日历服务（取消取数并等更新协程退出，之后不再取数、写库或 Reload）→ 关闭名单服务（取消取数并等刷新协程退出）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
 // → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（依次关闭行情库、主库，再释放锁）。
 // 以后使用行情库的服务必须在 st.Close() 之前停止。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
@@ -489,6 +499,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		rctl *remoteController
 		hist *history.Client
 		cal  *calendar.Service
+		uni  *universe.Service
 
 		gwMgr *gatewayclient.Manager
 		fwd   *haltForwarder
@@ -536,6 +547,14 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 				errs = append(errs, fmt.Errorf("关闭交易日历服务: %w", e))
 			}
 			ccancel()
+		}
+		// 名单服务同样是历史行情入口的调用方，在入口之前停。
+		if uni != nil {
+			uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
+			if e := uni.Close(uctx); e != nil {
+				errs = append(errs, fmt.Errorf("关闭名单服务: %w", e))
+			}
+			ucancel()
 		}
 		// 在停用插件之前关闭历史行情入口：进行中的调用在这里取消并结束，不与插件停用和行情库关闭交错。
 		// 超时只记入错误，后面的步骤照常进行。
@@ -632,6 +651,18 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	if err != nil {
 		return fail(fmt.Errorf("创建历史行情入口: %w", err))
 	}
+	// 名单服务同样先于调度器打开，之后的定时任务可以直接使用；刷新协程等插件发起启用之后才启动。
+	// 定时器的 Stop 用 defer：它在本函数返回时执行，晚于 teardown 里的 Close。
+	uniTicker := time.NewTicker(universeInterval)
+	defer uniTicker.Stop()
+	uniOpts := universe.Options{Config: cfgStore, Market: market, Source: hist, Logger: logger, Now: time.Now, Tick: uniTicker.C}
+	if cfg.universeTune != nil {
+		cfg.universeTune(&uniOpts)
+	}
+	uni, err = universe.Open(ctx, uniOpts)
+	if err != nil {
+		return fail(fmt.Errorf("打开名单服务，拒绝启动: %w", err))
+	}
 	// 交易日历在调度器启动之前读好（调度器启动时要据它做恢复判断）；更新协程等插件发起启用之后才启动。
 	calOpts := calendar.Options{Market: market, Source: hist, Logger: logger, SourceStarting: historySourceStarting}
 	if cfg.calendarTune != nil {
@@ -718,9 +749,11 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	if err := cal.Start(eng.Reload); err != nil {
 		return fail(fmt.Errorf("启动交易日历更新: %w", err))
 	}
+	// 插件还没启动好时这一次取数失败，下一个节拍再取。
+	uni.Start()
 
 	// 7. 控制 API：全部插件与调度器就绪之后才开放，客户端看到的永远是完整装配好的内核。
-	// 本机控制 API 与远程网页管理共用同一套适配器与同一把 PluginLock（二者读改写同一份停用列表）。
+	// 本机控制 API 与远程网页管理共用同一套适配器、同一把 PluginLock（二者读改写同一份停用列表）与同一把 WatchlistLock。
 	plugins := &pluginAdapter{mgr: mgr, disabled: disabled}
 	auditor := &auditAdapter{log: alog}
 	halts := &haltAdapter{ctl: haltCtl}
@@ -731,6 +764,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		Halt: halts, Plugins: plugins, Tasks: &taskAdapter{store: taskStore, cal: cal, now: time.Now}, Audit: auditor,
 		PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: &eventAdapter{bus: bus},
 		Gateways: &gatewayAdapter{mgr: gwMgr, log: logger}, PluginLock: pluginLock,
+		Watchlist: &watchlistAdapter{uni: uni}, WatchlistLock: &sync.Mutex{},
 	}
 	// 8a. 远程网页管理（Issue #86）的存储与热生效控制器（先于本机控制 API 创建：RemoteAdminService 经它启停；此时只构造，不读库、不监听）。
 	// remote_settings.enabled == 1 才监听（8b），默认关闭、不占任何端口。
@@ -769,6 +803,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 			Halt: halts, Plugins: plugins, Tasks: handlerOpts.Tasks, Audit: auditor,
 			PluginCtl: plugins, Disabled: disabled, Recorder: auditor, HaltCtl: halts, Events: handlerOpts.Events,
 			Gateways: handlerOpts.Gateways, PluginLock: pluginLock,
+			Watchlist: handlerOpts.Watchlist, WatchlistLock: handlerOpts.WatchlistLock,
 			// Shutdown RPC 只挂在本机回环控制 API 上：它取消 ctx 触发与 SIGTERM 相同的有序停机；远程端口复用的 NewServiceHandler 没有它。
 			Shutdown: shutdownTrigger{cancel: cancelCause},
 			// 本机专用的 RemoteAdminService 只挂在这个回环 API 上；远程端口复用的 NewServiceHandler 不含它。
@@ -789,7 +824,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	logger.Info("daemon 已启动", "plugins_dir", pluginsDir, "plugins", len(dirs), "api_addr", apiState.Addr)
 	if cfg.ready != nil {
 		cfg.ready(daemonReady{
-			Manager: mgr, APIState: apiState, DataDir: dataDir, Market: market, History: hist, Calendar: cal, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
+			Manager: mgr, APIState: apiState, DataDir: dataDir, Market: market, History: hist, Calendar: cal, Universe: uni, Tasks: taskStore, Engine: eng, Gateways: gwMgr, LockedSecrets: lockedSec, Bus: bus,
 			Remote: rctl, RemoteStore: remoteStore,
 		})
 	}

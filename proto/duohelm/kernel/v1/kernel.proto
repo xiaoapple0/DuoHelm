@@ -109,6 +109,16 @@ service KernelService {
   // 给了 artifact_sha256 却没给 update_to_version，返回 InvalidArgument。
   // 审计写入失败返回 Internal 且不停机（审计先于停机是硬约束，调用方可改用信号停机）。
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+
+  // ListWatchlist 返回自选名单（按代码升序）与名单上限。
+  rpc ListWatchlist(ListWatchlistRequest) returns (ListWatchlistResponse);
+
+  // UpdateWatchlist 添加与删除自选证券。整个请求全部成功或全部不生效，请求里的重复项只算一次；添加已有的、
+  // 删除不在名单里的代码不算错误。代码形如 600000.SH、510300.SH，只接受沪深股票与 ETF。
+  // add 与 remove 都为空、任一超过 100 项、代码不合法或同一代码既添加又删除时返回 InvalidArgument；
+  // 操作后超过上限返回 ResourceExhausted。名单真的变化时写 watchlist.update 审计；审计写入失败返回 Internal，
+  // 此时名单已经生效。
+  rpc UpdateWatchlist(UpdateWatchlistRequest) returns (UpdateWatchlistResponse);
 }
 
 // PluginState 是插件的统一状态，与插件托管的六种状态一一对应。
@@ -531,4 +541,31 @@ message WatchEventsRequest {
 message WatchEventsResponse {
   // 流里的一条事件。
   Event event = 1;
+}
+
+message ListWatchlistRequest {}
+
+message ListWatchlistResponse {
+  // 自选名单，按代码升序。
+  repeated string symbols = 1;
+  // 名单最多可以有多少只。
+  int32 limit = 2;
+}
+
+message UpdateWatchlistRequest {
+  // 要添加的证券代码。
+  repeated string add = 1;
+  // 要删除的证券代码。
+  repeated string remove = 2;
+}
+
+message UpdateWatchlistResponse {
+  // 操作后的自选名单，按代码升序。
+  repeated string symbols = 1;
+  // 名单最多可以有多少只。
+  int32 limit = 2;
+  // 本次实际新增的代码，按代码升序。
+  repeated string added = 3;
+  // 本次实际删除的代码，按代码升序。
+  repeated string removed = 4;
 }

@@ -63,12 +63,16 @@ type HandlerOptions struct {
 	Recorder  AuditWriter
 	HaltCtl   HaltController
 
-	Events   EventSource
-	Gateways GatewayController
+	Events    EventSource
+	Gateways  GatewayController
+	Watchlist WatchlistController
 
 	// PluginLock 串行化 StartPlugin / StopPlugin；nil 为 handler 自带的互斥锁。
 	// 与本机控制 API（[Serve]）共用同一份停用列表时必须传与 [Options.PluginLock] 同一把锁。
 	PluginLock sync.Locker
+	// WatchlistLock 串行化 UpdateWatchlist 及其审计；nil 为 handler 自带的互斥锁。
+	// 与本机控制 API（[Serve]）共用同一份自选名单时必须传与 [Options.WatchlistLock] 同一把锁。
+	WatchlistLock sync.Locker
 	// StreamContext 被取消时，经本 handler 打开的服务端流（WatchEvents）与网关写操作随之结束；nil 表示永不取消。
 	// 调用方在关闭自己的 http.Server 之前必须先取消它，否则 http.Server.Shutdown 会一直等到长期不结束的流自己断开。
 	StreamContext context.Context
@@ -100,6 +104,8 @@ func (o *HandlerOptions) validate() error {
 		return errors.New("api: Events 不能为空")
 	case o.Gateways == nil:
 		return errors.New("api: Gateways 不能为空")
+	case o.Watchlist == nil:
+		return errors.New("api: Watchlist 不能为空")
 	}
 	if o.Clock == nil {
 		o.Clock = SystemClock
@@ -116,7 +122,7 @@ func (o *Options) handlerOptions() HandlerOptions {
 		KernelVersion: o.KernelVersion, StartedAt: o.StartedAt, Clock: o.Clock, Logger: o.Logger,
 		Halt: o.Halt, Plugins: o.Plugins, Tasks: o.Tasks, Audit: o.Audit,
 		PluginCtl: o.PluginCtl, Disabled: o.Disabled, Recorder: o.Recorder, HaltCtl: o.HaltCtl,
-		Events: o.Events, Gateways: o.Gateways, PluginLock: o.PluginLock,
+		Events: o.Events, Gateways: o.Gateways, Watchlist: o.Watchlist, PluginLock: o.PluginLock, WatchlistLock: o.WatchlistLock,
 	}
 }
 
@@ -154,7 +160,7 @@ func (o HandlerOptions) options() Options {
 		KernelVersion: o.KernelVersion, StartedAt: o.StartedAt, Clock: o.Clock, Logger: o.Logger,
 		Halt: o.Halt, Plugins: o.Plugins, Tasks: o.Tasks, Audit: o.Audit,
 		PluginCtl: o.PluginCtl, Disabled: o.Disabled, Recorder: o.Recorder, HaltCtl: o.HaltCtl,
-		Events: o.Events, Gateways: o.Gateways, PluginLock: o.PluginLock,
+		Events: o.Events, Gateways: o.Gateways, Watchlist: o.Watchlist, PluginLock: o.PluginLock, WatchlistLock: o.WatchlistLock,
 	}
 }
 
@@ -169,9 +175,13 @@ func newService(opts Options, streamCtx context.Context, cancel context.CancelFu
 	if lock == nil {
 		lock = &sync.Mutex{}
 	}
+	watchlistLock := opts.WatchlistLock
+	if watchlistLock == nil {
+		watchlistLock = &sync.Mutex{}
+	}
 	return &Server{
 		opts: opts, log: opts.Logger, startNs: started.UnixNano(), serveDone: make(chan struct{}),
-		pluginMu: lock, streamCtx: streamCtx, cancelStream: cancel,
+		pluginMu: lock, watchlistMu: watchlistLock, streamCtx: streamCtx, cancelStream: cancel,
 	}
 }
 

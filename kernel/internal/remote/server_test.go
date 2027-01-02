@@ -332,6 +332,8 @@ func TestRoleMatrixOverHTTP(t *testing.T) {
 		{kernelv1connect.KernelServiceListAuditProcedure, 200, 200, 200, false},
 		{kernelv1connect.KernelServiceWatchEventsProcedure, 200, 200, 200, false},
 		{kernelv1connect.KernelServiceHaltProcedure, 200, 200, 200, false}, // 急停对所有角色开放
+		{kernelv1connect.KernelServiceListWatchlistProcedure, 200, 200, 200, false},
+		{kernelv1connect.KernelServiceUpdateWatchlistProcedure, 403, 200, 200, false}, // 修改自选：ops 起，不要求二次验证
 		{kernelv1connect.KernelServiceStartPluginProcedure, 403, 200, 200, false},
 		{kernelv1connect.KernelServiceStopPluginProcedure, 403, 200, 200, false},
 		{kernelv1connect.KernelServicePausePluginProcedure, 403, 200, 200, false},

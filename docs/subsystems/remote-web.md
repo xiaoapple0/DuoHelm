@@ -55,8 +55,8 @@
 
 | 角色 | 允许 |
 | --- | --- |
-| `readonly` | 查看状态、插件、任务与运行记录、审计与校验、急停状态、网关列表、事件流（`WatchEvents`）、本设备信息；**一键急停 `Halt`** |
-| `ops` | `readonly` + `StartPlugin` / `StopPlugin` / `PausePlugin` |
+| `readonly` | 查看状态、插件、任务与运行记录、审计与校验、急停状态、网关列表、自选名单（`ListWatchlist`）、事件流（`WatchEvents`）、本设备信息；**一键急停 `Halt`** |
+| `ops` | `readonly` + `StartPlugin` / `StopPlugin` / `PausePlugin`、修改自选名单 `UpdateWatchlist`（不需要二次验证：只影响取哪些行情，不涉及交易，且可以改回来） |
 | `admin` | `ops` + 高危操作，**每项都须先通过二次验证**：`Resume`（解除急停）、`PairGateway` / `UnpairGateway`、`UnlockSecrets`（解锁密钥库） |
 
 **`Shutdown`（有序停机，Issue #87 P8.0）是本机专用方法，不在角色表里**：它登记在 `authz.go` 的 `localOnly`，`Authorize` 对任何角色（含 `admin` 与已通过二次验证）恒拒绝，远程 HTTP 返回 403，二次验证提示头也不带——远程设备不能让内核停机，因为停机后没有任何远程手段再把它拉起。远程端口复用的 `NewServiceHandler` 另有第二道门（没有注入停机控制器，恒 `PermissionDenied`）。

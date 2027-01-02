@@ -17,6 +17,8 @@
 // 跨机网关（Issue #85 G3b-1，gateway.go）：ListGateways、PairGateway、UnpairGateway 经 [GatewayController] 执行；配对码是 [PairingCode]，不进审计、日志与错误信息（会离开本包的文本先经 redactText 抹掉）；
 // 配对与解除配对的 gateway.pair / gateway.unpair 审计由网关客户端在持久化的同一事务里写（actor = user），本包不重复写；写操作的 context 脱离客户端取消、随 Shutdown 取消并有 60 秒总时限；
 // gateway.state 事件映射为 gateway_state_changed（[GatewayStateEvent]）。
+// 自选名单（watchlist.go）：ListWatchlist、UpdateWatchlist 经 [WatchlistController] 执行；名单真的变化时写 actor = user 的 watchlist.update 审计
+// （新增与删除的代码、操作后的数量、client），修改与写审计整体在一把锁内（[Options.WatchlistLock]）；审计失败不撤销名单，返回写明“已生效”的 CodeInternal。
 // 只读查询只做参数校验、排序、枚举映射与错误映射：读取失败一律是 CodeInternal（取消与超时是 CodeCanceled），细节只写日志，不报成空结果。
 //
 // # 无鉴权服务 handler 与审计元数据（Issue #86 R0）

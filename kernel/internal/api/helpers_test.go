@@ -327,6 +327,7 @@ type env struct {
 	w     *fakeWriter
 	clock *fakeClock
 	ev    *fakeEvents
+	wl    *fakeWatchlist
 	logs  *logCapture
 	// expectShutdownErr 为 true 时，清理阶段的 Shutdown 返回错误不算失败（用例自己已断言过该错误）。
 	expectShutdownErr bool
@@ -345,13 +346,13 @@ func newEnvOpts(t *testing.T, wrap func(base kernelv1connect.KernelServiceHandle
 	t.Helper()
 	testsandbox.New(t)
 	e := &env{
-		t: t, dir: t.TempDir(), src: &fakeSources{}, w: newFakeWriter(), clock: newFakeClock(testStart), ev: newFakeEvents(), logs: &logCapture{},
+		t: t, dir: t.TempDir(), src: &fakeSources{}, w: newFakeWriter(), clock: newFakeClock(testStart), ev: newFakeEvents(), wl: &fakeWatchlist{}, logs: &logCapture{},
 	}
 	opts := Options{
 		DataDir: e.dir, KernelVersion: "v-test", Clock: e.clock,
 		Logger: slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Halt:   e.src, Plugins: e.src, Tasks: e.src, Audit: e.src,
-		PluginCtl: e.w, Disabled: e.w, Recorder: e.w, HaltCtl: e.w, Events: e.ev, Gateways: e.w,
+		PluginCtl: e.w, Disabled: e.w, Recorder: e.w, HaltCtl: e.w, Events: e.ev, Gateways: e.w, Watchlist: e.wl,
 	}
 	if mutate != nil {
 		mutate(&opts)
