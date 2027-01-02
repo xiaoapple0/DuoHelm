@@ -81,18 +81,23 @@ tasks:
     cmds:
       - 'uv run --frozen --directory plugins/baostock python -m duohelm_baostock.library'
 
-  py:lint:
-    desc: 运行 ruff check 与 ruff format --check（sdk/python、plugins/sim-echo 与 plugins/baostock，固定版本见 sdk/python/pyproject.toml）
+  py:check-eltdx:
+    desc: 在 plugins/eltdx 自己的虚拟环境里检查锁定版本的 eltdx 库仍有插件用到的接口、服务器地址与清单一致（只在本地运行，CI 不安装 eltdx；升级 eltdx 版本时必须运行并把结果写进提交说明。需要联网下载依赖；只导入库，不连接行情服务器）
     cmds:
-      - '{{.UV_RUN}} ruff check . ../../plugins/sim-echo ../../plugins/baostock'
-      - '{{.UV_RUN}} ruff format --check . ../../plugins/sim-echo ../../plugins/baostock'
+      - 'uv run --frozen --directory plugins/eltdx python -m duohelm_eltdx.library'
+
+  py:lint:
+    desc: 运行 ruff check 与 ruff format --check（sdk/python、plugins/sim-echo、plugins/baostock 与 plugins/eltdx，固定版本见 sdk/python/pyproject.toml）
+    cmds:
+      - '{{.UV_RUN}} ruff check . ../../plugins/sim-echo ../../plugins/baostock ../../plugins/eltdx'
+      - '{{.UV_RUN}} ruff format --check . ../../plugins/sim-echo ../../plugins/baostock ../../plugins/eltdx'
 
   py:typecheck:
-    desc: 运行 pyright（sdk/python、plugins/sim-echo 与 plugins/baostock）
+    desc: 运行 pyright（sdk/python、plugins/sim-echo、plugins/baostock 与 plugins/eltdx）
     cmds:
       - '{{.UV_RUN}} pyright'
 
   py:test:
-    desc: 运行 pytest（sdk/python、plugins/sim-echo/tests 与 plugins/baostock/tests；没有收集到用例时 pytest 以退出码 5 失败，不会静默通过）
+    desc: 运行 pytest（sdk/python、plugins/sim-echo/tests、plugins/baostock/tests 与 plugins/eltdx/tests；没有收集到用例时 pytest 以退出码 5 失败，不会静默通过）
     cmds:
       - '{{.UV_RUN}} pytest'

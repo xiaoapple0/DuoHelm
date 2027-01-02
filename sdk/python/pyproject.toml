@@ -33,8 +33,8 @@ duohelm-proto = { path = "../../gen/python", editable = true }
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-# 插件包（plugins/sim-echo、plugins/baostock）与 SDK 同属本工具链：它们的导入按第一方排序。
-src = [".", "../../plugins/sim-echo", "../../plugins/baostock"]
+# 插件包（plugins/sim-echo、plugins/baostock、plugins/eltdx）与 SDK 同属本工具链：它们的导入按第一方排序。
+src = [".", "../../plugins/sim-echo", "../../plugins/baostock", "../../plugins/eltdx"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
@@ -48,14 +48,22 @@ include = [
   "../../plugins/sim-echo/tests",
   "../../plugins/baostock/duohelm_baostock",
   "../../plugins/baostock/tests",
+  "../../plugins/eltdx/duohelm_eltdx",
+  "../../plugins/eltdx/tests",
 ]
-# 插件的 tests 目录里有测试间共用的模块（baostock_fake），pytest 把测试文件所在目录加进 sys.path，pyright 这里要写明。
-extraPaths = ["../../plugins/sim-echo", "../../plugins/baostock", "../../plugins/baostock/tests"]
+# 插件的 tests 目录里有测试间共用的模块（baostock_fake、eltdx_fake），pytest 把测试文件所在目录加进 sys.path，pyright 这里要写明。
+extraPaths = [
+  "../../plugins/sim-echo",
+  "../../plugins/baostock",
+  "../../plugins/baostock/tests",
+  "../../plugins/eltdx",
+  "../../plugins/eltdx/tests",
+]
 pythonVersion = "3.11"
 typeCheckingMode = "strict"
 
 # -p duohelm_sdk.testing：把零污染沙箱作为 autouse 插件挂到所有测试（含插件目录的测试），不依赖各目录各写一份 conftest。
 [tool.pytest.ini_options]
-testpaths = ["tests", "../../plugins/sim-echo/tests", "../../plugins/baostock/tests"]
-pythonpath = ["../../plugins/sim-echo", "../../plugins/baostock"]
+testpaths = ["tests", "../../plugins/sim-echo/tests", "../../plugins/baostock/tests", "../../plugins/eltdx/tests"]
+pythonpath = ["../../plugins/sim-echo", "../../plugins/baostock", "../../plugins/eltdx"]
 addopts = "-ra --strict-markers -p duohelm_sdk.testing"

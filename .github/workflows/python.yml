@@ -136,6 +136,11 @@ jobs:
         if: needs.changes.outputs.code != 'false'
         run: uv lock --check --directory plugins/baostock
 
+      # 只核对锁文件，不安装 eltdx（只许个人使用，由使用者自行安装）；真实接口检查是本地任务 py:check-eltdx。
+      - name: plugins/eltdx uv.lock is up to date
+        if: needs.changes.outputs.code != 'false'
+        run: uv lock --check --directory plugins/eltdx
+
       - name: ruff check and format check
         if: needs.changes.outputs.code != 'false'
         run: $TASK py:lint
