@@ -59,7 +59,6 @@
 | `duohelm gateway list` | 已配对网关的表格，列 `ID`、`NAME`、`ADDR`、`STATE`、`ENABLED`、`PAIRED AT`（按网关 ID 升序，即内核返回的顺序）；没有网关时输出“没有已配对的网关” | G3b-2 |
 | `duohelm gateway pair --name <名> --addr <host:port> --code <配对码> [--fingerprint <指纹>]` | 用网关本机 `duohelm-gateway pair` 给出的一次性配对码配对；成功后输出新网关的一行表；非私网地址的风险提示（建议改用 WireGuard / Tailscale）写到 stderr | G3b-2 |
 | `duohelm gateway unpair <网关ID>` | 解除内核侧的配对（断开连接、删记录与私钥）；提示网关主机上另需 `duohelm-gateway unpair` | G3b-2 |
-
 | `duohelm watchlist list` | 自选名单，每行一只，末行是“当前数量/上限”；空名单输出一行说明 | — |
 | `duohelm watchlist add\|remove <代码>...` | 添加 / 删除自选证券（`600000.SH`、`510300.SH` 这样的写法） | — |
 

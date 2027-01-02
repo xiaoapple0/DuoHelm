@@ -37,11 +37,20 @@ func TestDaemonWatchlistPersists(t *testing.T) {
 		t.Errorf("响应 = %v", resp.Msg)
 	}
 
-	// 适配器的错误转换：参数不合法与超过上限。
+	// 适配器的错误转换：参数不合法与超过上限。说明会原样显示给用户，不带内部包名。
+	noPackageName := func(err error) {
+		t.Helper()
+		for _, prefix := range []string{"api:", "universe:", "marketdata:"} {
+			if strings.Contains(fmt.Sprint(err), prefix) {
+				t.Errorf("错误说明带内部包名 %q: %v", prefix, err)
+			}
+		}
+	}
 	_, err = c.UpdateWatchlist(ctx, connect.NewRequest(&kernelv1.UpdateWatchlistRequest{Add: []string{"830000.BJ"}}))
 	if connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "830000.BJ") {
 		t.Errorf("北交所: %v", err)
 	}
+	noPackageName(err)
 	over := make([]string, 0, 99)
 	for i := range 99 {
 		over = append(over, fmt.Sprintf("601%03d.SH", i))
@@ -50,6 +59,7 @@ func TestDaemonWatchlistPersists(t *testing.T) {
 	if connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "上限 100 只") {
 		t.Errorf("超过上限: %v", err)
 	}
+	noPackageName(err)
 
 	if err := h.stop(t); err != nil {
 		t.Fatalf("停机: %v", err)

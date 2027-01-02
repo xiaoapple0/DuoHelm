@@ -11,7 +11,7 @@
   - 迁移器：嵌入的 `NNNN_<名称>.sql`（主库 `migrations/`、行情库 `marketmigrations/`）、每个库各自的 `schema_migrations` 版本表、按序前进、高版本 Fail-Closed。
   - 数据目录单实例锁：同一目录同一时刻只允许一个 `Store`，两个库共用这一把锁（见下文“单实例锁”）；
 - **不负责**：
-  - 行情业务表与行情读写逻辑：行情库的 K 线与复权因子表由 `kernel/internal/marketdata/barstore` 带迁移 `0010_bars.sql`，历史行情请求计数表 `history_request_usage` 由 `kernel/internal/marketdata/history` 带迁移 `0020_history_request_usage.sql`，交易日历表 `trading_calendar_day` / `trading_calendar_state` 由 `kernel/internal/marketdata/calendar` 带迁移 `0030_trading_calendar.sql`，表结构与读写规则见 [行情契约与基础类型](marketdata.md)；两个库之间的跨库事务（不用 `ATTACH`）；备份、清理、压缩或自动修复损坏的行情库；
+  - 行情业务表与行情读写逻辑：行情库的 K 线与复权因子表由 `kernel/internal/marketdata/barstore` 带迁移 `0010_bars.sql`，历史行情请求计数表 `history_request_usage` 由 `kernel/internal/marketdata/history` 带迁移 `0020_history_request_usage.sql`，交易日历表 `trading_calendar_day` / `trading_calendar_state` 由 `kernel/internal/marketdata/calendar` 带迁移 `0030_trading_calendar.sql`，沪深 300 成分股表 `index_snapshot` / `index_constituent` 由 `kernel/internal/marketdata/universe` 带迁移 `0040_index_constituents.sql`，表结构与读写规则见 [行情契约与基础类型](marketdata.md)；两个库之间的跨库事务（不用 `ATTACH`）；备份、清理、压缩或自动修复损坏的行情库；
   - 任何业务表：`store` 自身不建表（`schema_migrations` 除外）；审计、配置、调度、急停各自在自己的包里带迁移文件（审计的 `audit_log` 见“审计日志”一节，配置的 `config_kv` 见“配置存储”一节，急停的 `halt_state` 见 [halt.md](halt.md)，内核版本记录的 `kernel_run_version` 见末尾“内核版本记录”一节），编号见 [migrations/README.md](../../kernel/internal/store/migrations/README.md)；
   - 备份、降级迁移、跨进程并发写入（有意不支持：一个数据目录一个内核进程）。
 
