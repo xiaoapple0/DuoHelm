@@ -1,8 +1,8 @@
 # 行情契约与基础类型（Market Data）
 
-本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护沪深 300 成分股与自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，盘中接收实时推送并保存 1 分钟线的子包 `kernel/internal/marketdata/intraday`，取一只证券的历史数据、写入本地并记录更新进度的子包 `kernel/internal/marketdata/histupdate`，每个交易日按名单运行历史更新的子包 `kernel/internal/marketdata/histupdate/runner`，历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)，以及实时行情插件 [`plugins/eltdx`](../../plugins/eltdx/duohelm.toml)。
+本参考文档描述内核与行情插件之间的两份契约（实时、历史）、内核的行情基础包 `kernel/internal/marketdata`、K 线合成子包 `kernel/internal/marketdata/kline`、在行情库里保存 K 线与复权因子的子包 `kernel/internal/marketdata/barstore`、保存和查询交易日历的子包 `kernel/internal/marketdata/calendar`，维护沪深 300 成分股与自选名单的子包 `kernel/internal/marketdata/universe`，内核访问历史行情的唯一入口 `kernel/internal/marketdata/history`，盘中接收实时推送并保存 1 分钟线的子包 `kernel/internal/marketdata/intraday`，补齐当天缺少的 1 分钟线的子包 `kernel/internal/marketdata/backfill`，取一只证券的历史数据、写入本地并记录更新进度的子包 `kernel/internal/marketdata/histupdate`，每个交易日按名单运行历史更新的子包 `kernel/internal/marketdata/histupdate/runner`，历史行情插件 [`plugins/baostock`](../../plugins/baostock/duohelm.toml)，以及实时行情插件 [`plugins/eltdx`](../../plugins/eltdx/duohelm.toml)。
 
-> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、历史更新 `histupdate` 及其定时任务 `histupdate/runner`、盘中行情服务 `intraday`、交易日历 `calendar`、名单 `universe`、历史行情插件 `plugins/baostock` 和实时行情插件 `plugins/eltdx`（**两个接口默认关闭**，来源行为尚未用真实行情核对，见“eltdx 实时行情插件”）。`duohelm daemon` 创建了唯一的 `history.Client`，它的调用方是交易日历（只调 `ListCalendarDays`）、名单服务（只调 `ListIndexConstituents`）与历史更新（经 `histupdate` 调 `ListBars` 与 `ListAdjustFactors`，由每个交易日 20:00 的定时任务触发，见“历史更新任务”）。实时契约的调用方是盘中行情服务 `intraday`（只调 `Subscribe`，见“盘中行情”），`GetIntradayBars` 目前没有调用方。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe`、`histupdate`、`histupdate/runner`、`intraday` 与 daemon 的自选名单适配器；`histupdate` 与 `intraday` 导入 `barstore`，`intraday` 导入 `kline`；`kline` 与 `barstore` 互不导入。1 分钟线的写入方是 `intraday`（盘中自算）；`kline.Aggregate` 与 `barstore` 的整天替换在运行中没有调用方。`universe` 由 daemon 装配：刷新成分股，经控制 API 读写自选名单；历史更新任务每轮读取当前名单；`intraday` 按名单订阅实时行情，它的查询接口（`Quote` / `MinuteBars` / `Gaps`）目前只有测试调用。
+> **现状**：目前有契约、基础类型、内核契约表登记、K 线合成的纯计算、本地存储 `barstore`、历史行情入口 `history`、历史更新 `histupdate` 及其定时任务 `histupdate/runner`、盘中行情服务 `intraday`、当天 K 线补缺 `backfill`、交易日历 `calendar`、名单 `universe`、历史行情插件 `plugins/baostock` 和实时行情插件 `plugins/eltdx`（**两个接口默认关闭**，来源行为尚未用真实行情核对，见“eltdx 实时行情插件”）。`duohelm daemon` 创建了唯一的 `history.Client`，它的调用方是交易日历（只调 `ListCalendarDays`）、名单服务（只调 `ListIndexConstituents`）与历史更新（经 `histupdate` 调 `ListBars` 与 `ListAdjustFactors`，由每个交易日 20:00 的定时任务触发，见“历史更新任务”）。实时契约的调用方是盘中行情服务 `intraday`（只调 `Subscribe`，见“盘中行情”）与当天 K 线补缺 `backfill`（只调 `GetIntradayBars`，见“当天 K 线补缺”）。导入 `marketdata` 包的是子包 `kline`、`barstore`、`universe`、`histupdate`、`histupdate/runner`、`intraday`、`backfill` 与 daemon 的自选名单适配器；`histupdate`、`intraday` 与 `backfill` 导入 `barstore`，`intraday` 导入 `kline`，`backfill` 导入 `intraday`；`kline` 与 `barstore` 互不导入。1 分钟线的写入方是 `intraday`（盘中自算）与 `backfill`（从接口补回缺失分钟）；`kline.Aggregate` 与 `barstore` 的整天替换在运行中没有调用方。`universe` 由 daemon 装配：刷新成分股，经控制 API 读写自选名单；历史更新任务每轮读取当前名单；`intraday` 按名单订阅实时行情，它的查询接口里 `Book` 与 `Gaps` 由 `backfill` 调用，`Quote` 与 `MinuteBars` 目前只有测试调用。
 
 ## 职责与边界
 
@@ -19,10 +19,11 @@
   - 取一只证券的日线、5 分钟线或复权因子，校验后写入行情库并记录更新进度（`histupdate` 子包，见“历史更新”）；
   - 每个交易日 20:00 后按名单更新日线、5 分钟线与复权因子，含重试、提前结束与停机（`histupdate/runner` 子包，见“历史更新任务”）；
   - 交易日按名单订阅实时行情、合成并实时保存 1 分钟线、记录缺口（`intraday` 子包，见“盘中行情”）；
+  - 查出当天缺少的 1 分钟 K 线、经实时插件查询后只补缺的分钟（`backfill` 子包，见“当天 K 线补缺”）；
   - 在行情库里保存、更新和查询交易日历，供调度引擎判断交易日（`calendar` 子包，见“交易日历”）；
   - 维护沪深 300 成分股与最多 100 只的自选名单，给出合并结果并在名单变化时通知使用方（`universe` 子包，见“名单”）。
 - **不负责**（均未实现）：
-  - 当天 1 分钟 K 线的查询（`GetIntradayBars`）、缺口补齐与收盘校正；
+  - 收盘后的整体校正、今天以外日期的缺口补齐、自算数据与接口数据的比对；
   - proto 消息与 Go 类型之间的通用转换（由实际调用契约的代码各自负责，转换后必须调用 `Validate()`）；
   - 发送缓冲（由插件实现）；账本日期以外交易日的缺口计算；盘中行情的控制 API、命令行、界面与事件流事件；
   - 历史更新的手动触发、进度查询与范围修改（`history` 只负责调用，`histupdate` 只处理调用方指定的一项，运行循环在 `histupdate/runner`，告警只有日志与任务运行记录）；
@@ -58,18 +59,19 @@
 | 成分股两张表 | [`0040_index_constituents.sql`](../../kernel/internal/store/marketmigrations/0040_index_constituents.sql) |
 | daemon 取连接的适配 | [`kernel/cmd/duohelm/history.go`](../../kernel/cmd/duohelm/history.go)、[`kernel/cmd/duohelm/intraday.go`](../../kernel/cmd/duohelm/intraday.go) |
 | 盘中行情：协程与锁、当日账本、每日流程、订阅流与重连、状态与中断、落库与缺口 | [`intraday/service.go`](../../kernel/internal/marketdata/intraday/service.go)（包注释）、[`intraday/session.go`](../../kernel/internal/marketdata/intraday/session.go)、[`intraday/book.go`](../../kernel/internal/marketdata/intraday/book.go)、[`intraday/day.go`](../../kernel/internal/marketdata/intraday/day.go)、[`intraday/writer.go`](../../kernel/internal/marketdata/intraday/writer.go) |
+| 当天 K 线补缺：取数与校验、串行与时限；可补条件、写入集合、查询间隔与重试 | [`backfill/fetch.go`](../../kernel/internal/marketdata/backfill/fetch.go)、[`backfill/service.go`](../../kernel/internal/marketdata/backfill/service.go)（包注释） |
 | 生成代码 | `gen/go/duohelm/marketdata/`、`gen/python/duohelm/marketdata/`（只经 `task generate` 更新） |
 
 两份契约各自定义消息，不共享公共 proto 包，可以各自升级版本；内核用 `marketdata` 的类型统一两边。
 
 ## 主运行时路径
 
-运行中会走到的路径是插件启动时的契约协商、交易日历与名单的取数、历史更新，以及盘中行情：
+运行中会走到的路径是插件启动时的契约协商、交易日历与名单的取数、历史更新，以及盘中行情与补缺：
 
 1. `manifest.CheckCompatibility` 用 `KernelContracts()` 比对插件清单声明的契约；
 2. 握手请求把内核契约表（含两份行情契约）发给插件，握手校验见 [插件进程托管引擎](plugin-supervisor.md)。
 
-daemon 启动时用 `calendar.Open` 读出本地日历（不联网），插件发起启用后 `calendar.Start`，之后按下文的时机经入口 → `supervisor.Manager.Conn` → 插件取日历；名单服务在插件发起启用后经同一入口取沪深 300 成分股（见“名单”）。K 线与复权因子的路径是调度引擎 → `runner.Runner.Run` → `histupdate.Updater.Update` → 历史行情入口 → 插件 → 校验 → `barstore` 写入 → 写进度（见“历史更新任务”与“历史更新”）。盘中的路径是 `intraday.Service` → `supervisor.Manager.WaitConn` → 实时插件的 `Subscribe` → `kline.Builder` → `barstore` 写入（见“盘中行情”）。
+daemon 启动时用 `calendar.Open` 读出本地日历（不联网），插件发起启用后 `calendar.Start`，之后按下文的时机经入口 → `supervisor.Manager.Conn` → 插件取日历；名单服务在插件发起启用后经同一入口取沪深 300 成分股（见“名单”）。K 线与复权因子的路径是调度引擎 → `runner.Runner.Run` → `histupdate.Updater.Update` → 历史行情入口 → 插件 → 校验 → `barstore` 写入 → 写进度（见“历史更新任务”与“历史更新”）。盘中的路径是 `intraday.Service` → `supervisor.Manager.WaitConn` → 实时插件的 `Subscribe` → `kline.Builder` → `barstore` 写入（见“盘中行情”）。补缺的路径是 `backfill.Service` → `intraday.Service.Book` / `Gaps` → `backfill.Fetcher` → `supervisor.Manager.WaitConn` → 实时插件的 `GetIntradayBars` → `barstore` 写入（见“当天 K 线补缺”）。
 
 ## 历史行情入口（`history`）
 
@@ -311,7 +313,7 @@ ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权
 
 ## eltdx 实时行情插件
 
-`plugins/eltdx`（插件 ID `cn.duohelm.marketdata.eltdx`）实现 `RealtimeService` 的两个方法，经通达信行情服务器（端口 7709）取盘中快照与当天的 1 分钟 K 线，不登录账号、不读任何密钥。依赖库用 `==` 固定为 `eltdx==3.4.3`（带 Rust 扩展的 wheel）。**内核目前没有实时契约的调用方。**
+`plugins/eltdx`（插件 ID `cn.duohelm.marketdata.eltdx`）实现 `RealtimeService` 的两个方法，经通达信行情服务器（端口 7709）取盘中快照与当天的 1 分钟 K 线，不登录账号、不读任何密钥。依赖库用 `==` 固定为 `eltdx==3.4.3`（带 Rust 扩展的 wheel）。内核的调用方是盘中行情服务（`Subscribe`）与当天 K 线补缺（`GetIntradayBars`）。
 
 - **安装**：`uv sync --frozen --directory plugins/eltdx`。不想用时不安装或停用即可；直接用仓库的 `plugins/` 启动 daemon 而没有执行这条命令时，本插件显示 `failed`，不影响其他插件。加了 `--auto-setup-venv` 启动时内核会自动下载安装它，这个参数默认关闭。
 - **许可限制**：eltdx 只许个人学习研究与非商业使用。仓库只记录依赖名、版本和哈希，不含它的源码；本插件不随发布包分发，发布物检查拒绝任何名为 eltdx 的内容（见 [打包、uv 引导与自动更新](packaging-update.md)）。按名字判断拦不住改名后复制进来的源码，要靠评审。
@@ -352,7 +354,9 @@ ETF：日线和 5 分钟线用 510300、159915 核对通过，已开放。复权
 
 查询用单独的连接，首次查询时建立，空闲 10 分钟关闭，不依赖订阅流。查询串行，最多接纳 4 个（1 个执行、3 个等待），超出 `UNAVAILABLE`。建连与单页查询各限 30 秒。来源按“最新往前第几根”分页（单页 800 根，最多 80 页），查较早日期时翻页到取全为止，取不全返回 `INTERNAL`。`as_of_ns` 取发出第一页之前的时刻。
 
-查询连接记住自己在清单里的位置，不在后台重连：新建连接上建连或查询失败就换到下一个服务器并返回 `UNAVAILABLE`；沿用的旧连接上失败则换服务器重试一次；空闲时断开的在下一次调用先换服务器。成功、空闲关闭、调用方取消、没有数据或内容不合格都不换。调用取消时处理函数立即返回，不等连接关闭。所以**调用方（以后的补缺与收盘校正）必须重试**：单次调用遇到失效的服务器会失败，下一次才连新地址。
+查询连接记住自己在清单里的位置，不在后台重连：新建连接上建连或查询失败就换到下一个服务器并返回 `UNAVAILABLE`；沿用的旧连接上失败则换服务器重试一次；空闲时断开的在下一次调用先换服务器。成功、空闲关闭、调用方取消、没有数据或内容不合格都不换。调用取消时处理函数立即返回，不等连接关闭。所以**调用方（补缺与以后的收盘校正）必须重试**：单次调用遇到失效的服务器会失败，下一次才连新地址。
+
+**调用方的查询时限必须长于插件一次调用的最坏用时**，让插件先超时：调用被取消时服务器位置不变，调用方太早放弃的话，服务器连得上但不答复时每次都回到同一台。按现在的时限（建连 30 秒、单页 30 秒、关闭连接最多等 5 秒）：新建连接约 65 秒；沿用旧连接、失败后换服务器再试约 100 秒；上市不足几天的证券一页装不满、要多查一页空页，最坏约 160 秒。内核用 180 秒（`backfill/fetch.go` 的 `defaultCallTimeout`）。**改插件的时限或重试时要同时改这个内核常量**，没有跨语言的自动检查。
 
 | 来源的回答 | 返回 |
 | --- | --- |
@@ -702,14 +706,14 @@ K 线按最多 366 天分段，从早到晚首尾相接（首次日线 5 段，�
 ### daemon 装配
 
 - **启动**：打开行情库、日历与名单服务之后创建；全部插件发起启用、`cal.Start` 与 `uni.Start` 之后、控制 API 启动之前 `Start`。`Start` 只启动协程，不等行情。
-- **停机**：断开网关之后**第一个**关闭，早于历史更新任务、日历、名单、历史入口与 `StopAll`。插件停用时业务连接先失效、流随之结束，晚于它的话会被当作断线。用独立的停机预算，超时记入错误、后面的步骤照常执行。
+- **停机**：断开网关、关闭当天 K 线补缺之后关闭，早于历史更新任务、日历、名单、历史入口与 `StopAll`。插件停用时业务连接先失效、流随之结束，晚于它的话会被当作断线。用独立的停机预算，超时记入错误、后面的步骤照常执行。
 - 插件未安装、停用或崩溃都不影响 daemon 启动和其他功能。不想接收盘中行情时停用实时行情插件；没装时每个交易日有一条告警，缺口汇总列出全部分钟。
 - **开流**（`kernel/cmd/duohelm/intraday.go`）：最多等 30 秒 `WaitConn`，再用长期有效的 ctx 打开 `Subscribe`。
 - eltdx 插件的两个接口默认关闭（#221），在此之前本服务每个交易日重试并告警，不会写入未核对的数据。不要为了试用在存放正式数据的目录上打开核对开关。
 
 ### 查询
 
-`Quote`、`MinuteBars`、`Gaps` 口径相同；`MinuteBars` 与 `Gaps` 同时返回账本日期。
+`Quote`、`MinuteBars`、`Gaps` 口径相同；`MinuteBars` 与 `Gaps` 同时返回账本日期。`Book` 返回账本日期、是否定稿和当前名单（按订阅顺序）里每只的生效状态与本次生效时刻（未生效时为零值），包括从未生效的；返回副本，没有账本时的错误与 `Gaps` 相同。
 
 | 情况 | 返回 |
 | --- | --- |
@@ -727,12 +731,113 @@ K 线按最多 366 天分段，从早到晚首尾相接（首次日线 5 段，�
 - 停机时不等插件队列里的消息：有积压时刚走完的那一根可能少算最后几份快照。
 - 断线最长约 60 秒后才上报，之前可能已写入一两根平线；同一次运行内会列为缺口，之后停机、重启或跨日则这个信息丢失，要等收盘校正。放弃写入与丢弃的分钟同样只记在内存里（重启后库里没有，仍会列出；但库里留着同一分钟较旧的值时就不再列出）。
 - 生效代码少于 50 只的连接静默认不出来，期间会写入平线。
-- 缺口宁可多标：中断时刻提前 3 秒且按整个连接计算；中途恢复后第一个有成交的分钟总是不完整；全天没有推送的停牌证券会列出全部 240 分钟，补缺功能要能处理查不到数据的情况。
+- 缺口宁可多标：中断时刻提前 3 秒且按整个连接计算；中途恢复后第一个有成交的分钟总是不完整；全天没有推送的停牌证券会列出全部 240 分钟，补缺靠查询间隔限制对它的查询次数（见“当天 K 线补缺”）。
 - 集合竞价那一分钟可能总是不完整：来源到 09:25 才推第一份数据时，09:30 这一根不落库。
 - 只覆盖账本日期这一天；跨日后前一天的缺口只剩日志里的汇总，要由按日期工作的收盘校正补。
 - 系统日期原本偏快、后来改回正确日期时会一直挂起，需重启内核。
 - 写库变慢会拖住接收，数据留在插件队列里（约能容纳 2.5 分钟）；历史更新在盘中补跑时会与本服务争用写锁。
 - 推送间隔、生效时机与 400 只同时运行的耗时没有用真实行情验证（#221），真实的休眠和改系统时间也没有验证。
+
+## 当天 K 线补缺（`backfill`）
+
+`kernel/internal/marketdata/backfill` 查出当日账本里缺的 1 分钟 K 线，经实时插件的 `GetIntradayBars` 查询，只把缺的分钟写回行情库。它不导入 `supervisor` 与 `api`，插件连接由 daemon 注入；不写审计、不发事件、不注册调度任务（调度引擎对同一触发时刻只运行一次，而补缺一天内要做很多次，且正是在重启之后）。它也不放进盘中行情服务的主循环：一次查询可能要几分钟，会堵住接收。非测试代码只经注入的 `scheduler.Clock` 取时间与等待（该包的 `TestNoDirectSystemTime`）。
+
+两个部件：`Fetcher` 是内核查询当天 1 分钟线的唯一入口（以后的收盘校正用同一个实例）；`Service` 用一个协程找出缺口并补上。
+
+### 对盘中行情服务的两项依赖
+
+- 15:05 之后才启动内核，也会为当天建一份已定稿的账本，名单完整，不需要推送；
+- 从未生效的证券，定稿后的 `Gaps` 给出全天 240 分钟再减去库里已有的。
+
+两项都由 `TestLateStartWithRealIntraday` 用真实盘中服务锁定。`Service` 只经 `intraday.Service` 的 `Book` 和 `Gaps` 读账本。
+
+### 取数（`Fetcher`）
+
+- 同一时刻只有一个请求（插件只有一条查询连接），排队可被 ctx 取消；一次请求结束后至少隔 300 毫秒才发下一次，成功与失败一样。间隔定时器在请求结束时按当时时间建好，系统时间倒退不会让下一次多等。
+- 两个时限分开计时：等插件可用（`WaitConn`）30 秒；`GetIntradayBars` 180 秒，拿到连接之后才开始。查询时限的要求见“查询与没有 K 线时的返回”。
+
+| 插件的答复 | `Fetch` 返回 | 含义 |
+| --- | --- | --- |
+| 成功，有数据 | K 线，没有错误 | 查询成功 |
+| 成功，但为空 | 空列表，没有错误 | 查询成功，接口没有当天的数据 |
+| `NOT_FOUND` | 空列表，没有错误 | **不算失败**，同上。停牌时通常是这一种 |
+| 其他任何状态码 | 错误 | 查询失败 |
+
+这个转换只针对 `GetIntradayBars` 返回的状态；取连接时的错误一律是失败。
+
+校验整份进行，有一条不合规就整份拒绝：`as_of_ns` 大于 0；日期全部等于所查的交易日；开始时刻是整分钟、在当天 240 个位置内（11:30 与 15:00 拒绝，不照搬 `kline` 的归属规则）、没有重复；通过 `Bar.Validate`。之后去掉结束时刻晚于 `as_of_ns` 的一根。
+
+### 流程
+
+启动后立即做第一轮，之后每轮结束再等 30 秒。“现在”取注入的时钟（去掉单调读数，北京时间）。没有账本、状态未知或账本日期不是今天时不做事。
+
+| 账本 | 可以补的证券 |
+| --- | --- |
+| 盘中（未定稿） | 已生效，并且 `ActiveSince` 所在的那一分钟结束满 30 秒（等它走完，一次查询补齐整段缺口） |
+| 已定稿且日期是今天 | 全部，包括全天没有生效过的 |
+
+可以补的分钟是结束满 30 秒的缺口；14:59 含收盘价，账本定稿后才补。
+
+每只证券发出请求前读一次缺口、固定**请求集合**；查询后重新读账本与缺口，账本换了日期就丢弃结果，否则只写：
+
+> 请求集合 ∩ 重新取到的缺口 ∩ 接口返回的分钟
+
+一只证券一次写入，标记为“已校正”：数值来自接口，之后的自算数据不会覆盖它，`Gaps` 也会自动去掉它。查询期间新出现的缺口即使接口已经返回也不写（发出请求时那一分钟可能还没走完），留给下一次；查询期间账本定稿时，14:59 同样由下一次补。`Gaps` 返回 `ErrNotSubscribed` 时跳过这只，返回 `ErrNoSession` / `ErrUnknown` 时结束这一轮，都不算失败。
+
+### 查询间隔与重试
+
+全部按“轮”计数、不记时刻，每次醒来算一轮（没有账本或因整体故障跳过的也算）。计数按证券记录。
+
+“没补齐”指查询成功，但请求集合里仍缺的分钟有一部分不在返回里（`NOT_FOUND` 与空结果都算）。
+
+| 查询成功后 | 下一次查询 |
+| --- | --- |
+| 全部补齐 | 没补齐次数清零；之后又有缺口时至少隔 10 轮 |
+| 连续第 1 次没补齐 | 隔 10 轮 |
+| 连续第 2 次没补齐 | 隔 20 轮 |
+| 连续第 3 次及以后 | 隔 60 轮，并且要有上次没补齐之外的分钟，否则不查 |
+
+新增的缺口不会提前触发查询，只合并到下一次。只有三种情况清零并可以立即查（仍要满足上面的可补条件），同时清零整体故障等待：某只证券的 `ActiveSince` 变成新的非零值（断线恢复、休眠或时间跳变）；账本定稿（全部证券）；账本日期变化（全部状态）。清零在每轮开始时判断。
+
+一只证券的查询次数上限（不含失败重试，没有再次恢复或重启内核）：
+
+| 情况 | 盘中 | 定稿后 |
+| --- | --- | --- |
+| 缺口固定，接口一直没有 | 3 次 | 3 次 |
+| 已生效但停牌，缺口每分钟增加，接口一直没有 | 13 次 | 3 次 |
+| 缺口不断增加，接口每次都给得出 | 68 次 | 3 次 |
+
+盘中没有生效的证券一次也不查。定稿后缺口只会减少：读到没有缺口、或缺口全是接口已连续 3 次没给的分钟时，清零前不再读这只证券。
+
+| 失败 | 处理 |
+| --- | --- |
+| 某只查询、校验、读缺口或写入失败 | 这只隔 1、2、4、8 轮再试，之后每 10 轮一次；成功后清零失败次数；不改变没补齐次数 |
+| 一轮里连续 3 只失败 | 整体故障：结束这一轮，隔 1、2、4、8、10 轮再开始；有一只成功就清零 |
+
+失败不按错误类型分别处理。每轮先查失败次数少的，次数相同时先查清零后还没成功查过的，再按名单顺序。读缺口失败是“未知”，按失败重试。
+
+日志：一轮补了数据、或有接口没给的分钟时记一条（证券数 `symbols`、补上的分钟数 `minutes`、接口没有的分钟数 `absent_minutes`）；失败开始与恢复各记一条，同一天内不重复。
+
+### 内存与库的合并规则
+
+恢复时正在走的那一分钟缺前半段，盘中行情服务把它标为不完整、不落库；它走完后出现在缺口里，按上文补上。补缺不向 `Builder` 写任何东西，下一分钟起照常由推送计算。以后的查询功能合并时，同一分钟：库里已校正的优先；其次是内存里完整的；内存里不完整的只用于显示，并要标明。
+
+已校正只说明这几根取自接口，**不代表当天已经做过收盘校正**。
+
+### daemon 装配
+
+`intraday.Service.Start` 之后 `Start`，只启动协程。停机时在盘中行情服务与停用插件**之前** `Close`，各用独立的停机预算：`Close` 取消进行中的查询并丢弃结果，正在进行的写入最多等到停机预算结束。早于停用插件是硬要求（`TestDaemonStopsBackfillBeforePlugins`），早于盘中行情服务只是使用方先停的惯例。取连接的适配在 [`kernel/cmd/duohelm/intraday.go`](../../kernel/cmd/duohelm/intraday.go)。
+
+没装 eltdx 插件，或插件接口仍默认关闭（#221，返回 `INTERNAL`）时，盘中没有已生效的证券、不发查询；定稿后按整体故障的间隔重试、只告警一次，不写入任何数据。
+
+### 已知限制
+
+- 一台服务器的数据停在旧日期时会像停牌：全部返回 `NOT_FOUND`，插件也不换服务器。缺口按“接口没有”降低查询频率，定稿、再次恢复或重启内核时重新计数；日志里的 `absent_minutes` 可以用来发现它，最后由收盘校正处理。
+- 只补账本日期这一天。停机前写入的不可信数据重启后认不出来，等收盘校正替换。
+- 数据源可能不返回没有成交的分钟，这时冷清的证券会一直留有缺口，不补平线。
+- 冷清的证券补得较晚：没有再次断线时，新增缺口通常约 5 分钟后补，接口多次没有数据的约 30 分钟。
+- 400 只逐只查询，仅间隔就要 2 分钟，单次查询耗时没有测过；一次查询最长占用 3 分钟，期间其他证券排队。
+- 30 秒的数据等待与 300 毫秒的间隔没有实测依据；与真实行情服务器的配合、成交量单位与分钟标记没有验证（#221）。
 
 ## 状态转换
 
@@ -770,14 +875,14 @@ K 线按最多 366 天分段，从早到晚首尾相接（首次日线 5 段，�
 - 订阅流上一次不合法或超容量的更新会结束整条流，全部订阅失效。
 - 插件要求 `^1.1` 时被内核判为不兼容。
 
-上述发送、积压与订阅行为由 `plugins/eltdx` 实现并用假来源离线测试；内核侧的订阅方是 `intraday`（见“盘中行情”），用假流与假插件进程离线测试。
+上述发送、积压与订阅行为由 `plugins/eltdx` 实现并用假来源离线测试；内核侧的订阅方是 `intraday`（见“盘中行情”），查询方是 `backfill`（见“当天 K 线补缺”），用假流、假客户端与假插件进程离线测试。
 
 ## 验证命令
 
 ```sh
 go test ./kernel/internal/marketdata/... ./kernel/internal/manifest/ ./kernel/internal/supervisor/
 go test ./kernel/internal/store/ ./kernel/archtest/   # 名单包的测试在第一条命令里
-go test ./kernel/cmd/duohelm/ -run 'History|Calendar|TaskAdapter|Watchlist|Universe|Intraday|Realtime|MarketPlugin'
+go test ./kernel/cmd/duohelm/ -run 'History|Calendar|TaskAdapter|Watchlist|Universe|Intraday|Realtime|MarketPlugin|Backfill|NotFound'
 uv run --frozen --directory sdk/python pytest -q tests/test_smoke.py ../../plugins/baostock/tests
 task py:check-baostock
 uv run --frozen --directory sdk/python pytest -q -k eltdx

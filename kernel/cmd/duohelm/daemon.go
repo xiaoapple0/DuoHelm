@@ -26,6 +26,7 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/gatewayclient"
 	"github.com/xiaoapple0/duohelm/kernel/internal/halt"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/backfill"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/barstore"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/calendar"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/history"
@@ -121,6 +122,8 @@ type daemonConfig struct {
 	historyUpdateTune func(src *histupdate.Source, opts *runner.Options)
 	// intradayTune 在创建盘中行情服务之前调整它的选项（测试用它注入时钟、日历与名单）；nil 表示不调整。
 	intradayTune func(*intraday.Options)
+	// backfillTune 在创建当天 K 线补缺服务之前调整它的选项（测试用它注入时钟）；nil 表示不调整。
+	backfillTune func(*backfill.Options)
 }
 
 // daemonReady 是 ready 钩子交出的、daemon 已装配好的组件（只供测试）。API 未启动（--api=false）时 APIState 为零值。
@@ -371,7 +374,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
 //     plugins.disabled 里的插件仍登记进 Manager（状态 off），只是不启动；之后启动交易日历的更新协程（calendar.Start），
 //     日历内容变化时它调用 Engine.Reload；再启动名单服务的成分股刷新协程（universe.Start，节拍间隔 universeInterval）与
-//     盘中行情服务（intraday.Service.Start，只启动协程、不等行情）；
+//     盘中行情服务（intraday.Service.Start，只启动协程、不等行情）与当天 K 线补缺（backfill.Service.Start，只启动协程）；
 //  7. 创建远程网页管理的热生效控制器（remoteController，Issue #86 R3a-2；此时只构造，不读库、不监听），随后启动控制 API（kernel/internal/api）并写状态文件
 //     <数据目录>/api.json（--api=false 时跳过）。控制 API 同时挂载本机专用的 RemoteAdminService（Issue #86 R3b，remoteAdminAdapter），它经控制器启停远程服务；
 //  8. 按 remote_settings 启动远程服务：仅当 remote_settings.enabled = 1 才监听 HTTPS，默认不监听；
@@ -382,7 +385,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 // 转给它，急停与解除时向在线网关推送 SyncSafetyState；控制 API 的 ListGateways / PairGateway / UnpairGateway 经 gatewayAdapter 接到它。
 // --api=false 时仍保持已配对网关的连接与急停同步，只是没有配对入口。
 //
-// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭盘中行情服务（按“主动结束”写入已走完的 K 线，必须早于停用插件，否则停插件造成的断流会被当作断线、撤销刚走完的那一分钟）→ 关闭历史行情更新任务（取消正在进行的运行并等它返回）→ 关闭交易日历服务（取消取数并等更新协程退出，之后不再取数、写库或 Reload）→ 关闭名单服务（取消取数并等刷新协程退出）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
+// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭当天 K 线补缺（取消进行中的查询并等协程退出，必须早于停用插件）→ 关闭盘中行情服务（按“主动结束”写入已走完的 K 线，必须早于停用插件，否则停插件造成的断流会被当作断线、撤销刚走完的那一分钟）→ 关闭历史行情更新任务（取消正在进行的运行并等它返回）→ 关闭交易日历服务（取消取数并等更新协程退出，之后不再取数、写库或 Reload）→ 关闭名单服务（取消取数并等刷新协程退出）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
 // → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（依次关闭行情库、主库，再释放锁）。
 // 以后使用行情库的服务必须在 st.Close() 之前停止。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
@@ -517,6 +520,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		uni   *universe.Service
 		upd   *runner.Runner
 		intra *intraday.Service
+		bfill *backfill.Service
 
 		gwMgr *gatewayclient.Manager
 		fwd   *haltForwarder
@@ -557,7 +561,16 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		if gwMgr != nil {
 			gwMgr.Close()
 		}
-		// 盘中行情最先停，必须早于停用插件：它按“主动结束”收尾、写入已走完的 K 线；晚于插件停止的话，停插件造成的
+		// 当天 K 线补缺先停：它取消进行中的查询、丢弃结果，之后不再读账本。必须早于停用插件，否则进行中的查询是
+		// 被插件停用断开的，而不是由补缺自己取消。
+		if bfill != nil {
+			bctx, bcancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
+			if e := bfill.Close(bctx); e != nil {
+				errs = append(errs, fmt.Errorf("关闭当天 K 线补缺: %w", e))
+			}
+			bcancel()
+		}
+		// 盘中行情随后停，必须早于停用插件：它按“主动结束”收尾、写入已走完的 K 线；晚于插件停止的话，停插件造成的
 		// 断流会被当作断线，刚走完的那一分钟会被撤销。
 		if intra != nil {
 			ictx, icancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
@@ -716,6 +729,19 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	if err != nil {
 		return fail(fmt.Errorf("创建盘中行情服务: %w", err))
 	}
+	// 当天 K 线补缺：查出盘中账本的缺口、经实时插件查询后写回。同样在全部插件发起启用之后才 Start。
+	fetcher, err := backfill.NewFetcher(backfill.FetcherOptions{Connect: backfillConnect(mgr)})
+	if err != nil {
+		return fail(fmt.Errorf("创建当天 K 线取数入口: %w", err))
+	}
+	bfOpts := backfill.Options{Book: intra, Fetcher: fetcher, Bars: barstore.New(market), Logger: logger}
+	if cfg.backfillTune != nil {
+		cfg.backfillTune(&bfOpts)
+	}
+	bfill, err = backfill.New(bfOpts)
+	if err != nil {
+		return fail(fmt.Errorf("创建当天 K 线补缺: %w", err))
+	}
 	taskStore := scheduler.NewStore(st, alog, nil)
 	registry := scheduler.NewRegistry()
 	// 历史行情更新：启动时补跑的任务可能早于插件就绪，由它的等待重试处理。
@@ -816,6 +842,10 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	// 只启动协程，不等行情；插件没装、停用或崩溃都只影响盘中行情本身。
 	if err := intra.Start(); err != nil {
 		return fail(fmt.Errorf("启动盘中行情: %w", err))
+	}
+	// 在盘中行情之后启动；只启动协程，不等查询。
+	if err := bfill.Start(); err != nil {
+		return fail(fmt.Errorf("启动当天 K 线补缺: %w", err))
 	}
 
 	// 7. 控制 API：全部插件与调度器就绪之后才开放，客户端看到的永远是完整装配好的内核。
