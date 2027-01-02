@@ -24,6 +24,9 @@ type wallClock struct{ c scheduler.Clock }
 // now 返回不带单调时钟读数的当前时间。
 func (w wallClock) now() time.Time { return w.c.Now().Round(0) }
 
+// timer 返回的定时器只当作唤醒信号：通道送出的时间带单调读数，不使用它的值。
+func (w wallClock) timer(at time.Time) scheduler.Timer { return w.c.NewTimer(at) }
+
 // jumped 报告同一天内的两次检查之间墙上时间是否跳变。prev 与 cur 必须都来自 now。
 func jumped(prev, cur time.Time) bool {
 	d := cur.Sub(prev)

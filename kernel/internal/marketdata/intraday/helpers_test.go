@@ -3,6 +3,8 @@ package intraday
 import (
 	"context"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +12,8 @@ import (
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/barstore"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/universe"
+	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler/civil"
 	"github.com/xiaoapple0/duohelm/kernel/internal/store"
 )
@@ -52,6 +56,124 @@ func clockAt(d civil.Date, h, m, s int) time.Time {
 
 // bj 是周一的某个时刻。
 func bj(h, m, s int) time.Time { return clockAt(monday, h, m, s) }
+
+// fakeClock 是可控的时钟。定时器像真实定时器一样按单调时间计时：[fakeClock.advance] 同时推进单调时间与墙上
+// 时间并触发到点的定时器；[fakeClock.set] 只改墙上时间、不触发定时器。
+type fakeClock struct {
+	mu     sync.Mutex
+	wall   time.Time
+	mono   time.Duration
+	timers []*fakeTimer
+}
+
+type fakeTimer struct {
+	clock *fakeClock
+	due   time.Duration
+	ch    chan time.Time
+	done  bool
+}
+
+func newClock(at time.Time) *fakeClock { return &fakeClock{wall: at} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wall
+}
+
+func (c *fakeClock) NewTimer(at time.Time) scheduler.Timer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{clock: c, due: c.mono + at.Sub(c.wall), ch: make(chan time.Time, 1)}
+	c.timers = append(c.timers, t)
+	c.fireLocked()
+	return t
+}
+
+func (t *fakeTimer) C() <-chan time.Time { return t.ch }
+
+func (t *fakeTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	was := !t.done
+	t.done = true
+	return was
+}
+
+func (c *fakeClock) fireLocked() {
+	c.timers = slices.DeleteFunc(c.timers, func(t *fakeTimer) bool {
+		if !t.done && t.due <= c.mono {
+			t.done = true
+			t.ch <- c.wall
+		}
+		return t.done
+	})
+}
+
+// advance 让时间过去 d，返回到点的定时器数。
+func (c *fakeClock) advance(d time.Duration) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.wall, c.mono = c.wall.Add(d), c.mono+d
+	before := len(c.timers)
+	c.fireLocked()
+	return before - len(c.timers)
+}
+
+// set 只改墙上时间（系统时间被改、机器休眠）。
+func (c *fakeClock) set(at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.wall = at
+}
+
+// fakeCalendar 是可修改的日历：周一到周五是交易日；unknown 非 nil 时查询返回它。
+type fakeCalendar struct {
+	mu      sync.Mutex
+	unknown error
+	holiday map[civil.Date]bool
+}
+
+func (c *fakeCalendar) IsTradingDay(_ string, d civil.Date) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.unknown != nil {
+		return false, c.unknown
+	}
+	w := d.Weekday()
+	return w != time.Saturday && w != time.Sunday && !c.holiday[d], nil
+}
+
+func (c *fakeCalendar) setUnknown(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unknown = err
+}
+
+// fakeUniverse 是可修改的名单。
+type fakeUniverse struct {
+	mu      sync.Mutex
+	snap    universe.Snapshot
+	changed chan struct{}
+}
+
+func newUniverse(watch ...marketdata.Symbol) *fakeUniverse {
+	return &fakeUniverse{snap: universe.Snapshot{IndexReady: true, Watchlist: watch}, changed: make(chan struct{})}
+}
+
+func (u *fakeUniverse) Current() (universe.Snapshot, <-chan struct{}) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.snap, u.changed
+}
+
+func (u *fakeUniverse) update(snap universe.Snapshot) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.snap = snap
+	close(u.changed)
+	u.changed = make(chan struct{})
+}
 
 // newBars 在沙箱里打开一个真实的行情库。
 func newBars(t *testing.T) *barstore.Store {

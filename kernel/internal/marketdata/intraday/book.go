@@ -162,6 +162,22 @@ func (b *book) deactivate(sec *security, at time.Time) {
 	}
 }
 
+// interruptAll 对全部已生效证券报告中断（流意外结束）。
+func (b *book) interruptAll(now time.Time) {
+	for _, sec := range b.securities {
+		if sec.active {
+			b.deactivate(sec, b.interruptAt(sec, now))
+		}
+	}
+}
+
+// release 在主动结束时收尾生效状态：不调用 Interrupt，已经走完的 K 线不受影响。
+func (b *book) release() {
+	for _, sec := range b.securities {
+		sec.active = false
+	}
+}
+
 // closeQuotes 把实时行情定为已收盘，只在 15:05 收尾时调用。
 func (b *book) closeQuotes() {
 	for _, sec := range b.securities {
@@ -235,6 +251,15 @@ func (b *book) corrupt(sec *security, received, now time.Time) {
 	sec.distrust()
 }
 
+func (b *book) activeCount() (n int) {
+	for _, sec := range b.securities {
+		if sec.active {
+			n++
+		}
+	}
+	return n
+}
+
 // collect 取出到 now 为止新走完或有改动的 K 线放进待写列表。不完整的不写，并删掉同一分钟；后来被撤销的
 // 平线也从待写列表删掉。
 func (b *book) collect(now time.Time) {
@@ -251,6 +276,13 @@ func (b *book) collect(now time.Time) {
 		for _, start := range b.securities[sym].builder.Gaps(now) {
 			b.w.drop(barKey{sym, start.Unix()})
 		}
+	}
+}
+
+// markWritten 在写入前记下本次运行写过哪些分钟。写入结果不确定时按写过算，缺口宁可多标。
+func (b *book) markWritten(batch []marketdata.Bar) {
+	for _, bar := range batch {
+		b.securities[bar.Symbol].written[bar.Start.Unix()] = true
 	}
 }
 
@@ -290,6 +322,10 @@ type gapQuery struct {
 
 func (b *book) gapQuery(sym marketdata.Symbol, sec *security, until time.Time) gapQuery {
 	return gapQuery{sym: sym, date: b.date, gaps: sec.builder.Gaps(until), written: maps.Clone(sec.written)}
+}
+
+func (q gapQuery) stored() barstore.Range {
+	return barstore.Range{Symbol: q.sym, From: q.date, To: q.date}
 }
 
 // missing 去掉库里已有的分钟。已校正的一律不算缺口；自算的如果是本次运行写入、后来又被列为缺口，说明写入的
