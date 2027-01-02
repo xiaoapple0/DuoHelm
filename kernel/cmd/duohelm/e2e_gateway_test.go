@@ -41,6 +41,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv(fakeUVEnv) != "" { // 假 uv：daemon 自动准备环境的测试把本测试二进制当作 uv 运行（见 daemon_venv_test.go）
 		os.Exit(fakeUVMain(os.Args[1:]))
 	}
+	if role := os.Getenv(fakePluginRole); role != "" { // 假行情插件进程（见 intraday_test.go）
+		os.Exit(fakeMarketPlugin(role, os.Getenv(fakePluginDir)))
+	}
 	code := m.Run()
 	if e2eBuild.dir != "" {
 		_ = os.RemoveAll(e2eBuild.dir)
