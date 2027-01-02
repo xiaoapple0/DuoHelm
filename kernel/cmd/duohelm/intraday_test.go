@@ -6,14 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	historyv1 "github.com/xiaoapple0/duohelm/gen/go/duohelm/marketdata/history/v1"
@@ -24,6 +29,7 @@ import (
 	"github.com/xiaoapple0/duohelm/internal/testsandbox"
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/backfill"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/barstore"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/intraday"
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler"
@@ -31,12 +37,14 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/supervisor"
 )
 
-// 本文件是盘中行情的 daemon 端到端测试：本测试二进制按环境变量重入、扮演实时与历史行情插件（经 TestMain），
-// daemon 经真实的插件连接订阅、写入真实的行情库。快照的时刻由测试给定，与注入盘中行情服务的假时钟一致。
+// 本文件是盘中行情与当天 K 线补缺的 daemon 端到端测试：本测试二进制按环境变量重入、扮演实时与历史行情插件（经 TestMain），
+// daemon 经真实的插件连接订阅与查询、写入真实的行情库。快照的时刻由测试给定，与注入盘中行情服务和补缺的假时钟一致。
 
 const (
-	fakePluginRole = "DAEMON_TEST_FAKE_PLUGIN"     // realtime 或 history
-	fakePluginDir  = "DAEMON_TEST_FAKE_PLUGIN_DIR" // 控制目录：script 是要推送的消息，stream-* 记录打开过的流
+	fakePluginRole = "DAEMON_TEST_FAKE_PLUGIN" // realtime 或 history
+	// 控制目录：script 是要推送的消息，stream-* 记录打开过的流；bars 是当天 K 线查询的答复（没有则 NOT_FOUND），
+	// asked-* 记录查过的次数，block 存在时查询卡住，query-started / query-cancelled 标记卡住的查询开始与被取消。
+	fakePluginDir = "DAEMON_TEST_FAKE_PLUGIN_DIR"
 
 	realtimePlugin = "realtime"
 	historyPlugin  = "history"
@@ -132,6 +140,51 @@ func (f *fakeMarket) Subscribe(stream realtimev1.RealtimeService_SubscribeServer
 	}
 }
 
+// GetIntradayBars 记下每次查询。block 存在时一直等到它被删掉或调用被取消，之后按 bars 答复；没有 bars 时返回
+// NOT_FOUND（停牌时插件的答复）。
+func (f *fakeMarket) GetIntradayBars(ctx context.Context, req *realtimev1.GetIntradayBarsRequest) (*realtimev1.GetIntradayBarsResponse, error) {
+	if req.GetSymbol() != "600000.SH" || req.GetTradeDate() != "2027-03-01" {
+		return nil, status.Errorf(codes.InvalidArgument, "测试插件不认识 %s %s", req.GetSymbol(), req.GetTradeDate())
+	}
+	asked, err := os.CreateTemp(f.dir, "asked-*")
+	if err != nil {
+		return nil, err
+	}
+	_ = asked.Close()
+	block := filepath.Join(f.dir, "block")
+	if exists(block) {
+		if err := os.WriteFile(filepath.Join(f.dir, "query-started"), nil, 0o600); err != nil {
+			return nil, err
+		}
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for exists(block) {
+			select {
+			case <-ctx.Done():
+				if err := os.WriteFile(filepath.Join(f.dir, "query-cancelled"), nil, 0o600); err != nil {
+					return nil, err
+				}
+				return nil, status.FromContextError(ctx.Err()).Err()
+			case <-ticker.C:
+			}
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(f.dir, "bars"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, status.Error(codes.NotFound, "测试：来源没有当天的 K 线")
+	}
+	if err != nil {
+		return nil, err
+	}
+	resp := &realtimev1.GetIntradayBarsResponse{}
+	return resp, protojson.Unmarshal(data, resp)
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // readLines 返回 offset 之后的完整行与新的偏移。
 func readLines(path string, offset int64) ([]string, int64) {
 	file, err := os.Open(path)
@@ -188,21 +241,39 @@ func fakeMarketPlugin(role, dir string) int {
 
 // ---- 假时钟 ----
 
-// daemonClock 的定时器按单调时间到点。advanceTo 一次只推进到下一个定时器，主循环重新设好定时器之后才继续，
-// 所以相邻两次检查的间隔不超过一秒，慢机器上也不会被当成时间跳变。
+// daemonClock 的定时器按单调时间到点。盘中行情服务与补缺共用它，各经 [daemonClock.owned] 标明定时器属于谁。
+// step 只在盘中行情服务重新设好定时器之后推进，并且只推进到全部定时器里最早的一个，所以它相邻两次检查的间隔
+// 不超过一秒，慢机器上也不会被当成时间跳变。
 type daemonClock struct {
-	mu     sync.Mutex
-	wall   time.Time
-	mono   time.Duration
-	timers []*daemonTimer
+	mu      sync.Mutex
+	wall    time.Time
+	mono    time.Duration
+	timers  []*daemonTimer
+	created map[string]int // 各使用方建过的定时器数
 }
 
 type daemonTimer struct {
 	clock *daemonClock
+	owner string
 	due   time.Duration
 	ch    chan time.Time
 	done  bool
 }
+
+const (
+	intradayTimers = "intraday"
+	backfillTimers = "backfill"
+)
+
+// ownedDaemonClock 是某一个使用方看到的 [daemonClock]。
+type ownedDaemonClock struct {
+	*daemonClock
+	owner string
+}
+
+func (c ownedDaemonClock) NewTimer(at time.Time) scheduler.Timer { return c.newTimer(at, c.owner) }
+
+func (c *daemonClock) owned(owner string) ownedDaemonClock { return ownedDaemonClock{c, owner} }
 
 func (c *daemonClock) Now() time.Time {
 	c.mu.Lock()
@@ -210,15 +281,21 @@ func (c *daemonClock) Now() time.Time {
 	return c.wall
 }
 
-func (c *daemonClock) NewTimer(at time.Time) scheduler.Timer {
+func (c *daemonClock) NewTimer(at time.Time) scheduler.Timer { return c.newTimer(at, "") }
+
+func (c *daemonClock) newTimer(at time.Time, owner string) *daemonTimer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := &daemonTimer{clock: c, due: c.mono + at.Sub(c.wall), ch: make(chan time.Time, 1)}
+	t := &daemonTimer{clock: c, owner: owner, due: c.mono + at.Sub(c.wall), ch: make(chan time.Time, 1)}
 	if t.due <= c.mono {
 		t.done = true
 		t.ch <- c.wall
 	}
 	c.timers = append(c.timers, t)
+	if c.created == nil {
+		c.created = map[string]int{}
+	}
+	c.created[owner]++
 	return t
 }
 
@@ -239,21 +316,39 @@ func (c *daemonClock) set(at time.Time) {
 	c.wall = at
 }
 
-// step 把时间推进到下一个定时器（最多到 limit）；没有等待中的定时器时什么都不做。
-func (c *daemonClock) step(limit time.Time) {
+// timersOf 返回 owner 建过的定时器数，以及现在是否有一个还没到点。
+func (c *daemonClock) timersOf(owner string) (created int, pending bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, t := range c.timers {
-		if t.done {
-			continue
+		pending = pending || (t.owner == owner && !t.done)
+	}
+	return c.created[owner], pending
+}
+
+// step 把时间推进到最早的一个定时器（最多到 limit）；盘中行情服务还没设好定时器时什么都不做。
+func (c *daemonClock) step(limit time.Time) {
+	if _, ready := c.timersOf(intradayTimers); !ready {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var next *daemonTimer
+	for _, t := range c.timers {
+		if !t.done && (next == nil || t.due < next.due) {
+			next = t
 		}
-		d := min(t.due-c.mono, limit.Sub(c.wall))
-		c.mono, c.wall = c.mono+d, c.wall.Add(d)
-		if t.due <= c.mono {
+	}
+	if next == nil {
+		return
+	}
+	d := min(next.due-c.mono, limit.Sub(c.wall))
+	c.mono, c.wall = c.mono+d, c.wall.Add(d)
+	for _, t := range c.timers {
+		if !t.done && t.due <= c.mono {
 			t.done = true
 			t.ch <- c.wall
 		}
-		return
 	}
 }
 
@@ -281,7 +376,7 @@ func intradayAt(h, m, s int) time.Time {
 // tuneIntraday 注入假时钟、只有周一是交易日的日历和只有一只自选的名单。
 func tuneIntraday(clock *daemonClock) func(*intraday.Options) {
 	return func(o *intraday.Options) {
-		o.Clock = clock
+		o.Clock = clock.owned(intradayTimers)
 		o.Calendar = scheduler.FixedCalendar{"sse": {intradayDay: true}}
 		o.Universe = fixedUniverse{IndexReady: true, Watchlist: []marketdata.Symbol{intradaySym}}
 	}
@@ -312,6 +407,7 @@ func startMarketRig(t *testing.T, at time.Time, configure func(*daemonConfig), p
 	}
 	cfg := daemonConfig{
 		PluginsDir: root, RuntimeDir: sb.Tmp, intradayTune: tuneIntraday(r.clock),
+		backfillTune: func(o *backfill.Options) { o.Clock = r.clock.owned(backfillTimers) },
 		tune: func(o *supervisor.Options) {
 			role := filepath.Base(o.PluginDir)
 			o.HandshakeTimeout = 30 * time.Second
@@ -543,5 +639,268 @@ func TestDaemonMarketPluginCrashIsolation(t *testing.T) {
 	}
 	if err := r.h.stop(t); err != nil {
 		t.Fatalf("停机: %v", err)
+	}
+}
+
+// ---- 当天 K 线补缺 ----
+
+// dayBars 让实时插件的查询答复当天 from 到 to（含）交易时段内的 1 分钟 K 线，价格与推送的快照明显不同。
+func (r *marketRig) dayBars(from, to time.Time) {
+	r.t.Helper()
+	resp := &realtimev1.GetIntradayBarsResponse{AsOfNs: intradayAt(15, 30, 0).UnixNano()}
+	for at := from; !at.After(to); at = at.Add(time.Minute) {
+		if !at.Before(intradayAt(11, 30, 0)) && at.Before(intradayAt(13, 0, 0)) {
+			continue // 午休：带上它整份响应会被拒绝
+		}
+		resp.Bars = append(resp.Bars, &realtimev1.Bar{
+			StartTimeNs: at.UnixNano(), OpenPriceE4: 200_000, HighPriceE4: 200_200, LowPriceE4: 199_900, ClosePriceE4: 200_100,
+			Volume: 7,
+		})
+	}
+	data, err := protojson.Marshal(resp)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	tmp := filepath.Join(r.dirs[realtimePlugin], "bars.tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(r.dirs[realtimePlugin], "bars")); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// control 返回实时插件控制目录里的文件路径。
+func (r *marketRig) control(name string) string { return filepath.Join(r.dirs[realtimePlugin], name) }
+
+func (r *marketRig) touch(name string) {
+	r.t.Helper()
+	if err := os.WriteFile(r.control(name), nil, 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// asked 返回实时插件收到的当天 K 线查询次数。
+func (r *marketRig) asked() int {
+	r.t.Helper()
+	found, err := filepath.Glob(r.control("asked-*"))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return len(found)
+}
+
+// creep 每次让时间走一秒以内，直到 cond 成立。
+func (r *marketRig) creep(what string, cond func() bool) {
+	r.t.Helper()
+	r.wait(what, func() bool {
+		if cond() {
+			return true
+		}
+		r.clock.step(r.clock.Now().Add(time.Second))
+		return false
+	})
+}
+
+// backfillRound 让补缺再走一轮。按它新建的定时器数轮数，不按经过的假时间：这一轮里做真实 gRPC 调用时时间停住。
+func (r *marketRig) backfillRound() {
+	r.t.Helper()
+	var before int
+	r.wait("补缺空闲", func() bool {
+		n, pending := r.clock.timersOf(backfillTimers)
+		before = n
+		return pending
+	})
+	r.wait("补缺走完一轮", func() bool {
+		for range 20 {
+			n, pending := r.clock.timersOf(backfillTimers)
+			if n > before {
+				return true
+			}
+			if !pending {
+				return false
+			}
+			r.clock.step(r.clock.Now().Add(time.Second))
+		}
+		return false
+	})
+}
+
+// minutesBetween 返回 from 到 to（含）的各分钟，格式 "15:04"。
+func minutesBetween(from, to time.Time) []string {
+	var out []string
+	for at := from; !at.After(to); at = at.Add(time.Minute) {
+		out = append(out, at.Format("15:04"))
+	}
+	return out
+}
+
+// 盘中停机后用同一数据目录重启：缺的分钟补上，原有数据不变，没有重复。
+func TestDaemonBackfillsAfterRestart(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	sameData := func(c *daemonConfig) { c.DataDir = dataDir }
+	first := startMarketRig(t, intradayAt(10, 28, 50), sameData, realtimePlugin)
+	first.quote(intradayAt(10, 28, 56), 100_000, 100)
+	first.quote(intradayAt(10, 29, 30), 100_500, 200)
+	first.quote(intradayAt(10, 30, 10), 101_000, 300)
+	first.advanceTo(intradayAt(10, 31, 4))
+	first.wait("10:30 写入", func() bool { return first.has("10:30") })
+	before := first.stored()
+	if err := first.h.stop(t); err != nil {
+		t.Fatalf("停机: %v", err)
+	}
+	if len(before) != 2 {
+		t.Fatalf("前提：停机前应只有 10:29 与 10:30: %v", before)
+	}
+
+	second := startMarketRig(t, intradayAt(10, 35, 20), sameData, realtimePlugin)
+	second.dayBars(intradayAt(9, 30, 0), intradayAt(10, 36, 0))
+	second.advanceTo(intradayAt(10, 36, 51))
+	second.wait("补上 10:35", func() bool { return second.has("10:35") })
+	got := second.stored()
+	want := minutesBetween(intradayAt(9, 30, 0), intradayAt(10, 35, 0))
+	if keys := slices.Sorted(maps.Keys(got)); !slices.Equal(keys, want) {
+		t.Errorf("库里的分钟 = %v", keys)
+	}
+	rows, err := barstore.New(second.h.ready.Market).MinuteBars(context.Background(),
+		barstore.Range{Symbol: intradaySym, From: intradayDay, To: intradayDay})
+	if err != nil || len(rows) != len(want) {
+		t.Errorf("行数 = %d（%v），期望 %d", len(rows), err, len(want))
+	}
+	for minute, bar := range got {
+		if old, had := before[minute]; had {
+			if !reflect.DeepEqual(bar, old) {
+				t.Errorf("原有的 %s 变了: %+v → %+v", minute, old, bar)
+			}
+		} else if bar.Status != barstore.StatusCorrected || bar.Open != 200_000 {
+			t.Errorf("补上的 %s = %+v", minute, bar)
+		}
+	}
+	if err := second.h.stop(t); err != nil {
+		t.Fatalf("停机: %v", err)
+	}
+}
+
+// 实时插件崩溃后恢复，缺口补上；查询被卡住时推送的 K 线照常落库。中断时刻取最后一份快照（10:30:10）减 3 秒：
+// 之前走完的 10:29 不动，已经落库的 10:30 不再可信、由接口数据替换。
+func TestDaemonBackfillsAfterReconnect(t *testing.T) {
+	r := startMarketRig(t, intradayAt(10, 28, 50), nil, realtimePlugin)
+	r.quote(intradayAt(10, 28, 56), 100_000, 100)
+	r.quote(intradayAt(10, 29, 30), 100_500, 200)
+	r.quote(intradayAt(10, 30, 10), 101_000, 300)
+	r.advanceTo(intradayAt(10, 31, 4))
+	r.wait("10:30 写入", func() bool { return r.has("10:30") })
+	live := r.stored()["10:29"]
+	if live.Status != barstore.StatusComputed || r.stored()["10:30"].Status != barstore.StatusComputed {
+		t.Fatalf("前提：10:29 与 10:30 应是盘中自算: %v", r.stored())
+	}
+
+	ref, err := testproc.Open(r.h.mgr.Statuses()[realtimePlugin].LauncherPID)
+	if err != nil {
+		t.Fatalf("登记插件进程: %v", err)
+	}
+	defer ref.Close()
+	ref.Kill()
+	r.wait("行情中断", func() bool {
+		q, err := r.h.ready.Intraday.Quote(intradaySym)
+		return err == nil && q.State == intraday.QuoteInterrupted
+	})
+	r.wait("重新订阅", func() bool {
+		r.clock.step(r.clock.Now().Add(time.Second))
+		time.Sleep(50 * time.Millisecond)
+		return r.status().Active == 1 && r.streams() == 2
+	})
+	recovered := r.clock.Now().Truncate(time.Minute).In(intradayAt(0, 0, 0).Location())
+	r.touch("block")
+	r.dayBars(intradayAt(9, 30, 0), intradayAt(14, 59, 0))
+	r.creep("恢复后的查询开始", func() bool { return exists(r.control("query-started")) })
+
+	// 查询卡着，推送的 K 线照常落库。
+	minute := r.clock.Now().Truncate(time.Minute).Add(time.Minute)
+	r.quote(minute.Add(10*time.Second), 101_000, 1000)
+	r.quote(minute.Add(70*time.Second), 101_500, 1100)
+	r.advanceTo(minute.Add(2*time.Minute + 4*time.Second))
+	next := minute.Add(time.Minute).In(intradayAt(0, 0, 0).Location()).Format("15:04")
+	r.wait(next+" 写入", func() bool { return r.has(next) })
+	if bar := r.stored()[next]; bar.Status != barstore.StatusComputed || bar.Close != 101_500 {
+		t.Errorf("查询卡住期间推送的 %s = %+v", next, bar)
+	}
+	gap := recovered.Format("15:04")
+	if gap == "10:30" || r.has(gap) || exists(r.control("query-cancelled")) {
+		t.Fatalf("前提：查询应仍卡着，%s 还没补上", gap)
+	}
+
+	if err := os.Remove(r.control("block")); err != nil {
+		t.Fatal(err)
+	}
+	r.wait("补上恢复所在的分钟 "+gap, func() bool { return r.has(gap) })
+	got := r.stored()
+	for _, at := range minutesBetween(intradayAt(9, 30, 0), recovered) {
+		if _, ok := got[at]; !ok {
+			t.Errorf("缺口 %s 没有补上", at)
+		}
+	}
+	if got[gap].Status != barstore.StatusCorrected || got["10:30"].Status != barstore.StatusCorrected {
+		t.Errorf("%s = %+v；不可信的 10:30 = %+v", gap, got[gap], got["10:30"])
+	}
+	if !reflect.DeepEqual(got["10:29"], live) {
+		t.Errorf("原有的 10:29 变了: %+v → %+v", live, got["10:29"])
+	}
+	if err := r.h.stop(t); err != nil {
+		t.Fatalf("停机: %v", err)
+	}
+}
+
+// 插件经 gRPC 返回 NOT_FOUND 不算失败：之后 9 轮内不再查询，第 10 轮才查第二次。当成失败的话下一轮就会重试。
+func TestDaemonNotFoundIsNotFailure(t *testing.T) {
+	r := startMarketRig(t, intradayAt(10, 28, 50), nil, realtimePlugin)
+	for range 5 {
+		if r.asked() > 0 {
+			break
+		}
+		r.backfillRound()
+	}
+	if n := r.asked(); n != 1 {
+		t.Fatalf("首次查询次数 = %d", n)
+	}
+	for round := 1; round <= 9; round++ {
+		r.backfillRound()
+		if n := r.asked(); n != 1 {
+			t.Fatalf("首次查询后第 %d 轮查询次数 = %d", round, n)
+		}
+	}
+	r.backfillRound()
+	if n := r.asked(); n != 2 {
+		t.Errorf("第 10 轮查询次数 = %d", n)
+	}
+	if err := r.h.stop(t); err != nil {
+		t.Fatalf("停机: %v", err)
+	}
+}
+
+// 查询进行中停机：补缺在停用插件之前关闭。钩子执行时插件连接还没有撤销，这时插件看到的取消只能来自补缺自己。
+// 不能改成在插件的 Shutdown 里看查询的 ctx：supervisor 发 Shutdown 之前已经撤销连接，顺序错了也看得到取消。
+func TestDaemonStopsBackfillBeforePlugins(t *testing.T) {
+	var rig *marketRig
+	atHook := make(chan bool, 1)
+	rig = startMarketRig(t, intradayAt(10, 28, 50), func(c *daemonConfig) {
+		c.beforeStopPlugins = func() {
+			deadline := time.Now().Add(10 * time.Second)
+			for !exists(rig.control("query-cancelled")) && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			atHook <- exists(rig.control("query-cancelled"))
+		}
+	}, realtimePlugin)
+	rig.touch("block")
+	rig.creep("查询开始", func() bool { return exists(rig.control("query-started")) })
+	if exists(rig.control("query-cancelled")) {
+		t.Fatal("前提不成立：停机之前查询不应已被取消")
+	}
+	if err := rig.h.stop(t); err != nil {
+		t.Fatalf("停机: %v", err)
+	}
+	if !<-atHook {
+		t.Error("停用插件之前，进行中的查询应已被补缺取消")
 	}
 }

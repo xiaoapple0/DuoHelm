@@ -60,6 +60,20 @@ type Quote struct {
 // confirmMargin 是推算“最后确知正常的时刻”时从最近一份快照的收到时刻向前退的量。
 const confirmMargin = 3 * time.Second
 
+// BookView 是当日账本里名单与生效状态的副本，见 [Service.Book]。
+type BookView struct {
+	Date    civil.Date    // 账本日期
+	Final   bool          // 是否已定稿
+	Symbols []SymbolState // 当前名单，顺序与订阅顺序相同
+}
+
+// SymbolState 是名单里一只证券的生效状态。
+type SymbolState struct {
+	Symbol      marketdata.Symbol
+	Active      bool      // 当前是否已生效
+	ActiveSince time.Time // 本次生效的时刻，未生效时为零值
+}
+
 type security struct {
 	builder *kline.Builder
 	// active 表示已生效，与 builder 处于“能收到行情”一致（收尾之后除外，收尾不调用 Interrupt）。
@@ -332,6 +346,20 @@ func (b *book) asOf() time.Time {
 		return end
 	}
 	return b.seen
+}
+
+// view 按名单顺序给出每只证券的生效状态，包括从未生效的。
+func (b *book) view() BookView {
+	v := BookView{Date: b.date, Final: b.final, Symbols: make([]SymbolState, 0, len(b.want))}
+	for _, sym := range b.want {
+		st := SymbolState{Symbol: sym}
+		// since 在失效后不清零，未生效时不能把它交出去。
+		if sec := b.securities[sym]; sec.active {
+			st.Active, st.ActiveSince = true, sec.since
+		}
+		v.Symbols = append(v.Symbols, st)
+	}
+	return v
 }
 
 // lookup 返回名单里的证券。

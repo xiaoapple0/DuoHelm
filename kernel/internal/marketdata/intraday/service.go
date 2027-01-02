@@ -17,6 +17,9 @@
 // # 调用方约束
 //
 // 停机时必须先 Close 本服务、再停用插件，否则停插件造成的断流会被当作断线、撤销刚走完的那一分钟。
+//
+// 补缺服务 backfill 经 [Service.Book] 与 [Service.Gaps] 读当日账本。它依赖两件事：15:05 之后才启动也建一份已定稿
+// 的账本；从未生效的证券也给出全天缺口。
 package intraday
 
 import (
@@ -259,17 +262,33 @@ func (s *Service) Status() Status {
 	return st
 }
 
+// noBook 返回没有账本时的错误。调用方持有 s.mu。
+func (s *Service) noBook() error {
+	// 还没有处理过任何时刻（没有 Start）与日历未知都是“未知”，不是“现在没有”。
+	if s.last.IsZero() || s.phase == PhaseCalendarUnknown {
+		return ErrUnknown
+	}
+	return ErrNoSession
+}
+
 // lookup 返回账本里的一只证券。调用方持有 s.mu。
 func (s *Service) lookup(sym marketdata.Symbol) (*book, *security, error) {
 	if s.book == nil {
-		// 还没有处理过任何时刻（没有 Start）与日历未知都是“未知”，不是“现在没有”。
-		if s.last.IsZero() || s.phase == PhaseCalendarUnknown {
-			return nil, nil, ErrUnknown
-		}
-		return nil, nil, ErrNoSession
+		return nil, nil, s.noBook()
 	}
 	sec, err := s.book.lookup(sym)
 	return s.book, sec, err
+}
+
+// Book 返回当日账本的日期、是否定稿和当前名单的生效状态，包括从未生效的证券。返回的是副本；不读库，也不改变
+// 本服务的任何状态。没有账本时的错误与 [Service.Gaps] 相同。
+func (s *Service) Book() (BookView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.book == nil {
+		return BookView{}, s.noBook()
+	}
+	return s.book.view(), nil
 }
 
 // Quote 返回最新快照和它的状态。只有 [QuoteLive] 的价格可以当作最新价。

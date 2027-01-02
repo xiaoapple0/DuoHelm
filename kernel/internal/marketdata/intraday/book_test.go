@@ -235,3 +235,56 @@ func TestToSnapshot(t *testing.T) {
 		}
 	}
 }
+
+// Book 给出账本日期、定稿标记和按订阅顺序排列的生效状态：从未生效的也列出，失效后生效时刻为零值，返回的是副本。
+func TestBookView(t *testing.T) {
+	testsandbox.New(t)
+	idle := newHarness(t, bj(10, 0, 0), nil, symA)
+	if _, err := idle.svc.Book(); !errors.Is(err, ErrUnknown) {
+		t.Errorf("没有 Start: %v", err)
+	}
+	early := started(t, bj(8, 0, 0), symA)
+	if _, err := early.svc.Book(); !errors.Is(err, ErrNoSession) {
+		t.Errorf("还没到 09:00: %v", err)
+	}
+	unknown := newHarness(t, bj(10, 0, 0), nil, symA)
+	unknown.cal.setUnknown(errors.New("测试：日历未知"))
+	unknown.start()
+	if _, err := unknown.svc.Book(); !errors.Is(err, ErrUnknown) {
+		t.Errorf("日历未知: %v", err)
+	}
+
+	h := started(t, bj(10, 0, 0), symB, symA)
+	view := func() BookView {
+		t.Helper()
+		v, err := h.svc.Book()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	want := func(step string, final bool, symbols ...SymbolState) {
+		t.Helper()
+		v := view()
+		if v.Date != monday || v.Final != final || !slices.Equal(v.Symbols, symbols) {
+			t.Errorf("%s: %+v，期望 定稿=%v %+v", step, v, final, symbols)
+		}
+	}
+	want("还没有生效", false, SymbolState{Symbol: symB}, SymbolState{Symbol: symA})
+
+	s, _ := h.stream()
+	h.live(s, symB)
+	since := h.clock.Now()
+	want("symB 生效", false, SymbolState{Symbol: symB, Active: true, ActiveSince: since}, SymbolState{Symbol: symA})
+
+	v := view()
+	v.Symbols[0] = SymbolState{Symbol: symC}
+	want("改返回值不影响账本", false, SymbolState{Symbol: symB, Active: true, ActiveSince: since}, SymbolState{Symbol: symA})
+
+	h.breaks(s, errors.New("测试：断开"))
+	want("失效后生效时刻为零值", false, SymbolState{Symbol: symB}, SymbolState{Symbol: symA})
+
+	h.wake(bj(15, 6, 0), 2*time.Second)
+	h.until("账本定稿", func() bool { return view().Final })
+	want("定稿", true, SymbolState{Symbol: symB}, SymbolState{Symbol: symA})
+}
