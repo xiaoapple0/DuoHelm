@@ -157,6 +157,26 @@ func TestBookNeverActiveAndListChanges(t *testing.T) {
 	}
 }
 
+// 丢弃过的分钟后来写成功，就不再算缺口。
+func TestRewrittenBarLeavesLost(t *testing.T) {
+	testsandbox.New(t)
+	b := newBook(monday, bj(10, 0, 0))
+	b.setList(universe.Snapshot{IndexReady: true, Watchlist: []marketdata.Symbol{symA}}, bj(10, 0, 0))
+	sec := b.securities[symA]
+	lost := func() bool {
+		return slices.Contains(minutes(b.gapQuery(symA, sec, bj(9, 0, 0)).gaps), "10:30")
+	}
+	batch := []marketdata.Bar{bar(symA, bj(10, 30, 0), 100_000)}
+	b.abandon(batch)
+	if !lost() {
+		t.Fatal("放弃的分钟应是缺口")
+	}
+	b.done(batch, nil)
+	if lost() {
+		t.Error("写成功后应从缺口记录里去掉")
+	}
+}
+
 func TestGapQuery(t *testing.T) {
 	testsandbox.New(t)
 	at := func(m int) time.Time { return bj(9, 30+m, 0) }

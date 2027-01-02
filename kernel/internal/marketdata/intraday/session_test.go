@@ -121,16 +121,20 @@ func TestInterruptUsesLastConfirmedTime(t *testing.T) {
 	h.live(s, symA, symB)
 	feed(h, s, symA, bj(10, 29, 5))
 	feed(h, s, symB, bj(10, 29, 30), bj(10, 30, 10))
-	h.run(bj(10, 30, 50))
-	h.push(s, statusMsg(conn(1, []marketdata.Symbol{symA, symB}))) // 10:30:50 才上报失效
+	// 10:31:10 才上报失效（约 60 秒的发现延迟之内），这时 10:30 的平线已经写入。按上报时刻中断的话它不会被撤销。
+	h.run(bj(10, 31, 10))
+	if _, ok := h.stored(symA)["10:30"]; !ok {
+		t.Fatalf("前提：10:30 的平线应已写入: %v", h.stored(symA))
+	}
+	h.push(s, statusMsg(conn(1, []marketdata.Symbol{symA, symB})))
 	h.run(bj(10, 32, 3))
 	for _, m := range []string{"10:30", "10:31"} {
 		if !h.gap(symA, m) {
 			t.Errorf("%s 应在缺口里: %v", m, h.gaps(symA))
 		}
-		if _, ok := h.stored(symA)[m]; ok {
-			t.Errorf("%s 不应写成平线", m)
-		}
+	}
+	if _, ok := h.stored(symA)["10:31"]; ok {
+		t.Error("10:31 不应写成平线")
 	}
 }
 

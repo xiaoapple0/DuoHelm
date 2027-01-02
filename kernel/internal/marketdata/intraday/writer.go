@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 
@@ -53,6 +54,9 @@ func (w *writer) symbols() map[marketdata.Symbol]bool {
 	}
 	return out
 }
+
+// all 返回待写列表里的全部 K 线，顺序不定。
+func (w *writer) all() []marketdata.Bar { return slices.Collect(maps.Values(w.pending)) }
 
 // batch 返回下一批要写的 K 线；没有时返回空。
 func (w *writer) batch() []marketdata.Bar {

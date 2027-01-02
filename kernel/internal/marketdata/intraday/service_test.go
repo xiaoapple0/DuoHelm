@@ -497,6 +497,18 @@ func TestSessionAcrossDays(t *testing.T) {
 			t.Errorf("应写明放弃:\n%s", h.logs.String())
 		}
 	})
+	t.Run("放弃写入的分钟仍是缺口", func(t *testing.T) {
+		h := started(t, bj(14, 57, 50), symA)
+		s, _ := h.stream()
+		h.live(s, symA)
+		feed(h, s, symA, bj(14, 58, 0), bj(14, 59, 30))
+		h.bars.set(func(b *testBars) { b.putErr = func([]marketdata.Bar) error { return errors.New("库忙") } })
+		h.run(bj(15, 5, 30))
+		h.wake(clockAt(tuesday, 8, 0, 0), 2*time.Second) // 前一天的账本仍可查询
+		if st := h.svc.Status(); st.Date != monday || !st.Final || !h.gap(symA, "14:59") {
+			t.Errorf("状态 = %+v，缺口 = %v", st, h.gaps(symA))
+		}
+	})
 	t.Run("前一天写入失败", func(t *testing.T) {
 		h, _ := asleep(t)
 		h.bars.set(func(b *testBars) { b.putErr = func([]marketdata.Bar) error { return errors.New("库忙") } })
@@ -535,8 +547,14 @@ func TestDateRollbackSuspends(t *testing.T) {
 		if got := stored(t, h.bars.Bars, symA, monday.AddDays(-1)); len(got) != 0 {
 			t.Errorf("不应为更早的日期写库: %v", got)
 		}
+		h.universe(func(u *fakeUniverse) {
+			u.update(universe.Snapshot{IndexReady: true, Watchlist: []marketdata.Symbol{symA, symB}})
+		})
 		h.wake(bj(10, 40, 0), 2*time.Second)
-		next, _ := h.stream()
+		next, list := h.stream()
+		if !slices.Equal(list, names(symA, symB)) {
+			t.Errorf("挂起期间的名单变化应在恢复时生效: %v", list)
+		}
 		st = h.svc.Status()
 		if st.Date != monday || st.Phase != PhaseRunning || st.LastError != nil {
 			t.Errorf("恢复状态 = %+v", st)
@@ -559,13 +577,16 @@ func TestDateRollbackSuspends(t *testing.T) {
 		}
 		// 定稿的账本不重开，也不被更早的日期替换。
 		h.wake(sunday, 2*time.Minute)
+		h.universe(func(u *fakeUniverse) {
+			u.update(universe.Snapshot{IndexReady: true, Watchlist: []marketdata.Symbol{symA, symB}})
+		})
 		h.noStream()
 		if st := h.svc.Status(); st.Date != monday || !st.Final || st.Phase != PhaseIdle || st.LastError == nil {
 			t.Errorf("定稿后日期倒退: %+v", st)
 		}
 		h.wake(bj(15, 40, 0), 2*time.Minute)
 		h.noStream()
-		if st := h.svc.Status(); st.Phase != PhaseClosed || st.LastError != nil {
+		if st := h.svc.Status(); st.Phase != PhaseClosed || st.LastError != nil || st.Wanted != 2 {
 			t.Errorf("时间恢复: %+v", st)
 		}
 	})
@@ -586,6 +607,9 @@ func TestNoWritesAfterClosed(t *testing.T) {
 	st := h.svc.Status()
 	if !st.Final || st.Unsaved != 0 || h.logs.count("仍写入失败，放弃") != 1 {
 		t.Fatalf("15:10 之后应放弃并定稿: %+v\n%s", st, h.logs.String())
+	}
+	if !h.gap(symA, "14:59") {
+		t.Errorf("放弃写入的分钟应列为缺口: %v", h.gaps(symA))
 	}
 	if h.bars.putCount() <= 2 || puts == 0 {
 		t.Errorf("应重试过: %d 次", h.bars.putCount())
@@ -645,6 +669,58 @@ func TestWriterRetriesAndFilters(t *testing.T) {
 	}
 	if h.logs.count("写入 1 分钟线失败，稍后重试") != 1 || h.logs.count("写入 1 分钟线已恢复") != 1 {
 		t.Errorf("失败与恢复各记一条:\n%s", h.logs.String())
+	}
+}
+
+func TestDroppedBarsStayGaps(t *testing.T) {
+	h := started(t, bj(10, 28, 50), symA, symB)
+	s, _ := h.stream()
+	h.live(s, symA, symB)
+	h.bars.set(func(b *testBars) {
+		b.putErr = func(batch []marketdata.Bar) error {
+			if slices.ContainsFunc(batch, func(bar marketdata.Bar) bool { return bar.Symbol == symB }) {
+				return errInvalidBatch
+			}
+			return nil
+		}
+	})
+	for i, at := range []time.Time{bj(10, 28, 56), bj(10, 29, 30), bj(10, 30, 0)} {
+		h.run(at)
+		h.quoteNow(s, symA, 100_000, 100*int64(i+1))
+		h.quoteNow(s, symB, 100_000, 100*int64(i+1))
+	}
+	h.run(bj(10, 30, 5))
+	if h.logs.count("丢弃不合规的 1 分钟线") != 1 {
+		t.Fatalf("前提：symB 应被丢弃:\n%s", h.logs.String())
+	}
+	if h.gap(symA, "10:29") || !h.gap(symB, "10:29") {
+		t.Errorf("只有丢弃的分钟是缺口: %v %v", h.gaps(symA), h.gaps(symB))
+	}
+}
+
+// 每秒检查决定写入之后、取批之前又处理了一个代码失效事件：撤销的平线不能进这一批。
+func TestRevokedFlatBarIsNotWrittenLate(t *testing.T) {
+	h := newHarness(t, bj(10, 31, 10), nil, symA)
+	svc := h.svc // 不启动主循环，按主循环的顺序手工推进
+	b := svc.newDay(monday, bj(10, 28, 50))
+	b.setList(h.uni.snap, bj(10, 28, 50))
+	sec := b.securities[symA]
+	b.activate(sec, 1, bj(10, 28, 50))
+	for i, at := range []time.Time{bj(10, 28, 56), bj(10, 29, 30)} {
+		if err := b.accept(sec, converted(t, symA, at, 100_000, 100*int64(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.collect(bj(10, 31, 10)) // 10:30 补的平线进了待写列表
+	svc.writing = true
+	b.deactivate(sec, bj(10, 30, 7))
+	svc.work()
+	got := h.stored(symA)
+	if _, ok := got["10:29"]; !ok {
+		t.Errorf("没被撤销的 10:29 应写入: %v", got)
+	}
+	if _, ok := got["10:30"]; ok {
+		t.Errorf("撤销的平线不应写入: %v", got)
 	}
 }
 
@@ -756,6 +832,41 @@ func TestCloseStopsEverything(t *testing.T) {
 			t.Errorf("停机应写入 10:29: %v", h.stored(symA))
 		}
 	})
+	for _, tc := range []struct {
+		name  string
+		retry error // 停机重写的结果
+	}{{"跨日收尾写入中", nil}, {"跨日收尾写入中且重写失败", errors.New("库忙")}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := started(t, bj(10, 28, 50), symA)
+			s, _ := h.stream()
+			h.live(s, symA)
+			feed(h, s, symA, bj(10, 28, 56), bj(10, 29, 30), bj(10, 30, 0))
+			gate, onPut := make(chan struct{}), make(chan struct{}, 16)
+			h.bars.set(func(b *testBars) {
+				b.gate, b.onPut = gate, onPut
+				b.putErr = func([]marketdata.Bar) error { return tc.retry }
+			})
+			h.clock.set(clockAt(tuesday, 10, 0, 0))
+			h.clock.advance(9 * time.Second)
+			receive(t, onPut)
+			done := make(chan error, 1)
+			go func() { done <- h.close() }()
+			select {
+			case <-onPut:
+			case err := <-done:
+				t.Fatalf("Close 没有重写被取消的这一批就返回了: %v", err)
+			}
+			close(gate)
+			err := receive(t, done)
+			_, ok := h.stored(symA)["10:29"]
+			if tc.retry == nil && (err != nil || !ok) {
+				t.Errorf("前一天的 10:29 应落库: %v %v", err, h.stored(symA))
+			}
+			if tc.retry != nil && (err == nil || !strings.Contains(err.Error(), "剩余 1 根") || !h.gap(symA, "10:29")) {
+				t.Errorf("应返回错误、写明剩余根数并列为缺口: %v %v", err, h.gaps(symA))
+			}
+		})
+	}
 	t.Run("停机写入失败", func(t *testing.T) {
 		h := started(t, bj(10, 28, 50), symA)
 		s, _ := h.stream()
@@ -765,6 +876,9 @@ func TestCloseStopsEverything(t *testing.T) {
 		h.clock.set(bj(10, 30, 5))
 		if err := h.close(); err == nil || !strings.Contains(err.Error(), "剩余 1 根") {
 			t.Errorf("应返回错误并写明剩余根数: %v", err)
+		}
+		if !h.gap(symA, "10:29") {
+			t.Errorf("没写进库的分钟应列为缺口: %v", h.gaps(symA))
 		}
 	})
 	t.Run("挂起", func(t *testing.T) {

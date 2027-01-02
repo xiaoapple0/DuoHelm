@@ -37,8 +37,10 @@ type recvItem struct {
 }
 
 func (f *fakeStream) Send(r *realtimev1.SubscribeRequest) error {
+	// 先读再交出列表：测试收到列表后才改 sendErr，这样读写之间有先后关系。
+	err := f.sendErr
 	f.sent <- r.GetSymbols()
-	return f.sendErr
+	return err
 }
 
 func (f *fakeStream) Recv() (*realtimev1.SubscribeResponse, error) {

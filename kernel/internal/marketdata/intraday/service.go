@@ -294,8 +294,9 @@ func (s *Service) MinuteBars(sym marketdata.Symbol) (civil.Date, []kline.Bar, er
 	return b.date, sec.builder.Bars(b.asOf()), nil
 }
 
-// Gaps 返回账本日期和已走完但库里缺少（或本次写入后又不可信）的分钟。刚结束、还没走完的分钟暂时不在其中，不能把
-// “现在没列出”当成“这一分钟没问题”。读库失败时返回错误，不当作没有数据或没有缺口。
+// Gaps 返回账本日期和已走完但库里缺少（或本次写入后又不可信）的分钟，含放弃写入与不合规丢弃的。刚结束、还没走完
+// 的分钟，以及还在待写列表里等重试的分钟（见 [Status] 的 Unsaved）暂时不在其中，不能把“现在没列出”当成“这一分钟
+// 没问题”。读库失败时返回错误，不当作没有数据或没有缺口。
 func (s *Service) Gaps(ctx context.Context, sym marketdata.Symbol) (civil.Date, []time.Time, error) {
 	s.mu.Lock()
 	b, sec, err := s.lookup(sym)
@@ -407,6 +408,9 @@ func (s *Service) check() time.Time {
 	b := s.book
 	if b != nil && !b.final && b.date == today && s.stage != stageSuspended && dateOf(prev) == today && jumped(prev, now) {
 		s.jump(prev, now)
+	}
+	if b != nil && b.date == today && !prev.IsZero() && dateOf(prev) != today {
+		s.applyList(now) // 时间从倒退中回到账本日期：倒退期间的名单变化还没有进账本
 	}
 	trading, calErr := s.calendar.IsTradingDay(exchange, today)
 	in := dayInput{now: now, trading: trading, calErr: calErr}
@@ -603,7 +607,7 @@ func (s *Service) tick(now time.Time) {
 		case len(b.w.pending) == 0:
 		case s.written && !now.Before(timeOn(b.date, giveUpAt)):
 			s.logger.Error("intraday: 到 15:10 仍写入失败，放弃", "date", b.date, "bars", len(b.w.pending))
-			clear(b.w.pending)
+			b.abandon(b.w.all())
 		default:
 			s.writing = !now.Before(s.retryAt)
 		}
@@ -653,7 +657,7 @@ func (s *Service) work() {
 		s.mu.Unlock()
 		s.summarize()
 	case s.writing && len(b.w.pending) > 0:
-		batch := b.w.batch()
+		batch := b.nextBatch()
 		b.markWritten(batch)
 		s.mu.Unlock()
 		if len(batch) > 0 {
@@ -677,7 +681,7 @@ func (s *Service) write(b *book, batch []marketdata.Bar) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.written = true
-	dropped, failed := b.w.done(batch, err)
+	dropped, failed := b.done(batch, err)
 	if dropped.IsValid() {
 		s.logger.Error("intraday: 丢弃不合规的 1 分钟线", "date", b.date, "symbol", dropped, "error", err)
 	}
@@ -690,10 +694,13 @@ func (s *Service) write(b *book, batch []marketdata.Bar) {
 		}
 		return
 	}
+	if s.runCtx.Err() != nil {
+		return // 被 Close 取消：待写列表原样保留，由 flush 在停机时限内再写一次
+	}
 	s.lastErr = err
 	switch s.stage {
 	case stageRollover: // 每批只写一次
-		b.w.forget(batch)
+		b.abandon(batch)
 		s.logger.Warn("intraday: 前一天的 1 分钟线写入失败，放弃", "date", b.date, "bars", len(batch), "error", err)
 	case stageSuspended: // 失败的留在待写列表
 		s.writing = false
@@ -847,7 +854,7 @@ func (s *Service) flush(ctx context.Context) error {
 			s.mu.Unlock()
 			break
 		}
-		batch := b.w.batch()
+		batch := b.nextBatch()
 		b.markWritten(batch)
 		s.mu.Unlock()
 		if len(batch) == 0 {
@@ -857,9 +864,9 @@ func (s *Service) flush(ctx context.Context) error {
 		err := s.bars.PutMinuteBars(wctx, barstore.StatusComputed, batch)
 		cancel()
 		s.mu.Lock()
-		dropped, failed := b.w.done(batch, err)
+		dropped, failed := b.done(batch, err)
 		if failed {
-			b.w.forget(batch)
+			b.abandon(batch)
 			lost, cause = lost+len(batch), err
 		}
 		s.mu.Unlock()

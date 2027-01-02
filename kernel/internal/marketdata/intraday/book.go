@@ -76,6 +76,8 @@ type security struct {
 	unordered bool
 
 	written map[int64]bool // 本次运行写过的分钟（开始时刻的 Unix 秒）
+	// lost 是放弃或丢弃、没有写进库的分钟。它们在 builder 看来是完整的，不单独记下就不会列为缺口。
+	lost map[int64]bool
 }
 
 type book struct {
@@ -115,7 +117,7 @@ func (b *book) setList(u universe.Snapshot, now time.Time) {
 			if err != nil { // 名单服务只给出有效代码，账本日期也来自时钟
 				continue
 			}
-			b.securities[sym] = &security{builder: builder, state: QuoteWaiting, written: map[int64]bool{}}
+			b.securities[sym] = &security{builder: builder, state: QuoteWaiting, written: map[int64]bool{}, lost: map[int64]bool{}}
 		}
 		listed[sym] = true
 		want = append(want, sym)
@@ -272,10 +274,47 @@ func (b *book) collect(now time.Time) {
 			b.w.put(bar.Bar)
 		}
 	}
+	b.dropRevoked(now)
+}
+
+// dropRevoked 从待写列表删掉后来被 Builder 列为缺口的分钟。
+func (b *book) dropRevoked(now time.Time) {
 	for sym := range b.w.symbols() {
 		for _, start := range b.securities[sym].builder.Gaps(now) {
 			b.w.drop(barKey{sym, start.Unix()})
 		}
+	}
+}
+
+// nextBatch 取下一批要写的 K 线。取之前再删一次撤销的分钟：collect 之后、写入之前可能又处理过代码失效事件。
+func (b *book) nextBatch() []marketdata.Bar {
+	b.dropRevoked(b.asOf())
+	return b.w.batch()
+}
+
+// done 记录一批的写入结果，含义同 [writer.done]。不合规被丢弃的分钟记为缺口，写成功的从缺口记录里去掉。
+func (b *book) done(batch []marketdata.Bar, err error) (dropped marketdata.Symbol, failed bool) {
+	dropped, failed = b.w.done(batch, err)
+	switch {
+	case dropped.IsValid():
+		b.markLost(batch) // 逐只重写时整批只有这一只
+	case err == nil:
+		for _, bar := range batch {
+			delete(b.securities[bar.Symbol].lost, bar.Start.Unix())
+		}
+	}
+	return dropped, failed
+}
+
+// abandon 放弃写入一批，它们记为缺口。
+func (b *book) abandon(batch []marketdata.Bar) {
+	b.markLost(batch)
+	b.w.forget(batch)
+}
+
+func (b *book) markLost(batch []marketdata.Bar) {
+	for _, bar := range batch {
+		b.securities[bar.Symbol].lost[bar.Start.Unix()] = true
 	}
 }
 
@@ -321,7 +360,15 @@ type gapQuery struct {
 }
 
 func (b *book) gapQuery(sym marketdata.Symbol, sec *security, until time.Time) gapQuery {
-	return gapQuery{sym: sym, date: b.date, gaps: sec.builder.Gaps(until), written: maps.Clone(sec.written)}
+	gaps := sec.builder.Gaps(until)
+	if len(sec.lost) > 0 {
+		for start := range sec.lost {
+			gaps = append(gaps, time.Unix(start, 0).In(beijing))
+		}
+		slices.SortFunc(gaps, time.Time.Compare)
+		gaps = slices.CompactFunc(gaps, time.Time.Equal)
+	}
+	return gapQuery{sym: sym, date: b.date, gaps: gaps, written: maps.Clone(sec.written)}
 }
 
 func (q gapQuery) stored() barstore.Range {
