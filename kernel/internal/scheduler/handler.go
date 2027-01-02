@@ -19,7 +19,8 @@ type RunInfo struct {
 	ScheduledFor time.Time
 }
 
-// HandlerFunc 是进程内注册的任务回调。M2 没有任何生产环境的 handler，只有测试注册的回调；调度器不调用插件。
+// HandlerFunc 是进程内注册的任务回调。目前唯一的生产 handler 是历史行情更新（marketdata/histupdate/runner）；
+// 调度器不调用插件。
 type HandlerFunc func(ctx context.Context, run RunInfo) error
 
 // ErrHandlerExists 表示该名字已注册过回调；注册不会覆盖已有回调。

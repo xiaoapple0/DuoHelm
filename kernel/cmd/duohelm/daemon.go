@@ -28,6 +28,8 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/manifest"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/calendar"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/history"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/histupdate"
+	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/histupdate/runner"
 	"github.com/xiaoapple0/duohelm/kernel/internal/marketdata/universe"
 	"github.com/xiaoapple0/duohelm/kernel/internal/remote"
 	"github.com/xiaoapple0/duohelm/kernel/internal/runver"
@@ -92,7 +94,8 @@ type daemonConfig struct {
 	tune func(*supervisor.Options)
 	// ready 在全部插件已发起启用（StartAll 返回）、控制 API 已启动之后调用一次，交出 [daemonReady]；回调必须立即返回。
 	ready func(daemonReady)
-	// setupScheduler 在调度器启动之前调用，交出 handler 注册表（测试用它注册测试 handler；daemon 自身不注册任何业务 handler）；nil 表示不调用。
+	// setupScheduler 在调度器启动之前调用，交出 handler 注册表（测试用它注册测试 handler；此时 daemon 已注册历史行情更新
+	// [runner.TaskID]）；nil 表示不调用。
 	setupScheduler func(*scheduler.Registry)
 	// openSecrets 替换 secrets.Open（测试用它避开真实系统密钥库）；nil 表示 secrets.Open。
 	openSecrets func(context.Context, secrets.Options) (secrets.Store, error)
@@ -111,6 +114,9 @@ type daemonConfig struct {
 	calendarTune func(*calendar.Options)
 	// universeTune 在打开名单服务之前调整它的选项（测试用它替换成分股来源、时间与节拍）；nil 表示不调整。
 	universeTune func(*universe.Options)
+	// historyUpdateTune 在创建历史行情更新任务之前调整它的来源与选项（测试用它替换来源、名单与时钟）；nil 表示不调整。
+	// Options.Items 在它返回之后才填入，所以取数走的仍是真实的 histupdate.Updater。
+	historyUpdateTune func(src *histupdate.Source, opts *runner.Options)
 }
 
 // daemonReady 是 ready 钩子交出的、daemon 已装配好的组件（只供测试）。API 未启动（--api=false）时 APIState 为零值。
@@ -353,7 +359,9 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 //     打开名单服务（universe.Open，只读本地数据；自选名单的配置值不合法或行情库读取失败即拒绝启动，本地成分股内容不合法
 //     不拒绝启动），
 //     打开交易日历（calendar.Open，只读本地行情库、不联网；日历缺失或损坏不拒绝启动），
-//     启动调度器（日历为上述交易日历、Gate 为急停控制器、不注册任何任务）；
+//     创建历史行情更新任务（histupdate.Updater 经上述入口取数、runner.Runner 遍历名单）并注册它的 handler，用
+//     scheduler.Store.Ensure 登记任务（首次启动写一条 scheduler.task.upsert 审计，重启不写），
+//     启动调度器（日历为上述交易日历、Gate 为急停控制器，历史行情更新任务超时 4 小时）；
 //  6. 启动插件托管，每个 Supervisor 的 OnStateChange 经 statePump 写 plugin.state 审计并发布 plugin.state 事件；
 //     plugins.disabled 里的插件仍登记进 Manager（状态 off），只是不启动；之后启动交易日历的更新协程（calendar.Start），
 //     日历内容变化时它调用 Engine.Reload；再启动名单服务的成分股刷新协程（universe.Start，节拍间隔 universeInterval）；
@@ -367,7 +375,7 @@ func openSecretsFor(ctx context.Context, cfg daemonConfig, dataDir string, onCha
 // 转给它，急停与解除时向在线网关推送 SyncSafetyState；控制 API 的 ListGateways / PairGateway / UnpairGateway 经 gatewayAdapter 接到它。
 // --api=false 时仍保持已配对网关的连接与急停同步，只是没有配对入口。
 //
-// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭交易日历服务（取消取数并等更新协程退出，之后不再取数、写库或 Reload）→ 关闭名单服务（取消取数并等刷新协程退出）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
+// 停机：关闭远程服务（最先：先取消远程长流与会话、再停监听，不再接受远程操作）→ 关闭控制 API（不再接受本机客户端操作，并删除状态文件）→ 停止急停转发并有序断开全部网关连接（Manager.Close 等待常驻协程退出）→ 关闭历史行情更新任务（取消正在进行的运行并等它返回）→ 关闭交易日历服务（取消取数并等更新协程退出，之后不再取数、写库或 Reload）→ 关闭名单服务（取消取数并等刷新协程退出）→ 关闭历史行情入口（拒绝新调用、取消进行中的调用并等它结束）→ 停用插件 → 排空 plugin.state 队列 → scheduler.Stop → 关闭事件总线
 // → 写审计 kernel.stop → 关闭密钥库 → 关闭 store（依次关闭行情库、主库，再释放锁）。
 // 以后使用行情库的服务必须在 st.Close() 之前停止。
 // 某一步失败不跳过后面的步骤，错误合并后返回；kernel.stop 只在 kernel.start 已写入时写（启动在第 4 步之后失败也会写）。
@@ -500,6 +508,7 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		hist *history.Client
 		cal  *calendar.Service
 		uni  *universe.Service
+		upd  *runner.Runner
 
 		gwMgr *gatewayclient.Manager
 		fwd   *haltForwarder
@@ -539,6 +548,15 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 		}
 		if gwMgr != nil {
 			gwMgr.Close()
+		}
+		// 历史行情更新最先停：它经名单与历史行情入口取数，停机中途不能让它看到入口已关闭，也不能让它的重试等待拖满
+		// 调度器的停机预算。
+		if upd != nil {
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
+			if e := upd.Close(rctx); e != nil {
+				errs = append(errs, fmt.Errorf("关闭历史行情更新: %w", e))
+			}
+			rcancel()
 		}
 		// 交易日历是历史行情入口的调用方，先停它：之后停调度器、关行情库时不会再有取数、写库或 Reload。
 		if cal != nil {
@@ -674,16 +692,34 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	}
 	taskStore := scheduler.NewStore(st, alog, nil)
 	registry := scheduler.NewRegistry()
+	// 历史行情更新：启动时补跑的任务可能早于插件就绪，由它的等待重试处理。
+	var updSrc histupdate.Source = hist
+	updOpts := runner.Options{Universe: uni, Logger: logger}
+	if cfg.historyUpdateTune != nil {
+		cfg.historyUpdateTune(&updSrc, &updOpts)
+	}
+	updOpts.Items = histupdate.New(market, updSrc)
+	upd, err = runner.New(updOpts)
+	if err != nil {
+		return fail(fmt.Errorf("创建历史行情更新任务: %w", err))
+	}
+	if err := registry.RegisterHandler(runner.TaskID, upd.Run); err != nil {
+		return fail(fmt.Errorf("注册历史行情更新任务: %w", err))
+	}
 	if cfg.setupScheduler != nil {
 		cfg.setupScheduler(registry)
 	}
+	if err := taskStore.Ensure(ctx, runner.Task()); err != nil {
+		return fail(fmt.Errorf("登记历史行情更新任务: %w", err))
+	}
 	eng, err = scheduler.NewEngine(scheduler.Options{
-		Store:    taskStore,
-		Registry: registry,
-		Calendar: cal,
-		Bus:      bus,
-		Gate:     haltCtl,
-		Logger:   logger,
+		Store:       taskStore,
+		Registry:    registry,
+		Calendar:    cal,
+		Bus:         bus,
+		Gate:        haltCtl,
+		TaskTimeout: historyUpdateTimeout,
+		Logger:      logger,
 	})
 	if err != nil {
 		return fail(fmt.Errorf("创建调度器: %w", err))
@@ -836,6 +872,15 @@ func runDaemon(parent context.Context, cfg daemonConfig, logger *slog.Logger) (e
 	}
 	logger.Info("daemon 已停止，全部插件已停用")
 	return nil
+}
+
+// historyUpdateTimeout 是调度引擎的任务级超时：历史行情更新逐只取数，需要远长于默认值的时间；其他任务返回 0，
+// 继续用默认值。
+func historyUpdateTimeout(t scheduler.Task) time.Duration {
+	if t.Handler == runner.TaskID {
+		return runner.Timeout
+	}
+	return 0
 }
 
 // errShutdownRequested 是控制 API 的 Shutdown RPC 取消 daemon 上下文时给出的原因（context.Cause）。

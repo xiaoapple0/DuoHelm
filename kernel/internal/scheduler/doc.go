@@ -11,7 +11,8 @@
 //
 // 本包只定义 [Calendar] 接口与测试实现 [FixedCalendar]（由调用方显式列出交易日）；生产环境的日历是
 // kernel/internal/marketdata/calendar（保存在行情库里的 baostock 交易日历），本包不依赖它。
-// 目前没有任何生产任务；调度目标只会是内核进程内注册的 Go 回调，调度器不调用插件。
+// 目前只有一个生产任务：daemon 注册的历史行情更新（kernel/internal/marketdata/histupdate/runner），它使用任务级超时；
+// 调度目标只会是内核进程内注册的 Go 回调，调度器不调用插件。
 //
 // # 时区
 //
@@ -35,7 +36,7 @@
 // # 回调注册
 //
 // [Registry.RegisterHandler] 注册进程内回调（名字与 Task.Handler 用同一个校验，重复注册返回错误且不覆盖）。
-// M2 没有任何生产环境的 handler，只有测试注册的回调；调度器不调用插件。Upsert / Ensure 不检查 Handler 是否已注册，
+// 目前唯一的生产 handler 是历史行情更新；调度器不调用插件。Upsert / Ensure 不检查 Handler 是否已注册，
 // 触发时未注册的 Handler 记 skipped / handler_not_registered（fail-closed）。
 //
 // # 运行引擎
