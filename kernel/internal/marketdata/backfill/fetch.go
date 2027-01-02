@@ -1,5 +1,3 @@
-// Package backfill 向实时行情插件查询当天的 1 分钟 K 线。非测试代码不导入 supervisor 与 api，插件连接由调用方
-// 注入。契约见 docs/subsystems/marketdata.md 的“当天 K 线补缺”。
 package backfill
 
 import (
