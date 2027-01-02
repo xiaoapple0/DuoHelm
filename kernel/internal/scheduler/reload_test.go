@@ -11,10 +11,25 @@ import (
 	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler/civil"
 )
 
-// swapCalendar 是内容可以在运行中替换的日历。
+// swapCalendar 是内容可以在运行中替换、并记录每次查询的日历。
 type swapCalendar struct {
-	mu  sync.Mutex
-	cur Calendar
+	mu    sync.Mutex
+	cur   Calendar
+	asked []calendarQuery
+}
+
+type calendarQuery struct {
+	exchange string
+	date     civil.Date
+}
+
+// takeQueries 返回上次调用以来的查询并清空。
+func (s *swapCalendar) takeQueries() []calendarQuery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.asked
+	s.asked = nil
+	return out
 }
 
 func (s *swapCalendar) set(c Calendar) {
@@ -26,6 +41,7 @@ func (s *swapCalendar) set(c Calendar) {
 func (s *swapCalendar) IsTradingDay(exchange string, d civil.Date) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.asked = append(s.asked, calendarQuery{exchange, d})
 	return s.cur.IsTradingDay(exchange, d)
 }
 

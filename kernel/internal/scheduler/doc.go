@@ -43,6 +43,8 @@
 // [Engine.Start] 先做重启恢复，再启动触发循环；[Engine.Stop] 取消定时器并等待运行中的 handler。到点的触发依次检查
 // 启用状态 → 日历（[Occurrence.CalendarErr] 非空即 skipped / calendar_unavailable）→ [Gate] → handler 是否已注册 →
 // 同任务是否仍在运行（skipped / previous_still_running），全部通过才写 running 记录并在独立协程里带超时调用 handler。
+// 排计划时日历出错的触发，到点时（任务仍启用）先按计划里的交易所再查一次：是交易日则清除错误、照常检查，
+// 不是交易日则什么都不记，仍然出错才记 skipped。重启恢复当场查日历，已记下的 skipped 之后不补跑。
 // 每次状态变化在 sched_run 提交之后经事件总线发布 scheduler.run.{started,finished,skipped,missed}（Payload 为 [RunEvent]）。
 // 完整语义见 docs/subsystems/scheduler.md。
 //

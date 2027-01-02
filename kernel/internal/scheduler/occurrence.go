@@ -22,7 +22,8 @@ var (
 // Occurrence 是一次计划触发。
 //
 // CalendarErr 非 nil 表示日历在该自然日返回了错误（含 ErrOutOfRange）：At 仍是该自然日的触发时刻，
-// 调用方必须按 fail-closed 处理（记 skipped / calendar_unavailable，绝不执行），而不是跳过这一天。
+// 调用方必须按 fail-closed 处理：带着错误时绝不直接执行，也不能当作非交易日跳过这一天。[Engine] 到点时
+// 会再查一次日历，仍然出错才记 skipped / calendar_unavailable。
 type Occurrence struct {
 	At          time.Time // 恒为 Asia/Shanghai 时区
 	CalendarErr error

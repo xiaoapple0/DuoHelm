@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xiaoapple0/duohelm/kernel/internal/eventbus"
+	"github.com/xiaoapple0/duohelm/kernel/internal/scheduler/civil"
 )
 
 // DefaultHandlerTimeout 是 handler 的默认超时（[Options.DefaultTimeout] 为 0 时使用）。
@@ -368,7 +369,8 @@ func (e *Engine) popDue(now time.Time) (Task, Occurrence, bool) {
 }
 
 // fire 处理全部已到点的触发。每次都重新读取任务：启用状态与 Handler 以触发那一刻的库里的值为准。
-// 长时间跳变（例如机器休眠后恢复）会让多个触发时刻同时到点，按时刻顺序各记一条，不丢也不合并。
+// 计划带着日历错误时到点再查一次日历（见 [Engine.recheckCalendar]）。
+// 长时间跳变（例如机器休眠后恢复）会让多个触发时刻同时到点，按时刻顺序逐个处理，不丢也不合并。
 func (e *Engine) fire() {
 	for {
 		task, occ, ok := e.popDue(e.clock.Now())
@@ -385,8 +387,35 @@ func (e *Engine) fire() {
 			e.log.Error("scheduler: 触发时无法读取任务，本次触发被放弃", "task_id", task.ID, "scheduled_for", occ.At, "error", err)
 			continue
 		}
+		if fresh.Enabled && occ.CalendarErr != nil {
+			var trading bool
+			if occ, trading = e.recheckCalendar(task, occ); !trading {
+				continue
+			}
+		}
 		e.dispatch(e.runCtx, fresh, occ)
 	}
+}
+
+// recheckCalendar 对排计划时日历出错的触发再查一次日历：排计划之后日历可能已经取到，而 Reload 还没执行或失败了。
+// planned 必须是计划里的任务：触发时刻是按它的触发器算的，刚读出的任务可能已改过触发器而还没 Reload。
+//
+// 返回 false 表示日历明确回答该日不是交易日，这次触发到此结束（不留记录）。返回 true 时交给检查链：
+// 是交易日则清除 CalendarErr；仍然出错则换成这次的错误（照旧 fail-closed 记 skipped）；计划里的触发器不是
+// TradingDayAt 则原样返回。调用时不持有引擎的锁。
+func (e *Engine) recheckCalendar(planned Task, occ Occurrence) (Occurrence, bool) {
+	tr, ok := planned.Trigger.(TradingDayAt)
+	if !ok {
+		return occ, true
+	}
+	// occ.At 恒为上海时区，它的日期就是要查的自然日。
+	trading, err := e.cal.IsTradingDay(tr.Exchange, civil.DateOf(occ.At))
+	if err != nil {
+		occ.CalendarErr = err
+		return occ, true
+	}
+	occ.CalendarErr = nil
+	return occ, trading
 }
 
 func (e *Engine) dropPlan(id string) {
